@@ -47,12 +47,15 @@ fn drains_pending_resets() {
             .try_cancel(key, ErrorCode::Cancel)
             .expect("cancel");
     }
+    assert_eq!(client.state().streams().active_len(), 0);
     let mut bytes = [0; 124];
+    assert_eq!(client.protocol().queued(), bytes.len());
     for (start, end, left) in [(0, 12, 86), (12, 13, 98), (13, 111, 13), (111, 124, 0)] {
         let output = client.take_write(&mut bytes[start..end]).expect("drain");
         assert!(matches!(output, io::Output::Buffered(n) if n == end - start));
         let (a, b) = client.protocol().output();
         assert_eq!(a.len() + b.len(), left);
+        assert_eq!(client.protocol().queued(), bytes.len() - end);
     }
     assert_eq!(bytes[..85], pings);
     let (frames, tail) = bytes[85..].as_chunks::<13>();
@@ -139,6 +142,14 @@ fn retires_output_once() {
         for frame in frames {
             let _ = server.ingress().ingest(&frame).expect("reject trailers");
         }
+        assert!(
+            Session::new(&mut server)
+                .try_next()
+                .expect("pending reset")
+                .is_some()
+        );
+        assert_eq!(server.state().streams().active_len(), 0);
+        assert!(server.has_event());
         let event = Session::new(&mut server)
             .try_event()
             .expect("decode reset")
@@ -148,7 +159,7 @@ fn retires_output_once() {
             _ => None,
         }
         .expect("retained output retirement");
-        assert_eq!(retired.charge.logical_bytes, RETAINED_BODY.len());
+        assert_eq!(retired.charge.logical, RETAINED_BODY.len());
         assert!(server.state().flow().send_window() == credit);
         assert!(server.next_event().is_none());
     }

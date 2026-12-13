@@ -1,10 +1,16 @@
 use core::marker;
 
-use o3::buffer::{pool, storage, write::consume};
+use o3::buffer::{
+    self, pool, storage,
+    write::{self, Commit, Init as _, Sink as _, SpareExt as _, consume},
+};
 
-use crate::{Codec, Reason, Status, message::Frame};
+use crate::{
+    Code, Codec, Reason, Status,
+    message::{self, Frame},
+};
 
-pub mod raw;
+mod sealed;
 
 #[repr(transparent)]
 pub struct Protobuf<T>(pub(crate) T);
@@ -66,7 +72,7 @@ impl<Encode: prost::Message> Prost<Encode> {
             }
             Err(error) => return Err(error.into()),
         };
-        raw::replace(&mut owner, message);
+        sealed::replace(owner.spare(), message);
         Ok(owner.freeze())
     }
 }
@@ -82,11 +88,75 @@ where
     fn encode(&mut self, item: &Encode, mut target: pool::Span) -> Result<storage::Shared, Status> {
         consume::Error::check(item.encoded_len(), target.capacity().get() as usize)
             .map_err(capacity)?;
-        raw::replace(&mut target, item);
+        target.truncate(0);
+        sealed::replace(target.spare(), item);
         Ok(target.freeze().into_shared())
     }
 
     fn decode(&mut self, frame: Frame<'_>) -> Result<Decode, Status> {
         Ok(Decode::decode(frame.cursor())?)
     }
+}
+
+pub trait Payload {
+    fn try_size(&self) -> Result<u32, Code>;
+    fn write(&self, target: write::raw::Spare<'_>) -> Result<(), Code>;
+}
+
+impl<I> Payload for I
+where
+    for<'a> &'a I: buffer::raw::Initializer,
+{
+    fn try_size(&self) -> Result<u32, Code> {
+        u32::try_from(buffer::raw::Initializer::len(&self))
+            .map_err(|_error| Code::ResourceExhausted)
+    }
+
+    fn write(&self, mut target: write::raw::Spare<'_>) -> Result<(), Code> {
+        target.try_init(self).map_err(|_error| Code::Internal)?;
+        Commit::commit(target);
+        Ok(())
+    }
+}
+
+impl<M: prost::Message> Payload for Protobuf<M> {
+    fn try_size(&self) -> Result<u32, Code> {
+        u32::try_from(self.0.encoded_len()).map_err(|_error| Code::ResourceExhausted)
+    }
+
+    fn write(&self, target: write::raw::Spare<'_>) -> Result<(), Code> {
+        sealed::replace(target, &self.0);
+        Ok(())
+    }
+}
+
+impl Payload for Frame<'_> {
+    fn try_size(&self) -> Result<u32, Code> {
+        Ok(self.len() as u32)
+    }
+
+    fn write(&self, mut target: write::raw::Spare<'_>) -> Result<(), Code> {
+        for chunk in self.chunks() {
+            target.write_slice(chunk).map_err(|_error| Code::Internal)?;
+        }
+        Commit::commit(target);
+        Ok(())
+    }
+}
+
+pub(crate) fn body(value: &impl Payload, mut out: write::raw::Spare<'_>) -> Result<(), Code> {
+    value.write(out.spare())?;
+    out.try_complete().map_err(|_error| Code::Internal)
+}
+
+pub(crate) fn frame(
+    value: &impl Payload,
+    mut out: write::raw::Spare<'_>,
+    header: [u8; message::HEADER_LEN],
+) -> Result<(), Code> {
+    let mut frame = write::raw::Header::try_new(&mut out).map_err(|_error| Code::Internal)?;
+    body(value, frame.spare())?;
+    frame.commit(header);
+    Commit::commit(out);
+    Ok(())
 }

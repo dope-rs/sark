@@ -110,10 +110,9 @@ pub(super) fn decode<'source, 'table>(
     access: impl Access<'table>,
 ) -> Result<(), Error> {
     while input.remaining() != 0 {
-        let len = input.remaining();
-        let first = input.peek().ok_or(Error::Incomplete { available: len })?;
+        let first = input.first_byte()?;
         if first & 0x80 != 0 {
-            let index = input.prefixed::<6>()?.get();
+            let index = input.prefixed::<6>(first)?.get();
             if first & 0x40 != 0 {
                 let entry = statics::STATIC.resolve(index)?;
                 output.indexed(entry.name(), entry.valued())?;
@@ -124,8 +123,8 @@ pub(super) fn decode<'source, 'table>(
             continue;
         }
         if first & 0xc0 == 0x40 {
-            let index = input.prefixed::<4>()?.get();
-            let value = input.literal::<7>()?;
+            let index = input.prefixed::<4>(first)?.get();
+            let value = input.value()?;
             let name = if first & 0x10 != 0 {
                 let entry = statics::STATIC.resolve(index)?;
                 entry.name()
@@ -137,14 +136,14 @@ pub(super) fn decode<'source, 'table>(
             continue;
         }
         if first & 0xf0 == 0x10 {
-            let index = input.prefixed::<4>()?.get();
+            let index = input.prefixed::<4>(first)?.get();
             let field = access.post(base, first, index)?;
             output.indexed(field.name(), field.valued())?;
             continue;
         }
         if first & 0xf0 == 0x00 {
-            let index = input.prefixed::<3>()?.get();
-            let value = input.literal::<7>()?;
+            let index = input.prefixed::<3>(first)?.get();
+            let value = input.value()?;
             let field = access.post(base, first, index)?;
             output.literal(
                 fields::Name::Known(field.name()),
@@ -153,8 +152,8 @@ pub(super) fn decode<'source, 'table>(
             )?;
             continue;
         }
-        let name = input.literal::<3>()?;
-        let value = input.literal::<7>()?;
+        let name = input.literal::<3>(first)?;
+        let value = input.value()?;
         output.literal(fields::Name::Literal(name), value, indexing(first, 0x10))?;
     }
     Ok(())

@@ -65,41 +65,33 @@ fn routes_mixed_media() {
 }
 
 #[test]
-fn rejects_duplicate_path() {
-    let [method, scheme, path, _, te] = headers::REQUEST;
-    let fields = Fields(
-        &[],
+fn rejects_misplaced_fields() {
+    let path = Fields(
+        &headers::REQUEST[..3],
         [
-            method,
-            scheme,
-            path,
             Entry::new(b":path", b"/service/other"),
             Entry::new(b"content-type", b"application/grpc"),
-            te,
+            headers::REQUEST[4],
         ],
     );
-
-    let error = (request::Head::from_fields(&fields)).err().expect("duplicate :path must be rejected");
-    assert!((error.code()) == (Code::InvalidArgument));
-}
-
-#[test]
-fn rejects_response_field() {
-    let fields = Fields(
+    let message = Fields(
         &headers::REQUEST,
         [Entry::new(b"grpc-message", b"not-a-request-field")],
     );
-
-    let error = (request::Head::from_fields(&fields)).err().expect("response field in request must be rejected");
-    assert!((error.code()) == (Code::InvalidArgument));
-}
-
-#[test]
-fn rejects_early_status() {
+    for error in [
+        request::Head::from_fields(&path).err(),
+        request::Head::from_fields(&message).err(),
+    ] {
+        assert_eq!(
+            error.expect("invalid request").code(),
+            Code::InvalidArgument
+        );
+    }
     let fields = Fields(&headers::RESPONSE, headers::TRAILERS);
-
-    let error = (response::Head::from_fields(&fields)).err().expect("status in an open response must be rejected");
-    assert!((error.code()) == (Code::Internal));
+    let status = response::Head::from_fields(&fields)
+        .err()
+        .expect("early status");
+    assert_eq!(status.code(), Code::Internal);
 }
 
 #[test]
@@ -132,20 +124,57 @@ fn rejects_control_values() {
 }
 
 #[test]
-fn retains_te_errors() {
-    for value in [b"TrAiLeRs".as_slice(), b"trailers, trailers"] {
-        let mut fields = headers::REQUEST;
-        fields[4] = Entry::new(b"te", value);
-        let error = request::Head::from_fields(&Fields(&fields, [])).err().expect("strict gRPC TE");
-        assert!(matches!(
-            Diagnostic::from(&error),
-            Diagnostic::SectionStored(Fault::Te)
-        ));
+fn admits_plain_headers() {
+    for encoding in [None, Some(b"identity".as_slice())] {
+        let extra = encoding.map(|value| Entry::new(b"grpc-encoding", value));
+        let fields = Fields(&headers::REQUEST, extra.as_slice());
+        let head = request::Head::from_fields(&fields).expect("plain request");
+        assert_eq!(head.path(), b"/service/method");
+        assert_eq!(head.authority(), None);
+        assert_eq!(head.metadata().values(b"grpc-encoding").next(), None);
+
+        let fields = Fields(&headers::RESPONSE, extra.as_slice());
+        let head = response::Head::from_fields(&fields).expect("plain response");
+        assert_eq!(head.metadata().values(b"grpc-encoding").next(), None);
     }
-    let fields = Fields(&headers::REQUEST, [Entry::new(b"te", b"trailers")]);
-    let error = request::Head::from_fields(&fields).err().expect("duplicate gRPC TE");
-    assert!(matches!(
-        Diagnostic::from(&error),
-        Diagnostic::SectionStored(Fault::Duplicate)
-    ));
+}
+
+fn stored(error: Option<Status>, code: Code, fault: Fault) {
+    let status = error.expect("invalid field");
+    assert_eq!(status.code(), code);
+    std::assert_matches!(Diagnostic::from(&status), Diagnostic::SectionStored(actual) if actual == fault);
+}
+
+#[test]
+fn retains_field_faults() {
+    let mut scheme = headers::REQUEST;
+    scheme[1] = Entry::new(b":scheme", b"ftp");
+    let request = &headers::REQUEST;
+    let te = &request[..4];
+    let identity = Entry::new(b"grpc-encoding", b"identity");
+    for (base, extra, fault) in [
+        (scheme.as_slice(), [].as_slice(), Fault::Metadata),
+        (te, &[Entry::new(b"te", b"TrAiLeRs")], Fault::Te),
+        (te, &[Entry::new(b"te", b"trailers, trailers")], Fault::Te),
+        (request, &request[4..], Fault::Duplicate),
+        (request, &[identity; 2], Fault::Duplicate),
+    ] {
+        let fields = Fields(base, extra);
+        stored(
+            request::Head::from_fields(&fields).err(),
+            Code::InvalidArgument,
+            fault,
+        );
+    }
+    let gzip = [Entry::new(b"grpc-encoding", b"gzip")];
+    stored(
+        request::Head::from_fields(&Fields(request, gzip)).err(),
+        Code::Unimplemented,
+        Fault::RequestEncoding,
+    );
+    stored(
+        response::Head::from_fields(&Fields(&headers::RESPONSE, gzip)).err(),
+        Code::Internal,
+        Fault::ResponseEncoding,
+    );
 }

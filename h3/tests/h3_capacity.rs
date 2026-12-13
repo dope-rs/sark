@@ -21,7 +21,8 @@ pub mod common;
 use std::num::NonZero;
 
 use dope_quic::wire::stream::Id;
-use sark_core::manifold::stream::Boundary;
+use o3::{depot::queue::group, mem::credit};
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -60,11 +61,11 @@ fn reuses_bounded_queues() {
         .expect("capacity fixture satisfies its declared invariants");
     assert!(
         Send::new(&mut writes).data(Id::ZERO, b"b", Boundary::More)
-            == Err(Error::QueueRegular {
-                queued: 1,
-                additional: 1,
+            == Err(Error::QueueRegular(Full {
+                used: 1,
+                added: 1,
                 limit: 1,
-            })
+            }))
     );
     assert!(
         (writes.events().poll_write())
@@ -84,12 +85,10 @@ fn reuses_bounded_queues() {
         critical
             .control()
             .open_encoder(Id::new(7).expect("stream ID")),
-        Err(Error::Egress(o3::depot::queue::group::Error::Entries(
-            o3::depot::capacity::Shortage {
-                requested: NonZero::<usize>::MIN,
-                available: 0,
-            }
-        )))
+        Err(Error::Egress(group::Error::Entries(credit::Error {
+            requested: NonZero::<usize>::MIN,
+            available: 0,
+        })))
     ));
     assert!(
         (critical.events().poll_write())
@@ -103,87 +102,90 @@ fn reuses_bounded_queues() {
 }
 
 #[test]
-fn headers_share_slot() {
-    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
-    (Receive::new(&mut conn).append(
-        Id::ZERO,
-        Request(&[]).try_encode().expect("capacity headers"),
-        Boundary::End,
-    ))
-    .expect("capacity fixture satisfies its declared invariants");
-    headers(&mut conn, Id::ZERO, Boundary::End);
-    assert!(next_event(&mut conn).expect("capacity event").is_none());
+fn request_boundaries() {
+    for (split, body) in [
+        (false, None),
+        (false, Some(b"body".as_slice())),
+        (false, Some(b"same-wire")),
+        (true, Some(b"same-wire")),
+        (true, None),
+    ] {
+        let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("connection");
+        let parts = if split { &[][..] } else { body.as_slice() };
+        let wire = Request(parts).try_encode().expect("request");
+        let end = if split { Boundary::More } else { Boundary::End };
+        Receive::new(&mut conn)
+            .append(Id::ZERO, wire, end)
+            .expect("request");
+        headers(
+            &mut conn,
+            Id::ZERO,
+            if split || body.is_some() {
+                Boundary::More
+            } else {
+                Boundary::End
+            },
+        );
+        if split {
+            let mut wire = Vec::new();
+            if let Some(bytes) = body {
+                Payload::encode(TYPE_DATA, bytes, &mut wire).expect("data");
+            }
+            Receive::new(&mut conn)
+                .append(Id::ZERO, wire, Boundary::End)
+                .expect("finish");
+        }
+        if let Some(bytes) = body {
+            assert!(
+                matches!(next_event(&mut conn).expect("data"), Some(Event::Data { message, data })
+                if message.stream_id() == Id::ZERO.into() && message.boundary() == Boundary::End
+                && data.iter().flat_map(IntoIterator::into_iter).flatten().eq(bytes))
+            );
+        } else if split {
+            assert!(matches!(next_event(&mut conn).expect("fin"),
+                Some(Event::Finished { stream_id }) if stream_id == Id::ZERO.into()));
+        }
+        assert!(next_event(&mut conn).expect("drained").is_none());
+    }
 }
 
 #[test]
-fn coalesced_is_atomic() {
-    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
-    (Receive::new(&mut conn).append(
-        Id::ZERO,
-        Request(&[b"body"]).try_encode().expect("capacity data"),
-        Boundary::End,
-    ))
-    .expect("capacity fixture satisfies its declared invariants");
-    headers(&mut conn, Id::ZERO, Boundary::More);
-    assert!(
-        matches!(next_event(&mut conn).expect("capacity event"), Some(Event::Data { message, data })
-            if message.stream_id() == Id::ZERO.into()
-                && message.boundary() == Boundary::End
-                && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"body".iter().copied()))
-    );
-    assert!(next_event(&mut conn).expect("capacity event").is_none());
-}
-
-#[test]
-fn step_yields_before_event() {
-    let mut wire = Vec::new();
-    Payload::encode(VarInt::from_u8(0x21), &[], &mut wire).expect("capacity frame");
-    Payload::encode(VarInt::from_u8(0x22), &[], &mut wire).expect("capacity frame");
-    wire.extend_from_slice(&Request(&[]).try_encode().expect("capacity headers"));
-
-    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
-    (Receive::new(&mut conn).append(Id::ZERO, wire, Boundary::End))
-        .expect("capacity fixture satisfies its declared invariants");
-
-    assert!(matches!(
-        conn.events().poll_token().expect("capacity step"),
-        io::Step::More
-    ));
-    assert!(
-        matches!(conn.events().poll_token().expect("capacity step"), io::Step::Item(Event::Headers { message, .. })
-            if matches!(message.boundary(), Boundary::End))
-    );
-    assert!(matches!(
-        conn.events().poll_token().expect("capacity step"),
-        io::Step::Idle
-    ));
-}
-
-#[test]
-fn step_yields_before_idle() {
-    let mut wire = build::try_settings(&[]).expect("control stream settings");
-    Payload::encode(VarInt::from_u8(0x21), &[], &mut wire).expect("capacity frame");
-
-    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
-    (Receive::new(&mut conn).append(Id::new(2).expect("stream ID"), wire, Boundary::More))
-        .expect("capacity fixture satisfies its declared invariants");
-
-    assert!(matches!(
-        conn.events().poll_token().expect("capacity step"),
-        io::Step::Item(Event::Settings(_))
-    ));
-    assert!(matches!(
-        conn.events().poll_token().expect("capacity step"),
-        io::Step::More
-    ));
-    assert!(matches!(
-        conn.events().poll_credit().expect("capacity fixture satisfies its declared invariants"),
-        Some((stream, 0, io::Resume::Ready)) if stream == Id::new(2).expect("stream ID")
-    ));
-    assert!(matches!(
-        conn.events().poll_token().expect("capacity step"),
-        io::Step::Idle
-    ));
+fn bounded_step() {
+    let control = Id::new(2).expect("control");
+    for (id, end) in [(Id::ZERO, Boundary::End), (control, Boundary::More)] {
+        let mut wire = if id == control {
+            build::try_settings(&[]).expect("settings")
+        } else {
+            Vec::new()
+        };
+        Payload::encode(VarInt::from_u8(0x21), &[], &mut wire).expect("extension");
+        if id == Id::ZERO {
+            Payload::encode(VarInt::from_u8(0x22), &[], &mut wire).expect("extension");
+            wire.extend_from_slice(&Request(&[]).try_encode().expect("headers"));
+        }
+        let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("connection");
+        Receive::new(&mut conn)
+            .append(id, wire, end)
+            .expect("input");
+        if id == control {
+            assert!(matches!(
+                conn.events().poll_token(),
+                Ok(io::Step::Item(Event::Settings(_)))
+            ));
+        }
+        assert!(matches!(conn.events().poll_token(), Ok(io::Step::More)));
+        if id == control {
+            assert!(
+                matches!(conn.events().poll_credit(), Ok(Some((stream, 0, io::Resume::Ready))) if stream == id)
+            );
+        } else {
+            assert!(
+                matches!(conn.events().poll_token(), Ok(io::Step::Item(Event::Headers { message, .. }))
+                if message.boundary() == Boundary::End)
+            );
+        }
+        assert!(matches!(conn.events().poll_token(), Ok(io::Step::Idle)));
+    }
 }
 
 #[test]
@@ -223,73 +225,6 @@ fn ready_streams_rotate() {
                 && matches!(message.boundary(), Boundary::End))
     );
     assert!(next_event(&mut conn).expect("capacity event").is_none());
-}
-
-#[test]
-fn segmentation_matches() {
-    fn drain(
-        conn: &mut Connection<'static, RetainRaw, RejectPush, block::Plan>,
-    ) -> Vec<(u8, Boundary, Vec<u8>)> {
-        let mut events = Vec::new();
-        while let Some(event) = next_event(conn).expect("capacity event") {
-            match event {
-                Event::Headers { message, .. } => {
-                    events.push((0, message.boundary(), Vec::new()));
-                }
-                Event::Data { message, data } => {
-                    events.push((
-                        1,
-                        message.boundary(),
-                        data.iter()
-                            .flat_map(IntoIterator::into_iter)
-                            .flatten()
-                            .copied()
-                            .collect::<Vec<_>>(),
-                    ));
-                }
-                other => assert!(matches!(other, Event::Headers { .. } | Event::Data { .. })),
-            }
-        }
-        events
-    }
-
-    let mut joined = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
-    (Receive::new(&mut joined).append(
-        Id::ZERO,
-        Request(&[b"same-wire"])
-            .try_encode()
-            .expect("capacity data"),
-        Boundary::End,
-    ))
-    .expect("capacity fixture satisfies its declared invariants");
-    let joined = drain(&mut joined);
-
-    let mut split = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
-    (Receive::new(&mut split).append(
-        Id::ZERO,
-        Request(&[]).try_encode().expect("capacity headers"),
-        Boundary::More,
-    ))
-    .expect("capacity fixture satisfies its declared invariants");
-    let first = next_event(&mut split)
-        .expect("capacity event")
-        .expect("fragmented headers event is present");
-    let message = match first {
-        Event::Headers { message, .. } => Some(message),
-        _ => None,
-    };
-    let message = message.expect("fragmented request starts with headers");
-    let mut events = vec![(0, message.boundary(), Vec::new())];
-    let mut data = Vec::new();
-    Payload::encode(TYPE_DATA, b"same-wire", &mut data).expect("capacity frame");
-    (Receive::new(&mut split).append(Id::ZERO, data, Boundary::End))
-        .expect("capacity fixture satisfies its declared invariants");
-    events.extend(drain(&mut split));
-
-    assert!(
-        joined == events,
-        "fragmented input must preserve every event boundary"
-    );
 }
 
 #[test]
@@ -373,25 +308,6 @@ fn resume_reports_error() {
             site: Site::Request(Phase::Headers),
         })))
     );
-}
-
-#[test]
-fn fin_uses_fallback() {
-    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
-    (Receive::new(&mut conn).append(
-        Id::ZERO,
-        Request(&[]).try_encode().expect("capacity headers"),
-        Boundary::More,
-    ))
-    .expect("capacity fixture satisfies its declared invariants");
-    headers(&mut conn, Id::ZERO, Boundary::More);
-
-    (Receive::new(&mut conn).append(Id::ZERO, &[], Boundary::End))
-        .expect("capacity fixture satisfies its declared invariants");
-    assert!(
-        matches!(next_event(&mut conn).expect("capacity event"), Some(Event::Finished { stream_id }) if stream_id == Id::ZERO.into())
-    );
-    assert!(next_event(&mut conn).expect("capacity event").is_none());
 }
 
 #[test]

@@ -1,6 +1,9 @@
 use std::mem;
 
-use crate::{macros::tokens::local, runtime::paths::Paths};
+use crate::{
+    macros::tokens::local,
+    runtime::{H1, paths::Paths},
+};
 
 mod files;
 pub(super) mod inputs;
@@ -37,11 +40,11 @@ impl App {
     pub(super) fn expand(
         mut self,
         paths: &Paths,
-        h1: crate::runtime::H1<'_>,
+        h1: H1<'_>,
     ) -> syn::Result<proc_macro2::TokenStream> {
         let scope = scope::Scope::new(&mut self.spec);
         let files = files::definitions(paths, scope.spec)?;
-        let tokens = serve::build(paths, scope.spec, h1, None)?;
+        let tokens = serve::build(paths, scope.spec, h1, None);
         Ok(scope.finish(tokens, files))
     }
 
@@ -59,12 +62,12 @@ impl App {
         };
         let mut spec = spec::Spec::new(paths, decl, spec::StateScope::Value)?;
         spec.name = spec.state_generics.ident("__SarkValue");
-        serve::build(
+        Ok(serve::build(
             paths,
             &spec,
-            crate::runtime::H1::Available(None),
+            H1::Available(None),
             Some(&input),
-        )
+        ))
     }
 
     pub(super) fn router(mut self, paths: &Paths) -> syn::Result<proc_macro2::TokenStream> {

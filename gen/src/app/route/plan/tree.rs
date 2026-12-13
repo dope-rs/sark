@@ -1,13 +1,14 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, iter, num::NonZero};
 
 use proc_macro2::TokenStream;
 use quote::quote;
 
 use crate::{
     app::route::{
-        Method, Seg,
-        plan::{Plan, Target},
+        Method,
+        plan::{Plan, Route, Target},
     },
+    macros::tokens::local,
     runtime::paths::Paths,
 };
 
@@ -18,86 +19,165 @@ struct Exact {
 
 #[derive(Clone, Copy)]
 enum Split {
-    Leaf,
+    Leaf(Mask),
     At(usize),
 }
 
-type Memo = BTreeMap<u64, (u32, Split)>;
+type Mask = NonZero<u64>;
+
+struct Branch {
+    at: usize,
+    arms: Vec<(Option<u8>, Split)>,
+}
+
+#[derive(Default)]
+struct Memo {
+    splits: BTreeMap<Mask, (u32, Split)>,
+    branches: Vec<Branch>,
+}
 
 type Routes = BTreeMap<Vec<u8>, TokenStream>;
 
 struct Tree<'a> {
     stops: &'a [u8],
-    names: [&'a syn::Ident; 6],
+    input: Input<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Path([&'a syn::Ident; 5]),
+    Line(&'a syn::Ident),
+}
+
+fn literal(route: &Route) -> Option<Vec<u8>> {
+    if !matches!(route.target, Target::Path(_)) || !route.params.is_empty() {
+        return None;
+    }
+    Some(route.path.value().into_bytes())
 }
 
 pub(super) fn emit(
     plan: &Plan,
     paths: &Paths,
-    [method, target, only, line, end, path, rest]: [&syn::Ident; 7],
-    accept: impl Fn(usize) -> TokenStream,
+    [method, target, only, end, path, rest]: [&syn::Ident; 6],
+    guard: [&syn::Ident; 2],
+    variants: &[&syn::Ident],
 ) -> TokenStream {
-    let mut methods = BTreeMap::<Method, (Routes, Routes)>::new();
-    for (index, route) in plan.routes.iter().enumerate() {
-        let Target::Path(segments) = &route.target else {
+    let mut methods = BTreeMap::<Method, Routes>::new();
+    for route in &plan.routes {
+        let Some(literal) = literal(route) else {
             continue;
         };
-        let mut literal = Vec::new();
-        for segment in segments {
-            let Seg::Literal(name) = segment else {
-                literal.clear();
-                break;
-            };
-            literal.push(b'/');
-            literal.extend_from_slice(name);
-        }
-        if segments.is_empty() {
-            literal.push(b'/');
-        }
-        if literal.is_empty() {
-            continue;
-        }
-        let plain = literal
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.'));
-        let sets = methods.entry(route.method).or_default();
-        let set = if plain { &mut sets.0 } else { &mut sets.1 };
-        set.entry(literal).or_default().extend(accept(index));
+        let set = methods.entry(route.method).or_default();
+        set.entry(literal)
+            .or_default()
+            .extend(route.guarded(guard, variants, end, quote!(())));
     }
-    let names = [target, only, line, end, path, rest];
-    let arms = methods.into_iter().map(|(key, (plain, coded))| {
-        let key = key.key_token(paths);
-        let plain = Tree {
-            stops: b"? ",
-            names,
+    if methods.is_empty() {
+        return TokenStream::new();
+    }
+    let tree = Tree {
+        stops: b"?",
+        input: Input::Path([target, only, end, path, rest]),
+    };
+    tree.select(paths, methods, quote!(#method))
+}
+
+pub(in crate::app) fn line(
+    plan: &Plan,
+    paths: &Paths,
+    input: &syn::Ident,
+    cases: &BTreeMap<usize, TokenStream>,
+) -> TokenStream {
+    let http = &paths.http;
+    let line = quote!(#http::h1::head::line);
+    let [prefix, proof, selected] = ["__prefix", "__proof", "__selected"].map(local);
+    let mut methods = BTreeMap::<Method, Routes>::new();
+    let mut choices = BTreeMap::new();
+    for route in &plan.routes {
+        if route.method == Method::Connect || route.protocol.is_some() {
+            continue;
         }
-        .tree(plain);
-        let coded = Tree {
-            stops: b"?",
-            names,
-        }
-        .tree(coded);
-        let coded = if coded.is_empty() {
-            coded
-        } else {
-            quote!(if !#line { #coded })
+        let Some(literal) = literal(route) else {
+            continue;
         };
-        quote!(#key => { #plain #coded })
+        if !literal
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.'))
+        {
+            continue;
+        }
+        let index = route.ordinal;
+        let arm = choices
+            .entry(index)
+            .or_insert_with(|| quote::format_ident!("R{index}"));
+        let path = &route.path;
+        let check = quote! {
+            let #prefix = match #prefix.delimiter(const {
+                match #line::Literal::new(#path) {
+                    ::core::option::Option::Some(path) => path,
+                    ::core::option::Option::None => ::core::panic!("path"),
+                }
+            }) {
+                ::core::result::Result::Ok(value) => break '__sark_found (__Exact::#arm, value),
+                ::core::result::Result::Err(next) => next,
+            };
+        };
+        methods
+            .entry(route.method)
+            .or_default()
+            .insert(literal, check);
+    }
+    if choices.is_empty() {
+        return TokenStream::new();
+    }
+    let tree = Tree {
+        stops: b"? ",
+        input: Input::Line(&prefix),
+    };
+    let select = tree.select(paths, methods, quote!(#prefix.method()));
+    let names = choices.values();
+    let arms = choices.iter().map(|(index, name)| {
+        let body = &cases[index];
+        quote!(__Exact::#name => { #body })
     });
     quote! {
-        match #method {
-            #( #arms )*
-            _ => {}
+        '__sark_fast: {
+            let ::core::option::Option::Some(#prefix) = #line::Prefix::new(&mut *#input) else {
+                break '__sark_fast;
+            };
+            enum __Exact { #(#names,)* }
+            let (#selected, #proof) = '__sark_found: {
+                #select
+                break '__sark_fast;
+            };
+            match #selected { #(#arms,)* }
         }
     }
 }
 
 impl Tree<'_> {
-    fn members(mask: u64, routes: &[Exact]) -> impl Iterator<Item = &Exact> {
-        routes
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, route)| (mask & (1 << index) != 0).then_some(route))
+    fn select(
+        &self,
+        paths: &Paths,
+        methods: BTreeMap<Method, Routes>,
+        method: TokenStream,
+    ) -> TokenStream {
+        let arms = methods.into_iter().map(|(key, routes)| {
+            let key = key.key_token(paths);
+            let body = self.tree(routes);
+            quote!(#key => { #body })
+        });
+        quote!(match #method { #(#arms,)* _ => {} })
+    }
+
+    fn members(mask: Mask, routes: &[Exact]) -> impl Iterator<Item = (Mask, &Exact)> {
+        iter::successors(Some(mask), |set| Mask::new(set.get() & (set.get() - 1))).map(move |set| {
+            (
+                set.isolate_lowest_one(),
+                &routes[set.trailing_zeros() as usize],
+            )
+        })
     }
 
     fn tree(&self, routes: Routes) -> TokenStream {
@@ -108,10 +188,13 @@ impl Tree<'_> {
         if routes.len() > u64::BITS as usize {
             return self.greedy(&routes.iter().collect::<Vec<_>>());
         }
-        let all = (0..routes.len()).fold(0, |mask, index| mask | 1 << index);
-        let mut memo = Memo::new();
-        self.optimal(all, &routes, &mut memo);
-        self.planned(all, &routes, &memo)
+        let Some(all) = Mask::new(u64::MAX.unbounded_shr(u64::BITS - routes.len() as u32)) else {
+            return TokenStream::new();
+        };
+        let mut memo = Memo::default();
+        let (_, split) = self.optimal(all, &routes, &mut memo);
+        drop(memo.splits);
+        self.planned(split, &routes, &memo.branches)
     }
 
     fn symbol(&self, route: &Exact, at: usize) -> Option<u8> {
@@ -122,72 +205,102 @@ impl Tree<'_> {
             .filter(|byte| !self.stops.contains(byte))
     }
 
-    fn groups(&self, mask: u64, routes: &[Exact], at: usize) -> BTreeMap<Option<u8>, u64> {
-        let mut groups = BTreeMap::<Option<u8>, u64>::new();
-        for (index, route) in routes.iter().enumerate() {
-            if mask & (1 << index) != 0 {
-                *groups.entry(self.symbol(route, at)).or_default() |= 1 << index;
-            }
+    fn optimal(&self, mask: Mask, routes: &[Exact], memo: &mut Memo) -> (u32, Split) {
+        let mut cost = mask.count_ones().get();
+        if cost <= 2 {
+            return (cost, Split::Leaf(mask));
         }
-        groups
-    }
-
-    fn optimal(&self, mask: u64, routes: &[Exact], memo: &mut Memo) -> u32 {
-        if let Some(&(cost, _)) = memo.get(&mask) {
-            return cost;
+        if let Some(&cached) = memo.splits.get(&mask) {
+            return cached;
         }
-        let reach = Self::members(mask, routes)
-            .map(|route| route.path.len())
+        let Some(reach) = Self::members(mask, routes)
+            .map(|(_bit, route)| route.path.len())
             .min()
-            .unwrap_or(0);
-        let mut best = (mask.count_ones(), Split::Leaf);
-        for at in 1..=reach {
-            let groups = self.groups(mask, routes, at);
+        else {
+            unreachable!("mask")
+        };
+        let mut best = None;
+        let mut arms = Vec::new();
+        'positions: for at in 1..=reach {
+            let mut groups = BTreeMap::<Option<u8>, Mask>::new();
+            for (bit, route) in Self::members(mask, routes) {
+                groups
+                    .entry(self.symbol(route, at))
+                    .and_modify(|group| *group |= bit)
+                    .or_insert(bit);
+            }
             if groups.len() < 2 {
                 continue;
             }
-            let mut worst = 0;
-            for &group in groups.values() {
-                worst = worst.max(self.optimal(group, routes, memo));
+            arms.clear();
+            let mut worst = 1;
+            for (symbol, group) in groups {
+                let (child, split) = self.optimal(group, routes, memo);
+                worst = worst.max(child + 1);
+                if worst >= cost {
+                    continue 'positions;
+                }
+                arms.push((symbol, split));
             }
-            if worst + 1 < best.0 {
-                best = (worst + 1, Split::At(at));
+            cost = worst;
+            arms = best
+                .replace(Branch { at, arms })
+                .map_or_else(Vec::new, |branch| branch.arms);
+            if cost == 2 {
+                break;
             }
         }
-        memo.insert(mask, best);
-        best.0
+        let split = best.map_or(Split::Leaf(mask), |branch| {
+            let index = memo.branches.len();
+            memo.branches.push(branch);
+            Split::At(index)
+        });
+        memo.splits.insert(mask, (cost, split));
+        (cost, split)
     }
 
-    fn planned(&self, mask: u64, routes: &[Exact], memo: &Memo) -> TokenStream {
-        let Some(&(_, Split::At(at))) = memo.get(&mask) else {
-            return self.confirm(Self::members(mask, routes));
-        };
-        self.branch(
-            at,
-            self.groups(mask, routes, at)
-                .into_iter()
-                .map(|(symbol, group)| (symbol, self.planned(group, routes, memo))),
-        )
+    fn planned(&self, split: Split, routes: &[Exact], branches: &[Branch]) -> TokenStream {
+        match split {
+            Split::Leaf(mask) => {
+                self.confirm(Self::members(mask, routes).map(|(_bit, route)| route))
+            }
+            Split::At(index) => {
+                let branch = &branches[index];
+                self.branch(
+                    branch.at,
+                    branch
+                        .arms
+                        .iter()
+                        .map(|&(symbol, next)| (symbol, self.planned(next, routes, branches))),
+                )
+            }
+        }
     }
 
     fn greedy(&self, routes: &[&Exact]) -> TokenStream {
-        let reach = routes
-            .iter()
-            .map(|route| route.path.len())
-            .min()
-            .unwrap_or(0);
+        if routes.len() == 1 {
+            return self.confirm(routes.iter().copied());
+        }
+        let Some(reach) = routes.iter().map(|route| route.path.len()).min() else {
+            unreachable!("routes")
+        };
         let mut best = None::<(usize, usize, BTreeMap<Option<u8>, Vec<&Exact>>)>;
-        for at in 1..=reach {
+        'positions: for at in 1..=reach {
             let mut groups = BTreeMap::<Option<u8>, Vec<&Exact>>::new();
+            let mut largest = 0;
             for &route in routes {
-                groups
-                    .entry(self.symbol(route, at))
-                    .or_default()
-                    .push(route);
+                let group = groups.entry(self.symbol(route, at)).or_default();
+                group.push(route);
+                largest = largest.max(group.len());
+                if best.as_ref().is_some_and(|best| largest >= best.1) {
+                    continue 'positions;
+                }
             }
-            let largest = groups.values().map(Vec::len).max().unwrap_or(0);
-            if groups.len() > 1 && best.as_ref().is_none_or(|best| largest < best.1) {
+            if groups.len() > 1 {
                 best = Some((at, largest, groups));
+                if largest == 1 {
+                    break;
+                }
             }
         }
         let Some((at, _, groups)) = best else {
@@ -206,17 +319,20 @@ impl Tree<'_> {
         at: usize,
         arms: impl Iterator<Item = (Option<u8>, TokenStream)>,
     ) -> TokenStream {
-        let [target, ..] = self.names;
+        let target = match self.input {
+            Input::Path([target, ..]) => quote!(#target),
+            Input::Line(prefix) => quote!(#prefix.target()),
+        };
         let stops = self.stops;
         let arms = arms.map(|(symbol, next)| match symbol {
-            Some(byte) => quote!(::core::option::Option::Some(&#byte) => { #next }),
+            Some(byte) => quote!(::core::option::Option::Some(#byte) => { #next }),
             None => quote! {
                 ::core::option::Option::None
-                    #( | ::core::option::Option::Some(&#stops) )* => { #next }
+                    #( | ::core::option::Option::Some(#stops) )* => { #next }
             },
         });
         quote! {
-            match #target.get(#at) {
+            match #target.get(#at).copied() {
                 #( #arms )*
                 _ => {}
             }
@@ -224,7 +340,10 @@ impl Tree<'_> {
     }
 
     fn confirm<'r>(&self, routes: impl Iterator<Item = &'r Exact>) -> TokenStream {
-        let [target, only, line, end, path, rest] = self.names;
+        let Input::Path([target, only, end, path, rest]) = self.input else {
+            let checks = routes.map(|route| &route.body);
+            return quote!(#(#checks)*);
+        };
         let checks = routes.map(|route| {
             let len = route.path.len();
             let literal = syn::LitByteStr::new(&route.path, proc_macro2::Span::call_site());
@@ -232,12 +351,7 @@ impl Tree<'_> {
             quote! {
                 if let ::core::option::Option::Some((#path, #rest)) =
                     #target.split_first_chunk::<#len>()
-                    && match #rest.first() {
-                        ::core::option::Option::None => !#line,
-                        ::core::option::Option::Some(&b'?') => #line || !#only,
-                        ::core::option::Option::Some(&b' ') => #line,
-                        _ => false,
-                    }
+                    && (#rest.is_empty() || (!#only && #rest.starts_with(b"?")))
                     && #path == #literal
                 {
                     let #end = #len;

@@ -1,18 +1,21 @@
 use core::mem;
 
-use o3::buffer::{storage, write::consume};
+use o3::buffer::{
+    storage::{AllocError, BuildError},
+    write::consume,
+};
 use sark_http::{
     h1::{
         codec::canned,
         head::{line::Version, request::Coding},
     },
     payload::{
-        compress, fixed, owned,
+        compress, owned,
         response::{exact, status::Code},
     },
 };
 
-use crate::wire::response;
+use crate::wire::{parsing::Reason, response};
 
 /// Exact leaf failure while encoding or retaining an HTTP/1 response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +24,7 @@ pub enum Error {
     Overflow { base: usize, added: usize },
     Encoding { actual: usize },
     Size(exact::Overflow),
-    Build(storage::BuildError<consume::Error>),
+    Build(BuildError<consume::Error>),
     Owner(owned::Error),
     Informational(Code),
     Tunnel(Code),
@@ -32,13 +35,15 @@ pub enum Error {
 }
 
 impl Error {
-    pub fn body<'a>(&self) -> fixed::Body<'a> {
+    pub fn reason<'a>(&self) -> Reason<'a> {
         match self {
-            Self::Build(storage::BuildError::Exhausted(_))
+            Self::Build(BuildError::Storage(AllocError::Alloc(_)))
             | Self::Owner(owned::Error::Retain(_))
-            | Self::Owner(owned::Error::Storage(storage::AllocError::Exhausted(_)))
-            | Self::Owner(owned::Error::Build(storage::BuildError::Exhausted(_)))
-            | Self::Compression(compress::Error::Exhausted) => canned::SERVICE_UNAVAILABLE,
+            | Self::Owner(owned::Error::Storage(AllocError::Alloc(_)))
+            | Self::Owner(owned::Error::Build(BuildError::Storage(AllocError::Alloc(_))))
+            | Self::Compression(compress::Error::Exhausted) => {
+                Reason::capacity(canned::SERVICE_UNAVAILABLE)
+            }
             Self::Wire(_)
             | Self::Overflow { .. }
             | Self::Encoding { .. }
@@ -46,11 +51,11 @@ impl Error {
             | Self::Build(_)
             | Self::Owner(_)
             | Self::Compression(_)
-            | Self::StreamLength { .. } => canned::INTERNAL_SERVER_ERROR,
-            Self::NotAcceptable(_) => canned::NOT_ACCEPTABLE,
-            Self::Informational(_) | Self::Tunnel(_) | Self::StreamingVersion(_) => {
-                canned::INTERNAL_SERVER_ERROR
-            }
+            | Self::StreamLength { .. }
+            | Self::Informational(_)
+            | Self::Tunnel(_)
+            | Self::StreamingVersion(_) => Reason::application(canned::INTERNAL_SERVER_ERROR),
+            Self::NotAcceptable(_) => Reason::protocol(canned::NOT_ACCEPTABLE),
         }
     }
 }
@@ -67,8 +72,8 @@ impl From<response::Error> for Error {
     }
 }
 
-impl From<storage::BuildError<consume::Error>> for Error {
-    fn from(error: storage::BuildError<consume::Error>) -> Self {
+impl From<BuildError<consume::Error>> for Error {
+    fn from(error: BuildError<consume::Error>) -> Self {
         Self::Build(error)
     }
 }

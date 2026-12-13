@@ -184,6 +184,12 @@ impl Paths {
         }
     }
 
+    pub(crate) fn h2_key(&self) -> proc_macro2::TokenStream {
+        let core = &self.core;
+        let h2 = &self.h2;
+        quote::quote!(#core::o3::depot::arena::slab::raw::Packed<#h2::stream::Id, #h2::stream::Issuer>)
+    }
+
     pub(crate) fn h3(&self) -> Option<&Path> {
         match &self.h3 {
             path @ Path::Found(_) => Some(path),

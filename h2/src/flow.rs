@@ -1,11 +1,11 @@
 use std::{num::NonZero, ops::ControlFlow};
 
+use o3::buffer::bytes::window::reserve;
 use sark_core::manifold::stream::Boundary;
 
 use crate::{
-    conn::{DataBlock, Sent},
+    conn::{DataBlock, Sent, machine::streams},
     frame::{self, layout, numbers},
-    stream,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -145,31 +145,16 @@ pub struct Pair<'a> {
     pub stream: &'a mut Window,
 }
 
-pub(crate) struct Inline(NonZero<u16>);
-
-impl Inline {
-    pub(crate) const fn amount(&self) -> NonZero<u16> {
-        self.0
-    }
-
-    pub(crate) fn commit(self, pair: Pair<'_>, more: bool) -> Sent {
-        let amount = u32::from(self.0.get());
-        let sent = pair.sent(amount, more);
-        pair.charge(amount as i32);
-        sent
-    }
-}
-
 pub(crate) struct Debit<'a, T = u32> {
     pair: Pair<'a>,
-    stream: stream::Key,
+    stream: crate::Key,
     length: numbers::Length<T>,
 }
 
 #[must_use = "reserved flow credit must be accepted, canceled, or transferred"]
 #[derive(PartialEq, Eq)]
 pub(crate) struct Reserved {
-    stream: stream::Key,
+    stream: crate::Key,
     amount: u32,
 }
 
@@ -179,14 +164,41 @@ pub(crate) struct Endpoint<'a> {
     bump: Option<numbers::Increment>,
 }
 
+type Buffered<'a, 'r, 's, const N: usize, const C: usize> = (
+    Debit<'a>,
+    reserve::Pair<'r, 's, N, { frame::HEADER_LEN }, C, reserve::Granted>,
+);
+
 impl<'a> Pair<'a> {
     pub fn available(&self) -> usize {
         self.conn.available().min(self.stream.available())
     }
 
+    pub(crate) fn buffered<'r, 's, const N: usize, const C: usize>(
+        self,
+        stream: crate::Key,
+        frame: numbers::Limit,
+        source: reserve::Pair<'r, 's, N, { frame::HEADER_LEN }, C>,
+        max: NonZero<usize>,
+    ) -> ControlFlow<DataBlock, Buffered<'a, 'r, 's, N, C>> {
+        let (grant, length) = if source.is_empty() {
+            (source.limit(NonZero::<usize>::MIN), numbers::Length::ZERO)
+        } else {
+            frame.paired(source, max.min(self.open()?))
+        };
+        ControlFlow::Continue((
+            Debit {
+                pair: self,
+                stream,
+                length,
+            },
+            grant,
+        ))
+    }
+
     pub(crate) fn debit_up_to(
         self,
-        stream: stream::Key,
+        stream: crate::Key,
         frame: numbers::Limit,
         len: usize,
         room: Option<usize>,
@@ -212,7 +224,7 @@ impl<'a> Pair<'a> {
 
     pub(crate) fn debit(
         self,
-        stream: stream::Key,
+        stream: crate::Key,
         frame: numbers::Limit,
         len: NonZero<usize>,
         room: Option<usize>,
@@ -242,9 +254,19 @@ impl Pair<'_> {
         ControlFlow::Continue(conn.min(stream))
     }
 
-    pub(crate) fn inline(&self, length: NonZero<u16>) -> ControlFlow<DataBlock, Inline> {
-        let credit = self.open()?.min(length.into());
-        ControlFlow::Continue(Inline(NonZero::new(credit.get() as u16).unwrap_or(length)))
+    pub(crate) fn inline(&self, length: NonZero<u16>) -> ControlFlow<DataBlock, NonZero<u16>> {
+        let credit = match NonZero::<u16>::try_from(self.open()?) {
+            Ok(window) => length.min(window),
+            Err(_) => length,
+        };
+        ControlFlow::Continue(credit)
+    }
+
+    pub(crate) fn commit(self, credit: streams::Inline, more: bool) -> Sent {
+        let amount = u32::from(credit.amount().get());
+        let sent = self.sent(amount, more);
+        self.charge(amount as i32);
+        sent
     }
 
     fn sent(&self, amount: u32, more: bool) -> Sent {
@@ -317,7 +339,7 @@ impl Reserved {
         self.amount as usize
     }
 
-    pub(crate) const fn stream(&self) -> stream::Key {
+    pub(crate) const fn stream(&self) -> crate::Key {
         self.stream
     }
 
@@ -367,6 +389,7 @@ impl<'a> Endpoint<'a> {
             target.low(),
             amount,
             Boundary::More,
+            false,
         )
     }
 
@@ -376,14 +399,9 @@ impl<'a> Endpoint<'a> {
         limit: u32,
         amount: numbers::Length,
         boundary: Boundary,
+        early: bool,
     ) -> Result<Self, Receive> {
         let amount = amount.into_u32();
-        if amount > *window {
-            return Err(Receive::Stalled {
-                available: *window as i32,
-                amount,
-            });
-        }
         if amount == 0 {
             return Ok(Self {
                 next: *window,
@@ -391,8 +409,24 @@ impl<'a> Endpoint<'a> {
                 window,
             });
         }
-        let spent = *window - amount;
-        let held = base - spent;
+        let (spent, held) = match window.checked_sub(amount) {
+            Some(spent) => (spent, base - spent),
+            None => {
+                let extra = if early {
+                    (Window::INITIAL as u32).saturating_sub(base)
+                } else {
+                    0
+                };
+                let over = amount - *window;
+                if over > extra {
+                    return Err(Receive::Stalled {
+                        available: (*window + extra) as i32,
+                        amount,
+                    });
+                }
+                (0, base + over)
+            }
+        };
         let (next, bump) = match boundary {
             Boundary::End => (spent, None),
             Boundary::More if held < limit => (spent, None),

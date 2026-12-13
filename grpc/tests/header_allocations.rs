@@ -22,28 +22,25 @@ fn request_reuse_is_zero() {
         .push(b"x-owner", b"retained")
         .expect("valid owner metadata");
 
-    conn.egress()
-        .request(
-            request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata)
-                .expect("valid request fields"),
-            Boundary::End,
-        )
-        .expect("first request admission");
-    conn.consume(usize::MAX);
-
-    Tracker::no_alloc(|| {
+    let send = |conn: &mut Connection<Response>| {
         conn.egress()
             .request(
                 request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata)
                     .expect("valid request fields"),
                 Boundary::End,
             )
-            .expect("reused request admission");
-    });
+            .expect("request admission");
+    };
+    send(&mut conn);
+    conn.consume(usize::MAX);
+    Tracker::no_alloc(|| send(&mut conn));
 }
 
 #[test]
 fn decode_packs_once() {
+    use o3::buffer::pool::CreateError;
+    use sark_grpc::details::Diagnostic;
+
     let metadata = Metadata::new();
     let fields = Capture::try_collect(
         request::Fields::new(b"/service/method", Some(b"localhost"), &metadata)
@@ -61,13 +58,24 @@ fn decode_packs_once() {
     for field in headers::STATUS {
         fields.push(Owned::try_from(field).expect("status field"));
     }
+    let error = Tracker::fail_after(0, || Status::from_fields(&fields))
+        .err()
+        .expect("section storage allocation must fail");
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert!(matches!(
+        Diagnostic::from(&error),
+        Diagnostic::Pool(CreateError::Exhausted(_))
+    ));
     let (status, (allocs, _)) = Tracker::usage(|| Status::from_fields(&fields));
     let status = status.expect("valid status fields decode");
     assert_eq!(allocs, 1);
     assert_eq!(status.code(), Code::InvalidArgument);
     assert_eq!(status.message(), Some("terminal \u{2603}\n"));
     assert_eq!(status.details(), Some(headers::DETAILS));
-    assert_eq!(status.metadata().values(b"x-trace").next(), Some(b"42".as_slice()));
+    assert_eq!(
+        status.metadata().values(b"x-trace").next(),
+        Some(b"42".as_slice())
+    );
     let ((first, second), (allocs, bytes)) = Tracker::usage(|| {
         (
             hint::black_box(status.message()).map(str::as_ptr),

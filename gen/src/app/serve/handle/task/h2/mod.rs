@@ -2,10 +2,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, quote};
 
 use crate::{
-    app::{
-        serve::handle::{self, head},
-        spec,
-    },
+    app::serve::handle::{self, head},
     macros::tokens::local,
     runtime::paths::{Path, Paths},
 };
@@ -19,6 +16,10 @@ pub(super) mod worker;
 use input::Input;
 use request::{task_begin, task_guard, task_poll};
 use response::{task_events, task_response};
+
+pub(in crate::app::serve::handle) fn lanes(h2: &Path) -> TokenStream {
+    quote!({ #h2::server::task::WORK_LANES })
+}
 
 fn quotas(count: usize, app: &Ident) -> TokenStream {
     if count == 0 {
@@ -53,7 +54,7 @@ fn streams(
     quote! {
         let #mutable #this = #router.core.as_mut().project();
         #state
-        let #storage = #h2::server::task::raw::Streams {
+        let #storage = #h2::server::task::run::Streams {
             scope: #this.#tasks #borrow.reborrow(), table: #router.registry, index: #router.index, quota: #quota,
             connection: #turn.owner, key: #key, parent: #turn.wake.into(), tag: #case::Value,
         };
@@ -94,7 +95,7 @@ fn task(
     let selected = names.ident("__guard_turn");
     let current = names.ident("__current");
     let reset = quote! {
-        <Self as #h2::server::task::raw::Worker<'d,#identity>>::released(
+        <Self as #h2::server::task::run::Worker<'d,#identity>>::released(
             #router,#current.native,#core::life::exchange::Id::new(#current.turn.owner,#key),#control,#current.turn.mode,
         );
     };
@@ -109,7 +110,12 @@ fn task(
         guard_b
     };
     let (leaves, reject) = task_begin(paths, context, h2, def);
+    let lanes = lanes(h2);
     let starts=[false,true].into_iter().map(|prefixed| {
+        let fallback = prefixed.then(|| {
+            let policy = names.ident("__Fallback");
+            quote!(#policy: #h2::server::task::run::Fallback,)
+        });
         let (name,param,policy)=if prefixed {
             (quote!(begin_prefix),quote!(const #prefix:usize,#fields:#http::field::metadata::section::rules::RawSelection,),
                 quote!(#http::field::metadata::section::rules::RetainRaw<#prefix,#fields>))
@@ -118,10 +124,10 @@ fn task(
         };
         let body = parser.parse(paths, context.plan.spec, &context.plan.entries, !prefixed, Some((&leaves, &reject)));
         quote! {
-        fn #name<#bundle,#param>(
+        fn #name<#origin:#core::body::credit::Origin,#fallback #bundle,#param>(
             #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
             #head:#http::field::metadata::section::state::decode::Head<#policy>,
-            #opening:&mut #h2::server::task::raw::Opening<'_, '_, '_, 'd, Self::Incoming, #bundle>,
+            #opening:&mut #h2::server::task::run::Opening<'_, '_, '_, '_, 'd, Self::Incoming<#origin>, #origin, #bundle, #lanes>,
             #permit:#fiber::dope::core::driver::schedule::app::Permit<'_, 'd>,
         )->Result<::core::ops::ControlFlow<#h2::frame::numbers::ErrorCode>,#h2::conn::Error>
         where
@@ -129,33 +135,35 @@ fn task(
         { #body }
         }
     });
-    let slot = quote!(#core::o3::depot::queue::indexed::lanes::entry::raw::Slot<'_, #h2::stream::Key, Self::Incoming, 9, #core::o3::depot::map::keyed::exact::phase::Occupied>);
-    let row =
-        quote!(#core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, #slot>, #origin>);
+    let key_ty = paths.h2_key();
+    let row = quote!(#core::o3::depot::queue::indexed::lanes::entry::raw::Slot<
+        '_, #key_ty, Self::Incoming<#origin>, #lanes, #core::o3::depot::map::keyed::exact::phase::Occupied,
+    >);
     let cur_type =
-        quote!(#h2::server::task::raw::Input<'_, '_, '_, '_, 'd, #row, #origin, #bundle>);
+        quote!(#h2::server::task::run::Input<'_, '_, '_, '_, 'd, #row, #origin, #bundle>);
     (
         quote!(#(#starts)*),
         quote! {
             fn data<#origin:#core::body::credit::Origin,#bundle,const #count:usize>(
                 #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
-                mut #current:#cur_type,
+                #current:#cur_type,
                 #data:[#h2::conn::event::DataPayload<'d>;#count],
                 #boundary:#core::manifold::stream::Boundary,
             )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
             where
+                [(); #count]: #h2::conn::event::AtMostOne,
                 #bundle: #h2::server::lane::Plan<'d, Conn = #owner, Evidence = Self::Evidence>,
             { #data_b }
 
-            unsafe fn select<#origin:#core::body::credit::Origin,#bundle,const #lane:usize>(
+            fn select<#origin:#core::body::credit::Origin,#bundle,const #lane:usize>(
                 #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
-                mut #current:#cur_type,
+                #current:#cur_type,
             )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
             where
                 #bundle: #h2::server::lane::Plan<'d, Conn = #owner, Evidence = Self::Evidence>,
             {
                 if #lane==#h2::server::task::works::ADMISSION_LANE { #guard_b } else {
-                    let #h2::server::task::raw::Input { row: mut #input, ledger: #ledger, native: #conn, turn: #turn } = #current;
+                    let #h2::server::task::run::Input { row: #input, ledger: #ledger, native: #conn, turn: #turn } = #current;
                     if #lane==#h2::server::task::works::BUILD_LANE { #build_b } else { #output_b }
                 }
             }
@@ -163,26 +171,11 @@ fn task(
     )
 }
 
-fn selected_parts(spec: &spec::Spec, input: &Ident, layout: &TokenStream) -> TokenStream {
-    let [metadata, value, row] =
-        spec.state_generics
-            .idents(["__selected_metadata", "__selected_value", "__selected_row"]);
-    quote! {
-        let #metadata = #input.as_mut_ptr();
-        let #value = unsafe { (*#metadata.as_ptr()).as_mut_ptr() }.cast::<#layout>();
-        let #value = unsafe { #input.project(#value) };
-        let #row = unsafe { #metadata.as_ptr().read() };
-    }
-}
-
-fn selected_row(spec: &spec::Spec, input: &impl quote::ToTokens) -> TokenStream {
-    let [metadata, row] = spec
-        .state_generics
-        .idents(["__selected_metadata", "__selected_row"]);
-    quote! {
-        let mut #metadata = ::core::mem::ManuallyDrop::new(#input.into_uninit());
-        let #row = unsafe { #metadata.as_mut_ptr().as_mut().assume_init_read() };
-    }
+fn select(phase: &Ident, variant: &Ident, value: &Ident) -> TokenStream {
+    quote!(|#value| match #value {
+        #phase::#variant(#value) => #value,
+        _ => ::core::unreachable!("phase"),
+    })
 }
 
 pub(super) fn application(
@@ -194,6 +187,8 @@ pub(super) fn application(
     let http = &paths.http;
     let fiber = &paths.fiber;
     let name = &context.name;
+    let key_ty = paths.h2_key();
+    let lanes = lanes(h2);
     let [f_core, f_stamp] = ["core", "stamp"].map(local);
     let variants = [false, true].into_iter().filter(|mixed| !mixed || matches!(paths.grpc, Path::Found(_))).map(|mixed| {
         let (extra, service, state, failure, build, fields, egress, bound, layout, make, release, close, quiet, deadline, drive) = if mixed {
@@ -209,9 +204,7 @@ pub(super) fn application(
                 quote!(#http::field::metadata::section::rules::RetainRaw<{ #grpc::protocol::section::PREFIX }, #grpc::protocol::section::Destination>),
                 quote!(#spec::Egress),
                 quote! {
-                    __G: #grpc::server::call::raw::Application<'d>,
-                    for<'__value> &'__value <__G::Producer as ::core::iter::Iterator>::Item:
-                        #grpc::encode::raw::Payload,
+                    __G: #grpc::server::call::Application<'d> + #h2::server::task::run::Fallback,
                 },
                 quote!(#spec::layout(&self.#f_stamp.1, &())),
                 quote!(#spec::state(&self.#f_stamp.1, capacity, &()).map_err(#h2::server::task::Build::Service)?),
@@ -222,14 +215,14 @@ pub(super) fn application(
                         *egress = #core::manifold::schedule::Egress::Unchanged;
                     }
                 },
-                quote!(state.2.close(native);),
-                quote!(matches!(state.2.activity(), #core::manifold::schedule::Quiescence::Quiet)),
+                quote!(state.2.close(native, report.as_deref_mut());),
+                quote!(matches!(state.2.activity(egress), #core::manifold::schedule::Quiescence::Quiet)),
                 quote!(state.2.deadline()),
                 quote! {
-                    unsafe { service_state.drive(
+                    service_state.drive(
                         &mut router, book, input, execution,
                         (&mut turn, driver), egress,
-                    ) }
+                    )
                 },
             )
         } else {
@@ -242,10 +235,10 @@ pub(super) fn application(
                     if matches!(egress, #core::manifold::schedule::Egress::Released) {
                         book.wake_egress();
                     }
-                    Ok(unsafe { <__Core::Work as #h2::server::task::works::raw::Schedule<'d, __ID, __Core>>::ingress(
+                    Ok(<__Core::Work as #h2::server::task::works::Schedule<'d, __ID, __Core>>::ingress(
                         execution, book, input, &mut router,
                         &mut turn, driver,
-                    ) }?)
+                    )?)
                 },
             )
         };
@@ -255,7 +248,7 @@ pub(super) fn application(
                 for #name<__Core, #core::life::mode::Disabled, (__Core::Registry, #service)>
             where
                 __ID: #fiber::dope::core::driver::route::Identity + 'd,
-                __Core: #h2::server::task::raw::Worker<'d, __ID>,
+                __Core: #h2::server::task::run::Worker<'d, __ID>,
                 #bound
             {
                 type Failure = #failure;
@@ -263,7 +256,7 @@ pub(super) fn application(
                 type Evidence = #h2::conn::event::Retirement;
                 type Egress = #egress;
                 type State = (
-                    #h2::server::task::raw::Requests<__Core::Incoming, 9>,
+                    #h2::server::task::run::Requests<'d, __Core, #lanes>,
                     __Core::Index, #state,
                 );
                 type Work = __Core::Work;
@@ -280,20 +273,23 @@ pub(super) fn application(
                         #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                     >,
                     owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
-                    mode: &mut #core::deadline::control::Project<'_, 'd, __Mode, __Timers, #h2::stream::Key>,
+                    mode: &mut #core::deadline::control::Project<'_, 'd, __Mode, __Timers, #key_ty>,
                     egress: &mut #core::manifold::schedule::Egress,
                 ) -> #h2::server::task::response::Deadline
                 where
                     __Mode: #core::life::Mode<
-                        #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
+                        #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #key_ty,
                     >,
                     __Timers: #core::deadline::control::State<
-                        'd, #h2::stream::Key, Due: ::core::convert::Into<#h2::server::task::timers::Due>,
+                        'd, #key_ty, Due: ::core::convert::Into<#h2::server::task::timers::Due>,
                     >,
                 {
                     #release
                     let this = self.project();
-                    state.0.expire(this.#f_core, &mut this.#f_stamp.0, owner, &mut state.1, native, mode)
+                    let (requests, index, _) = state;
+                    requests.enter(|book| {
+                        book.expire(this.#f_core, &mut this.#f_stamp.0, owner, index, native, mode)
+                    })
                 }
 
                 fn layout(&self, _: &Self::Config) -> #h2::server::app::Layout { #layout }
@@ -301,7 +297,7 @@ pub(super) fn application(
                 fn state(&self, capacity: #h2::server::app::Capacity, _: &Self::Config)
                     -> Result<Self::State, Self::Build>
                 {
-                    let book = #h2::server::task::raw::Requests::try_new(capacity.streams())
+                    let book = #h2::server::task::run::Requests::try_new(capacity.streams())
                         .map_err(#h2::server::task::Build::Book)?;
                     let index = __Core::index(capacity.streams())
                         .map_err(#h2::server::task::Build::Tasks)?;
@@ -314,10 +310,10 @@ pub(super) fn application(
                     mode: &mut __Mode,
                 ) -> #fiber::dope::manifold::app::receive::Outcome
                 where __Mode: #core::life::Mode<
-                    #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
+                    #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #key_ty,
                 > {
                     if let Err(cause) = self.project_ref().#f_core.register(
-                        #fiber::dope::core::driver::schedule::ready::task::owner::Owner::from(owner),
+                        #fiber::dope::core::driver::schedule::ready::node::owner::Owner::from(owner),
                     ) {
                         mode.diagnostic(&cause);
                         return #fiber::dope::manifold::app::receive::Outcome::Failed(
@@ -330,11 +326,9 @@ pub(super) fn application(
 
                 fn drive<'__s, '__w, '__work, __Wire, __X>(
                     self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
-                    input: #h2::server::runtime::input::raw::Ingress<
-                        '_, '__s, '__w, 'd, Self::Fields, Self::Evidence, __Wire, __ID::Path,
-                    >,
+                    input: #h2::server::runtime::input::Ingress<'_, '__s, '__w, 'd, __ID, Self, __Wire>,
                     execution: &mut Self::Work,
-                    mut turn: #h2::server::task::raw::Turn<'_, '__work, 'd, __X, Self::Config>,
+                    mut turn: #h2::server::task::run::Turn<'_, '__work, 'd, __X, Self::Config>,
                     driver: &mut #fiber::dope::core::driver::Local<'d>,
                     egress: #core::manifold::schedule::Egress,
                 ) -> Result<#core::manifold::server::drain::Progress, #h2::server::app::Error<Self::Failure>>
@@ -363,13 +357,17 @@ pub(super) fn application(
                     >,
                     limits: &Self::Config,
                 ) -> bool {
-                    <__Core::Work as #h2::server::task::works::raw::Schedule<'d, __ID, __Core>>::is_ready(
+                    <__Core::Work as #h2::server::task::works::Schedule<'d, __ID, __Core>>::is_ready(
                         &state.0, native, limits.max_outbound_bytes,
                     )
                 }
 
-                fn activity(state: &Self::State) -> #core::manifold::schedule::Quiescence {
-                    if state.0.is_empty() && __Core::task_count(&state.1) == 0 && #quiet {
+                fn activity(
+                    state: &Self::State, egress: #core::manifold::schedule::Egress,
+                ) -> #core::manifold::schedule::Quiescence {
+                    if state.0.progress(egress) == #core::manifold::schedule::Quiescence::Quiet
+                        && __Core::task_count(&state.1) == 0 && #quiet
+                    {
                         #core::manifold::schedule::Quiescence::Quiet
                     } else {
                         #core::manifold::schedule::Quiescence::Busy
@@ -388,17 +386,21 @@ pub(super) fn application(
                     >,
                     owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
                     mode: &mut __Mode,
+                    mut report: ::core::option::Option<&mut #core::life::session::report::Close>,
                 )
                 where __Mode: #core::life::Mode<
-                    #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
+                    #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #key_ty,
                 > {
                     #close
                     mode.observe(#core::life::Event::SessionClosing(owner));
                     let this = self.project();
-                    __Core::close_tasks(
-                        this.#f_core, &mut this.#f_stamp.0, &mut state.1, &mut state.0, owner, mode,
-                    );
-                    state.0.close(native, owner, mode);
+                    let (requests, index, _) = state;
+                    requests.enter(|book| {
+                        __Core::close_tasks(
+                            this.#f_core, &mut this.#f_stamp.0, index, book, owner, mode, report.as_deref_mut(),
+                        );
+                        book.close(native, owner, mode, report);
+                    });
                 }
 
                 fn retired<__Mode>(
@@ -411,9 +413,9 @@ pub(super) fn application(
                     mode: &mut __Mode,
                 )
                 where __Mode: #core::life::Mode<
-                    #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
+                    #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #key_ty,
                 > {
-                    state.0.retired::<__ID, __Core, _, _>(&state.1, native, owner, mode);
+                    state.0.retired::<__ID, _, _>(&state.1, native, owner, mode);
                 }
             }
         }

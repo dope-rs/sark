@@ -1,7 +1,7 @@
 pub(super) mod h2;
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 
 use crate::{
     app::serve::{self, flat, handle},
@@ -13,6 +13,57 @@ pub(super) struct Tasks {
     pub(super) drive: TokenStream,
     pub(super) resume: TokenStream,
     pub(super) cancel: TokenStream,
+}
+
+enum Call {
+    Future(TokenStream),
+    Head(TokenStream),
+    Body(TokenStream),
+}
+
+fn poll(
+    context: &handle::Context<'_, '_, '_>,
+    queued: &flat::Flat,
+    calls: Vec<Call>,
+) -> TokenStream {
+    let paths = context.paths;
+    let core = &paths.core;
+    let names = &context.plan.spec.state_generics;
+    let [item, driver, state, cx, permit, arm, outcome, requeue] = names.idents([
+        "__item",
+        "__driver",
+        "__selected",
+        "__cx",
+        "__permit",
+        "__arm",
+        "__outcome",
+        "__requeue",
+    ]);
+    let mut arms = Vec::with_capacity(calls.len());
+    for call in calls {
+        let (step, finish) = match call {
+            Call::Future(done) => (
+                quote!(let #outcome = #cx.admitted(#permit).invoke(#arm);),
+                done,
+            ),
+            Call::Body(done) => (
+                quote!(let #outcome = #core::manifold::task::Chunked::poll(#arm, #cx.admitted(#permit));),
+                done,
+            ),
+            Call::Head(done) => (TokenStream::new(), done),
+        };
+        arms.push(quote! {
+            #step
+            let #requeue = #cx.into_requeue();
+            #finish
+        });
+    }
+    let value = quote!(#state.parts_mut().0.value());
+    let select = flat::select(paths, &queued.name, value, &arm, &arms);
+    quote! {{
+        let (mut #state, mut #cx, #permit) = #item.into_parts(#driver);
+        #select
+    }}
 }
 
 impl Tasks {
@@ -49,62 +100,66 @@ impl Tasks {
             conns,
             life,
             entry,
-            held,
+            state,
             id,
             lane,
         ] = names.idents([
-            "this", "__work", "__driver", "__tasks", "__item", "__conns", "__life", "__entry",
-            "__held", "__H3_ID", "__X",
+            "this",
+            "__work",
+            "__driver",
+            "__tasks",
+            "__item",
+            "__conns",
+            "__life",
+            "__entry",
+            "__selected",
+            "__H3_ID",
+            "__X",
         ]);
+        let [outcome, requeue] = names.idents(["__outcome", "__requeue"]);
         let [f_core, f_tasks, f_quotas] = ["core", "tasks", "quotas"].map(local);
         let phase = &queued.name;
-        let view = format_ident!("{}Projection", phase);
         let scope = quote! {
             let #this = self.project().#f_core.project();
             let mut #tasks = #this.#f_tasks.reborrow();
         };
-        let mut poll = TokenStream::new();
-        let mut bodies = TokenStream::new();
+        let mut calls = Vec::new();
+        let mut bodies = false;
         for task in context.exec.queued() {
-            let body = task.route.is_streaming().then(|| {
-                let body = task.phase("Body");
-                let key = flat::case(phase, &body);
-                (body, key)
-            });
             let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
             let quota = quote!(#core::manifold::task::Quota::new(#quota));
+            let body = task.route.is_streaming();
             if matches!(task.route.mode, serve::Mode::Fiber { .. }) {
                 let route = task.route();
-                let future = task.phase("Future");
-                let case = flat::case(phase, &future);
-                let (action, tag) = match &body {
-                    Some((_, key)) => {
-                        (quote!(Stream<'d, #route, #lane, #id>), quote!(#key::Value,))
-                    }
-                    None => (quote!(Reply<'d, #route, #lane, #id>), TokenStream::new()),
+                let tagged;
+                let (action, delivery) = if body {
+                    let key = flat::case(phase, &task.phase("Body"));
+                    tagged = quote!((#key::Value, #quota));
+                    (quote!(Stream), &tagged)
+                } else {
+                    (quote!(Reply), &quota)
                 };
-                poll.extend(quote! {
-                    #view::#future { .. } => <Self as #h3::manifold::server::raw::#action>::poll(
-                        unsafe { #item.project::<#case>() }, #driver, #tag #quota,
-                        #conns, #life, #parent,
-                    ),
-                });
+                calls.push(Call::Future(quote! {
+                    <Self as #h3::manifold::server::run::#action<'d, #route, #lane, #id>>::poll(
+                        #state, #outcome, #requeue, (#driver, #life), #delivery, #conns, #parent,
+                    )
+                }));
             }
-            if let Some((body, key)) = body {
-                bodies.extend(quote!( | #view::#body { held: #held, .. }));
-                poll.extend(quote! {
-                    #view::#body { .. } => <Self as #h3::manifold::server::raw::Body<'d, #lane, #id>>::poll(
-                        unsafe { #item.project::<#key>() }, #driver, #quota,
-                        #conns, #life, #parent,
-                    ),
-                });
+            if body {
+                bodies = true;
+                calls.push(Call::Body(quote! {
+                    <Self as #h3::manifold::server::run::Body<'d, #lane, #id>>::poll(
+                        #state, #outcome, #requeue, (#driver, #life), #quota, #conns, #parent,
+                    )
+                }));
             }
         }
-        let schedule = quote!(#fiber::dope::core::executor::task::storage::fixed::schedule);
+        let poll = poll(context, queued, calls);
+        let schedule = quote!(#fiber::dope_fiber::task::storage::fixed::schedule);
         let ready = quote!(#fiber::dope::core::driver::schedule::ready);
         let drive = quote! {
             #scope
-            let mut #item = match #tasks.as_mut().select(#ready::task::owner::Scope::Any, #work) {
+            let #item = match #tasks.as_mut().select(#ready::node::owner::Scope::Any, #work) {
                 #schedule::result::Selection::Idle => {
                     if let ::core::option::Option::Some(#parent) = #parent { #parent.wake(); }
                     return #core::o3::mem::quota::Admission::Empty;
@@ -115,22 +170,21 @@ impl Tasks {
                 }
                 #schedule::result::Selection::Ready(#item) => #item,
             };
-            #core::o3::mem::quota::Admission::Item(match #item.value().project() { #poll })
+            #core::o3::mem::quota::Admission::Item(#poll)
         };
         let stop = quote!(::core::ops::ControlFlow::Break(()));
         let next = quote!(::core::ops::ControlFlow::Continue(()));
-        let resume = if bodies.is_empty() {
-            stop.clone()
-        } else {
-            let fixed = (!context.exec.fibers().is_empty()).then(|| quote!(_ => #stop,));
+        let storage = quote!(<Self::Queued as #core::manifold::task::Storage<'d>>);
+        let resume = if bodies {
             quote! {
                 #scope
                 let Some(mut #entry) = #tasks.entry(#task) else { return #stop };
-                match #entry.value().project() {
-                    #bodies => { *#held = false; #entry.wake(); #next }
-                    #fixed
-                }
+                #storage::clear_held(#entry.value())?;
+                #entry.wake();
+                #next
             }
+        } else {
+            stop.clone()
         };
         let quotas = if context.plan.quotas.is_empty() {
             quote!(&mut ())
@@ -140,7 +194,7 @@ impl Tasks {
         let cancel = quote! {
             #scope
             let Some(#entry) = #tasks.entry(&#task) else { return #stop };
-            <Self::Queued as #core::manifold::task::Storage<'d>>::cancel(#entry, #quotas);
+            #storage::cancel(#entry, #quotas);
             #next
         };
         Self {

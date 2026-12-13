@@ -7,6 +7,7 @@ pub(crate) mod names;
 mod task;
 
 use proc_macro2::TokenStream;
+use std::mem;
 use syn::{ext::IdentExt, visit::Visit};
 
 pub(super) enum Entry {
@@ -44,10 +45,7 @@ impl Handler {
         fun.modifiers.require_empty()?;
         Inputs::validate(&fun.sig)?;
         if let syn::Safety::Unsafe(token) = &fun.sig.safety {
-            return Err(syn::Error::new_spanned(
-                token,
-                "#[sark_gen::handler] does not support unsafe functions",
-            ));
+            return Err(syn::Error::new_spanned(token, "expected a safe function"));
         }
         if !names::is_function_name(&fun.sig.ident) {
             return Err(syn::Error::new_spanned(
@@ -149,7 +147,24 @@ impl Handler {
             Mode::Native | Mode::Duplex => output,
         };
         let life = Lifetimes::new(&output);
-        let input = Inputs::parse(&mut fun, request, mode, paths)?;
+        let mut args = mem::take(&mut fun.sig.inputs);
+        let (mut input, extra) = Inputs::parse(args.iter_mut(), request, mode)?;
+        if let [_, _, Some(timer)] = &mut input.typed {
+            if !matches!(mode, Mode::Task) {
+                return Err(syn::Error::new_spanned(
+                    &args,
+                    "timer argument is only valid on async handlers",
+                ));
+            }
+            let fiber = &paths.fiber;
+            *timer.ty = syn::parse_quote!(#fiber::driver::schedule::clock::timer::Timer<'d>);
+        }
+        if extra {
+            return Err(syn::Error::new_spanned(
+                &args,
+                "handler accepts request, state, and timer at most once",
+            ));
+        }
         let state_lt = match (mode, &input.request, &input.state) {
             (Mode::Duplex, Request::Argument, State::Argument { lifetime, .. }) => {
                 lifetime.as_ref()
@@ -157,7 +172,7 @@ impl Handler {
             (Mode::Native | Mode::Task, _, _) => None,
             (Mode::Duplex, _, _) => {
                 return Err(syn::Error::new_spanned(
-                    &fun.sig.inputs,
+                    &args,
                     "duplex constructors require request and state arguments",
                 ));
             }
@@ -214,6 +229,9 @@ impl Handler {
         let regions = Lifetimes::new(&state).named();
         generics.include(regions.iter().cloned());
         generics.reserve().visit_signature(&fun.sig);
+        for arg in input.typed.iter().flatten() {
+            generics.reserve().visit_pat_type(arg);
+        }
         generics.reserve().visit_type(&output);
         generics.reserve().visit_type(req);
         generics.predicates.retain(|bound| {
@@ -302,7 +320,9 @@ impl Handler {
             }
         };
         let outer = if matches!(mode, Mode::Task) {
-            task::expand(paths, &mut fun, &input, &generics, &name, &state, &output)
+            task::expand(
+                paths, &mut fun, &mut input, &generics, &name, &state, &output,
+            )
         } else {
             let [v_state, v_rqst] = generics.idents(["__sark_state", "__sark_request"]);
             let source = generics.ident("__SarkSource");
@@ -317,13 +337,15 @@ impl Handler {
             } else {
                 generics.lifetime("env")
             };
-            input.bind(
-                &mut fun,
-                syn::parse_quote!(<#req as #ns_core::route::Schema>::View<
-                        'req, 'd, #source, #body_ty
-                    >),
-                syn::parse_quote!(&#env #state),
-            );
+            let [request, context, _] = input.typed;
+            if let Some(arg) = request {
+                *arg.ty = syn::parse_quote!(<#req as #ns_core::route::Schema>::View<
+                    'req, 'd, #source, #body_ty
+                >);
+            }
+            if let Some(arg) = context {
+                *arg.ty = syn::parse_quote!(&#env #state);
+            }
             if matches!(mode, Mode::Native) {
                 let request = matches!(input.request, Request::Argument);
                 let [borrow, out_req] = generics.lives(["a", "__req"]);
@@ -378,7 +400,6 @@ impl Handler {
                     {
                         type Response<#out_req> = #req_out
                         where 'd: #out_req, #state: #out_req;
-                        #[inline(always)]
                         fn invoke<'req, #borrow, #source: #http::request::Source + 'req>(
                             #binding: <Self::Request as #ns_core::route::Schema>::View<
                                 'req, 'd, #source, #body_ty,
@@ -393,7 +414,7 @@ impl Handler {
                     }
                 }
             } else {
-                let session = life.session(state_lt, &env.ident.to_string());
+                let session = life.session(state_lt, &env.ident);
                 fun.sig.generics = syn::parse_quote!(
                     <#env, 'req, 'd, #(#task_lts: #env,)* #(#params,)*
                         #source: #http::request::Source + 'req,
@@ -417,7 +438,6 @@ impl Handler {
                     {
                         type Request = #req;
                         type Session = #session;
-                        #[inline(always)]
                         fn open<'req, 'd, #source: #http::request::Source + 'req,
                             #body_ty, #ranges: Copy + 'd>(
                             #v_rqst: <Self::Request as #ns_core::route::Schema>::View<
@@ -436,6 +456,7 @@ impl Handler {
                 }
             }
         };
+        fun.sig.inputs = args;
         Ok(quote::quote! { #fun #item #metadata #success #route #outer })
     }
 }

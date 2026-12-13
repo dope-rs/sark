@@ -1,19 +1,16 @@
-use core::{num::NonZero, slice};
-use o3::buffer::{
-    pool, storage,
-    write::{self, Sink as _, consume},
-};
+use core::slice;
+use o3::buffer::write::{self, Sink as _, consume};
 use sark_core::manifold::stream::Boundary;
 
 use crate::{
-    conn, frame,
+    frame,
     frame::{layout, numbers},
     stream,
 };
 
 pub(in crate::conn) struct Frames {
     max: numbers::Limit,
-    pub(super) first: [u8; frame::HEADER_LEN],
+    first: [u8; frame::HEADER_LEN],
 }
 
 pub(crate) struct Wire<'a> {
@@ -21,11 +18,6 @@ pub(crate) struct Wire<'a> {
     max: usize,
     next: [u8; frame::HEADER_LEN],
     used: usize,
-}
-
-pub(in crate::conn) enum Block {
-    Tail(NonZero<u32>, conn::InlineData),
-    Held(storage::NonEmpty<pool::Span>),
 }
 
 impl Frames {
@@ -40,24 +32,30 @@ impl Frames {
         Self { max, first }
     }
 
-    pub(super) fn wire<'a>(&self, bytes: write::raw::Spare<'a>) -> Wire<'a> {
+    pub(super) fn wire<'a>(
+        &self,
+        mut bytes: write::raw::Spare<'a>,
+    ) -> Result<Wire<'a>, consume::Error> {
+        bytes.write_slice(&self.first)?;
         let mut next = self.first;
         next[3] = numbers::Type::Continuation as u8;
         next[4] = 0;
-        Wire {
+        Ok(Wire {
             bytes,
             max: self.max.into_usize(),
             next,
             used: 0,
-        }
+        })
     }
 }
 
-impl Wire<'_> {
-    /// Commits the block and returns the admitted final frame length.
-    pub(super) fn finish(self) -> u32 {
-        write::Commit::commit(self.bytes);
-        self.used as u32
+impl<'a> Wire<'a> {
+    pub(super) fn finish(mut self) -> write::raw::Spare<'a> {
+        let end = self.bytes.len() - self.used;
+        let last = &mut self.bytes.as_mut_slice()[end - frame::HEADER_LEN..end];
+        last[..3].copy_from_slice(&numbers::low24(self.used as u32));
+        last[4] |= numbers::Flags::END_HEADERS;
+        self.bytes
     }
 
     pub(crate) fn write_octets(
@@ -134,5 +132,3 @@ impl write::Sink for Wire<'_> {
         Ok(())
     }
 }
-
-const _: () = assert!(size_of::<Block>() == size_of::<pool::Span>());

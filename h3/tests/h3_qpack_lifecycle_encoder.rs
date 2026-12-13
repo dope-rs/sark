@@ -14,6 +14,7 @@ use crate::common::{
 pub mod common;
 
 use dope_quic::wire::stream::Id;
+use o3::depot::map::ledger;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -25,7 +26,6 @@ use sark_h3::{
     frame::{STREAM_TYPE_QPACK_DECODER, STREAM_TYPE_QPACK_ENCODER},
     qpack::{decoder, encoder::Encoder, stream::Instruction},
 };
-use sark_http::payload::compress::dynamic::insert;
 
 #[test]
 fn blocked_stream_fifo() {
@@ -249,7 +249,7 @@ fn reject_rolls_back() {
     assert_eq!(
         decoder.ingest(&input),
         Err(decoder::ingress::error::Error::TableCapacity(
-            insert::Capacity {
+            ledger::Capacity {
                 required: 32,
                 limit: 0,
             }
@@ -386,6 +386,19 @@ fn refs_block_eviction() {
         .encode_for(28, [b])
         .expect("received unreferenced entry can be evicted");
     assert!(!encoder.take_wire().is_empty());
+}
+
+#[test]
+fn staged_and_base() {
+    let mut encoder = Encoder::try_dynamic(128, 2, 1).expect("QPACK encoder");
+    let base = literal!(entry(b"x", b"a"));
+    let staged = literal!(entry(b"y", b"b"));
+    let named = literal!(entry(b"x", b"c"));
+    encoder.encode_for(0, [base]).expect("initial insertion");
+    let section = encoder
+        .encode_for(4, [staged, staged, base, named])
+        .expect("mixed references");
+    assert_eq!(section.lines(), b"\x21y\x01b\x10\x80\x40\x01c");
 }
 
 #[test]

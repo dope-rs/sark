@@ -17,7 +17,7 @@ pub(crate) enum H1<'a> {
     Missing,
 }
 
-fn optional(package: &str) -> syn::Result<Option<syn::Path>> {
+pub(crate) fn optional(package: &str) -> syn::Result<Option<syn::Path>> {
     path(package, lookup(package)?)
 }
 

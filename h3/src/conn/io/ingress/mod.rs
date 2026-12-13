@@ -1,11 +1,10 @@
 mod parts;
-mod receive;
+pub(super) mod receive;
 pub(crate) mod schedule;
 pub(in crate::conn) mod stream;
 pub mod wait;
 
 use parts::Parts;
-pub use receive::Receive;
 
 use crate::conn::{self, io::write::Credit};
 use o3::depot::queue::ring;

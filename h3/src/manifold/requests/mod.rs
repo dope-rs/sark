@@ -54,6 +54,10 @@ impl Identity {
         let raw = self.local.key().raw().checked_add(u64::from(u32::MAX))?;
         key::Parts::from_raw(raw).map(key::Handle::from_parts)
     }
+
+    pub(in crate::manifold) fn id(self) -> Option<Id> {
+        Some(Id::from_entry(self, self.entry()?))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,24 +119,12 @@ pub(in crate::manifold) enum Error {
 impl Error {
     pub(in crate::manifold) fn code(self) -> ErrorCode {
         match self {
-            Self::Segments(
-                segments::Error::SegmentCapacity(_)
-                | segments::Error::ChainCapacity(_)
-                | segments::Error::Retain(_),
-            ) => ErrorCode::ExcessiveLoad,
-            Self::Body(error) => ErrorCode::from(&error),
+            Self::Segments(error) => ErrorCode::CODES.segments(&error),
+            Self::Body(error) => ErrorCode::CODES.body(&error),
             Self::Duplex(machine::FinishError::Finished | machine::FinishError::Closed) => {
                 ErrorCode::Message
             }
-            Self::Segments(
-                segments::Error::Count(_)
-                | segments::Error::Logical(_)
-                | segments::Error::Resident(_)
-                | segments::Error::Boundary(_),
-            )
-            | Self::Lookup
-            | Self::Identity
-            | Self::Dispatch => ErrorCode::Internal,
+            Self::Lookup | Self::Identity | Self::Dispatch => ErrorCode::Internal,
         }
     }
 }

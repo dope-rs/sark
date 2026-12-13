@@ -10,48 +10,51 @@ use sark_http::field::base64;
 use sark_http::field::metadata::map::record::Entry;
 
 #[test]
-fn rejects_conflicting_code() {
+fn rejects_invalid_details() {
     for (wire, expected) in [(headers::CONFLICT, 7), (headers::DEFAULT_CODE, 0)] {
-        let Err(error) = Status::from_fields(&Fields::details(wire)) else {
-            panic!("conflicting protobuf code");
-        };
-        assert!(
-            matches!(Diagnostic::from(&error), Diagnostic::RichStatus(RichStatus::Code { status: Code::InvalidArgument, details }) if *details == expected)
+        let error = Status::from_fields(&Fields::details(wire))
+            .err()
+            .expect("code conflict");
+        std::assert_matches!(
+            Diagnostic::from(&error),
+            Diagnostic::RichStatus(RichStatus::Code { status: Code::InvalidArgument, details }) if *details == expected
         );
     }
-}
-
-#[test]
-fn rejects_details_on_ok() {
-    let Err(error) = Status::from_fields(&Fields::details(headers::OK_DETAILS)) else {
-        panic!("details on OK");
-    };
-    assert!(matches!(
-        Diagnostic::from(&error),
+    let ok = Status::from_fields(&Fields::details(headers::OK_DETAILS))
+        .err()
+        .expect("details on OK");
+    std::assert_matches!(
+        Diagnostic::from(&ok),
         Diagnostic::RichStatus(RichStatus::Ok)
-    ));
-}
+    );
 
-#[test]
-fn retains_decode_error() {
-    let Err(error) = Status::from_fields(&Fields::details(headers::MALFORMED_DETAILS)) else {
-        panic!("incomplete protobuf field");
-    };
-    assert!(matches!(
-        Diagnostic::from(&error),
+    let bad = Status::from_fields(&Fields::details(headers::MALFORMED_DETAILS))
+        .err()
+        .expect("incomplete field");
+    std::assert_matches!(
+        Diagnostic::from(&bad),
         Diagnostic::RichStatus(RichStatus::Decode(_))
+    );
+
+    let fields = Fields::details(headers::BAD_BASE64_DETAILS);
+    let status = Status::from_fields(&fields)
+        .err()
+        .expect("bad status details");
+    assert_eq!(status.code(), Code::Internal);
+    assert!(matches!(
+        Diagnostic::from(&status),
+        Diagnostic::Binary {
+            field: Binary::Details,
+            error: base64::Error::Length { actual: 1 },
+        }
     ));
 }
 
 #[test]
 fn retains_binary_error() {
     for value in headers::BAD_BINARY {
-        let Err(error) = Status::from_fields(&Fields(
-            &headers::TRAILERS,
-            [Entry::new(b"trace-bin", value)],
-        )) else {
-            panic!("invalid base64");
-        };
+        let fields = Fields(&headers::TRAILERS, [Entry::new(b"trace-bin", value)]);
+        let error = Status::from_fields(&fields).err().expect("invalid base64");
         assert!(matches!(
             Diagnostic::from(&error),
             Diagnostic::Binary {

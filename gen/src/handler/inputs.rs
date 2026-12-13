@@ -1,16 +1,16 @@
 use syn::{
-    FnArg, ItemFn, Type,
+    FnArg, PatType, Type,
     ext::IdentExt,
     visit::{self, Visit},
 };
 
 use crate::{handler::Mode, runtime::paths::Paths};
 
-pub(super) struct Inputs {
+pub(super) struct Inputs<'a> {
     pub(super) schema: Type,
     pub(super) request: Request,
     pub(super) state: State,
-    pub(super) timer: bool,
+    pub(super) typed: [Option<&'a mut PatType>; 3],
 }
 
 pub(super) enum Request {
@@ -27,7 +27,7 @@ pub(super) enum State {
     },
 }
 
-impl Inputs {
+impl<'a> Inputs<'a> {
     pub(super) fn validate(sig: &syn::Signature) -> syn::Result<()> {
         let mut reserved = Reserved(None);
         reserved.visit_signature(sig);
@@ -41,12 +41,11 @@ impl Inputs {
     }
 
     pub(super) fn parse(
-        fun: &mut ItemFn,
+        args: impl Iterator<Item = &'a mut FnArg>,
         declared: Option<Type>,
         mode: Mode,
-        paths: &Paths,
-    ) -> syn::Result<Self> {
-        let mut args = fun.sig.inputs.iter_mut().peekable();
+    ) -> syn::Result<(Self, bool)> {
+        let mut args = args.peekable();
         let implicit = !matches!(mode, Mode::Duplex)
             && args.peek().is_none_or(|argument| match argument {
                 FnArg::Typed(argument) => match argument.ty.as_ref() {
@@ -60,13 +59,15 @@ impl Inputs {
                 },
                 FnArg::Receiver(_) => false,
             });
-        let (schema, request) = match declared {
-            Some(ty) => (Self::schema(ty)?, Request::Declared),
-            None if implicit => (syn::parse_quote!(()), Request::Implicit),
+        let (schema, request, req) = match declared {
+            Some(ty) => (Self::schema(ty)?, Request::Declared, None),
+            None if implicit => (syn::parse_quote!(()), Request::Implicit, None),
             None => match args.next() {
-                Some(FnArg::Typed(argument)) => {
-                    (Self::schema((*argument.ty).clone())?, Request::Argument)
-                }
+                Some(FnArg::Typed(argument)) => (
+                    Self::schema((*argument.ty).clone())?,
+                    Request::Argument,
+                    Some(argument),
+                ),
                 argument => {
                     return Err(syn::Error::new_spanned(
                         argument,
@@ -76,68 +77,33 @@ impl Inputs {
             },
         };
         let next = args.next().map(Self::typed).transpose()?;
-        let (state, timer) = match next {
+        let (state, context, timer) = match next {
             Some(argument) => match argument.ty.as_ref() {
                 Type::Reference(refer) => (
                     State::Argument {
                         ty: (*refer.elem).clone(),
                         lifetime: refer.lifetime.clone(),
                     },
+                    Some(argument),
                     args.next().map(Self::typed).transpose()?,
                 ),
                 _ => (
                     State::Generic(syn::parse_quote!(__SarkState)),
+                    None,
                     Some(argument),
                 ),
             },
-            None => (State::Generic(syn::parse_quote!(__SarkState)), None),
+            None => (State::Generic(syn::parse_quote!(__SarkState)), None, None),
         };
-        let timer = match timer {
-            Some(argument) if matches!(mode, Mode::Task) => {
-                let fiber = &paths.fiber;
-                *argument.ty = syn::parse_quote!(#fiber::driver::schedule::clock::timer::Timer<'d>);
-                true
-            }
-            Some(_) => {
-                return Err(syn::Error::new_spanned(
-                    &fun.sig.inputs,
-                    "timer argument is only valid on async handlers",
-                ));
-            }
-            None => false,
-        };
-        if args.next().is_some() {
-            return Err(syn::Error::new_spanned(
-                &fun.sig.inputs,
-                "handler accepts request, state, and timer at most once",
-            ));
-        }
-        Ok(Self {
-            schema,
-            request,
-            state,
-            timer,
-        })
-    }
-
-    pub(super) fn arguments<T>(&self, request: T, state: T) -> [Option<T>; 2] {
-        [
-            matches!(self.request, Request::Argument).then_some(request),
-            matches!(self.state, State::Argument { .. }).then_some(state),
-        ]
-    }
-
-    pub(super) fn bind(&self, fun: &mut ItemFn, request: Type, state: Type) {
-        for (argument, ty) in fun
-            .sig
-            .inputs
-            .iter_mut()
-            .zip(self.arguments(request, state).into_iter().flatten())
-        {
-            if let FnArg::Typed(argument) = argument {
-                *argument.ty = ty;
-            }
-        }
+        Ok((
+            Self {
+                schema,
+                request,
+                state,
+                typed: [req, context, timer],
+            },
+            args.next().is_some(),
+        ))
     }
 
     pub(super) fn state_param(&self) -> Option<proc_macro2::TokenStream> {
@@ -169,7 +135,7 @@ impl Inputs {
         Ok(request)
     }
 
-    fn typed(argument: &mut FnArg) -> syn::Result<&mut syn::PatType> {
+    fn typed(argument: &mut FnArg) -> syn::Result<&mut PatType> {
         match argument {
             FnArg::Typed(argument) => Ok(argument),
             FnArg::Receiver(receiver) => Err(syn::Error::new_spanned(

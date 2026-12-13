@@ -6,18 +6,15 @@ use o3::{
     buffer::{
         hold, resident, segments,
         segments::queue,
-        storage::{self, provided::account},
+        storage::{AllocError, BuildError, alloc::Error::Allocation, provided::account},
         write::consume,
     },
-    depot::{heap::keyed, queue::group},
+    depot::{heap::keyed, map::keyed::exact::Refusal, queue::group},
     mem::rc,
 };
 use sark_core::{
-    body::credit,
-    manifold::{
-        client::{event, io},
-        schedule,
-    },
+    manifold::client::{event, io},
+    route::fault::{Full, Overflow},
 };
 use sark_http::{
     field::metadata::{hpack::decode, lower},
@@ -38,22 +35,17 @@ use crate::{
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Egress(group::Error<1>),
-    RetainedCharge(hold::Overflow),
-    Incoming(schedule::Insert<stream::Key, ()>),
-    IncomingBody {
-        slot: schedule::Insert<stream::Key, ()>,
-        error: credit::Error,
-    },
+    RetainedCharge(Overflow),
+    Incoming(Refusal<crate::Key>),
     Exhausted(alloc::Exhausted),
     Consume(consume::Error),
     Input(queue::Bounds),
     Segments(segments::Error),
-    Request(owned::Error),
     Response(owned::Error),
     Informational(Code),
-    Build(storage::BuildError<consume::Error>),
+    Build(BuildError<consume::Error>),
     Size(exact::Overflow),
-    Deadline(keyed::Error<stream::Key>),
+    Deadline(keyed::Error<crate::Key>),
     CriticalDeadline,
     BadPreface {
         offset: usize,
@@ -84,7 +76,7 @@ pub enum Error {
     Hpack(decode::Error),
     Header(lower::Error),
     UnknownStream(stream::Id),
-    InactiveStream(stream::Key),
+    InactiveStream(crate::Key),
     Continuation(conn::Continuation),
     FrameLimit {
         kind: u8,
@@ -97,27 +89,14 @@ pub enum Error {
         body: usize,
     },
     StreamGoneAway,
-    HeaderList {
-        used: usize,
-        incoming: usize,
-        limit: usize,
-    },
+    HeaderList(Full),
     HeaderEncode(fields::Error),
     HeaderWire(consume::Error),
     HeaderBusy,
     HeaderState(conn::HeaderState),
-    HeaderEncodeFull {
-        used: usize,
-        limit: usize,
-    },
-    HeaderDecodeFull {
-        used: usize,
-        limit: usize,
-    },
-    PayloadFull {
-        used: usize,
-        limit: usize,
-    },
+    HeaderEncodeFull(Full<()>),
+    HeaderDecodeFull(Full<()>),
+    PayloadFull(Full<()>),
     RapidReset {
         actual: u32,
         limit: u32,
@@ -135,16 +114,10 @@ pub enum Error {
     OutputAppend(consume::Error),
     Output(io::Error),
     OutputBarrier,
-    OutputPayloadFull {
-        used: usize,
-        limit: usize,
-    },
-    OutputFull {
-        used: usize,
-        incoming: usize,
-        limit: usize,
-    },
+    OutputPayloadFull(Full<()>),
+    OutputFull(Full),
     Admission(conn::Admission),
+    Install(conn::Install),
 }
 
 enum Class {
@@ -177,47 +150,27 @@ impl Class {
     }
 
     const fn hold(error: &hold::Error) -> Self {
-        use o3::buffer::storage::alloc;
-
         match error {
             hold::Error::Range(_) => Self::Protocol(numbers::ErrorCode::InternalError),
             hold::Error::Resident(error) => Self::resident(error),
-            hold::Error::Copy(alloc::Error::Budget(_)) => Self::Capacity,
-            hold::Error::Copy(alloc::Error::Allocation(_)) => {
-                Self::Unavailable(numbers::ErrorCode::InternalError)
-            }
             hold::Error::Account(error) => Self::account(error),
         }
     }
 
     const fn owned(error: &owned::Error) -> Self {
         match error {
-            owned::Error::Storage(storage::AllocError::Budget(never)) => match *never {},
             owned::Error::Retain(_)
-            | owned::Error::Storage(storage::AllocError::Exhausted(_))
-            | owned::Error::Build(storage::BuildError::Exhausted(_)) => {
+            | owned::Error::Storage(AllocError::Alloc(_))
+            | owned::Error::Build(BuildError::Storage(AllocError::Alloc(_))) => {
                 Self::Unavailable(numbers::ErrorCode::InternalError)
             }
-            owned::Error::Storage(storage::AllocError::Capacity(_))
+            owned::Error::Storage(AllocError::Capacity(_))
             | owned::Error::Build(
-                storage::BuildError::Capacity(_) | storage::BuildError::Build(_),
+                BuildError::Storage(AllocError::Capacity(_)) | BuildError::Build(_),
             ) => Self::Capacity,
-            owned::Error::Build(storage::BuildError::Length(_)) => {
+            owned::Error::Build(BuildError::Length(_)) => {
                 Self::Protocol(numbers::ErrorCode::InternalError)
             }
-        }
-    }
-
-    const fn overflow(error: &hold::Overflow) -> Self {
-        let (current, added) = match error {
-            hold::Overflow::Logical { left, right }
-            | hold::Overflow::Resident { left, right }
-            | hold::Overflow::Owners { left, right } => (*left, *right),
-        };
-        if current.overflowing_add(added).1 {
-            Self::Capacity
-        } else {
-            Self::Protocol(numbers::ErrorCode::InternalError)
         }
     }
 
@@ -247,16 +200,6 @@ impl Class {
 }
 
 impl Error {
-    pub(crate) fn incoming(
-        slot: schedule::Insert<stream::Key, ()>,
-        released: Result<(), credit::Error>,
-    ) -> Self {
-        match released {
-            Ok(()) => Self::Incoming(slot),
-            Err(error) => Self::IncomingBody { slot, error },
-        }
-    }
-
     pub const fn code(&self) -> numbers::ErrorCode {
         self.class().code()
     }
@@ -269,9 +212,7 @@ impl Error {
             }
             Self::Segments(error) => match error {
                 segments::Error::Retain(_) => Class::Unavailable(numbers::ErrorCode::InternalError),
-                segments::Error::SegmentCapacity(_) | segments::Error::ChainCapacity(_) => {
-                    Class::Pressure
-                }
+                segments::Error::SegmentCap(_) | segments::Error::ChainCap(_) => Class::Pressure,
                 segments::Error::Count(_)
                 | segments::Error::Logical(_)
                 | segments::Error::Resident(_)
@@ -279,26 +220,26 @@ impl Error {
                     Class::Protocol(numbers::ErrorCode::InternalError)
                 }
             },
-            Self::Request(error) | Self::Response(error) => Class::owned(error),
-            Self::RetainedCharge(error) => Class::overflow(error),
+            Self::Response(error) => Class::owned(error),
             Self::Resident(error) => Class::resident(error),
             Self::Authority(_) | Self::Informational(_) => {
                 Class::Protocol(numbers::ErrorCode::InternalError)
             }
             Self::Hold(error) => Class::hold(error),
             Self::Exhausted(_)
-            | Self::Build(storage::BuildError::Exhausted(_))
+            | Self::Build(BuildError::Storage(AllocError::Alloc(_)))
             | Self::Retain(_) => Class::Unavailable(numbers::ErrorCode::InternalError),
             Self::Consume(_)
             | Self::Size(_)
-            | Self::Build(storage::BuildError::Capacity(_) | storage::BuildError::Build(_)) => {
+            | Self::Build(BuildError::Storage(AllocError::Capacity(_)) | BuildError::Build(_)) => {
                 Class::Blocked
             }
             Self::HeaderEncode(fields::Error::ConnectDisabled) => {
                 Class::Protocol(numbers::ErrorCode::ProtocolError)
             }
             Self::Header(_)
-            | Self::HeaderList { .. }
+            | Self::RetainedCharge(_)
+            | Self::HeaderList(_)
             | Self::HeaderEncode(_)
             | Self::HeaderWire(_)
             | Self::RapidReset { .. }
@@ -312,18 +253,16 @@ impl Error {
                 ..
             } => Class::CapacityFlow,
             Self::StreamIdExhausted => Class::CapacityRefused,
-            Self::OutputFull {
-                incoming, limit, ..
-            } if *incoming > *limit => Class::Capacity,
+            Self::OutputFull(full) if full.added > full.limit => Class::Capacity,
             Self::HeaderBusy
-            | Self::HeaderEncodeFull { .. }
-            | Self::HeaderDecodeFull { .. }
-            | Self::PayloadFull { .. }
+            | Self::HeaderEncodeFull(_)
+            | Self::HeaderDecodeFull(_)
+            | Self::PayloadFull(_)
             | Self::OutputAppend(_)
             | Self::Output(io::Error::Capacity(_))
             | Self::OutputBarrier
-            | Self::OutputPayloadFull { .. }
-            | Self::OutputFull { .. } => Class::Pressure,
+            | Self::OutputPayloadFull(_)
+            | Self::OutputFull(_) => Class::Pressure,
             Self::StreamLimit { .. } | Self::Admission(conn::Admission::Full { .. }) => {
                 Class::PressureRefused
             }
@@ -352,11 +291,11 @@ impl Error {
             | Self::UnknownStream(_)
             | Self::InactiveStream(_)
             | Self::Continuation(_) => Class::Protocol(numbers::ErrorCode::ProtocolError),
+            Self::Install(_) => Class::Unavailable(numbers::ErrorCode::InternalError),
             Self::Incoming(_)
-            | Self::IncomingBody { .. }
             | Self::Deadline(_)
             | Self::CriticalDeadline
-            | Self::Build(storage::BuildError::Length(_))
+            | Self::Build(BuildError::Length(_))
             | Self::HeaderState(_)
             | Self::DataRange { .. }
             | Self::Input(_)
@@ -393,11 +332,11 @@ impl From<decode::Failure<lower::Error>> for Error {
     }
 }
 
-impl From<storage::AllocError> for Error {
-    fn from(error: storage::AllocError) -> Self {
+impl From<AllocError> for Error {
+    fn from(error: AllocError) -> Self {
         match error {
-            storage::AllocError::Capacity(error) => Self::Consume(error),
-            storage::AllocError::Exhausted(error) => Self::Exhausted(error),
+            AllocError::Capacity(error) => Self::Consume(error),
+            AllocError::Alloc(Allocation(error)) => Self::Exhausted(error),
         }
     }
 }
@@ -456,16 +395,8 @@ impl From<outputs::Full> for Error {
         match error {
             outputs::Full::Append(cause) => Self::OutputAppend(cause),
             outputs::Full::Barrier => Self::OutputBarrier,
-            outputs::Full::Payloads { used, limit } => Self::OutputPayloadFull { used, limit },
-            outputs::Full::Bytes {
-                used,
-                incoming,
-                limit,
-            } => Self::OutputFull {
-                used,
-                incoming,
-                limit,
-            },
+            outputs::Full::Payloads(full) => Self::OutputPayloadFull(full),
+            outputs::Full::Bytes(full) => Self::OutputFull(full),
         }
     }
 }

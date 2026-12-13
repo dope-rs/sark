@@ -1,12 +1,13 @@
 //! Validated allocation and execution plans.
 use std::marker;
 
-use dope::core::driver::Seed;
 use dope_quic::wire::stream::Id;
 use o3::{
     buffer::{pool, segments},
     depot::{
-        capacity, map,
+        capacity,
+        heap::packed,
+        map,
         queue::{
             group::{
                 self,
@@ -16,12 +17,13 @@ use o3::{
         },
     },
 };
+use sark_core::manifold::lane::limits::Bound;
 use sark_http::{
     field::metadata::{
         block,
         section::{rules, storage::Writer},
     },
-    payload::compress::dynamic::{hash, mode, plan},
+    payload::compress::dynamic::{hash, plan},
 };
 
 use crate::{
@@ -29,11 +31,12 @@ use crate::{
     conn::{
         blocked, event,
         io::{
+            Control,
             ingress::{stream::table, wait},
             write,
             write::budget,
         },
-        options::{self, Bound, Resource},
+        options::{self, Cause, Resource},
         output,
     },
     frame,
@@ -62,13 +65,14 @@ pub(super) struct Ingress {
 #[derive(Clone)]
 pub(super) struct Egress {
     pub(super) write_capacity: Count<2>,
+    regular_writes: usize,
     pub(super) wire_bytes: usize,
     pub(super) resident_bytes: usize,
 }
 
 #[derive(Clone)]
 pub(super) struct Qpack {
-    pub(super) encoder_sections: ledger::Plan,
+    pub(super) encoder_sections: packed::Plan<ledger::Id>,
     pub(super) tables: plan::Plans,
     pub(super) blocked: map::Plan,
     pub(super) receive_credit_capacity: capacity::Count,
@@ -94,7 +98,7 @@ impl Config {
             egress,
             qpack,
         } = options;
-        for (resource, capacity) in [
+        Bound::try_required([
             (Resource::Frame, protocol.max_frame_bytes),
             (Resource::Stream, streams.capacity),
             (Resource::Event, ingress.event_capacity),
@@ -104,23 +108,13 @@ impl Config {
             (Resource::InboundSegment, ingress.retained_segments),
             (Resource::OutboundByte, egress.wire_bytes),
             (Resource::OutboundResidentByte, egress.resident_bytes),
-        ] {
-            if capacity == 0 {
-                return Err(options::Error::Zero(resource));
-            }
-        }
+        ])?;
         for (resource, actual) in [
             (Resource::Write, egress.write_capacity),
             (Resource::OutboundByte, egress.wire_bytes),
             (Resource::OutboundResidentByte, egress.resident_bytes),
         ] {
-            if actual < 2 {
-                return Err(options::Error::Below {
-                    resource,
-                    actual,
-                    minimum: 2,
-                });
-            }
+            Bound::try_minimum(resource, actual, 2)?;
         }
         if qpack.decoder.blocked_streams > streams.capacity {
             return Err(options::Error::Exceeds {
@@ -137,46 +131,28 @@ impl Config {
         let fields = Resource::FieldSection.wire(ingress.field_section_bytes)?;
         let settings =
             frame::Settings::new(decoder, Some(fields), blocked, protocol.extended_connect);
-        let table = Resource::Stream.map(streams.capacity)?;
-        let slots = table.capacity().get() + 3;
-        let ready = Resource::ReadyStream.map(slots)?;
+        let table = Bound::try_map(Resource::Stream, streams.capacity)?;
+        let slots = table.capacity().get() + <Control<'_, '_>>::STREAMS;
+        let ready = Bound::try_map(Resource::ReadyStream, slots)?;
         Resource::ReadyStream.layout::<Id>(slots)?;
         let writes = Count::try_from(egress.write_capacity).map_err(|error| {
             let bound = match error {
-                Error::Domain(inner) => Bound::Depot(inner),
-                error @ Error::Tagged { .. } => Bound::Group(error),
+                Error::Domain(inner) => Cause::Depot(inner),
+                error @ Error::Tagged { .. } => Cause::Group(error),
             };
             Resource::Write.capacity(egress.write_capacity, bound)
         })?;
         Resource::Write.layout::<output::Write<'_>>(egress.write_capacity)?;
-        let events = Resource::Event.count(ingress.event_capacity)?;
+        let events = Bound::try_count(Resource::Event, ingress.event_capacity)?;
         Resource::Event.layout::<event::Event<'_>>(events.get())?;
-        let segments =
-            ingress
-                .retained_segments
-                .checked_mul(2)
-                .ok_or(options::Error::Arithmetic {
-                    resource: Resource::InboundSegment,
-                    operation: options::Arithmetic::Mul,
-                    left: ingress.retained_segments,
-                    right: 2,
-                })?;
+        let segments = Bound::try_mul(Resource::InboundSegment, ingress.retained_segments, 2)?;
         u32::try_from(segments)
-            .map_err(|error| Resource::InboundSegment.capacity(segments, Bound::Integer(error)))?;
-        let sections = ledger::Plan::new(qpack.encoder.section_capacity)?;
-        let blocked = Resource::BlockedStream.map(qpack.decoder.blocked_streams)?;
-        let credits = Resource::ReceiveCredit.count(blocked.capacity().get() + 1)?;
+            .map_err(|error| Resource::InboundSegment.capacity(segments, Cause::Integer(error)))?;
+        let sections = packed::Plan::try_new(qpack.encoder.section_capacity)?;
+        let blocked = Bound::try_map(Resource::BlockedStream, qpack.decoder.blocked_streams)?;
+        let credits = Bound::try_count(Resource::ReceiveCredit, blocked.capacity().get() + 1)?;
         Resource::ReceiveCredit.layout::<(Id, usize)>(credits.get())?;
-        let encoder = plan::Plan::<mode::Direct>::new(encode)
-            .map_err(|error| options::Error::table(Resource::QpackEncoderTable, encode, error))?;
-        let decoder = plan::Plan::<mode::Staged>::new(decode)
-            .map_err(|error| options::Error::table(Resource::QpackDecoderTable, decode, error))?;
-        let tables =
-            plan::Plans::try_from((encoder, decoder)).map_err(|error| options::Error::Tables {
-                encoder: encode,
-                decoder: decode,
-                error,
-            })?;
+        let tables = plan::Plans::new(encode, decode).map_err(options::Error::Tables)?;
         let slots = decoder::Decoder::DEFAULT_FIELD_BLOCKS;
         let capacity = ingress.field_section_bytes.max(1);
         let fields = pool::Layout::new(slots, capacity).map_err(|error| options::Error::Pool {
@@ -197,6 +173,7 @@ impl Config {
             },
             egress: Egress {
                 write_capacity: writes,
+                regular_writes: write::regular_limit(writes.get(), 64),
                 wire_bytes: egress.wire_bytes,
                 resident_bytes: egress.resident_bytes,
             },
@@ -223,6 +200,10 @@ impl Config {
         self.streams.table
     }
 
+    pub(crate) const fn write_limit(&self) -> usize {
+        self.egress.regular_writes
+    }
+
     pub(crate) const fn windows(&self) -> (usize, usize) {
         (self.ingress.retained_bytes, self.protocol.max_frame_bytes)
     }
@@ -241,8 +222,8 @@ impl Config {
         A: rules::Push,
         H: block::Initial,
     {
-        let seed = Seed::acquire().map_err(options::Error::Entropy)?;
-        self.build_seeded(hash::Seed::new(&seed))
+        let seed = hash::Seed::try_acquire().map_err(options::Error::Entropy)?;
+        self.build_seeded(seed)
     }
 
     /// Builds from an owning driver's already acquired entropy.
@@ -262,7 +243,7 @@ impl Config {
             egress,
             qpack,
         } = self;
-        let table = table::Table::try_new(streams.ready, streams.table)?;
+        let table = table::Table::try_new(streams.ready, streams.table.capacity())?;
         let blocked = blocked::Blocked::try_new(qpack.blocked)?;
         let fields =
             Writer::<P::Block>::try_layout(qpack.field_pool, qpack.max_field_section_bytes)
@@ -323,7 +304,7 @@ impl Config {
             },
             queues: write::Queues {
                 writes,
-                regular_write_limit: write::regular_limit(egress.write_capacity.get(), 64),
+                regular_write_limit: egress.regular_writes,
                 write_budget: budget::WriteBudget::new(egress.wire_bytes, egress.resident_bytes),
             },
             validation: marker::PhantomData,

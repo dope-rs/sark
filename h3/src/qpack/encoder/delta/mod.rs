@@ -15,7 +15,7 @@ use crate::qpack::{self, dynamics, encoder, ledger};
 
 pub(crate) struct Delta<'a> {
     base: u64,
-    pub(super) next: u64,
+    next: u64,
     count: &'a mut u64,
     count_range: u64,
     floor: u64,
@@ -66,7 +66,7 @@ impl<'a> Delta<'a> {
     pub(super) fn needle(
         &self,
         name: &[u8],
-        permit: &mut ledger::Admission<'_>,
+        permit: &mut ledger::Ledger<'_>,
     ) -> Option<qpack::Reference> {
         let mut search = permit.search(self.next)?;
         let needle = self.inner.needle(name);

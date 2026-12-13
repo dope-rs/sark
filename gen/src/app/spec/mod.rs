@@ -3,7 +3,7 @@ use std::iter;
 use syn::{ext::IdentExt, visit::Visit};
 
 use crate::{
-    app::{files, inputs, route, scope::Exports},
+    app::{files, inputs, route::plan::Plan, scope::Exports},
     runtime::paths::Paths,
     types,
 };
@@ -55,7 +55,7 @@ pub(super) struct Spec {
     pub(super) driver: Driver,
     pub(super) state_generics: types::Generics,
     pub(super) route_specs: Vec<Entry>,
-    pub(super) route_plan: route::Plan,
+    pub(super) route_plan: Plan,
 }
 
 #[derive(Clone, Copy)]
@@ -353,7 +353,7 @@ impl Spec {
                 "an application route count must fit in u32",
             ));
         }
-        let plan = route::Plan::new(&specs, mounts)?;
+        let plan = Plan::new(&specs, mounts)?;
 
         Ok(Self {
             vis: Exports::new(vis, scope),

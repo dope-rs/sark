@@ -2,8 +2,8 @@
 
 use std::num::NonZero;
 
-use o3::base::num::bounded;
-use sark_core::{manifold::client::event::Reset, route::Reject};
+use o3::{base::num::bounded, buffer::bytes::window::reserve};
+use sark_core::{manifold::client::event::Reset, route::fault};
 use sark_http::field::metadata::block::ContentError;
 
 use crate::{frame, stream};
@@ -45,20 +45,14 @@ impl Length {
         self.0 as usize
     }
 
-    /// # Safety
-    /// `value` fits the 24-bit frame length.
-    pub(crate) const unsafe fn from_proven(value: u32) -> Self {
-        Self(value)
-    }
-
     pub(crate) const fn from_wire(high: u8, middle: u8, low: u8) -> Self {
         Self(u32::from_be_bytes([0, high, middle, low]))
     }
+}
 
-    pub(crate) const fn wire_bytes(self) -> [u8; 3] {
-        let bytes = self.0.to_be_bytes();
-        [bytes[1], bytes[2], bytes[3]]
-    }
+pub(crate) const fn low24(value: u32) -> [u8; 3] {
+    let [_, high, middle, low] = value.to_be_bytes();
+    [high, middle, low]
 }
 
 impl Limit {
@@ -104,6 +98,19 @@ impl Limit {
                 .saturating_add(self.into_usize() - 1)
                 .min(left),
         )
+    }
+
+    pub(crate) fn paired<'r, 's, const N: usize, const C: usize>(
+        self,
+        pair: reserve::Pair<'r, 's, N, { frame::HEADER_LEN }, C>,
+        max: NonZero<usize>,
+    ) -> (
+        reserve::Pair<'r, 's, N, { frame::HEADER_LEN }, C, reserve::Granted>,
+        Length,
+    ) {
+        let grant = pair.limit(self.take_nonzero(max).get());
+        let length = Length(grant.len() as u32);
+        (grant, length)
     }
 }
 
@@ -254,6 +261,14 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    pub const CODES: fault::Codes<Self> = fault::Codes {
+        message: Self::ProtocolError,
+        internal: Self::InternalError,
+        refused: Self::RefusedStream,
+        calm: Self::EnhanceYourCalm,
+        overflow: Self::InternalError,
+    };
+
     pub fn reason(self) -> Reset {
         match self {
             Self::Cancel => Reset::Cancelled,
@@ -360,17 +375,6 @@ pub enum ParseError {
         required: usize,
     },
     ZeroIncrement,
-}
-
-impl From<Reject> for ErrorCode {
-    fn from(error: Reject) -> Self {
-        match error {
-            Reject::BadRequest => Self::ProtocolError,
-            Reject::Internal => Self::InternalError,
-            Reject::Unavailable => Self::RefusedStream,
-            Reject::PayloadTooLarge => Self::EnhanceYourCalm,
-        }
-    }
 }
 
 impl From<ContentError> for ErrorCode {

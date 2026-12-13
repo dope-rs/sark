@@ -1,17 +1,15 @@
 use dope::{
     core::{driver::route::Identity, io::transfer},
-    manifold::{
-        client::app::request,
-        network::conn::egress::{NonEmpty, pair},
-    },
+    manifold::{client::app::request, network::conn::egress::NonEmpty},
+    net::link::egress::data::pair,
 };
 use o3::{
     base::Either,
     buffer::{
         self,
         bytes::window::reserve,
-        pool,
-        write::{self, Init as _, Sink as _, consume},
+        hold, pool,
+        write::{self, Sink as _, consume},
     },
     depot::queue::group,
     mem::Return,
@@ -23,12 +21,11 @@ use crate::{
     conn::{
         machine::{ops::state, streams::Egress},
         outputs::{self, Payload, limits, payloads},
-        registry,
+        registry::states,
     },
     frame::controls,
-    stream,
 };
-use core::borrow::BorrowMut;
+use core::{borrow::BorrowMut, mem::MaybeUninit};
 
 pub(crate) mod listener;
 
@@ -57,27 +54,38 @@ struct Body<'a, 'd> {
     kind: payloads::Kind,
 }
 
-pub(super) struct Selected<'a, 'd> {
-    pub(super) bytes: reserve::Prefix<'a, { limits::Capacity::TERMINAL_SLACK }>,
-    pub(super) head: &'a mut payloads::Mark,
-    pub(super) barrier: &'a mut outputs::Barrier,
-    pub(super) bound: payloads::Front<'a, 'd>,
+struct Selected<'a, 'd> {
+    bytes: reserve::Prefix<'a, { limits::Capacity::TERMINAL_SLACK }>,
+    head: &'a mut payloads::Mark,
+    barrier: &'a mut outputs::Barrier,
+    bound: payloads::Front<'a, 'd>,
 }
 
 pub(super) struct Carried<'d> {
-    pub(super) stream: stream::Key,
+    pub(super) stream: crate::Key,
     pub(super) body: Payload<'d>,
-    pub(super) resident: Option<usize>,
+    data: bool,
 }
 
 pub(super) enum Gathered<'d> {
     Drained,
-    Joined(Carried<'d>),
+    Joined(Option<(Carried<'d>, hold::Charge)>),
     Carried(Carried<'d>),
 }
 
+impl Carried<'_> {
+    fn withdraw(&self, ledger: &mut payloads::Ledger<'_>) -> Option<hold::Charge> {
+        if !self.data {
+            return None;
+        }
+        let charge = *self.body.write_charge(&mut MaybeUninit::uninit());
+        ledger.unstage(charge);
+        Some(charge)
+    }
+}
+
 pub(crate) struct Tail<'a> {
-    pub(super) bytes: &'a mut reserve::raw::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
+    pub(super) bytes: &'a mut reserve::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
     pub(super) retained: &'a usize,
     pub(super) barrier: &'a mut outputs::Barrier,
 }
@@ -95,19 +103,20 @@ impl<'a, 'd> Prepared<'a, 'd> {
                 size_of::<Result<Self, io::Reject>>() == size_of::<Result<Self, pool::Cursor>>()
             );
         }
-        if !prefix.is_empty() {
+        if !prefix.is_empty() || outbound.len() == 0 {
             return Err(io::Reject::Empty(prefix));
         }
-        let mut selected = Selected::new(outbound, transfer::Len::MAX);
-        if selected.bytes.is_empty() && selected.bound.get().is_none() {
-            return Err(io::Reject::Empty(prefix));
-        }
-        if let Err(cause) = outputs::raw::Prefix::copy(&mut selected, &mut prefix) {
-            return Err(io::Reject::Failed {
-                cause: io::Error::Capacity(cause),
-                prefix,
-            });
-        }
+        let mut spare = prefix.spare();
+        let selected = match Selected::try_copy::<true>(outbound, spare.remaining(), &mut spare) {
+            Ok(selected) => selected,
+            Err(cause) => {
+                return Err(io::Reject::Failed {
+                    cause: io::Error::Capacity(cause),
+                    prefix,
+                });
+            }
+        };
+        write::Commit::commit(spare);
         Ok(Self {
             state,
             selected,
@@ -122,7 +131,7 @@ impl<'a, 'd> Prepared<'a, 'd> {
             barrier,
             bound,
         } = self.selected;
-        let (payload, retained) = bound.take();
+        let (payload, retained) = bound.take::<true>();
         let pending = Pending {
             bytes,
             retained,
@@ -213,7 +222,7 @@ impl<'d> Body<'_, 'd> {
         state: &mut state::State<Response>,
         pending: Pending<'_>,
     ) -> Submitted {
-        let value = match pair::Source::try_new(prefix, body) {
+        let value = match NonEmpty::try_pair(prefix, body) {
             Ok(value) => value,
             Err(rejected) => {
                 let (_, body, cause) = rejected.into_parts();
@@ -271,13 +280,13 @@ impl<'a> Tail<'a> {
         }
     }
 
-    pub(in crate::conn) fn flush<R: Initial>(&mut self, streams: &mut registry::raw::Streams<R>) {
-        *self.barrier = streams.drain(self);
+    pub(in crate::conn) fn flush(&mut self, resets: states::Resets<'_>) {
+        *self.barrier = resets.drain(self);
     }
 
-    pub(in crate::conn) fn retry<R: Initial>(mut self, streams: &mut registry::raw::Streams<R>) {
+    pub(in crate::conn) fn retry<R: Initial>(mut self, streams: &mut states::Streams<R>) {
         if *self.barrier == outputs::Barrier::Blocked {
-            self.flush(streams);
+            self.flush(streams.resets());
         }
     }
 
@@ -292,50 +301,47 @@ impl<'a> Tail<'a> {
 }
 
 impl<'a, 'd> Selected<'a, 'd> {
-    pub(super) fn bind(outbound: &'a mut outputs::Outbound<'d>, capacity: usize) -> Self {
+    fn try_copy<const FRESH: bool>(
+        outbound: &'a mut outputs::Outbound<'d>,
+        room: usize,
+        out: &mut impl write::Sink<Error = consume::Error>,
+    ) -> Result<Self, consume::Error> {
         let outputs::Outbound {
             bytes,
             payloads,
             head,
             terminal_barrier: barrier,
         } = outbound;
-        Self {
-            bytes: reserve::Prefix::new(bytes, capacity),
+        let capacity = transfer::Len::prefix(room, transfer::Len::MAX).into_raw();
+        let mut bytes = reserve::Prefix::new(bytes, capacity);
+        let mut bound = payloads.bind_front();
+        let mut frame: &[u8] = &[];
+        let mut defer = false;
+        if let Some(payload) = bound.get() {
+            let (len, data) = payload.prefix(*head);
+            bytes.truncate(len);
+            if bytes.len() != len {
+                defer = true;
+            } else if let Some(data) = data {
+                let header = data.header.as_ref();
+                if header.len() <= capacity - len || FRESH && len == 0 {
+                    frame = header;
+                } else {
+                    defer = true;
+                }
+            }
+        }
+        let (first, second) = bytes.as_slices();
+        out.write_slices([first, second, frame])?;
+        if defer {
+            bound.defer();
+        }
+        Ok(Self {
+            bytes,
             head,
             barrier,
-            bound: payloads.bind_front(),
-        }
-    }
-
-    fn new(outbound: &'a mut outputs::Outbound<'d>, capacity: transfer::Len) -> Self {
-        let capacity = capacity.into_raw();
-        let mut selected = Self::bind(outbound, capacity);
-        if let Some(payload) = selected.bound.get()
-            && Self::fit(
-                &mut selected.bytes,
-                capacity,
-                payload.prefix_len(*selected.head),
-                payload.data(),
-            )
-            .is_none()
-        {
-            selected.bound.defer();
-        }
-        selected
-    }
-
-    pub(super) fn fit<'frame>(
-        bytes: &mut reserve::Prefix<'_, { limits::Capacity::TERMINAL_SLACK }>,
-        capacity: usize,
-        pending: usize,
-        data: Option<&'frame payloads::Data>,
-    ) -> Option<&'frame [u8]> {
-        if pending > bytes.len() {
-            return None;
-        }
-        bytes.truncate(pending);
-        let frame = data.map_or(&[][..], |data| data.header.as_ref());
-        (frame.len() <= capacity - pending).then_some(frame)
+            bound,
+        })
     }
 }
 
@@ -349,7 +355,10 @@ pub(in crate::conn) fn take_write<'d, R: Initial>(
         match gather(outbound, state, &mut out).map_err(io::Error::Capacity)? {
             Gathered::Drained => break None,
             Gathered::Joined(joined) => drop(joined),
-            Gathered::Carried(carried) => break Some(carried),
+            Gathered::Carried(carried) => {
+                let _ = carried.withdraw(&mut outbound.payloads);
+                break Some(carried);
+            }
         }
     };
     let prefix = out.len();
@@ -368,17 +377,15 @@ pub(super) fn gather<'d, R: Initial, L: BorrowMut<N>, N: buffer::raw::Length>(
     out: &mut write::raw::Slice<'_, L, N>,
 ) -> Result<Gathered<'d>, consume::Error> {
     loop {
-        let (stream, resident, body) = {
-            let capacity = transfer::Len::prefix(out.remaining(), transfer::Len::MAX);
-            let selected = Selected::new(outbound, capacity);
-            out.try_init(outputs::raw::Prefix::selected(&selected))?;
+        let (stream, data, body) = {
+            let selected = Selected::try_copy::<false>(outbound, out.remaining(), out)?;
             let Selected {
                 bytes,
                 head,
                 barrier,
                 bound,
             } = selected;
-            let (payload, retained) = bound.take();
+            let (payload, retained) = bound.take::<false>();
             let pending = Pending {
                 bytes,
                 retained,
@@ -400,30 +407,26 @@ pub(super) fn gather<'d, R: Initial, L: BorrowMut<N>, N: buffer::raw::Length>(
                     let tail = pending.commit();
                     drop(slot);
                     let stream = data.credit.stream();
-                    let resident = data.resident;
                     state.commit_write((Some(data.credit), tail));
-                    (stream, Some(resident), body)
+                    (stream, true, body)
                 }
                 Some((payloads::Shared::Wire { stream, body, .. }, slot)) => {
                     let tail = pending.commit();
                     drop(slot);
                     state.commit_write((None, tail));
-                    (stream, None, body)
+                    (stream, false, body)
                 }
             }
         };
-        let carried = Carried {
-            stream,
-            body,
-            resident,
-        };
+        let carried = Carried { stream, body, data };
         if outbound.len() == 0 || carried.body.len().get() > out.remaining() {
             return Ok(Gathered::Carried(carried));
         }
+        let charge = carried.withdraw(&mut outbound.payloads);
         for part in &carried.body {
             out.write_slice(part)?;
         }
-        return Ok(Gathered::Joined(carried));
+        return Ok(Gathered::Joined(charge.map(|charge| (carried, charge))));
     }
 }
 

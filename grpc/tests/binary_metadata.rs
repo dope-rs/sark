@@ -1,40 +1,31 @@
-use common::headers::{self, Fields};
-use sark_http::field::Indexing;
 pub mod common;
 
+use common::headers::{self, Capture, Fields};
 use sark_grpc::{
     metadata::Metadata,
     protocol::{request, response},
 };
-use sark_http::field::metadata::map::record::Entry;
+use sark_http::field::{Indexing, metadata::map::record::Entry};
 
 #[test]
-fn emits_binary_unpadded() {
-    let mut metadata = Metadata::new();
-    metadata
-        .push_entry(Entry::new(b"trace-bin", &[0, 1, 2, 255]).with_index(Indexing::Never))
-        .expect("sensitive metadata");
-
-    let fields = headers::Capture::try_collect(
-        request::Fields::new(b"/service/method", None, &metadata).expect("valid request metadata"),
-    )
-    .expect("emitted fields");
-    let trace = fields
-        .iter()
-        .find(|field| field.name == b"trace-bin")
-        .expect("binary metadata field");
-
-    assert_eq!(trace.value, b"AAEC/w");
-    assert_eq!(trace.indexing, Indexing::Never);
-    let head = request::Head::from_fields(&fields).expect("sensitive request metadata");
-    assert_eq!(
-        head.metadata()
-            .entries()
-            .next()
-            .expect("binary entry")
-            .indexing,
-        Indexing::Never
-    );
+fn binary_round_trip() {
+    for entry in [
+        Entry::new(b"trace-bin", &[0, 1, 2, 255]).with_index(Indexing::Never),
+        Entry::new(b"trace-bin", headers::PAYLOAD),
+    ] {
+        let mut metadata = Metadata::new();
+        metadata.push_entry(entry).expect("binary metadata");
+        let fields = Capture::try_collect(
+            request::Fields::new(b"/service/method", None, &metadata).expect("request fields"),
+        )
+        .expect("emitted fields");
+        if entry.indexing == Indexing::Never {
+            let wire = Entry::new(entry.name, b"AAEC/w").with_index(Indexing::Never);
+            assert!(fields.iter().any(|field| field == wire));
+        }
+        let head = request::Head::from_fields(&fields).expect("binary request");
+        assert!(head.metadata().entries().eq([entry]));
+    }
 }
 
 #[test]
@@ -57,26 +48,11 @@ fn accepts_binary_forms() {
         head.metadata().values(b"plain-bin").next(),
         Some(b"xyz".as_slice())
     );
-    assert_eq!(
-        head.metadata().values(b"joined-bin").collect::<Vec<_>>(),
-        [b"a".as_slice(), b"bc".as_slice(), b"d".as_slice()]
+    assert!(
+        head.metadata()
+            .values(b"joined-bin")
+            .eq([b"a".as_slice(), b"bc", b"d"])
     );
-}
-
-#[test]
-fn roundtrips_large_binary() {
-    let raw = headers::PAYLOAD;
-    let mut metadata = Metadata::new();
-    metadata
-        .push(b"trace-bin", raw)
-        .expect("bounded binary metadata");
-    let fields = headers::Capture::try_collect(
-        request::Fields::new(b"/service/method", None, &metadata).expect("request fields"),
-    )
-    .expect("emitted fields");
-    let head = request::Head::from_fields(&fields).expect("decoded request fields");
-
-    assert_eq!(head.metadata().values(b"trace-bin").next(), Some(raw));
 }
 
 #[test]
@@ -85,16 +61,12 @@ fn emits_large_metadata() {
     metadata
         .push(b"x-large", &[b'a'; 1_024])
         .expect("valid large metadata");
-    let fields =
-        headers::Capture::try_collect(response::Initial(&metadata)).expect("emitted fields");
+    let fields = Capture::try_collect(response::Initial(&metadata)).expect("emitted fields");
     assert_eq!(fields.iter().count(), 3);
-    assert_eq!(
+    assert!(
         fields
             .iter()
-            .find(|field| field.name == b"x-large")
-            .expect("large metadata")
-            .value,
-        &[b'a'; 1_024]
+            .any(|field| field == Entry::new(b"x-large", &[b'a'; 1_024]))
     );
 }
 

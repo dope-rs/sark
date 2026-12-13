@@ -127,19 +127,17 @@ pub(super) fn request<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
 ) -> Result<Request, conn::Error> {
     let boundary = recv.boundary;
     let mut released = 0;
-    let wake =
+    let (status, wake) =
         match state::ingest::<false, _, _, _>(parts, id, recv, state, 0, boundary, &mut released) {
-            Ok(wake) => wake,
+            Ok(result) => result,
             Err(error) => {
                 parts.release(id, released, Resume::Idle)?;
                 return Err(error);
             }
         };
-    let held =
-        state.data_barrier.is_blocked() || parts.qpack.blocked.contains(id) || recv.wait.is_some();
     Ok(Request {
         released,
-        held,
+        held: status == Status::Suspended,
         boundary,
         wake,
     })

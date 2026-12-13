@@ -49,6 +49,7 @@ fn preserves_pressure_input() {
     let wire = client.protocol().output().0;
     let mut rest = wire;
     for index in 0..3 {
+        let len = rest.len();
         assert!(
             server
                 .ingress()
@@ -56,8 +57,12 @@ fn preserves_pressure_input() {
                 .expect("next header")
                 .is_ready()
         );
-        assert!(rest.len() < wire.len());
-        let before = rest.len();
+        assert!(rest.len() < len);
+        let key = match server.next_event().expect("offered head").get() {
+            Event::Head { stream_id: id, .. } => *id,
+            _ => panic!("expected HEADERS"),
+        };
+        let before = rest;
         assert!(
             server
                 .ingress()
@@ -65,9 +70,9 @@ fn preserves_pressure_input() {
                 .expect("pending head")
                 .is_ready()
         );
-        assert_eq!(rest.len(), before);
+        assert!(std::ptr::eq(rest, before));
         let ready = server.next_event().expect("one head");
-        assert!(matches!(ready.get(), Event::Head { .. }));
+        assert!(matches!(ready.get(), Event::Head { stream_id: id, .. } if *id == key));
         ready.discard();
         assert_eq!(rest.is_empty(), index == 2);
     }

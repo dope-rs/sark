@@ -1,11 +1,8 @@
-use crate::{
-    switch::{self, Engine},
-    wire,
-};
+use crate::Content;
 use dope::{
     core::driver,
     manifold::{
-        app::receive::{Failure, Outcome},
+        app::receive::Outcome,
         network::{
             conn::{
                 Stated,
@@ -18,76 +15,14 @@ use dope::{
                 },
                 handler::Drain,
             },
-            wire::{Spec, receive::scoped},
         },
     },
     net::link::egress::data,
 };
-use o3::buffer::{View, hold, resident};
-use sark_core::{
-    duplex::{self, machine},
-    manifold::Content,
-    request::Projection,
-    route::{Project, Schema},
-};
-use sark_http::request;
-use std::{
-    mem::MaybeUninit,
-    ops::{ControlFlow, Range},
-};
+use sark_core::duplex::{self, machine};
+use std::{mem::MaybeUninit, ops::ControlFlow};
 
-pub(in crate::session) mod raw;
-
-pub(super) fn open<'value, 'env, 'd: 'env, R, State, O, V>(
-    parsed: &<<R::Request as Schema>::Head as Projection<R::Request>>::Data<O>,
-    value: &'value mut V,
-    app: &'env State,
-) -> Result<R::Session, wire::Failure>
-where
-    R: duplex::Route<'env, State, Session: duplex::Session<'d>>,
-    O: request::Source,
-    R::Request: Project<'d, &'value mut V>,
-{
-    let input = match <R::Request as Project<'d, &'value mut V>>::try_view::<O>(parsed, value) {
-        Ok(input) => input,
-        Err(error) => {
-            return Err(wire::Failure::Route(<R::Request as Project<
-                'd,
-                &'value mut V,
-            >>::reject(error)));
-        }
-    };
-    Ok(R::open::<O, &'value mut V, ()>(input, app))
-}
-
-pub(super) fn handoff<'w, 'd: 'w, D, W, T, P>(
-    engine: &mut T,
-    head: &scoped::Head<'_, 'w, 'd, W, P>,
-    range: Range<usize>,
-) -> Outcome
-where
-    P: resident::Payer,
-    W: Spec + 'w,
-    D: duplex::Session<'d>,
-    T: Engine<'d, Live = machine::Machine<'d, D>>,
-{
-    let input = match View::new(head.input()).try_get(range) {
-        Ok(input) => input,
-        Err(error) => return Outcome::Failed(Failure::Hold(hold::Error::Range(error))),
-    };
-    let raw = match engine.staged_mut() {
-        Ok(raw) => raw,
-        Err(switch::Mode::Http | switch::Mode::Raw(_)) => return Outcome::CloseAfter,
-    };
-    let slot = match raw.input() {
-        machine::Access::Vacant(slot) => slot,
-        machine::Access::Blocked => return Outcome::CloseAfter,
-    };
-    match raw::retain(slot, head, Some(input)) {
-        Ok(()) => Outcome::Continue,
-        Err(error) => Outcome::Failed(Failure::Hold(error)),
-    }
-}
+pub(in crate::session) mod entry;
 
 pub(super) fn flush<'w, 'd, B, X, D>(
     raw: &mut machine::Machine<'d, D>,
@@ -98,7 +33,7 @@ pub(super) fn flush<'w, 'd, B, X, D>(
 where
     'd: 'w,
     D: duplex::Session<'d>,
-    B: data::raw::Payload<'d>,
+    B: data::Payload<'d>,
     X: conn::Spec<'d, Body = Content<'d, B>, Tag: Default + 'd>,
     for<'mode> reserve::Capacity<HEADER_CAPACITY>:
         TryFrom<&'mode <X::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
@@ -122,7 +57,7 @@ where
     };
     let cause = 'admit: {
         let mut backing = MaybeUninit::uninit();
-        let mut native = match write::raw::Turn::try_admit::<true>(ctx, driver, &mut backing) {
+        let mut native = match write::Turn::try_admit::<true>(ctx, driver, &mut backing) {
             Ok(native) => native,
             Err(error::Admission::Deferred(_)) => return Outcome::Continue,
             Err(error::Admission::Closed) => return Outcome::CloseAfter,
@@ -145,11 +80,11 @@ where
                             machine::End::FinishSession => write::End::Close,
                         };
                         if let Some(source) = emission.output().take() {
-                            let output: Content<'d, B> = Content::Retained(source.into());
+                            let output: Content<'d, B> = Content::from(source);
                             let tag = Default::default();
                             let after = emission.commit();
-                            let native = write::raw::Turn::stage(native, output);
-                            if let Err(cause) = write::raw::Staged::try_publish(native, tag, end) {
+                            let native = write::Turn::stage(native, output);
+                            if let Err(cause) = write::Staged::try_publish(native, tag, end) {
                                 break 'admit cause;
                             }
                             break 'written after;
@@ -158,7 +93,7 @@ where
                     }
                 }
             };
-            drop(write::raw::Turn::finish(native, end));
+            drop(write::Turn::finish(native, end));
             after
         };
         return match after {
@@ -182,7 +117,7 @@ pub(super) fn finish<'w, 'd, B, X, D>(
 where
     'd: 'w,
     D: duplex::Session<'d>,
-    B: data::raw::Payload<'d>,
+    B: data::Payload<'d>,
     X: conn::Spec<'d, Body = Content<'d, B>, Tag: Default + 'd>,
     for<'mode> reserve::Capacity<HEADER_CAPACITY>:
         TryFrom<&'mode <X::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,

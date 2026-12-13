@@ -1,3 +1,4 @@
+use crate::common::Probe as _;
 pub mod common;
 
 use common::{
@@ -8,8 +9,8 @@ use common::{
         settings::Settings,
     },
 };
-use dope_test::{fibers, harness::server::Pair};
-use o3::base::Either;
+use dope_test::{harness::server::Pair, turn};
+use o3::{base::Either, depot::array::raw::BitIndex as _};
 use prost::bytes::Buf as _;
 use sark_grpc::{
     Code, Reason,
@@ -31,12 +32,12 @@ fn admission_and_retirement() {
                 .try_calls(1).expect("one call");
             clients::Plan::new(address, limits, 1).expect("gRPC client plan")
                 .enter(|app, client| {
-                    fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                    turn::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                         client.wait_active().await.expect("active gRPC connection");
                         let metadata = Metadata::new();
                         let request = SumRequest { a: 1, b: 2 };
                         let path = b"/benchmark.BenchmarkService/GetSum";
-                        assert!(fibers::TEST.poll_once(
+                        assert!(turn::TEST.poll_once(
                             client.unary(path, None, &metadata, Prost::<SumRequest, SumReply>::new(), &request),
                         ).await.is_none());
                         let response = client.unary(path, None, &metadata, Prost::<SumRequest, SumReply>::new(), &request)
@@ -92,7 +93,7 @@ fn tiny_input_progress() {
                     .try_input(input).expect("input").try_bytes(bytes).expect("message");
                 clients::Plan::new(address, limits, 1).expect("client plan")
                     .enter(|app, client| {
-                        fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                        turn::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                             client.wait_active().await.expect("active connection");
                             let metadata = Metadata::new();
                             let path = b"/benchmark.BenchmarkService/GetSum";
@@ -132,7 +133,7 @@ fn tiny_input_progress() {
 fn rejected_calls_reset() {
     use common::grpc::native::Peer;
     use dope::core::io::socket::Listener;
-    use sark_core::manifold::schedule::Insert;
+    use o3::depot::map::keyed::exact::Refusal;
     use sark_h2::{
         frame::{numbers::ErrorCode, payload::Payload},
         stream::Id,
@@ -159,9 +160,9 @@ fn rejected_calls_reset() {
         };
         clients::Plan::new(listener.local_addr(), limits, 2).expect("two H2 slots")
             .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
-                fibers::TEST.try_run(app, client.wait_active())
+                turn::TEST.try_run(app, client.wait_active())
                     .expect("client drive").expect("active connection");
-                let mut peer = fibers::TEST.try_run(app, Peer::accept(listener, &[
+                let mut peer = turn::TEST.try_run(app, Peer::accept(listener, &[
                             0, 0, 0, 4, 0, 0, 0, 0, 0,
                             0, 0, 0, 4, 1, 0, 0, 0, 0,
                 ])).expect("server SETTINGS and acknowledgment");
@@ -169,23 +170,23 @@ fn rejected_calls_reset() {
                 let retained = if unary {
                     None
                 } else {
-                    let request = fibers::TEST.try_run(app,
+                    let request = turn::TEST.try_run(app,
                         client.open_request(b"/proof/Held", None, &metadata),
                     ).expect("first request drive").expect("retained first request");
-                    while !fibers::TEST.try_run(app, peer.next(|frame| {
+                    while !turn::TEST.try_run(app, peer.next(|frame| {
                         matches!(frame, Payload::Headers(head) if head.stream_id() == Id::FIRST_CLIENT)
                     })).expect("first request on wire") {}
                     Some(request)
                 };
                 let message = vec![b'x'];
                 let error = match method {
-                    Method::Unary => fibers::TEST.try_run(app,
+                    Method::Unary => turn::TEST.try_run(app,
                         client.unary(b"/proof/Reject", None, &metadata, Bytes, &message),
                     ).expect("rejected unary drive").err().expect("message exceeds zero-byte limit"),
-                    Method::Request => fibers::TEST.try_run(app,
+                    Method::Request => turn::TEST.try_run(app,
                         client.open_request(b"/proof/Reject", None, &metadata),
                     ).expect("rejected request drive").err().expect("gRPC slot excluded"),
-                    Method::Bidi => fibers::TEST.try_run(app,
+                    Method::Bidi => turn::TEST.try_run(app,
                         client.open_bidi(b"/proof/Reject", None, &metadata),
                     ).expect("rejected bidi drive").err().expect("gRPC slot excluded"),
                 };
@@ -198,12 +199,12 @@ fn rejected_calls_reset() {
                     assert!(matches!(error, Error::Protocol(status) if status.code() == Code::Internal && matches!(
                         Diagnostic::from(&status),
                         Diagnostic::Insert {
-                            cause: Insert::Excluded { stream, value: (), index: 1, capacity: 1 },
+                            cause: Refusal::Outside { key, index: 1, limit: 1 },
                             reset: Ok(()),
-                        } if stream.id().into_u32() == 3
+                        } if key.id().into_u32() == 3
                     )));
                 }
-                let reset = fibers::TEST.try_run(app,
+                let reset = turn::TEST.try_run(app,
                     dope_fiber::fiber!('_ => async move {
                         loop {
                             if let Some(reset) = peer.next(|frame| {
@@ -234,8 +235,8 @@ fn sender_cancel_progress() {
         grpc::native::{CancelSender, Peer, Sender, ZERO_WINDOW},
         messages::{Observed, Probe},
     };
-    use dope::core::executor::task::{PollFn, Race, batch};
     use dope::core::io::socket::Listener;
+    use dope_fiber::task::{PollFn, Race, batch};
     use sark_h2::frame::payload::Payload;
 
     for sender in [Sender::Unary, Sender::Stream, Sender::Borrowed] {
@@ -261,9 +262,9 @@ fn sender_cancel_progress() {
         clients::Plan::with_waiters(listener.local_addr(), limits, limits.calls(), 2)
             .expect("two sender registrations")
             .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
-                fibers::TEST.try_run(app, client.wait_active())
+                turn::TEST.try_run(app, client.wait_active())
                     .expect("client drive").expect("active connection");
-                let mut peer = fibers::TEST.try_run(app, Peer::accept(listener, ZERO_WINDOW))
+                let mut peer = turn::TEST.try_run(app, Peer::accept(listener, ZERO_WINDOW))
                     .expect("zero-window SETTINGS handshake");
                 let waiting = Cell::new(0);
                 let waiting = &waiting;
@@ -279,7 +280,7 @@ fn sender_cancel_progress() {
                                 let mut results = batch::Join::from_fn(&mut pool, |index| {
                                     CancelSender::new(
                                         client.unary(b"/proof/Unary", None, &metadata, Observed, &message),
-                                        index.get() == 0,
+                                        index.index() == 0,
                                         waiting,
                                         root,
                                     )
@@ -293,7 +294,7 @@ fn sender_cancel_progress() {
                                 let mut results = batch::Join::from_fn(&mut pool, |index| {
                                     CancelSender::new(
                                         client.stream(b"/proof/Stream", None, &metadata, Observed, &message),
-                                        index.get() == 0,
+                                        index.index() == 0,
                                         waiting,
                                         root,
                                     )
@@ -344,7 +345,7 @@ fn sender_cancel_progress() {
                         }
                         loop { peer.next(|_| ()).await; }
                     });
-                let result: Result<Either<(), ()>, _> = fibers::TEST.try_run(app, Race::new(calls, release));
+                let result: Result<Either<(), ()>, _> = turn::TEST.try_run(app, Race::new(calls, release));
                 assert!(matches!(result.expect("canceled notification must wake the surviving sender"), Either::Left(())));
             })
             .expect("gRPC client runtime");
@@ -370,7 +371,7 @@ fn cancel_before_refill() {
         .expect("bounded input");
     clients::Plan::new(listener.local_addr(), limits, 4).expect("client plan")
         .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
-            fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+            turn::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                 client.wait_active().await.expect("active connection");
                 let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
                 let metadata = Metadata::new();
@@ -395,7 +396,7 @@ fn cancel_before_refill() {
                 while !peer.next(|frame| matches!(frame,
                     Payload::Ping(ping) if ping.ack == Ack::Complete && ping.opaque == *b"cancels!",
                 )).await {}
-                assert!(fibers::TEST.poll_once(waiting.recv_raw()).await.is_none(), "queued input can be released");
+                assert!(turn::TEST.poll_once(waiting.recv_raw()).await.is_none(), "queued input can be released");
                 peer.write(SIBLING_PREFIX).await;
                 while !peer.next(|frame| matches!(frame,
                     Payload::Ping(ping) if ping.ack == Ack::Complete && ping.opaque == *b"siblings",
@@ -403,14 +404,12 @@ fn cancel_before_refill() {
                 let headers = sibling.recv(Bytes).await.expect("independent headers");
                 assert!(matches!(&*headers, Decoded::Headers { .. }));
                 drop(headers);
-                assert!(fibers::TEST.poll_once(sibling.recv(Bytes)).await.is_none());
+                assert!(turn::TEST.poll_once(sibling.recv(Bytes)).await.is_none());
                 drop(queued);
                 drop(held);
                 let response = waiting.recv_raw().await.expect("queued cancellations release both bytes before refill")
-                    .into_payload().expect("successful response");
-                let mut cursor = response.cursor();
-                assert_eq!(cursor.remaining(), 2);
-                assert_eq!([cursor.get_u8(), cursor.get_u8()], *b"ok");
+                    .into_decoded(&mut Bytes).expect("successful response");
+                assert!(response.matches(b"ok"));
                 drop(response);
                 peer.write(SIBLING_END).await;
                 let body = sibling.recv(Bytes).await.expect("both data fragments");
@@ -429,7 +428,8 @@ fn native_send_backpressure() {
     use dope::core::io::socket::Listener;
     use dope::manifold::network::client::topology::plan;
     use dope::net::link::egress::{Config, Credit, Entries, Resident};
-    use sark_h2::frame::payload::Payload;
+    use sark_core::manifold::stream::Boundary;
+    use sark_h2::frame::{Ack, payload::Payload};
     use std::time::Duration;
 
     let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native H2 peer");
@@ -439,19 +439,25 @@ fn native_send_backpressure() {
     let limit = Config::shared(Credit::new(Entries::new(1), Resident::new(u32::MAX)));
     channel.setup = plan::Plan::new(1, retry.with_egress(limit)).expect("one native entry");
     channel.enter_peer(listener, |cause| cause.eliminate(), |app, client, peer| {
-        fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+        turn::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
             client.wait_active().await.expect("active connection");
             let mut peer = Peer::accept(peer, DEFAULT_SETTINGS).await;
-            let mut calls = Vec::new();
+            let mut calls = Vec::with_capacity(3);
             let metadata = Metadata::new();
-            for body in [vec![], vec![b'x'], vec![]] {
-                calls.push(client.poll_unary(b"/proof/Send", None, &metadata, &mut Bytes, &body)
-                    .await.expect("queued unary request"));
+            for body in [b"a".as_slice(), b"xy", b""] {
+                calls.push(turn::TEST.poll_once(
+                    client.poll_unary(b"/proof/Send", None, &metadata, &mut Bytes, body),
+                ).await.expect("queue before native drain").expect("queued unary request"));
             }
-            for (stream, expected) in [(1, &b"\0\0\0\0\0"[..]), (3, b"\0\0\0\0\x01x"), (5, b"\0\0\0\0\0")] {
+            for (stream, expected) in [
+                (1, &b"\0\0\0\0\x01a"[..]),
+                (3, b"\0\0\0\0\x02xy"),
+                (5, b"\0\0\0\0\0"),
+            ] {
                 while !peer.next(|frame| match frame {
                     Payload::Data(data) => {
                         assert_eq!(data.stream_id().into_u32(), stream);
+                        assert_eq!(data.boundary(), Boundary::End);
                         assert_eq!(data.payload(), expected);
                         true
                     }
@@ -459,9 +465,13 @@ fn native_send_backpressure() {
                 }).await {}
             }
             peer.write(CANCELLATION_RESPONSES).await;
+            while !peer.next(|frame| {
+                assert!(!matches!(frame, Payload::Data(_)), "duplicate request after refill");
+                matches!(frame, Payload::Ping(ping) if ping.ack == Ack::Complete && ping.opaque == *b"cancels!")
+            }).await {}
             let mut last = calls.pop().expect("third request");
             let response = last.recv_raw().await.expect("response after native refill")
-                .into_payload().expect("successful response");
+                .into_decoded(&mut Bytes).expect("successful response");
             assert_eq!(response.cursor().chunk(), b"ok");
         })).expect("backpressured connection");
     }).expect("client runtime");
@@ -487,7 +497,7 @@ fn split_cancel_reuse() {
         .expect("bounded client");
         clients::Plan::new(listener.local_addr(), limits, 2).expect("client plan")
             .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
-                fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                turn::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                     client.wait_active().await.expect("active connection");
                     let mut peer = Peer::accept(listener, ZERO_WINDOW).await;
                     let metadata = Metadata::new();
@@ -514,7 +524,7 @@ fn split_cancel_reuse() {
                     }
                     let mut live = client.open_bidi(b"/proof/Reused", None, &metadata)
                         .await.expect("terminal consumption frees the only response claim");
-                    assert!(fibers::TEST.poll_once(live.send(Bytes, &message)).await.is_none());
+                    assert!(turn::TEST.poll_once(live.send(Bytes, &message)).await.is_none());
                     if reverse {
                         drop(response);
                         drop(send);

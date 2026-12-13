@@ -4,7 +4,7 @@ use dope::core::driver::{
     route::Identity,
     schedule::ready::wake::{queue, table},
 };
-use dope::core::executor::task::{Fiber, context};
+use dope_fiber::task::{Fiber, context};
 use o3::depot::queue::resident::Fixed;
 
 use crate::{

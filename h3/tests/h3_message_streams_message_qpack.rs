@@ -2,7 +2,7 @@ use core::slice;
 use sark_http::field::metadata::block;
 
 use dope_quic::wire::stream::Id;
-use o3::depot::capacity;
+use o3::{depot::queue::group, mem::credit};
 use sark_h3::frame::Header;
 use sark_http::literal;
 
@@ -397,12 +397,10 @@ fn capacity_change_atomic() {
 
     assert!(matches!(
         conn.control().set_capacity(64),
-        Err(Error::Egress(o3::depot::queue::group::Error::Entries(
-            capacity::Shortage {
-                requested: NonZero::<usize>::MIN,
-                available: 0,
-            }
-        )))
+        Err(Error::Egress(group::Error::Entries(credit::Error {
+            requested: NonZero::<usize>::MIN,
+            available: 0,
+        })))
     ));
     for id in [3, 7] {
         let prefix = conn
@@ -432,7 +430,7 @@ fn capacity_change_atomic() {
     .expect("HEADERS wire prefix");
     let head = Header::parse(prefix).expect("queued headers must contain a complete frame header");
     assert!(head.kind == TYPE_HEADERS);
-    let (count, _) = integer::PrefixedInt::<8>::decode(&prefix[head.header_len..])
+    let count = integer::PrefixedInt::<8>::take(&mut &prefix[head.header_len..])
         .expect("queued headers must contain a required insert count");
     assert_eq!(count.get(), 0);
 
@@ -454,9 +452,11 @@ fn capacity_change_atomic() {
     }
     .expect("capacity instruction in the wire prefix");
     assert_eq!(bytes.first().map(|first| first & 0xe0), Some(0x20));
-    let (size, used) = integer::PrefixedInt::<5>::decode(bytes)
+    let mut tail = bytes;
+    let size = integer::PrefixedInt::<5>::take(&mut tail)
         .expect("capacity instruction must contain a complete integer");
-    assert_eq!((size.get(), used.get()), (64, bytes.len()));
+    assert_eq!(size.get(), 64);
+    assert!(tail.is_empty());
 
     assert!(
         conn.events()

@@ -20,7 +20,7 @@ pub mod common;
 
 use dope_quic::wire::stream::Id;
 use o3::buffer::{resident, storage};
-use sark_core::manifold::stream::Boundary;
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::{
     conn::{
         Connection,
@@ -122,11 +122,11 @@ fn rejects_excess_feedback() {
             block.try_frame(TYPE_HEADERS).expect("HEADERS frame"),
             Boundary::More,
         ),
-        Err(Error::BudgetWire {
-            retained: 0,
-            additional: 3,
+        Err(Error::BudgetWire(Full {
+            used: 0,
+            added: 3,
             limit: 2,
-        })
+        }))
     );
 }
 
@@ -210,11 +210,11 @@ fn reset_reuses_budget() {
     let second = (partial()).expect("second partial header must retain its owner");
     assert!(matches!(
         Receive::new(&mut receiver).hold(Id::new(4).expect("stream id"), second, Boundary::More),
-        Handoff::Rejected(Error::ReceiveCapacity {
-            retained: 1,
-            additional: 1,
+        Handoff::Rejected(Error::ReceiveCapacity(Full {
+            used: 1,
+            added: 1,
             limit: 1,
-        })
+        }))
     ));
 
     let result = Receive::new(&mut receiver).reset(Id::ZERO, None, Code::from_u16(0x51));

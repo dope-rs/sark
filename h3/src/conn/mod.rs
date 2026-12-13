@@ -4,10 +4,7 @@ use std::{
     num::NonZero,
 };
 
-use dope_quic::{
-    conn::stream::resident::Origin,
-    wire::stream::Id,
-};
+use dope_quic::{conn::stream::resident::Origin, wire::stream::Id};
 use o3::{
     buffer::{
         hold, resident, segments,
@@ -16,6 +13,7 @@ use o3::{
     depot::{map, queue::ring},
     mem,
 };
+use sark_core::route::fault::{Full, Overflow};
 use sark_http::field::metadata::{block, section::rules};
 
 use self::{
@@ -263,11 +261,11 @@ impl ByteBudget {
             .retained
             .checked_add(bytes)
             .filter(|retained| *retained <= self.limit)
-            .ok_or(Error::ReceiveCapacity {
-                retained: self.retained,
-                additional: bytes,
+            .ok_or(Error::ReceiveCapacity(Full {
+                used: self.retained,
+                added: bytes,
                 limit: self.limit,
-            })?;
+            }))?;
         self.retained = retained;
         Ok(())
     }
@@ -396,15 +394,16 @@ impl<'d, P: rules::Policy, A: rules::Push, H: block::Initial> Connection<'d, P, 
     }
 
     pub fn retained(&self, id: Id) -> Result<hold::Charge, Error> {
-        let mut retained = Ok(hold::Charge::default());
-        for lane in [WriteClass::Regular.lane(), WriteClass::Critical.lane()] {
-            for write in self.queues.writes.iter_owner(id.get(), lane) {
-                if let Ok(total) = retained {
-                    retained = total.try_add(write.content.retained());
+        let mut total = hold::Charge::default();
+        if let Some(owner) = self.queues.writes.owner(id.get()) {
+            for lane in [WriteClass::Regular.lane(), WriteClass::Critical.lane()] {
+                for write in owner.iter(lane) {
+                    total = Overflow::try_add(total, write.content.retained())
+                        .map_err(Error::Retention)?;
                 }
             }
         }
-        retained.map_err(Error::Retention)
+        Ok(total)
     }
 
     pub(super) fn release_rx(&mut self, bytes: usize) -> Result<(), Error> {

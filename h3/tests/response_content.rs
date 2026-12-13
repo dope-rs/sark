@@ -2,7 +2,7 @@ pub mod common;
 
 use common::{
     conn::{build::Fields as _, next_event, payload::Write as _},
-    field::entry,
+    field::{CONNECT, REQUEST, entry},
     message::{
         Frame as _,
         promise::{Authority, Push as _},
@@ -43,13 +43,9 @@ fn connect_content() {
     Receive::new(&mut conn)
         .append(
             Id::ZERO,
-            [
-                literal!(entry(b":method", b"CONNECT")),
-                literal!(entry(b":authority", b"example.test:443")),
-                literal!(entry(b"content-length", b"0")),
-            ]
-            .try_headers()
-            .expect("request"),
+            (CONNECT, [literal!(entry(b"content-length", b"0"))])
+                .try_headers()
+                .expect("request"),
             Boundary::More,
         )
         .expect("CONNECT");
@@ -72,21 +68,23 @@ fn connect_content() {
 
 #[test]
 fn method_and_status_body() {
-    for (method, status, length, body, expected) in [
-        (&b"HEAD"[..], &b"200"[..], &b"7"[..], &b""[..], None),
-        (b"GET", b"304", b"7", b"", None),
+    let [_, scheme, host, path] = REQUEST;
+    let head = [literal!(entry(b":method", b"HEAD")), scheme, host, path];
+    for (fields, status, length, body, expected) in [
+        (&head[..], &b"200"[..], &b"7"[..], &b""[..], None),
+        (&REQUEST, b"304", b"7", b"", None),
         (
-            b"GET",
+            &REQUEST,
             b"204",
             b"0",
             b"",
             Some(ContentError::ForbiddenLength { length: 0 }),
         ),
-        (b"CONNECT", b"200", b"1", b"tunnel", None),
-        (b"CONNECT", b"204", b"1", b"tunnel", None),
-        (b"CONNECT", b"400", b"1", b"x", None),
+        (&CONNECT, b"200", b"1", b"tunnel", None),
+        (&CONNECT, b"204", b"1", b"tunnel", None),
+        (&CONNECT, b"400", b"1", b"x", None),
         (
-            b"CONNECT",
+            &CONNECT,
             b"400",
             b"1",
             b"xx",
@@ -97,17 +95,6 @@ fn method_and_status_body() {
         ),
     ] {
         let mut conn = Connection::<_, _, block::Response>::new().expect("client");
-        let fields = [
-            entry(b":method", method).expect("method"),
-            literal!(entry(b":authority", b"example.test:443")),
-            literal!(entry(b":scheme", b"https")),
-            literal!(entry(b":path", b"/")),
-        ];
-        let fields = if method == b"CONNECT" {
-            &fields[..2]
-        } else {
-            &fields[..]
-        };
         Send::new(&mut conn)
             .headers(Id::ZERO, fields, Boundary::More)
             .expect("originating request");
@@ -175,14 +162,7 @@ fn method_and_status_body() {
 fn connect_rejects_promise() {
     let mut conn = Connection::<_, _, block::Response>::new().expect("client");
     Send::new(&mut conn)
-        .headers(
-            Id::ZERO,
-            [
-                literal!(entry(b":method", b"CONNECT")),
-                literal!(entry(b":authority", b"example.test:443")),
-            ],
-            Boundary::More,
-        )
+        .headers(Id::ZERO, CONNECT, Boundary::More)
         .expect("CONNECT request");
     Receive::new(&mut conn)
         .append(

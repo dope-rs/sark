@@ -1,6 +1,5 @@
 use crate::client::receive::assemble::Assembler;
 use dope::core::driver::schedule::ready::wake::table;
-use sark_h2::stream;
 
 use crate::{
     Status,
@@ -28,7 +27,7 @@ pub(in crate::client) trait Consume<'d, D = ()>: Ticket<'d> {
 
     fn consume(
         ready: Self::Ready<'_>,
-        call: &mut Option<(stream::Key, Self)>,
+        call: &mut Option<(crate::Key, Self)>,
         decoder: D,
     ) -> Result<Self::Output, Status>;
 }

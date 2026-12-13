@@ -1,0 +1,117 @@
+use crate::{
+    block::Plan,
+    conn::{event, machine::streams},
+    frame::numbers,
+    server::{
+        Selected, Vacant,
+        task::{input::write, response::Output, run},
+    },
+};
+use sark_core::{
+    deadline::{control::Transitions, timeline::Transition},
+    life::{self, exchange},
+    manifold::{
+        schedule::{ControlTurn, Records, WorkClass},
+        stream::Boundary,
+    },
+};
+use sark_http::{
+    field::{self, date},
+    payload::response::status::Code,
+};
+use std::time::Instant;
+
+pub(in crate::server) fn install<'d, I, C: Copy, M, const N: usize, const TASK: bool>(
+    root: Vacant<'_, I, N>,
+    code: Code,
+    blocked: bool,
+    mode: &mut M,
+) where
+    I: run::Incoming<'d>,
+    M: life::Mode<C, crate::Key, Observer: Transitions<crate::Key>>,
+{
+    let key = root.key();
+    root.insert(I::status(code))
+        .move_to_back(WorkClass::Control.egress_lane(blocked));
+    if TASK && let Some(observer) = mode.observer() {
+        Transitions::transition(observer, key, Transition::ResponseReady);
+    }
+}
+
+pub(in crate::server) fn queue<'d, I, C: Copy, M, const N: usize, const TASK: bool>(
+    requests: &mut Records<crate::Key, I, N>,
+    carrier: streams::Egress<'_, 'd, Plan>,
+    key: crate::Key,
+    limit: usize,
+    code: Code,
+    mode: &mut M,
+) -> Result<(), numbers::ErrorCode>
+where
+    I: run::Incoming<'d>,
+    M: life::Mode<C, crate::Key, Observer: Transitions<crate::Key>>,
+{
+    let Ok(root) = requests.try_vacant(key) else {
+        return Err(numbers::ErrorCode::InternalError);
+    };
+    install::<_, C, _, N, TASK>(root, code, carrier.protocol().queued() >= limit, mode);
+    Ok(())
+}
+
+pub(in crate::server) fn admitted<'d, I, E, C: Copy, M, P, const N: usize, const TASK: bool>(
+    row: Selected<'_, I, N>,
+    code: Code,
+    clock: (&date::Sampled, Instant),
+    carrier: streams::Idle<streams::Egress<'_, 'd, Plan>>,
+    owner: C,
+    mode: &mut M,
+    report: &mut P,
+) -> ControlTurn<crate::conn::DataBlock>
+where
+    I: run::Incoming<'d>,
+    E: event::Evidence,
+    M: life::Mode<C, crate::Key, Observer: Transitions<crate::Key>>,
+    P: run::Diagnostics<C, M, E, TASK>,
+{
+    let key = row.key();
+    let call = exchange::Id::new(owner, key);
+    let writer = match carrier.writer(key) {
+        Ok(writer) => writer,
+        Err(error) => {
+            row.retire();
+            let error = report.failure(mode, call, error);
+            if TASK {
+                call.retire(mode, life::Outcome::Rejected);
+            }
+            drop(error);
+            return ControlTurn::idle();
+        }
+    };
+    let fields = date::Dated::new(
+        field::Response::new(code, ()),
+        <date::Stamp as date::Value>::at(clock.0, clock.1),
+    );
+    let prepared = match writer.prepare::<true, _>(fields, Boundary::End) {
+        Ok(prepared) => prepared,
+        Err((_, error)) if error.is_pressure() => {
+            return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
+        }
+        Err((writer, error)) => {
+            row.retire();
+            let code = error.code();
+            let error = report.failure(mode, call, error);
+            report.retired(mode, owner, writer.reset::<E>(code));
+            if TASK {
+                call.retire(mode, life::Outcome::Rejected);
+            }
+            drop(error);
+            return ControlTurn::idle();
+        }
+    };
+    write::commit::<_, E, _, _, _, _, N, _, false, TASK>(
+        Output::empty(row, life::Outcome::Rejected),
+        prepared,
+        None,
+        run::Exchange { call, mode, report },
+        life::Outcome::Rejected,
+    )
+}

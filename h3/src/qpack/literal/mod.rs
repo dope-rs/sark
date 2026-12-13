@@ -45,7 +45,7 @@ where
     }
 }
 
-enum LiteralBytes<'a, S: sources::Source + ?Sized + 'a> {
+pub(crate) enum LiteralBytes<'a, S: sources::Source + ?Sized + 'a> {
     Borrowed(&'a [u8]),
     Split(record::Span<'a>),
     Cursor(sources::Span<'a, S::Chunks<'a>>),
@@ -59,38 +59,6 @@ pub(crate) struct Literal<'a, S: sources::Source + ?Sized + 'a = [u8]> {
 pub(super) enum Raw<'a> {
     Plain(&'a [u8]),
     Huffman(source::Measured<'a>),
-}
-
-impl<'a> Literal<'a, [u8]> {
-    pub(super) fn take<const BITS: u8>(input: &mut &'a [u8]) -> Result<Self, Error>
-    where
-        integer::PrefixedInt<BITS>: Prefix,
-    {
-        let mut tail = *input;
-        let first = *tail.first().ok_or(Error::Incomplete {
-            available: tail.len(),
-        })?;
-        let encoding = match first & <integer::PrefixedInt<BITS> as Prefix>::HUFFMAN_BIT {
-            0 => strings::Encoding::Plain,
-            _ => strings::Encoding::Huffman,
-        };
-        let size = tail.len();
-        let len = integer::PrefixedInt::<BITS>::take(&mut tail)
-            .map_err(|error| Error::integer::<BITS>(size, error))?;
-        let raw = len.get();
-        let (bytes, tail) = usize::try_from(raw)
-            .ok()
-            .and_then(|len| tail.split_at_checked(len))
-            .ok_or(Error::LiteralLength {
-                encoded: raw,
-                available: tail.len(),
-            })?;
-        *input = tail;
-        Ok(Self {
-            bytes: LiteralBytes::Borrowed(bytes),
-            encoding,
-        })
-    }
 }
 
 impl<'a> Raw<'a> {
@@ -142,40 +110,15 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
         }
     }
 
-    pub(super) fn parse_cursor<const BITS: u8>(
-        input: &mut sources::Cursor<'a, S::Chunks<'a>>,
-    ) -> Result<Self, Error>
+    pub(super) const fn new<const BITS: u8>(first: u8, bytes: LiteralBytes<'a, S>) -> Self
     where
         integer::PrefixedInt<BITS>: Prefix,
     {
-        let before = input.remaining();
-        let first = input
-            .peek()
-            .ok_or(Error::Incomplete { available: before })?;
         let encoding = match first & <integer::PrefixedInt<BITS> as Prefix>::HUFFMAN_BIT {
             0 => strings::Encoding::Plain,
             _ => strings::Encoding::Huffman,
         };
-        let len = input
-            .prefixed::<BITS>()
-            .map_err(|error| Error::integer::<BITS>(before, error))?;
-        let raw = len.get();
-        if raw > usize::MAX as u64 {
-            return Err(Error::LiteralLength {
-                encoded: raw,
-                available: input.remaining(),
-            });
-        }
-        let len = raw as usize;
-        let left = input.remaining();
-        let bytes = input.take(len).ok_or(Error::LiteralLength {
-            encoded: raw,
-            available: left,
-        })?;
-        Ok(Self {
-            bytes: LiteralBytes::Cursor(bytes),
-            encoding,
-        })
+        Self { bytes, encoding }
     }
 
     fn encoded_len(&self) -> usize {
@@ -269,18 +212,47 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
         if let Some((bytes, left)) = self.borrow(max_len)? {
             return Ok((F::from(bytes), left));
         }
-        let encoded = self.encoded_len();
-        let bound = match self.encoding {
-            strings::Encoding::Plain => encoded,
-            strings::Encoding::Huffman => encoded.saturating_mul(2),
-        };
         scratch.clear();
-        let out = write::Staged::try_reserve(scratch, bound.min(max_len))?;
-        let (out, len) = self.decode(encoded, out)?;
-        Ok((F::from(record::Span::from_slice(out.commit())), max_len - len))
+        let out = if let Some(bytes) = self.contiguous(max_len) {
+            decoder::Decoder::try_stage(bytes, scratch).map_err(|error| match error {
+                decoder::DecodeError::InvalidEncoding(_) => Error::LiteralEncoding,
+                decoder::DecodeError::Sink(error) => Error::from(error),
+            })?
+        } else {
+            let encoded = self.encoded_len();
+            let bound = match self.encoding {
+                strings::Encoding::Plain => encoded,
+                strings::Encoding::Huffman => encoded.saturating_mul(2),
+            };
+            let out = write::Staged::try_reserve(scratch, bound.min(max_len))?;
+            self.decode(encoded, out)?.0
+        };
+        let bytes = out.commit();
+        Ok((
+            F::from(record::Span::from_slice(bytes)),
+            max_len - bytes.len(),
+        ))
+    }
+
+    fn contiguous(&self, max_len: usize) -> Option<&'a [u8]> {
+        match &self.bytes {
+            LiteralBytes::Borrowed(bytes) if bytes.len() <= max_len.min(u32::MAX as usize) / 2 => {
+                Some(bytes)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn validate(&self, max_len: usize) -> Result<(usize, block::Validation), Error> {
+        if matches!(self.encoding, strings::Encoding::Huffman)
+            && let Some(bytes) = self.contiguous(max_len)
+        {
+            let (decoder, value, len) = decoder::Decoder::check(bytes)
+                .map_err(|_failure| Error::LiteralEncoding)?
+                .into_parts();
+            decoder.finish().map_err(|_error| Error::LiteralEncoding)?;
+            return Ok((max_len - len, value.finish()));
+        }
         let mut scan = block::Value::new();
         let left = self.write_to(&mut scan, max_len)?;
         Ok((left, scan.finish()))

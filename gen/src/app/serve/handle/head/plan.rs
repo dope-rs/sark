@@ -52,9 +52,8 @@ pub(in crate::app::serve::handle) fn build<M>(
         "__target",
         "__route_protocol",
         "__SARK_PATH_ONLY",
-        "__SARK_LINE",
     ]);
-    let [n_method, n_target, n_rproto, only, line] = &inputs;
+    let [n_method, n_target, n_rproto, only] = &inputs;
     use quote::{format_ident, quote};
 
     let ns_core = &paths.core;
@@ -84,20 +83,12 @@ pub(in crate::app::serve::handle) fn build<M>(
         .map(|(index, item)| {
             let variant = &item.prepared;
             let param = &params[index];
-            let captures = spec.route_plan.capture_type(paths, index);
-            if spec.route_plan.has_params(index) {
-                bounds.extend(quote! {
-                    <#param as #ns_core::route::Schema>::RawParams:
-                        #ns_core::route::Params<Captures = #captures>,
-                });
-            } else {
-                bounds.extend(quote!(#param: #ns_core::route::Schema<RawParams = ()>,));
-            }
+            let captures = spec.route_plan.capture_type(paths, index, param);
+            bounds.extend(quote!(#param: #ns_core::route::Schema<RawParams = #captures>,));
             quote! {
                 #variant {
                     path_end: ::core::primitive::usize,
-                    captures: <<#param as #ns_core::route::Schema>::RawParams
-                        as #ns_core::route::RawParams>::Captures,
+                    captures: <#param as #ns_core::route::Schema>::RawParams,
                 },
             }
         })
@@ -167,7 +158,7 @@ pub(in crate::app::serve::handle) fn build<M>(
                     && ::core::matches!(self.selected.target, #path::Waiting(::core::option::Option::None))
                     && self.protocol.is_none()
                 {
-                    if let ::core::option::Option::Some(route) = Self::select::<true, false>(
+                    if let ::core::option::Option::Some(route) = Self::select::<true>(
                         #ns_http::method::Known::Connect, b"*", ::core::option::Option::None,
                     ) {
                         self.choose::<true, false, ()>(route, ::core::option::Option::None, ::core::option::Option::None);
@@ -219,8 +210,7 @@ pub(in crate::app::serve::handle) fn build<M>(
             }
 
             impl #decls #plan #args #clause {
-                #[inline(always)]
-                fn select<const #only: ::core::primitive::bool, const #line: ::core::primitive::bool>(
+                fn select<const #only: ::core::primitive::bool>(
                     #key: #ns_http::method::Known,
                     #n_target: &[::core::primitive::u8],
                     #proto: ::core::option::Option<&[::core::primitive::u8]>,
@@ -262,7 +252,7 @@ pub(in crate::app::serve::handle) fn build<M>(
                     let ::core::option::Option::Some((path, mut query)) = target.split_at(end) else {
                         return #ns_http::field::metadata::block::Validation::Malformed;
                     };
-                    if let ::core::option::Option::Some(route) = Self::select::<true, false>(#n_method, path, #n_rproto) {
+                    if let ::core::option::Option::Some(route) = Self::select::<true>(#n_method, path, #n_rproto) {
                         self.choose::<false, true, _>(
                             route, ::core::option::Option::Some(#n_target), query.as_mut(),
                         );
@@ -293,7 +283,7 @@ pub(in crate::app::serve::handle) fn build<M>(
                     path: &[::core::primitive::u8],
                     query: &mut #ns_http::request::query::Entries<'_, false, #ns_http::request::query::Uri<LINE>>,
                 ) {
-                    if let ::core::option::Option::Some(route) = Self::select::<true, false>(method, path, ::core::option::Option::None) {
+                    if let ::core::option::Option::Some(route) = Self::select::<true>(method, path, ::core::option::Option::None) {
                         self.choose::<true, false, _>(route, ::core::option::Option::None, ::core::option::Option::Some(query));
                     } else {
                         self.selected.target = #path::Missing;

@@ -1,10 +1,10 @@
-use crate::wire::output::Error;
+use crate::wire::output::{Error, sealed::head::grouped};
 use crate::wire::response::{self, Context, Writer, framing};
 use core::marker::PhantomData;
 use o3::buffer::{storage, write};
 use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
-    field::{self, date::Value, storage::Lower},
+    field::{self, Lower, date::Value},
     h1::head::{line::Version, request::Coding},
     literal,
     payload::{
@@ -19,7 +19,7 @@ use sark_http::{
 
 struct GzipHeader;
 
-pub(super) const GZIP: &[u8] = <GzipHeader as headers::Fields>::FIELDS.wire();
+const GZIP: &[u8] = <GzipHeader as headers::Fields>::FIELDS.wire();
 
 impl headers::Fields for GzipHeader {
     const FIELDS: headers::Group<'static> = {
@@ -55,9 +55,8 @@ impl<'a, P: PolicyOf> Headers<'a, P> {
         body: impl Encode,
         len: usize,
     ) -> Result<Option<storage::Exact>, Error> {
-        let mut stage = out.stage();
-        if let Ok(target) = stage.body().try_limit(len, 0) {
-            Encoded::<true>.write(body, target)?;
+        if let Ok(mut stage) = out.reborrow().try_stage(len) {
+            Encoded::<true>.write(body, stage.body())?;
             stage.commit();
             return Ok(None);
         }
@@ -105,8 +104,7 @@ impl<'a, P: PolicyOf> Headers<'a, P> {
         frame: F,
     ) -> Result<C, response::Error> {
         let count = self.fields(out, status, fields)?;
-        frame.write(out)?;
-        out.end_head::<P>(self.response, self.value)?;
+        self.tail(out, &frame)?;
         Ok(count)
     }
 
@@ -188,8 +186,15 @@ impl<'a, P: PolicyOf> Headers<'a, P> {
         fields: &H,
         length: &framing::Length,
     ) -> Result<(), Error> {
-        let count = self.fields::<usize, _>(out, status, fields)?;
-        self.compressed(out, length)?;
+        let count = if let Some(count) =
+            grouped(self, status, fields, &length.0, GZIP, &mut out.reborrow())
+        {
+            count
+        } else {
+            let count = self.fields::<usize, _>(out, status, fields)?;
+            self.compressed(out, length)?;
+            count
+        };
         if count != 0 {
             return Err(Error::Encoding { actual: count + 1 });
         }

@@ -176,7 +176,7 @@ where
                 )));
             }
             Type::RstStream => {
-                use crate::conn::registry::raw::Transition;
+                use crate::conn::registry::states::Transition;
 
                 let parsed = controls::RstStream::read(
                     header,
@@ -188,23 +188,22 @@ where
                 let id = proof.get();
 
                 let streams = &mut state.active_streams;
-                let active = match Transition::find(
-                    &mut streams.store,
-                    &state.stream_history,
-                    proof,
-                ) {
-                    Ok(active) => active,
-                    Err(Past::Idle) => return Err(conn::Error::Protocol(conn::Protocol::Idle(id))),
-                    Err(Past::Closed) => {
-                        let mut retired = None;
-                        egress.retire::<E>(id, &mut state.flow, &mut retired);
-                        if let Some(write) = retired {
-                            event.insert(event::Event::EgressRetired { write });
-                            return Ok(ControlFlow::Continue(()));
+                let active =
+                    match Transition::find(&mut streams.store, &state.stream_history, proof) {
+                        Ok(active) => active,
+                        Err(Past::Idle) => {
+                            return Err(conn::Error::Protocol(conn::Protocol::Idle(id)));
                         }
-                        continue;
-                    }
-                };
+                        Err(Past::Closed) => {
+                            let mut retired = None;
+                            egress.retire::<E>(id, &mut state.flow, &mut retired);
+                            if let Some(write) = retired {
+                                event.insert(event::Event::EgressRetired { write });
+                                return Ok(ControlFlow::Continue(()));
+                            }
+                            continue;
+                        }
+                    };
                 let resets = state.lifecycle.peer_reset_count.next()?;
                 let mut retired = None;
                 egress.retire::<E>(id, &mut state.flow, &mut retired);

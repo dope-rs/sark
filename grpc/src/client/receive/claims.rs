@@ -4,11 +4,11 @@ use dope::core::driver::schedule::ready::wake::table;
 use o3::{
     alloc,
     depot::arena::slab::{self, key},
-    mem,
+    mem::{self, slot},
 };
 
 use crate::client::receive::{
-    Cancel, Response, StreamKey, StreamTag, UnaryKey, UnaryResult, UnaryTag, budget, sealed,
+    Cancel, Response, StreamKey, StreamTag, UnaryKey, UnaryResult, UnaryTag, budget,
 };
 use crate::client::{config, state::calls};
 
@@ -62,7 +62,9 @@ impl Fault {
         }
     }
 
-    pub(in crate::client) fn take(&mut self) -> Option<mem::raw::Occupied<'_, crate::Status>> {
+    pub(in crate::client) fn take(
+        &mut self,
+    ) -> Option<slot::Occupied<'_, crate::Status, (), slot::Tagged>> {
         self.0.occupied()
     }
 
@@ -132,16 +134,6 @@ pub(in crate::client) struct Claims<'d> {
 }
 
 impl<'d> Claims<'d> {
-    pub(in crate::client) fn target_at(&mut self, index: usize) -> Option<calls::Target> {
-        if index < self.offset {
-            let slot = slab::raw::Occupied::at(&mut self.completions, index as u32)?;
-            Some(calls::Target::Unary(UnaryKey(slot.key())))
-        } else {
-            let slot = slab::raw::Occupied::at(&mut self.streams, (index - self.offset) as u32)?;
-            Some(calls::Target::Streaming(StreamKey(slot.key())))
-        }
-    }
-
     pub(super) fn try_new(limits: config::Limits) -> Result<Self, alloc::Error> {
         let input = limits.input();
         Ok(Self {
@@ -258,8 +250,13 @@ impl<'d> Claims<'d> {
         let cancel = self.release(target, fault);
         drop(metadata);
         drop(deframer);
-        if let Cancel::Complete(slot) = cancel {
-            sealed::slot(waiters, slot).wake();
+        if let Cancel::Complete(index) = cancel {
+            match waiters.try_slot(index.index()) {
+                Ok(slot) => {
+                    slot.wake();
+                }
+                Err(error) => fault.store(error.into()),
+            }
         }
         Some(target)
     }
@@ -275,12 +272,10 @@ impl<'d> Claims<'d> {
         match result {
             Ok(()) => Ok(true),
             Err(slab::Vacancy::Full) => Ok(false),
-            Err(cause @ slab::Vacancy::IdentityExhausted) => {
-                Err(crate::Status::claim(match mode {
-                    calls::ResponseMode::Unary => Error::ReadyCapacity(cause),
-                    calls::ResponseMode::Streaming => Error::EventCapacity(cause),
-                }))
-            }
+            Err(cause @ slab::Vacancy::NoIdentity) => Err(crate::Status::claim(match mode {
+                calls::ResponseMode::Unary => Error::ReadyCapacity(cause),
+                calls::ResponseMode::Streaming => Error::EventCapacity(cause),
+            })),
         }
     }
 
@@ -315,7 +310,7 @@ impl<'d> Claims<'d> {
         };
         let ready = slot.insert(Delivery { value, charge });
         *claim = Completion::Ready(ready);
-        sealed::slot(waiters, key.slot()).wake();
+        waiters.try_slot(key.slot().index())?.wake();
         Ok(())
     }
 
@@ -399,7 +394,7 @@ impl<'d> Claims<'d> {
             }
             Stream::Open { tail, .. } => *tail = terminal,
         }
-        sealed::slot(waiters, key.slot(self.offset)).wake();
+        waiters.try_slot(key.slot(self.offset).index())?.wake();
         Ok(())
     }
 

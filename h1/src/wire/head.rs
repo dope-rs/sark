@@ -15,7 +15,12 @@ use sark_http::{
     payload::response::Method,
 };
 
-use crate::wire::{self, parsing::Rejection, recv::BODY_CAPACITY};
+use crate::session::serve;
+use crate::wire::{
+    parsing::{Reason, Rejection},
+    read::Storage,
+    recv::BODY_CAPACITY,
+};
 use sark_http::h1::codec::canned;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,10 +52,10 @@ impl From<Connection> for End {
 
 const _: () = assert!(size_of::<Connection>() == size_of::<bool>());
 
-pub struct Header<R: route::Schema, S: wire::raw::Storage<R, L>, L, A> {
+pub struct Header<R: route::Schema, S: Storage<R, L>, L, A> {
     pub source: S::Source,
     pub token: S::Token,
-    pub raw: crate::session::raw::Query<R::RawHeaders>,
+    pub raw: serve::Query<R::RawHeaders>,
     pub admission: A,
     pub canonical: Fields,
     pub flags: Flags,
@@ -61,14 +66,14 @@ pub struct Header<R: route::Schema, S: wire::raw::Storage<R, L>, L, A> {
 impl<R, S, L, A> Header<R, S, L, A>
 where
     R: route::Schema,
-    S: wire::raw::Storage<R, L>,
+    S: Storage<R, L>,
     A: head::Admission,
 {
     pub fn try_start<'slot>(
         place: slot::Vacant<'slot, Self>,
         request: line::Request<Snapshot<BODY_CAPACITY>>,
         params: R::RawParams,
-        raw: crate::session::raw::Query<R::RawHeaders>,
+        raw: serve::Query<R::RawHeaders>,
     ) -> Result<slot::Occupied<'slot, Self>, head::Error<Infallible, Infallible>> {
         let len = request.as_ref().len();
         if len > A::MAX_BYTES.min(head::MAX_BYTES) {
@@ -95,13 +100,11 @@ where
         let maximum = A::MAX_BYTES.min(head::MAX_BYTES);
         let prefix = &input[..input.len().min(maximum.saturating_sub(base))];
         let prefix = S::append(&mut self.source, prefix).map_err(head::Error::Storage)?;
-        let mut offset = 0;
+        let mut unread = prefix;
         let version = Borrow::<line::Parts>::borrow(&self.source).version();
         loop {
-            let unread = prefix.get(offset..).unwrap_or_default();
-            match self.cursor.read(unread).map_err(head::Error::Syntax)? {
+            match self.cursor.read(&mut unread).map_err(head::Error::Syntax)? {
                 field::Progress::Field(line) => {
-                    offset = line.wire_end() - base;
                     let wire =
                         S::field::<A::Error>(&self.source, &mut self.token, prefix, base, &line)?;
                     let entry = line.bind(wire).map_err(head::Error::Syntax)?;
@@ -134,7 +137,7 @@ where
 }
 
 pub struct Cold {
-    source: line::Parts,
+    source: line::Summary,
     pub token: Snapshot<{ MAX_HEADER_LINE_BYTES + 2 }>,
     canonical: Fields,
     pub cursor: field::Cursor,
@@ -147,19 +150,36 @@ impl Cold {
         input: &[u8],
         base: usize,
     ) -> Result<Option<field::End>, head::Error<Infallible, Infallible>> {
-        type View = Values<()>;
+        let end = self.scan(input, base)?;
+        if end.is_none() {
+            <Values<()> as Storage<(), line::Parts>>::pending::<Infallible>(
+                &mut self.token,
+                input,
+                base,
+                self.cursor.field_start(),
+            )?;
+        }
+        Ok(end)
+    }
+
+    fn scan(
+        &mut self,
+        input: &[u8],
+        base: usize,
+    ) -> Result<Option<field::End>, head::Error<Infallible, Infallible>> {
         let prefix = &input[..input.len().min(head::MAX_BYTES.saturating_sub(base))];
-        let mut offset = self
+        let offset = self
             .cursor
             .next()
             .checked_sub(base)
             .ok_or(head::Error::Syntax(syntax::Error::Invalid))?;
+        let mut unread = prefix
+            .get(offset..)
+            .ok_or(head::Error::Syntax(syntax::Error::Invalid))?;
         loop {
-            let unread = prefix.get(offset..).unwrap_or_default();
-            match self.cursor.read(unread).map_err(head::Error::Syntax)? {
+            match self.cursor.read(&mut unread).map_err(head::Error::Syntax)? {
                 field::Progress::Field(line) => {
-                    offset = line.wire_end() - base;
-                    let wire = <View as wire::raw::Storage<(), line::Parts>>::field::<Infallible>(
+                    let wire = <Values<()> as Storage<(), line::Parts>>::field::<Infallible>(
                         &self.source,
                         &mut self.token,
                         prefix,
@@ -178,12 +198,6 @@ impl Cold {
                             len: base.saturating_add(input.len()),
                         });
                     }
-                    <View as wire::raw::Storage<(), line::Parts>>::pending::<Infallible>(
-                        &mut self.token,
-                        prefix,
-                        base,
-                        self.cursor.field_start(),
-                    )?;
                     return Ok(None);
                 }
                 field::Progress::End(end) => return Ok(Some(end)),
@@ -191,13 +205,13 @@ impl Cold {
         }
     }
 
-    pub fn try_new<S: buffer::raw::Source, P: Borrow<line::Parts>>(
+    pub fn try_new<S: buffer::raw::Source, P: line::Data>(
         request: &line::Request<S, P>,
     ) -> Result<Self, head::Error<Infallible, Infallible>> {
         if request.end() > head::MAX_BYTES {
             return Err(head::Error::Length { len: request.end() });
         }
-        let parts = **request;
+        let parts = request.into();
         let method = Method::from_bytes(request.method());
         let cursor = field::Cursor::after(request, 128).map_err(head::Error::Syntax)?;
         Ok(Self {
@@ -209,7 +223,7 @@ impl Cold {
         })
     }
 
-    pub fn rejection<'d, P: Borrow<line::Parts>>(
+    pub fn rejection<'d, P: line::Data>(
         request: &line::Request<&[u8], P>,
     ) -> Option<Rejection<'d>> {
         match Self::try_new(request) {
@@ -219,13 +233,15 @@ impl Cold {
     }
 
     fn reject<'d>(&mut self, input: &[u8]) -> Option<Rejection<'d>> {
-        let result = match self.read(input, 0) {
+        let result = match self.scan(input, 0) {
             Ok(None) => return None,
-            Ok(Some(_)) => self.canonical.try_admit(&self.source, self.method),
+            Ok(Some(_)) => self
+                .canonical
+                .try_admit::<_, _, ()>(&self.source, self.method),
             Err(error) => Err(error),
         };
         Some(match result {
-            Ok(_) => Rejection::Close(canned::NOT_FOUND),
+            Ok(_) => Rejection::Close(Reason::application(canned::NOT_FOUND)),
             Err(error) => Rejection::cold(error),
         })
     }

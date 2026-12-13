@@ -39,8 +39,7 @@ impl Instruction<'_> {
 
 use sark_http::field;
 
-mod wire;
-pub use wire::Wire;
+pub mod wire;
 
 pub struct Generated<'a>(
     pub field::Lower<&'a [u8]>,

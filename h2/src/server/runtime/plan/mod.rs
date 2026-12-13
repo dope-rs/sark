@@ -1,47 +1,41 @@
 use core::marker::PhantomData;
 use std::num::NonZero;
 
-use dope::core::{
-    driver::{
-        route::Identity,
-        settings::{claim, errors},
-    },
-    io::socket::Listener,
-};
 pub(super) mod tasks;
 
-use dope::core::driver::route::table::conn;
-use dope::core::driver::settings;
-use dope::manifold::app::{env, receive};
-use dope::manifold::network::listener;
-use dope::manifold::network::listener::topology::Layout;
+use dope::core::driver::{
+    route::{Identity, table::conn},
+    settings::{self, claim, errors},
+};
+use dope::manifold::app::{env, env::quota, receive};
+use dope::manifold::network::listener::topology::{self, Layout};
 use dope::manifold::network::listener::{config, handler};
 use dope::manifold::network::wire::Spec;
 use dope::manifold::timing;
-use dope::net::tcp;
+use dope::net::{Listen, tcp::Tcp};
 use tasks::Tasks;
 
 use crate::{conn::config::Config, server};
 
-type Network<W> = env::Bundle<tcp::Tcp, W, timing::Throughput>;
-type Install<'w, ID, W, B> = listener::Install<'w, ID, Network<W>, B>;
+type Network<T, W> = env::Bundle<T, W, timing::Throughput>;
+type Install<'w, ID, T, W, B> = topology::Install<'w, ID, Network<T, W>, B>;
 
 /// HTTP/2 listener inputs whose protocol is admitted before connections open.
 ///
 /// A prepared listener cannot be retagged onto another driver route.
 ///
 #[must_use = "an H2 plan must be completed into a topology component"]
-pub struct Plan<ID: Identity> {
-    pub(in crate::server) listener: config::Prepared<tcp::Tcp>,
+pub struct Plan<ID: Identity, T: Listen<Prepared: quota::Family> = Tcp> {
+    listener: config::Prepared<T>,
     connection: server::Plan,
-    bound: Option<Listener>,
+    bound: Option<T::BoundListener>,
     lifetime: Option<handler::Lifetime>,
     route: PhantomData<fn() -> ID>,
 }
 
-impl<ID: Identity> Plan<ID> {
+impl<ID: Identity, T: Listen<Prepared: quota::Family>> Plan<ID, T> {
     pub fn new(
-        listener: config::Prepared<tcp::Tcp>,
+        listener: config::Prepared<T>,
         receive: settings::Receive,
         config: server::Config,
     ) -> Result<Self, server::ConfigError> {
@@ -69,7 +63,7 @@ impl<ID: Identity> Plan<ID> {
         self
     }
 
-    pub fn with_bound(mut self, listener: Listener) -> Self {
+    pub fn with_bound(mut self, listener: T::BoundListener) -> Self {
         self.bound = Some(listener);
         self
     }
@@ -85,7 +79,7 @@ impl<ID: Identity> Plan<ID> {
     }
 
     #[doc(hidden)]
-    pub fn into_install<'w, W: Spec, B>(self, wire: B) -> (Install<'w, ID, W, B>, server::Plan) {
+    pub fn into_install<'w, W: Spec, B>(self, wire: B) -> (Install<'w, ID, T, W, B>, server::Plan) {
         let Self {
             listener,
             connection: protocol,
@@ -93,7 +87,7 @@ impl<ID: Identity> Plan<ID> {
             lifetime,
             route: _,
         } = self;
-        let install = listener::Install::new(listener, wire).with_bound(bound);
+        let install = topology::Install::select(listener, wire, bound);
         let install = match lifetime {
             Some(lifetime) => install.with_life(lifetime),
             None => install,
@@ -106,7 +100,7 @@ pub(super) fn receive_claim(receive: settings::Receive) -> claim::Claim {
     claim::Claim::new(settings::Routes::EMPTY).receive(receive.into())
 }
 
-impl<ID: Identity> settings::Resource for Plan<ID> {
+impl<ID: Identity, T: Listen<Prepared: quota::Family>> settings::Resource for Plan<ID, T> {
     type Domains =
         <Layout<ID, receive::Delivery<receive::Scoped, true, true>> as settings::Resource>::Domains;
 

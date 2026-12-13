@@ -1,67 +1,84 @@
-use dope::core::{driver::schedule::app, executor::task::context::Continue};
+mod active;
 mod activity;
-pub mod raw;
+mod response;
+mod sealed;
 
+pub use active::Active;
 pub use activity::Activity;
+pub use response::Response;
+pub(in crate::session::output) use sealed::Sealed;
 
-use o3::buffer::{
-    Residency, hold, resident,
-    storage::{self, inline},
+use dope::{
+    core::driver::{self, route::Identity, schedule::app},
+    manifold::network::{listener::conn, wire::Spec},
+};
+use dope_fiber::task::context::{self, Continue};
+use o3::{
+    buffer::{segments::scatter, storage::inline, write},
+    depot::arena::slab,
+    mem::slot,
 };
 use sark_core::{
     life::{self, audit::Snapshot, exchange, sequence},
     manifold::task::Quota,
 };
-use sark_http::payload::response::dispatch::chunk::Chunk;
+use sark_http::{field::date, payload::response::dispatch::chunk::Chunk};
+
+use crate::{
+    Content,
+    server::deadline::Head,
+    session::{self, Completion, Dispatch, Output, Step, request::Pending, serve::Started},
+    wire::{
+        head::Connection,
+        output::{Grant, Written},
+    },
+};
+
+type Selected<'a, F, M, W> = slot::Arm<'a, slot::Leaf<context::Child<F, M>>, W>;
 
 const CRLF: [u8; 2] = *b"\r\n";
 const TERMINATOR: [u8; 5] = *b"0\r\n\r\n";
 const PREFIX_CAPACITY: usize = size_of::<usize>() * 2 + CRLF.len();
 
-struct Parts<'d> {
-    prefix: inline::Bytes<PREFIX_CAPACITY>,
-    body: storage::NonEmpty<storage::Shared<resident::State<'d>>>,
-    suffix: [u8; 2],
-}
-
-enum Framing<'d> {
-    Chunk(Parts<'d>),
-    Terminator([u8; 5]),
-}
-
 /// One allocation-free H1 chunk frame retaining the original body owner.
 #[doc(hidden)]
-pub struct Frame<'d> {
-    framing: Framing<'d>,
-    charge: hold::Charge,
+type Frame<'d> = scatter::ChargedParts<'d, PREFIX_CAPACITY, { CRLF.len() }, { TERMINATOR.len() }>;
+
+pub trait Encode {
+    type Frame;
+    fn frame(self) -> Self::Frame;
+    fn terminator() -> Self::Frame;
 }
 
-impl<'d> Frame<'d> {
-    pub fn chunk(body: Chunk<'d>) -> Self {
-        let body = body.into_owner();
+impl<'d> Encode for Chunk<'d> {
+    type Frame = Frame<'d>;
+
+    fn frame(self) -> Self::Frame {
+        let body = self.into_owner();
         let len = body.len();
-        let prefix = raw::prefix(len);
-        let resident = body.resident();
-        let charge = hold::Charge::from_commit(
-            prefix.len() + len.get() + CRLF.len(),
-            PREFIX_CAPACITY + resident + CRLF.len(),
-            2 + usize::from(resident != 0),
-        );
-        Self {
-            framing: Framing::Chunk(Parts {
-                prefix,
-                body,
-                suffix: CRLF,
-            }),
-            charge,
+        let digits = (len.ilog2() / 4 + 1) as usize;
+        let mut prefix = inline::Bytes::new();
+        let mut region = prefix.fit(digits + CRLF.len());
+        let mut slots = region.as_mut().iter_mut().rev();
+        for (byte, slot) in CRLF.into_iter().rev().zip(&mut slots) {
+            *slot = byte;
         }
+        let mut value = len.get();
+        for slot in slots {
+            let digit = (value & 0xf) as u8;
+            *slot = if digit < 10 {
+                b'0' + digit
+            } else {
+                b'a' + digit - 10
+            };
+            value >>= 4;
+        }
+        region.commit();
+        scatter::Parts::new(prefix, body, CRLF).into()
     }
 
-    pub fn terminator() -> Self {
-        Self {
-            framing: Framing::Terminator(TERMINATOR),
-            charge: hold::Charge::from_owner(TERMINATOR.len(), TERMINATOR.len()),
-        }
+    fn terminator() -> Self::Frame {
+        TERMINATOR.into()
     }
 }
 
@@ -118,5 +135,139 @@ impl<'turn, 'd> Polling<'turn, 'd> {
 impl From<bool> for Polling<'_, '_> {
     fn from(polling: bool) -> Self {
         if polling { Self::Ready } else { Self::Wait }
+    }
+}
+
+pub struct Turn<'a, 'd, L, Native> {
+    pub(in crate::session) life: &'a mut L,
+    pub(in crate::session) clock: &'a date::Clock,
+    pub(in crate::session) ctx: &'a mut Native,
+    pub(in crate::session) driver: &'a mut driver::Local<'d>,
+}
+
+pub struct Proof<'step, const LIVE: bool>(pub(in crate::session) slot::Resume<'step, LIVE>);
+
+pub struct Progress<'a, Key, Session, V> {
+    action: active::Action<V>,
+    key: &'a mut Option<Key>,
+    connect: &'a mut Connection,
+    session: &'a mut Session,
+}
+
+pub struct Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>(
+    pub(in crate::session) slot::Step<'step, Output<'turn, 'a, 'w, 'd, D, ID, W, L>>,
+)
+where
+    ID: Identity,
+    W: Spec + 'd,
+    L: sequence::Mode<conn::Id<'d, ID>>,
+    D: Dispatch<'d, ID, W, L> + ?Sized;
+
+pub struct Done<'step, 'turn, 'd>(Completion<'turn, 'd>, Proof<'step, false>);
+
+impl<'step, 'turn, 'a, 'w, 'd, D, ID, W, L> Grant for Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>
+where
+    ID: Identity,
+    W: Spec + 'd,
+    L: sequence::Mode<conn::Id<'d, ID>>,
+    D: Dispatch<'d, ID, W, L> + ?Sized,
+{
+    type Body = Content<'d, D::Frame>;
+    type Staged = (
+        session::BodySlot<'step, 'turn, 'a, 'w, 'd, session::Lane<'d, D, ID, W, L>>,
+        Proof<'step, false>,
+    );
+
+    fn header(&mut self) -> write::raw::Slice<'_, &mut usize> {
+        self.get_mut().header()
+    }
+
+    fn stage<'r, I>(self, body: impl Into<Self::Body>) -> Written<'r, I, Self> {
+        use dope::manifold::network::listener::conn::write::Turn;
+        let (native, done) = self.take();
+        Written::External((Turn::stage(native, body), done))
+    }
+}
+
+impl<'step, 'turn, 'a, 'w, 'd, D, ID, W, L> Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>
+where
+    ID: Identity,
+    W: Spec + 'd,
+    L: sequence::Mode<conn::Id<'d, ID>>,
+    D: Dispatch<'d, ID, W, L> + ?Sized,
+{
+    pub fn get_mut(&mut self) -> &mut Output<'turn, 'a, 'w, 'd, D, ID, W, L> {
+        self.0.get_mut()
+    }
+
+    pub fn again(self) -> Step<'step, 'turn, 'd> {
+        Step::Continue(Proof(self.0.resume()))
+    }
+
+    pub(in crate::session) fn idle(
+        self,
+        turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
+        state: impl Pending<D::Request>,
+        input: &mut crate::Cursor<'_, '_>,
+        life: &mut L,
+        started: Option<Started>,
+    ) -> Step<'step, 'turn, 'd>
+    where
+        L::TransportTag: 'd,
+    {
+        let (native, done) = self.take();
+        done.finish(turn.idle::<_, _, _, D::Request>(state, input, native, life, started))
+    }
+
+    pub fn retain(
+        self,
+        turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
+        input: &mut crate::Cursor<'_, '_>,
+        life: &mut L,
+    ) -> Step<'step, 'turn, 'd>
+    where
+        L::TransportTag: 'd,
+    {
+        turn.receive.partial = true;
+        turn.progress.head = Head::Pending;
+        self.idle(turn, false, input, life, None)
+    }
+
+    pub fn take(
+        self,
+    ) -> (
+        session::Native<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+        Proof<'step, false>,
+    ) {
+        let (owner, terminal) = self.0.take();
+        (owner, Proof(terminal))
+    }
+}
+
+impl<'step> Proof<'step, false> {
+    pub fn finish<'turn, 'd>(self, result: Completion<'turn, 'd>) -> Step<'step, 'turn, 'd> {
+        Step::Break(Done(result, self))
+    }
+}
+
+impl<'turn, 'd> Done<'_, 'turn, 'd> {
+    pub(in crate::session) fn into_inner(self) -> Completion<'turn, 'd> {
+        self.0
+    }
+}
+
+fn release<Flat, Domain, Activity: Default, const N: usize, const Q: usize>(
+    members: [slab::raw::Anchored<'_, Flat, Domain>; N],
+    active: &mut Activity,
+    quota: [&mut u32; Q],
+) {
+    const {
+        assert!(N <= 1 && Q <= 1 && (N != 0 || Q == 0));
+    }
+    for member in members {
+        member.discard();
+    }
+    if N != 0 {
+        reset(active, quota);
     }
 }

@@ -1,4 +1,7 @@
-use o3::{buffer::storage::inline, depot::queue::ring, mem::slot};
+use std::mem;
+
+use dope_quic::wire::varint::VarInt;
+use o3::{buffer::storage::inline, depot::queue::ring};
 use sark_core::manifold::stream::Boundary;
 
 use crate::{conn::output, frame, stream};
@@ -60,13 +63,18 @@ impl<'d> Stage<'d> for Entry<'d> {
     }
 }
 
-impl<'d> Stage<'d> for slot::Occupied<'_, Entry<'d>> {
+impl<'d> Stage<'d> for &mut Entry<'d> {
     fn charge(&self) -> output::WriteCharge {
         self.content.charge()
     }
 
     fn into_write(self, target: stream::Identity) -> output::Write<'d> {
-        self.into_inner().into_write(target)
+        let empty = output::Content::Data {
+            length: VarInt::from_u8(0),
+            payload: None,
+        };
+        let content = mem::replace(&mut self.content, empty);
+        output::Write::new(target, content, self.boundary)
     }
 }
 

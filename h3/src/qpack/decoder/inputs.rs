@@ -1,4 +1,4 @@
-use std::{marker, num::NonZero};
+use std::{marker, num::NonZero, ops::ControlFlow};
 
 use sark_http::field::metadata::integer;
 
@@ -16,13 +16,59 @@ pub(crate) trait Input<'a> {
 
     fn remaining(&self) -> usize;
     fn advance(&mut self, bytes: usize);
-    fn peek(&mut self) -> Option<u8>;
-    fn prefixed<const BITS: u8>(&mut self) -> Result<integer::PrefixedInt<BITS>, Error>
+    fn octet(&mut self) -> Option<u8>;
+    fn span(&mut self, len: usize) -> Option<literal::LiteralBytes<'a, Self::Source>>;
+
+    fn first_byte(&mut self) -> Result<u8, Error> {
+        let len = self.remaining();
+        self.octet().ok_or(Error::Incomplete { available: len })
+    }
+
+    fn prefixed<const BITS: u8>(&mut self, first: u8) -> Result<integer::PrefixedInt<BITS>, Error>
     where
-        integer::PrefixedInt<BITS>: integer::Width;
-    fn literal<const BITS: u8>(&mut self) -> Result<Literal<'a, Self::Source>, Error>
+        integer::PrefixedInt<BITS>: integer::Width,
+    {
+        let max = <integer::PrefixedInt<BITS> as integer::Width>::MAX_PREFIX;
+        let prefix = u64::from(first & max as u8);
+        if prefix < max {
+            return Ok(integer::PrefixedInt::new(prefix));
+        }
+
+        let len = self.remaining() + 1;
+        let mut number = integer::Continuation::new(max);
+        while let Some(byte) = self.octet() {
+            let next = number.try_push(byte).map_err(|cause| Error::Integer {
+                prefix: BITS,
+                available: len,
+                cause,
+            })?;
+            if let ControlFlow::Break(value) = next {
+                return Ok(integer::PrefixedInt::new(value));
+            }
+        }
+        Err(Error::Incomplete { available: len })
+    }
+
+    fn literal<const BITS: u8>(&mut self, first: u8) -> Result<Literal<'a, Self::Source>, Error>
     where
-        integer::PrefixedInt<BITS>: literal::Prefix;
+        integer::PrefixedInt<BITS>: literal::Prefix,
+    {
+        let encoded = self.prefixed::<BITS>(first)?.get();
+        let left = self.remaining();
+        let bytes = usize::try_from(encoded)
+            .ok()
+            .and_then(|len| self.span(len))
+            .ok_or(Error::LiteralLength {
+                encoded,
+                available: left,
+            })?;
+        Ok(Literal::new::<BITS>(first, bytes))
+    }
+
+    fn value(&mut self) -> Result<Literal<'a, Self::Source>, Error> {
+        let first = self.first_byte()?;
+        self.literal::<7>(first)
+    }
 }
 
 pub(crate) struct Prefix {
@@ -82,15 +128,16 @@ impl Prefix {
 
     fn read<'a>(input: &mut impl Input<'a>, inserts: u64, max: u64) -> Result<Self, Error> {
         let start = input.remaining();
-        let encoded = input.prefixed::<8>()?;
+        let first = input.first_byte()?;
+        let encoded = input.prefixed::<8>(first)?;
         let required = Self::required(encoded.get(), inserts, max)?;
-        let len = input.remaining();
-        let sign = if input.peek().ok_or(Error::Incomplete { available: len })? & 0x80 != 0 {
+        let first = input.first_byte()?;
+        let sign = if first & 0x80 != 0 {
             qpack::DeltaSign::Negative
         } else {
             qpack::DeltaSign::Positive
         };
-        let delta = input.prefixed::<7>()?;
+        let delta = input.prefixed::<7>(first)?;
         Ok(Self {
             requirement: required,
             value: delta.get(),
@@ -204,25 +251,12 @@ impl<'a, S: crate::Source + ?Sized> Input<'a> for Segmented<'a, S> {
         self.cursor.advance(bytes);
     }
 
-    fn peek(&mut self) -> Option<u8> {
-        self.cursor.peek()
+    fn octet(&mut self) -> Option<u8> {
+        self.cursor.octet()
     }
 
-    fn prefixed<const BITS: u8>(&mut self) -> Result<integer::PrefixedInt<BITS>, Error>
-    where
-        integer::PrefixedInt<BITS>: integer::Width,
-    {
-        let len = self.cursor.remaining();
-        self.cursor
-            .prefixed::<BITS>()
-            .map_err(|error| Error::integer::<BITS>(len, error))
-    }
-
-    fn literal<const BITS: u8>(&mut self) -> Result<Literal<'a, Self::Source>, Error>
-    where
-        integer::PrefixedInt<BITS>: literal::Prefix,
-    {
-        Literal::parse_cursor::<BITS>(&mut self.cursor)
+    fn span(&mut self, len: usize) -> Option<literal::LiteralBytes<'a, Self::Source>> {
+        self.cursor.take(len).map(literal::LiteralBytes::Cursor)
     }
 }
 
@@ -237,22 +271,15 @@ impl<'a> Input<'a> for &'a [u8] {
         *self = &self[bytes..];
     }
 
-    fn peek(&mut self) -> Option<u8> {
-        self.first().copied()
+    fn octet(&mut self) -> Option<u8> {
+        let (&first, tail) = self.split_first()?;
+        *self = tail;
+        Some(first)
     }
 
-    fn prefixed<const BITS: u8>(&mut self) -> Result<integer::PrefixedInt<BITS>, Error>
-    where
-        integer::PrefixedInt<BITS>: integer::Width,
-    {
-        let len = self.len();
-        integer::PrefixedInt::<BITS>::take(self).map_err(|error| Error::integer::<BITS>(len, error))
-    }
-
-    fn literal<const BITS: u8>(&mut self) -> Result<Literal<'a, Self::Source>, Error>
-    where
-        integer::PrefixedInt<BITS>: literal::Prefix,
-    {
-        Literal::take::<BITS>(self)
+    fn span(&mut self, len: usize) -> Option<literal::LiteralBytes<'a, Self::Source>> {
+        let (bytes, tail) = self.split_at_checked(len)?;
+        *self = tail;
+        Some(literal::LiteralBytes::Borrowed(bytes))
     }
 }

@@ -1,5 +1,5 @@
 use dope_quic::wire::varint;
-use o3::buffer::{bytes, storage::inline};
+use o3::buffer::{bytes::bounded::Value, storage::inline};
 
 use crate::frame::{Prefix, TYPE_CANCEL_PUSH, TYPE_GOAWAY, TYPE_MAX_PUSH_ID};
 
@@ -20,7 +20,7 @@ impl Control {
         let mut bytes = inline::Bytes::new();
         let header = [self as u8, value.encoded_len()];
         let (body, _) = inline::Fill::new(&mut bytes)
-            .write::<2, { inline::CAPACITY - 2 }>(bytes::Prefix::from(&header));
+            .write::<2, { inline::CAPACITY - 2 }>(Value::from(&header));
         value.write(body);
         Prefix::Inline(bytes)
     }

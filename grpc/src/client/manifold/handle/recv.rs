@@ -1,8 +1,7 @@
 use std::task;
 
 use dope::core::driver::{route::Identity, schedule::ready::wake::table};
-use dope::core::executor::task::{Fiber, context};
-use sark_h2::stream;
+use dope_fiber::task::{Fiber, context};
 
 use crate::client::{
     manifold::{error, handle, ops::cancels},
@@ -35,7 +34,7 @@ impl<'a, C, D> Recv<'a, '_, C, D> {
 impl<'app, 'd: 'app, P: ?Sized + 'app, K: Consume<'d>, const SEND: bool, ID: Identity, D>
     Recv<'_, 'd, handle::Call<'app, '_, 'd, P, K, SEND, ID>, D>
 where
-    cancels::Key: From<(stream::Key, K)>,
+    cancels::Key: From<(crate::Key, K)>,
 {
     fn poll_raw(
         &mut self,

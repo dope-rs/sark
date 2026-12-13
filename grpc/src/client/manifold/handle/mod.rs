@@ -1,6 +1,5 @@
 use std::task;
 
-use dope::core::executor::task::{Fiber, context};
 use dope::{
     core::client,
     core::driver::{
@@ -9,15 +8,16 @@ use dope::{
     },
     manifold::client::{close, conn},
 };
-use o3::{base::cell::region, depot::queue::resident::Fixed};
+use dope_fiber::task::{Fiber, context};
+use o3::{
+    base::cell::region,
+    depot::{arena::linked::fifo, queue::resident::Fixed},
+};
 use sark_core::manifold::stream::Boundary;
-use sark_h2::stream;
 
 use crate::client::{
     manifold::{
-        channel,
-        conn::State,
-        error,
+        channel, error,
         ops::{
             Upload,
             cancels::{self, sealed},
@@ -29,7 +29,7 @@ use crate::client::{
 
 type Wait<'a, 'target, 'd> = Option<(
     &'a mut Option<table::Registration<'target, 'd>>,
-    &'a wake::Waker<'d>,
+    &'a wake::Address<'d>,
 )>;
 
 type Halves<'app, 'life, 'd, P, ID> = (
@@ -40,43 +40,23 @@ type Halves<'app, 'life, 'd, P, ID> = (
 #[must_use]
 pub struct Call<'app, 'life: 'app, 'd: 'app, P: ?Sized + 'app, K, const SEND: bool, ID: Identity>
 where
-    cancels::Key: From<(stream::Key, K)>,
+    cancels::Key: From<(crate::Key, K)>,
 {
     pub(super) port: &'life channel::Port<'d, ID>,
     pub(super) connection: conn::Id<'d, ID>,
+    pub(super) rows: fifo::Resident<'life, (conn::Id<'d, ID>, cancels::Key)>,
     pub(in crate::client::manifold) bound: client::Bound<'app, 'd, P>,
-    pub(super) call: Option<(stream::Key, K)>,
+    pub(super) call: Option<(crate::Key, K)>,
 }
 
 impl<'app, P: ?Sized + 'app, K, const SEND: bool, ID: Identity> Drop
     for Call<'app, '_, '_, P, K, SEND, ID>
 where
-    cancels::Key: From<(stream::Key, K)>,
+    cancels::Key: From<(crate::Key, K)>,
 {
     fn drop(&mut self) {
         if let Some(target) = sealed::release(self) {
             target.wake();
-        }
-    }
-}
-
-impl<'app, 'life, 'd, P: ?Sized + 'app, K: Copy, const SEND: bool, ID: Identity>
-    Call<'app, 'life, 'd, P, K, SEND, ID>
-where
-    cancels::Key: From<(stream::Key, K)>,
-{
-    pub(in crate::client::manifold) fn new(
-        handle: channel::Handle<'app, 'life, 'd, P, ID>,
-        conn: conn::Id<'d, ID>,
-        state: &mut State<'d, ID>,
-        call: (stream::Key, K),
-    ) -> Self {
-        sealed::register(handle.port.shared.drain(state), conn, call.into(), call.0);
-        Self {
-            port: handle.port,
-            connection: conn,
-            bound: handle.bound,
-            call: Some(call),
         }
     }
 }
@@ -101,7 +81,7 @@ impl<'app, 'd, P: ?Sized + 'app, const SEND: bool, ID: Identity>
 impl<'app, 'life, 'd, P: ?Sized + 'app, K: Ticket<'d> + Unpin, ID: Identity> Fiber<'d>
     for Call<'app, 'life, 'd, P, K, true, ID>
 where
-    cancels::Key: From<(stream::Key, K)>,
+    cancels::Key: From<(crate::Key, K)>,
 {
     type Output = Result<Call<'app, 'life, 'd, P, K, false, ID>, error::Error>;
 
@@ -112,6 +92,7 @@ where
             task::Poll::Ready(()) => task::Poll::Ready(Ok(Call {
                 port: this.port,
                 connection: this.connection,
+                rows: this.rows,
                 bound: this.bound,
                 call: this.call.take(),
             })),
@@ -136,7 +117,7 @@ impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Fiber<'d> for Call<'app, '_, 'd, 
 
 impl<'app, 'd, P: ?Sized + 'app, K: Upload, ID: Identity> Call<'app, '_, 'd, P, K, true, ID>
 where
-    cancels::Key: From<(stream::Key, K)>,
+    cancels::Key: From<(crate::Key, K)>,
 {
     pub fn send<'a, D: crate::Codec + 'a>(
         &'a mut self,
@@ -168,8 +149,7 @@ where
             })?
             .0;
         let shared = &self.port.shared;
-        let state = token.borrow_mut(&shared.state);
-        shared.drain(state);
+        let state = shared.get_mut(token);
         let active = state.phase.writing(self.connection)?;
         let result = active.session.reserve(codec, message).map(|payload| {
             active.session.send(
@@ -187,7 +167,7 @@ where
 impl<'app, 'life, 'd, P: ?Sized + 'app, K, const SEND: bool, ID: Identity>
     Call<'app, 'life, 'd, P, K, SEND, ID>
 where
-    cancels::Key: From<(stream::Key, K)>,
+    cancels::Key: From<(crate::Key, K)>,
 {
     pub(in crate::client::manifold) fn poll_receive<'target, D>(
         &mut self,
@@ -206,8 +186,7 @@ where
             ))));
         };
         let shared = &self.port.shared;
-        let state = token.borrow_mut(&shared.state);
-        shared.drain(state);
+        let state = shared.get_mut(token);
         let pending = 'pending: {
             let active = state.phase.receiving(self.connection)?;
             let value = {
@@ -267,7 +246,7 @@ where
 
 impl<'app, 'd, P: ?Sized + 'app, K, ID: Identity> Call<'app, '_, 'd, P, K, true, ID>
 where
-    cancels::Key: From<(stream::Key, K)>,
+    cancels::Key: From<(crate::Key, K)>,
 {
     fn poll_finish(
         &mut self,
@@ -277,8 +256,7 @@ where
             return task::Poll::Pending;
         };
         let shared = &self.port.shared;
-        let state = token.borrow_mut(&shared.state);
-        shared.drain(state);
+        let state = shared.get_mut(token);
         let result = match state.phase.writing(self.connection) {
             Ok(active) => {
                 let result =
@@ -316,7 +294,7 @@ use write::Write;
 /// Registration stores the wake target without changing the admission result.
 pub(super) fn poll_sender<'target, 'life, 'd, T, ID: Identity>(
     port: &'life channel::Port<'d, ID>,
-    wake: &wake::Waker<'d>,
+    wake: &wake::Address<'d>,
     lease: &mut queue::Registration<'target, 'd, Fixed<1>>,
     result: task::Poll<Result<T, error::Error>>,
 ) -> task::Poll<Result<T, error::Error>>
@@ -364,12 +342,14 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity>
             Call {
                 port: self.port,
                 connection: self.connection,
+                rows: self.rows,
                 bound: self.bound,
                 call: Some((stream, ())),
             },
             Call {
                 port: self.port,
                 connection: self.connection,
+                rows: self.rows,
                 bound: self.bound,
                 call: Some((stream, reply)),
             },

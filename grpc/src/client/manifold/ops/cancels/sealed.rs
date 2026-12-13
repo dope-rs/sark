@@ -1,80 +1,48 @@
 use crate::client::manifold::{
     handle::Call,
-    ops::cancels::{Empty, Entry, Key, Queue},
+    ops::cancels::{Empty, Key, Owner, Queue},
 };
 use crate::client::receive::assemble::Assembler;
 use dope::{
     core::driver::{route::Identity, schedule::ready},
     manifold::client::conn,
 };
-use o3::depot::{self, arena::linked::fifo::ends};
-use sark_h2::stream;
-use std::{mem::MaybeUninit, ptr::NonNull};
+use o3::depot::arena::linked::fifo;
 
-pub(in crate::client::manifold) fn register<'d, ID: Identity>(
-    empty: Empty<'_, 'd, ID>,
+pub(in crate::client::manifold) fn try_register<'a, 'd, ID: Identity>(
+    empty: Empty<'a, 'd, ID>,
     conn: conn::Id<'d, ID>,
     key: Key,
-    stream: stream::Key,
-) {
-    for key in [key, Key::Call(stream)] {
-        // SAFETY: Both native keys come from the same admission that sized this queue.
-        // Draining has cleared all stream payloads before ownership changes.
-        unsafe { entry(empty.0, key) }
-            .owner
-            .set(MaybeUninit::new((conn, key)));
-    }
-}
-
-/// # Safety
-/// The key belongs to the session that sized the queue or came from its issued Call.
-unsafe fn entry<'a, 'd, ID: Identity>(queue: &'a Queue<'d, ID>, key: Key) -> &'a Entry<'d, ID> {
-    unsafe {
-        queue
-            .entries
-            .get_unchecked(key.index(queue.offset, queue.claims))
-    }
+) -> Result<fifo::Resident<'a, Owner<'d, ID>>, fifo::Conflict> {
+    let queue = empty.0;
+    let fallback = Key::from((key.stream, ()));
+    queue.entries.try_register(
+        (key.index(queue.offset, queue.claims), (conn, key)),
+        (fallback.index(queue.offset, queue.claims), (conn, fallback)),
+    )
 }
 
 pub(in crate::client::manifold) fn release<'d, P: ?Sized, K, const SEND: bool, ID: Identity>(
     call: &mut Call<'_, '_, 'd, P, K, SEND, ID>,
 ) -> Option<ready::Target<'d>>
 where
-    Key: From<(stream::Key, K)>,
+    Key: From<(crate::Key, K)>,
 {
-    let pair = call.call.take()?;
-    let stream = pair.0;
-    let primary = pair.into();
+    let primary: Key = call.call.take()?.into();
     let conn = call.connection;
-    let queue = &call.port.shared.cancels;
-    // SAFETY: Call::new registers both identities before either half can be dropped.
-    // Reuse replaces an identity but never leaves it uninitialized.
-    let row = 'registered: {
-        if !matches!(primary, Key::Call(_)) {
-            let row = unsafe { entry(queue, primary) };
-            if unsafe { row.owner.get().assume_init() } == (conn, primary) {
-                break 'registered row;
-            }
-        }
-        let key = Key::Call(stream);
-        let row = unsafe { entry(queue, key) };
-        if unsafe { row.owner.get().assume_init() } != (conn, key)
-            || unsafe { &*row.stream.get() }.get().is_some()
-        {
-            return None;
-        }
-        row
+    let pushed = if primary.target.is_some()
+        && let Ok(pushed) = call.rows.try_push::<false>((conn, primary))
+    {
+        pushed
+    } else {
+        let fallback = (primary.stream, ()).into();
+        call.rows.try_push::<true>((conn, fallback)).ok()?
     };
-    // SAFETY: The primary is affine. Split halves can share only the fallback,
-    // whose vacant payload was just observed. Publication precedes the owner's wake.
-    unsafe { &mut *row.stream.get() }.insert(stream);
-    let index = NonNull::from(row);
-    let previous = queue.ends.back();
-    if let Some(previous) = previous {
-        unsafe { previous.as_ref() }.next.set(Some(index));
+    if pushed {
+        call.port.shared.cancels.ready.get()
+    } else {
+        None
     }
-    ends::Cell::push_back(unsafe { depot::raw::Proof::new((&queue.ends, index, previous)) });
-    queue.ready.get()
 }
 
 pub(in crate::client::manifold) fn discard<'d, ID: Identity>(
@@ -82,19 +50,10 @@ pub(in crate::client::manifold) fn discard<'d, ID: Identity>(
     conn: conn::Id<'d, ID>,
     input: &mut Assembler<'d>,
 ) {
-    use crate::client::state::calls::Target;
-    for index in 0..queue.claims {
-        let Some(target) = input.claims.target_at(index) else {
-            continue;
-        };
-        let key = match target {
-            Target::Unary(key) => Key::Unary(key),
-            Target::Streaming(key) => Key::Stream(key),
-        };
-        // SAFETY: each live claim is registered before its issuing turn returns.
-        // A failed admission removes the claim before the driver can disconnect.
-        let owner = unsafe { entry(queue, key).owner.get().assume_init() };
-        if owner == (conn, key) {
+    for (owner, key) in queue.entries.iter().take(queue.claims).flatten() {
+        if owner == conn
+            && let Some(target) = key.target
+        {
             input.claims.release(target, &mut input.fault);
         }
     }
@@ -102,15 +61,6 @@ pub(in crate::client::manifold) fn discard<'d, ID: Identity>(
 
 pub(in crate::client::manifold) fn pop<'a, 'd, ID: Identity>(
     queue: &'a Queue<'d, ID>,
-) -> Result<(conn::Id<'d, ID>, Key, stream::Key), Empty<'a, 'd, ID>> {
-    let Some(front) = queue.ends.head() else {
-        return Err(Empty(queue));
-    };
-    // SAFETY: Publication follows both registration and payload insertion. Only this
-    // front removes its payload, before the next registration or wake.
-    let row = unsafe { front.as_ref() };
-    let (conn, key) = unsafe { row.owner.get().assume_init() };
-    let stream = unsafe { (&mut *row.stream.get()).occupy() }.take().0;
-    unsafe { depot::raw::EndsPop::advance(&queue.ends, row.next.take()) };
-    Ok((conn, key, stream))
+) -> Result<Owner<'d, ID>, Empty<'a, 'd, ID>> {
+    queue.entries.pop_front().ok_or(Empty(queue))
 }

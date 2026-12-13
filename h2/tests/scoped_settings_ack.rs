@@ -59,41 +59,32 @@ fn scoped_ack_pressure() {
             .into_shared();
         let mut consumed = 0;
         assert!(
-            // SAFETY: the original server is bound to budget and both owners remain live.
-            unsafe {
-                server
-                    .ingress()
-                    .borrow_scope(&owner, &budget.any(), &mut consumed)
-            }
-            .expect("pending ping leaves scoped input")
-            .is_ready()
+            server
+                .ingress()
+                .borrow_scope(&owner, &mut consumed)
+                .expect("pending ping leaves scoped input")
+                .is_ready()
         );
         assert_eq!(consumed, 0);
         let ready = server.next_event().expect("pending ping");
         assert!(matches!(ready.get(), Event::Ping { .. }));
         ready.discard();
         assert!(
-            // SAFETY: the same server, source and admitted budget remain live.
-            unsafe {
-                server
-                    .ingress()
-                    .borrow_scope(&owner, &budget.any(), &mut consumed)
-            }
-            .expect("scoped settings ack")
-            .is_ready()
+            server
+                .ingress()
+                .borrow_scope(&owner, &mut consumed)
+                .expect("scoped settings ack")
+                .is_ready()
         );
         assert_eq!(consumed, 9);
         let ready = server.next_event().expect("settings ack");
         assert!(matches!(ready.get(), Event::SettingsAck));
         ready.discard();
         owner.try_consume(consumed).expect("commit ACK prefix");
-        // SAFETY: prefix consumption preserves the source owner and original bound server.
-        let _ = unsafe {
-            server
-                .ingress()
-                .borrow_scope(&owner, &budget.any(), &mut consumed)
-        }
-        .expect("retry HEADERS");
+        let _ = server
+            .ingress()
+            .borrow_scope(&owner, &mut consumed)
+            .expect("retry HEADERS");
         assert_eq!(consumed, wire.len() - 9);
         let ready = Session::new(&mut server)
             .try_next()
@@ -107,13 +98,10 @@ fn scoped_ack_pressure() {
         assert_eq!(budget.resident(), 0);
         for part in wire[..9].chunks(4) {
             let owner = storage::Shared::try_copy(part).expect("ACK fragment");
-            // SAFETY: this fragment owner is live and the original server keeps its budget.
-            let _ = unsafe {
-                server
-                    .ingress()
-                    .borrow_scope(&owner, &budget.any(), &mut consumed)
-            }
-            .expect("retained ACK fragments");
+            let _ = server
+                .ingress()
+                .borrow_scope(&owner, &mut consumed)
+                .expect("retained ACK fragments");
             assert_eq!(consumed, part.len());
         }
         let ready = Session::new(&mut server)
@@ -128,12 +116,7 @@ fn scoped_ack_pressure() {
         bad.extend_from_slice(&[0; 6]);
         let owner = storage::Shared::try_copy(&bad).expect("invalid ACK owner");
         assert!(matches!(
-            // SAFETY: invalid bytes do not change the live owner or original budget binding.
-            unsafe {
-                server
-                    .ingress()
-                    .borrow_scope(&owner, &budget.any(), &mut consumed)
-            },
+            server.ingress().borrow_scope(&owner, &mut consumed),
             Err(Error::ParseError(ParseError::SettingsSize {
                 actual: 6,
                 ack: Ack::Complete,

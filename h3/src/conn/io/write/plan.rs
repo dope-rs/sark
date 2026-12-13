@@ -1,7 +1,7 @@
 use dope_quic::{stream::send::Buffer, wire::varint::VarInt};
 use o3::{
     buffer::{storage::inline, write::Sink},
-    mem::{self, slot},
+    mem,
 };
 use sark_core::manifold::stream::Boundary;
 
@@ -73,17 +73,5 @@ impl<'d, T: output::Payload<'d>> write::Stage<'d> for (Plan<T>, Boundary) {
 
     fn into_write(self, target: stream::Identity) -> output::Write<'d> {
         output::Write::new(target, self.0.into_content(), self.1)
-    }
-}
-
-impl<'d, T: output::Payload<'d>> write::Stage<'d> for (slot::Occupied<'_, Plan<T>>, Boundary) {
-    const REJECT_OVERSIZED: bool = true;
-
-    fn charge(&self) -> output::WriteCharge {
-        self.0.charge()
-    }
-
-    fn into_write(self, target: stream::Identity) -> output::Write<'d> {
-        (self.0.into_inner(), self.1).into_write(target)
     }
 }

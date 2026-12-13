@@ -1,6 +1,9 @@
-use std::{num::NonZero, ops::ControlFlow, ptr};
+use std::{cell::Cell, num::NonZero, ops::ControlFlow};
 
-use sark_h2::conn::{config::capacity, event::{Event, Retirement}};
+use sark_h2::conn::{
+    config::capacity,
+    event::{Event, Retirement},
+};
 
 pub mod common;
 
@@ -8,7 +11,7 @@ use o3::{
     base::cell::region,
     buffer::{hold, pool::Pool, resident, storage},
 };
-use sark_core::manifold::stream::Boundary;
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h2::{
     conn::{
         Error,
@@ -25,6 +28,7 @@ use sark_http::{
 };
 
 use crate::common::{
+    Counted,
     capacity::{Fragments, POST, Upload},
     protocol::{Session, session::Frame},
     retain::Frames,
@@ -52,6 +56,12 @@ fn resident_append() {
         };
         assert_eq!(error, Error::Authority(resident::BindError::Unbound));
         assert!(!error.is_pressure());
+        let mut used = 1;
+        let Err(error) = server.ingress().borrow_scope(&CLIENT, &mut used) else {
+            panic!("unbound scoped input")
+        };
+        assert_eq!(error, Error::Authority(resident::BindError::Unbound));
+        assert_eq!(used, 0);
         server.ingress().bind(budget);
         let _ = server
             .ingress()
@@ -98,8 +108,9 @@ fn projection_retries() {
             .ingest(client.protocol().output().0)
             .expect("request head");
         Session::new(&mut server).try_drain().expect("drain input");
-        let blocker = resident::Exact::try_copy(budget.any(), &[0; 512]).expect("transient owner");
-        let input = resident::Exact::try_copy(budget.any(), &stream.record(None))
+        let blocker =
+            resident::Exact::try_slices(budget.any(), [&[0; 512]]).expect("transient owner");
+        let input = resident::Exact::try_slices(budget.any(), [&stream.record(None)])
             .expect("input owner")
             .into_shared();
         let Err(error) = server.ingress().ingest(input) else {
@@ -121,22 +132,14 @@ fn projection_retries() {
             .ingress()
             .resume()
             .expect("explicit retry with copy headroom");
-        let mut event = Session::new(&mut server)
-            .try_next()
-            .expect("decode DATA")
-            .expect("DATA event");
-        let data = match unsafe { event.get_mut() } {
-            Event::Data {
-                data,
-                boundary: Boundary::More,
-                ..
-            } => Some(unsafe { ptr::read(data) }),
-            _ => None,
-        }
-        .expect("one committed DATA frame");
-        unsafe {
-            event.finish::<false>(None);
-        }
+        let Some(Event::Data {
+            data,
+            boundary: Boundary::More,
+            ..
+        }) = Session::new(&mut server).try_event().expect("decode DATA")
+        else {
+            panic!("one committed DATA frame")
+        };
         Session::new(&mut server)
             .try_drain()
             .expect("discard record extension");
@@ -186,7 +189,61 @@ fn scoped_copy_retries() {
             .expect("receive owner is vacant")
             .freeze()
             .into_shared();
-        let blocker = resident::Exact::try_copy(budget.any(), payload).expect("occupied budget");
+        let nonfinal = stream.data(1);
+        let _ = server
+            .ingress()
+            .ingest(storage::Shared::<resident::State<'_>>::from(
+                storage::Shared::try_copy(&nonfinal).expect("nonfinal owner"),
+            ))
+            .expect("nonfinal DATA");
+        let Some(Event::Data {
+            data: first,
+            boundary: Boundary::More,
+            ..
+        }) = Session::new(&mut server)
+            .try_event()
+            .expect("decode nonfinal DATA")
+        else {
+            panic!("nonfinal DATA event")
+        };
+        let reads = Cell::new(0);
+        let counted = Counted {
+            bytes: &nonfinal,
+            reads: &reads,
+        };
+        let held = budget.resident();
+        let mut used = 0;
+        let Err(error) = server.ingress().borrow_scope(&counted, &mut used) else {
+            panic!("the held permit refuses the next scoped DATA")
+        };
+        assert_eq!(error, Error::PayloadFull(Full::slots(1)));
+        assert_eq!(error.code(), ErrorCode::EnhanceYourCalm);
+        assert_eq!(used, 0);
+        assert_eq!(reads.get(), 0);
+        assert_eq!(budget.resident(), held);
+        assert!(server.next_event().is_none());
+        drop(first);
+        let _ = server
+            .ingress()
+            .borrow_scope(&counted, &mut used)
+            .expect("retry after the permit releases");
+        assert_eq!(used, nonfinal.len());
+        assert_eq!(reads.get(), 1);
+        let Some(Event::Data {
+            data: second,
+            boundary: Boundary::More,
+            ..
+        }) = Session::new(&mut server)
+            .try_event()
+            .expect("decode scoped DATA")
+        else {
+            panic!("scoped DATA event")
+        };
+        assert!(second.chunks().flatten().eq(b"abcde"));
+        drop(second);
+        assert_eq!(budget.resident(), 0);
+        let blocker =
+            resident::Exact::try_slices(budget.any(), [payload]).expect("occupied budget");
         let active = server.state().streams().get(stream);
         let before = (
             server.state().flow().recv_window().value(),
@@ -197,12 +254,7 @@ fn scoped_copy_retries() {
             active.map(|(_, value)| value.state()),
         );
         let mut consumed = 0;
-        // SAFETY: this server is bound to budget and owner stays live on both attempts.
-        let Err(error) = (unsafe {
-            server
-                .ingress()
-                .borrow_scope(&owner, &budget.any(), &mut consumed)
-        }) else {
+        let Err(error) = server.ingress().borrow_scope(&owner, &mut consumed) else {
             panic!("final copy exceeds occupied budget")
         };
         assert!(!error.is_pressure());
@@ -231,31 +283,21 @@ fn scoped_copy_retries() {
         drop(blocker);
         assert_eq!(budget.resident(), 0);
 
-        let _ = unsafe {
-            server
-                .ingress()
-                .borrow_scope(&owner, &budget.any(), &mut consumed)
-        }
-        .expect("retry with the same source and restored reservations");
+        let _ = server
+            .ingress()
+            .borrow_scope(&owner, &mut consumed)
+            .expect("retry with the same source and restored reservations");
         assert_eq!(consumed, wire.len());
         drop(owner);
         assert_eq!(pool.available(), 1);
-        let mut event = Session::new(&mut server)
-            .try_next()
-            .expect("decode DATA")
-            .expect("DATA event");
-        let (key, data) = match unsafe { event.get_mut() } {
-            Event::Data {
-                stream_id: sid,
-                data,
-                boundary: Boundary::End,
-            } => Some((*sid, unsafe { ptr::read(data) })),
-            _ => None,
-        }
-        .expect("one committed final DATA event");
-        unsafe {
-            event.finish::<false>(Some(key));
-        }
+        let Some(Event::Data {
+            data,
+            boundary: Boundary::End,
+            ..
+        }) = Session::new(&mut server).try_event().expect("decode DATA")
+        else {
+            panic!("one committed final DATA event")
+        };
         assert!(data.chunks().flatten().eq(payload));
         assert!(server.next_event().is_none());
         assert_eq!(server.state().flow().recv_window().value(), before.0 - 8);
@@ -357,44 +399,53 @@ fn data_retries_once() {
         .ingress()
         .ingest(client.protocol().output().0)
         .expect("buffer upload");
-    let first = loop {
-        let mut event = Session::new(&mut server)
-            .try_next()
-            .expect("decode upload")
-            .expect("upload event");
+    let (key, first) = loop {
         if let Event::Data {
+            stream_id: sid,
             data,
             boundary: Boundary::More,
-            ..
-        } = unsafe { event.get_mut() }
+        } = Session::new(&mut server)
+            .try_event()
+            .expect("decode upload")
+            .expect("upload event")
         {
-            let data = unsafe { ptr::read(data) };
-            unsafe {
-                event.finish::<false>(None);
-            }
-            break data;
+            break (sid, data);
         }
-        event.discard();
     };
+    let credit = |server: &Connection<'_, Plan>| {
+        let state = server.state();
+        let stream = state.streams().record_at(key).expect("active upload");
+        (
+            state.flow().recv_window().value(),
+            stream.recv_window().value(),
+            server.protocol().queued(),
+        )
+    };
+    let (conn, stream, queued) = credit(&server);
     let error = server.ingress().resume();
     assert!(
         error.as_ref().is_err_and(|error| {
-            matches!(error, Error::PayloadFull { used: 1, limit: 1 })
-                && error.code() == ErrorCode::EnhanceYourCalm
+            matches!(
+                error,
+                Error::PayloadFull(Full {
+                    used: 1,
+                    added: (),
+                    limit: 1
+                })
+            ) && error.code() == ErrorCode::EnhanceYourCalm
         }),
         "{error:?}"
     );
+    assert_eq!(credit(&server), (conn, stream, queued));
+    assert!(!server.has_event());
     assert!(first.chunks().flatten().eq(b"one".iter()));
     drop(first);
-    let event = Session::new(&mut server)
-        .try_next()
-        .expect("retry DATA")
-        .expect("retried DATA event");
-    assert!(
-        matches!(event.get(), Event::Data { data, boundary: Boundary::End, .. }
-        if data.chunks().flatten().eq(b"two".iter()))
-    );
-    event.discard();
+    assert!(matches!(
+        Session::new(&mut server).try_event().expect("retry DATA"),
+        Some(Event::Data { stream_id: sid, data, boundary: Boundary::End })
+            if sid == key && data.chunks().flatten().eq(b"two".iter())
+    ));
+    assert_eq!(credit(&server), (conn - 3, stream - 3, queued));
     assert!(
         Session::new(&mut server)
             .try_next()
@@ -425,27 +476,25 @@ fn header_pool_reuses_slots() {
         .expect("buffer headers");
     let mut held = Vec::new();
     while held.len() < 2 {
-        let mut event = Session::new(&mut server)
-            .try_next()
-            .expect("decode headers")
-            .expect("request event");
         if let Event::Head {
             head,
             boundary: Boundary::More,
             ..
-        } = unsafe { event.get_mut() }
+        } = Session::new(&mut server)
+            .try_event()
+            .expect("decode headers")
+            .expect("request event")
         {
-            held.push(unsafe { ptr::read(head) });
-            unsafe {
-                event.finish::<false>(None);
-            }
-        } else {
-            event.discard();
+            held.push(head);
         }
     }
     assert!(matches!(
         server.ingress().resume(),
-        Err(error @ Error::HeaderDecodeFull { used: 2, limit: 2 }) if error.is_pressure()
+        Err(error @ Error::HeaderDecodeFull(Full {
+            used: 2,
+            added: (),
+            limit: 2,
+        })) if error.is_pressure()
     ));
     drop(held);
     let event = Session::new(&mut server)

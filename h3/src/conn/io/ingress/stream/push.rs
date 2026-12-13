@@ -11,6 +11,7 @@ use crate::{
         push,
     },
     frame,
+    link::Status,
 };
 
 #[derive(Default)]
@@ -21,9 +22,12 @@ pub(super) struct Push {
 }
 
 impl Push {
+    pub(super) fn is_pending(&self) -> bool {
+        self.push_id.is_some() && self.message.method.is_none()
+    }
+
     pub(super) fn is_blocked(&self) -> bool {
-        (self.push_id.is_some() && self.message.method.is_none())
-            || self.message.data_barrier.is_blocked()
+        self.is_pending() || self.message.data_barrier.is_blocked()
     }
 
     pub(super) fn ingest<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
@@ -32,7 +36,7 @@ impl Push {
         id: Id,
         recv: &mut Recv<'d>,
         released: &mut usize,
-    ) -> Result<Option<Id>, conn::Error> {
+    ) -> Result<(Status, Option<Id>), conn::Error> {
         let push_id = match self.push_id {
             Some(push_id) => {
                 let push_id = push_id.get() - 1;
@@ -54,7 +58,7 @@ impl Push {
                                 buffered: crate::Source::len(&recv.buf),
                                 cause,
                             }),
-                            Boundary::More => Ok(None),
+                            Boundary::More => Ok((Status::Open, None)),
                         };
                     }
                     Err(error) => return Err(conn::Error::Parse(error)),
@@ -72,7 +76,7 @@ impl Push {
             }
         };
         if self.message.method.is_none() {
-            return Ok(None);
+            return Ok((Status::Suspended, None));
         }
         let boundary = recv.boundary;
         state::ingest::<true, _, _, _>(

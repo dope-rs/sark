@@ -1,12 +1,12 @@
 use std::{marker, mem};
 
 use dope::{
-    core::driver::{route, schedule::ready::task::owner},
+    core::driver::{route, schedule::ready::node::owner},
     manifold::network::listener::conn,
 };
 use o3::base::num::bounded;
 
-use crate::stream::{Key, Report};
+use crate::{Key, stream::Report};
 
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,17 +24,14 @@ impl<'d, ID: route::Identity> owner::Source for Target<'d, ID> {
 impl<ID: route::Identity> Target<'_, ID> {
     pub(super) fn new(key: Key) -> Self {
         Self {
-            report: Report::new(key.id),
-            slot: key.slot,
+            report: Report::new(key.into()),
+            slot: key.position(),
             brand: marker::PhantomData,
         }
     }
 
     pub fn stream(self) -> Key {
-        Key {
-            id: self.report.stream(),
-            slot: self.slot,
-        }
+        self.report.stream().key(self.slot)
     }
 }
 

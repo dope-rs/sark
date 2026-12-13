@@ -1,12 +1,10 @@
 use core::convert::Infallible;
-use dope::{
-    core::{driver::route::Identity, executor::task::storage::fixed::Id},
-    manifold::network::listener::conn,
-};
+use dope::{core::driver::route::Identity, manifold::network::listener::conn};
+use dope_fiber::task::storage::fixed::Id;
 use o3::depot::arena::slab;
 use sark_core::life::{self, exchange, sequence};
 
-pub trait Activity<K = Infallible>: Default {
+pub trait Activity<K = Infallible>: Default + super::Sealed {
     type Key;
 
     fn key(&self) -> Option<&Self::Key>;

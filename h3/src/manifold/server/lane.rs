@@ -5,7 +5,7 @@ use dope_quic::{
     stream::{Recv, release},
     wire::stream::Id,
 };
-use o3::depot::{arena::slab::key, map};
+use o3::{base::cell::region::Identity, depot::arena::slab::key};
 use sark_core::{
     deadline::control,
     life::{self, session::report::Report},
@@ -14,14 +14,14 @@ use sark_core::{
 
 use crate::{
     conn::Error,
-    manifold::{requests, server},
+    manifold::{requests, server::run},
 };
 
 type Family<T> = PhantomData<fn() -> T>;
 
-pub(super) struct Bundle<'d, A, L, D, B, const ID: u8>(Family<(&'d (), A, L, D, B)>);
+pub(super) struct Bundle<'d, A, L, D, B, const ID: u8, P = ()>(Family<(&'d (), A, L, D, B, P)>);
 
-impl<'d, A, L, D, B, const ID: u8> lane::Spec<'d> for Bundle<'d, A, L, D, B, ID>
+impl<'d, A, L, D, B, const ID: u8, P> lane::Spec<'d> for Bundle<'d, A, L, D, B, ID, P>
 where
     L: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + Report<id::Handle<id::Driver<'d>, ID>, Id, Error>,
@@ -33,7 +33,6 @@ where
     type Mode = L;
     type Report = L;
     type Timers = D;
-    type Streams = map::Plan;
 }
 
 pub trait Plan<'d, const ID: u8>:
@@ -43,21 +42,29 @@ pub trait Plan<'d, const ID: u8>:
         Wire = Id,
         Key = key::Handle<requests::Tag>,
         Fault = Error,
-        Streams = map::Plan,
         Mode: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = Self::Retention>
                   + Report<id::Handle<id::Driver<'d>, ID>, Id, Error>,
         Report = <Self as lane::Spec<'d>>::Mode,
         Timers: control::State<'d, key::Handle<requests::Tag>>,
     >
 {
-    type App: server::raw::Application<'d, ID>;
+    type App: run::Application<'d, ID>;
     type Recv: Recv;
     type Retention: release::Mode;
+    type Scoped<'s, Z>: Plan<
+            'd,
+            ID,
+            App = Self::App,
+            Recv = Self::Recv,
+            Retention = Self::Retention,
+            Timers = Self::Timers,
+            Mode = Self::Mode,
+        >;
 }
 
-impl<'d, A, L, D, B, const ID: u8> Plan<'d, ID> for Bundle<'d, A, L, D, B, ID>
+impl<'d, A, L, D, B, const ID: u8, P> Plan<'d, ID> for Bundle<'d, A, L, D, B, ID, P>
 where
-    A: server::raw::Application<'d, ID>,
+    A: run::Application<'d, ID>,
     L: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: release::Mode>
         + Report<id::Handle<id::Driver<'d>, ID>, Id, Error>,
     D: control::State<'d, key::Handle<requests::Tag>>,
@@ -66,4 +73,5 @@ where
     type App = A;
     type Recv = B;
     type Retention = L::Retention;
+    type Scoped<'s, Z> = Bundle<'d, A, L, D, B, ID, Identity<'s, 0, Z>>;
 }

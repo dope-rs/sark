@@ -7,8 +7,7 @@ use sark_http::{
 };
 
 use crate::{
-    Reason, Retained,
-    metadata::{self, sealed},
+    Reason, Retained, metadata,
     protocol::section::{self, Valid, seal},
 };
 
@@ -95,7 +94,7 @@ impl field::Source for Fields<'_> {
             literal!(field::Lower::try_bytes(b"te")),
             literal!(field::Value::try_bytes(b"trailers")),
         )?;
-        sealed::emit(self.metadata, sink)
+        self.metadata.emit(sink)
     }
 }
 
@@ -112,30 +111,30 @@ impl Head {
 
     pub(crate) fn from_owner(fields: Retained) -> Result<Self, seal::Error> {
         Ok(Self {
-            fields: Valid::admit::<block::Plan>(fields, block::Kind::Initial)?,
+            fields: Valid::admit::<block::Plan>(fields, block::Kind::Initial)?.0,
         })
     }
 
     pub(crate) fn trailers(fields: Retained) -> Result<metadata::Decoded, seal::Error> {
-        let fields = Valid::admit::<block::Plan>(fields, block::Kind::Trailers)?;
+        let (fields, _) = Valid::admit::<block::Plan>(fields, block::Kind::Trailers)?;
         Ok(metadata::Decoded::from(fields))
     }
 
     pub fn path(&self) -> &[u8] {
-        self.fields.first()
+        self.fields.owner().second()
     }
 
     pub fn authority(&self) -> Option<&[u8]> {
-        self.fields.present::<false>()
+        self.fields.owner().present::<true>()
     }
 
     /// The admitted timeout; absence is unlimited and zero expires immediately.
     pub fn timeout(&self) -> Option<Duration> {
-        self.fields.header().timeout()
+        self.fields.timeout()
     }
 
     pub fn metadata(&self) -> metadata::View<'_> {
-        metadata::View::from(&self.fields)
+        metadata::View::from(self.fields.owner())
     }
 }
 

@@ -5,7 +5,7 @@ use std::{fmt, time};
 use dope::{
     core::driver::{
         route::Identity,
-        schedule::{clock, ready::task::owner},
+        schedule::{clock, ready::node::owner},
     },
     manifold::network::listener::conn,
 };

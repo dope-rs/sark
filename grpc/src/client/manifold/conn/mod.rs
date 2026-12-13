@@ -126,15 +126,14 @@ impl<ID: Identity> ops::DerefMut for State<'_, ID> {
 }
 impl<'d> Pending<'d> {
     pub(in crate::client::manifold) fn settle<ID: Identity>(
-        mut pending: response::raw::Ready<'_, Self>,
+        mut pending: response::Ready<'_, Self>,
         port: &Port<'d, ID>,
         conn: conn::Id<'d, ID>,
         close: &impl close::Request,
         driver: &mut driver::Local<'d>,
     ) {
         let shared = &port.shared;
-        let state = driver.state_token().borrow_mut(&shared.state);
-        port.shared.drain(state);
+        let state = shared.get_mut(driver.state_token());
         let item = pending.get_mut();
         if let Some((current, active)) = state.phase.parser()
             && *current == conn
@@ -166,8 +165,8 @@ impl<'d> Pending<'d> {
         } else {
             pending.clear();
         }
-        port.shared.wake();
-        port.shared.wake_space(state);
+        shared.wake();
+        shared.wake_space(state);
     }
 }
 

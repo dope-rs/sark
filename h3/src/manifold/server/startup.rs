@@ -16,12 +16,12 @@ use dope_quic::{
     rustls::ServerConfig,
     wire::varint::Width,
 };
-use o3::depot::{capacity, map};
-use sark_core::body::credit;
+use o3::depot::capacity;
+use sark_core::{body::credit, route::fault::Full};
 
 use crate::{
     conn::{io::Control, options::plan},
-    manifold::server::{Config, ConfigError},
+    manifold::server::{Config, ConfigError, Writes},
 };
 
 #[derive(Debug)]
@@ -39,15 +39,15 @@ pub enum PrepareError {
 #[derive(Debug)]
 pub enum TransportError {
     Window { frame: usize, bytes: usize },
+    Writes(Full),
     Parameters(param::Error),
     Options(options::Invalid),
     Rotation(cid::Error),
 }
 
 pub struct Setup {
+    writes: Writes,
     pub(in crate::manifold::server) protocol: plan::Config,
-    pub(in crate::manifold::server) requests: capacity::Count,
-    pub(in crate::manifold::server) rows: map::Plan,
     pub(in crate::manifold::server) chunks: capacity::Count,
     pub(in crate::manifold::server) request: credit::Limits,
     pub(in crate::manifold::server) connection: credit::Limits,
@@ -56,15 +56,11 @@ pub struct Setup {
 impl Setup {
     pub fn try_new(config: Config) -> Result<Self, ConfigError> {
         let protocol = plan::Config::new(config.protocol).map_err(ConfigError::Protocol)?;
-        let requests = protocol.stream_plan().capacity();
         let chunks = capacity::Count::try_from(config.max_connection_body_chunks)
             .map_err(ConfigError::Chunks)?;
-        let rows = map::Plan::new(requests.get().saturating_add(<Control<'_, '_>>::STREAMS))
-            .map_err(ConfigError::Rows)?;
         Ok(Self {
+            writes: config.writes,
             protocol,
-            requests,
-            rows,
             chunks,
             request: credit::Limits::new(config.max_request_body_bytes, config.max_body_chunks),
             connection: credit::Limits::new(
@@ -81,7 +77,7 @@ impl Setup {
         security: options::Security,
     ) -> Result<(options::Options, config::Config), TransportError> {
         let streams = self.protocol.stream_plan().capacity().get();
-        let uni = (streams / 2).max(3);
+        let uni = (streams / 2).max(<Control<'_, '_>>::STREAMS);
         let requests = streams.saturating_sub(uni).max(1);
         let (bytes, frame) = self.protocol.windows();
         let Some(wire) = frame
@@ -90,15 +86,28 @@ impl Setup {
         else {
             return Err(TransportError::Window { frame, bytes });
         };
+        let limit = self.protocol.write_limit();
+        let funded = match self.writes {
+            Writes::Headers => limit,
+            Writes::WithData => limit / 2,
+        };
+        if funded == 0 {
+            return Err(TransportError::Writes(Full {
+                used: 0,
+                added: 2,
+                limit,
+            }));
+        }
         let mut config = options::Config::default();
         let idle = Balanced::IDLE_WINDOW.get();
         config.path.params = param::Set::builder()
+            .cid_limit(options::Path::CID_LIMIT)
             .idle_ms(idle.as_millis() as u64)
             .initial_data(bytes as u64)
             .local_bidi(0)
             .remote_bidi(wire as u64)
             .stream_uni(wire.max(1024).min(bytes) as u64)
-            .bidi_count(requests as u64)
+            .bidi_count(requests.min(funded) as u64)
             .uni_count(uni as u64)
             .try_build()
             .map_err(TransportError::Parameters)?;

@@ -116,7 +116,7 @@ fn parse(attrs: &[syn::Attribute], name: &str) -> syn::Result<Option<FieldAttr>>
     Ok(found)
 }
 
-fn path(attrs: &[syn::Attribute], ident: &syn::Ident) -> syn::Result<Option<syn::LitStr>> {
+fn path(attrs: &[syn::Attribute], ident: &syn::Ident) -> syn::Result<Option<String>> {
     let mut found = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("path")) {
         if !matches!(attr.meta, syn::Meta::Path(_)) {
@@ -131,8 +131,7 @@ fn path(attrs: &[syn::Attribute], ident: &syn::Ident) -> syn::Result<Option<syn:
                 "a request field may have only one `#[path]` attribute",
             ));
         }
-        let name = ident.unraw().to_string();
-        found = Some(syn::LitStr::new(&name, ident.span()));
+        found = Some(ident.unraw().to_string());
     }
     Ok(found)
 }
@@ -146,7 +145,7 @@ pub(super) struct Field {
 
 pub(super) struct Path {
     pub(super) ident: syn::Ident,
-    pub(super) path: syn::LitStr,
+    pub(super) path: String,
     pub(super) ty: syn::Type,
 }
 
@@ -159,19 +158,12 @@ pub(super) struct Fields {
     pub(super) body: bodies::Plan,
 }
 
-enum Body {
-    Raw,
-    Ascii,
-    Len,
-}
-
 impl Fields {
     pub(super) fn collect(
         body_id: &syn::Ident,
         named: &mut syn::FieldsNamed,
         body: bodies::Plan,
     ) -> syn::Result<Self> {
-        let [v_params, v_auth] = ["params", "__sark_authority"].map(local);
         named.named.iter().try_for_each(|field| {
             if !contains(&field.attrs, "authority") || has_conflict(&field.attrs, "authority") {
                 return Ok(());
@@ -186,166 +178,156 @@ impl Fields {
                 _ => Err(invalid()),
             }
         })?;
-        let body = named.named.iter_mut().try_fold(body, |body, field| {
-            let kind = field.attrs.iter().find_map(|attr| {
-                [
-                    ("raw_body", Body::Raw),
-                    ("ascii_u64_body", Body::Ascii),
-                    ("body_len", Body::Len),
-                ]
-                .into_iter()
-                .find(|entry| attr.path().is_ident(entry.0))
-            });
-            let Some((_, kind)) = kind.filter(|entry| !has_conflict(&field.attrs, entry.0)) else {
-                return Ok(body);
-            };
-            let ident = field
-                .ident
-                .clone()
-                .ok_or_else(|| syn::Error::new_spanned(&*field, "named field required"))?;
-            match kind {
-                Body::Raw => body.try_raw(body_id, ident, &mut field.ty),
-                Body::Ascii => body.try_u64(ident, &field.ty),
-                Body::Len => body.try_len(ident, &field.ty),
-            }
-        })?;
-        let mut headers = Vec::new();
-        let mut queries = Vec::new();
-        let mut paths = Vec::new();
-        let mut peer = None;
-        let mut init = Vec::new();
-
-        for field in &named.named {
-            use syn::Error;
-
-            let ident = field.ident.clone().ok_or_else(|| {
-                use proc_macro2::Span;
-
-                Error::new(Span::call_site(), "named field required")
-            })?;
-            if ident.unraw() == "body" {
-                return Err(syn::Error::new_spanned(
-                    &field.ident,
-                    "#[sark_gen::request] reserves field name `body`",
-                ));
-            }
-            let header = parse(&field.attrs, "header")?;
-            let query = parse(&field.attrs, "query")?;
-            let path = path(&field.attrs, &ident)?;
-            let view = types::View::new(&field.ty);
-            if types::View::new(view.value()).is_named("Qualities")
-                && (!view.is_optional()
-                    || header.as_ref().is_none_or(|header| {
-                        !header.name.value().eq_ignore_ascii_case("accept-encoding")
-                            || header.default.is_some()
-                    }))
-            {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "use Option<Qualities> on an accept-encoding header without a default",
-                ));
-            }
-            let raw = contains(&field.attrs, "raw_body");
-            let numeric = contains(&field.attrs, "ascii_u64_body");
-            let len = contains(&field.attrs, "body_len");
-            let auth = contains(&field.attrs, "authority");
-            let kinds = [
-                header.is_some(),
-                query.is_some(),
-                path.is_some(),
-                raw,
-                numeric,
-                len,
-                auth,
-            ]
-            .into_iter()
-            .filter(|value| *value)
-            .count();
-            if kinds > 1 {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "request field must have exactly one request source attribute",
-                ));
-            }
-            let is_hdr = header.is_some();
-            if let Some(FieldAttr { name, default }) = header.or(query) {
-                let (fields, kind) = if is_hdr {
-                    (&mut headers, "header")
-                } else {
-                    (&mut queries, "query")
-                };
-                if !fields.is_empty() {
-                    let value = name.value();
-                    let is_dup = if is_hdr {
-                        fields
-                            .iter()
-                            .any(|field: &Field| field.name.value().eq_ignore_ascii_case(&value))
-                    } else {
-                        fields
-                            .iter()
-                            .any(|field: &Field| field.name.value() == value)
-                    };
-                    if is_dup {
-                        return Err(syn::Error::new_spanned(
-                            &name,
-                            format!("duplicate request {kind} name"),
-                        ));
-                    }
+        let names = ["params", "__sark_authority"].map(local);
+        let mut fields = Self {
+            headers: Vec::new(),
+            queries: Vec::new(),
+            paths: Vec::new(),
+            peer: None,
+            init: Vec::new(),
+            body,
+        };
+        let mut declared = Ok(());
+        for field in &mut named.named {
+            let sources = SOURCES.map(|name| contains(&field.attrs, name));
+            let [_, _, _, raw, numeric, len, auth] = sources;
+            let count = sources.into_iter().filter(|value| *value).count();
+            let body = count == 1 && (raw || numeric || len);
+            let Some(ident) = &field.ident else {
+                if body {
+                    return Err(syn::Error::new_spanned(field, "named field required"));
                 }
-                fields.push(Field {
-                    ident,
-                    name,
-                    default,
-                    ty: field.ty.clone(),
-                });
-            } else if let Some(path) = path {
-                paths.push(Path {
-                    ident: ident.clone(),
-                    path,
-                    ty: field.ty.clone(),
-                });
-                init.push(quote::quote!(#ident: #v_params.#ident));
-            } else if raw || numeric || len {
-            } else if auth {
-                if let Some((_, first)) = &peer {
-                    let mut error = syn::Error::new_spanned(
-                        field,
-                        "request can contain only one #[authority] field",
-                    );
-                    error.combine(syn::Error::new_spanned(
-                        first,
-                        "first #[authority] field declared here",
+                if declared.is_ok() {
+                    declared = Err(syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        "named field required",
                     ));
-                    return Err(error);
                 }
-                peer = Some((ident.clone(), field.ty.clone()));
-                init.push(quote::quote!(#ident: #v_auth));
-            } else {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "#[sark_gen::request] fields require a request source attribute",
-                ));
+                continue;
+            };
+            if body && declared.is_ok() {
+                fields.body = if raw {
+                    fields.body.try_raw(body_id, ident.clone(), &mut field.ty)?
+                } else if numeric {
+                    fields.body.try_u64(ident.clone(), &field.ty)?
+                } else {
+                    fields.body.try_len(ident.clone(), &field.ty)?
+                };
+            }
+            if declared.is_ok() {
+                declared = fields.admit(field, ident, count, auth, &names);
             }
         }
-
-        paths.sort_by_key(|field| field.path.value());
-        for (left, right) in paths.iter().zip(paths.iter().skip(1)) {
-            if left.path.value() == right.path.value() {
+        declared?;
+        fields.paths.sort_by(|a, b| a.path.cmp(&b.path));
+        for (slot, [left, right]) in fields.paths.array_windows::<2>().enumerate() {
+            if left.path == right.path {
                 return Err(syn::Error::new_spanned(
                     &right.ident,
-                    "duplicate request path parameter name",
+                    format!(
+                        "duplicate request path parameter name `{}` at slot {slot}",
+                        right.path
+                    ),
                 ));
             }
         }
 
-        Ok(Self {
-            headers,
-            queries,
-            paths,
-            peer,
-            init,
-            body,
-        })
+        Ok(fields)
+    }
+
+    fn admit(
+        &mut self,
+        field: &syn::Field,
+        ident: &syn::Ident,
+        count: usize,
+        auth: bool,
+        [params, peer]: &[syn::Ident; 2],
+    ) -> syn::Result<()> {
+        if ident.unraw() == "body" {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "#[sark_gen::request] reserves field name `body`",
+            ));
+        }
+        let header = parse(&field.attrs, "header")?;
+        let query = parse(&field.attrs, "query")?;
+        let path = path(&field.attrs, ident)?;
+        let view = types::View::new(&field.ty);
+        if types::View::new(view.value()).is_named("Qualities")
+            && (!view.is_optional()
+                || header.as_ref().is_none_or(|header| {
+                    !header.name.value().eq_ignore_ascii_case("accept-encoding")
+                        || header.default.is_some()
+                }))
+        {
+            return Err(syn::Error::new_spanned(
+                field,
+                "use Option<Qualities> on an accept-encoding header without a default",
+            ));
+        }
+        if count > 1 {
+            return Err(syn::Error::new_spanned(
+                field,
+                "request field must have exactly one request source attribute",
+            ));
+        }
+        let is_hdr = header.is_some();
+        if let Some(FieldAttr { name, default }) = header.or(query) {
+            let (fields, kind) = if is_hdr {
+                (&mut self.headers, "header")
+            } else {
+                (&mut self.queries, "query")
+            };
+            if !fields.is_empty() {
+                let value = name.value();
+                let is_dup = if is_hdr {
+                    fields
+                        .iter()
+                        .any(|field| field.name.value().eq_ignore_ascii_case(&value))
+                } else {
+                    fields.iter().any(|field| field.name.value() == value)
+                };
+                if is_dup {
+                    return Err(syn::Error::new_spanned(
+                        &name,
+                        format!("duplicate request {kind} name"),
+                    ));
+                }
+            }
+            fields.push(Field {
+                ident: ident.clone(),
+                name,
+                default,
+                ty: field.ty.clone(),
+            });
+        } else if let Some(path) = path {
+            self.paths.push(Path {
+                ident: ident.clone(),
+                path,
+                ty: field.ty.clone(),
+            });
+            self.init.push(quote::quote!(#ident: #params.#ident));
+        } else if auth {
+            if let Some((_, first)) = &self.peer {
+                let mut error = syn::Error::new_spanned(
+                    field,
+                    "request can contain only one #[authority] field",
+                );
+                error.combine(syn::Error::new_spanned(
+                    first,
+                    "first #[authority] field declared here",
+                ));
+                return Err(error);
+            }
+            self.peer = Some((ident.clone(), field.ty.clone()));
+            self.init.push(quote::quote!(#ident: #peer));
+        } else if count == 0 {
+            return Err(syn::Error::new_spanned(
+                field,
+                "#[sark_gen::request] fields require a request source attribute",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn commit(attrs: &mut Vec<syn::Attribute>, named: &mut syn::FieldsNamed) {

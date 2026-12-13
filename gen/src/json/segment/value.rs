@@ -1,9 +1,13 @@
+use std::mem;
+
+use proc_macro2::TokenStream;
+
 use crate::{
     json::{plan, scalar},
     runtime::paths::Paths,
 };
 
-fn try_field(value: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+fn try_field(value: TokenStream) -> TokenStream {
     quote::quote! {
         match #value {
             ::core::result::Result::Ok(value) => value,
@@ -17,8 +21,7 @@ pub(super) fn scalar(
     field: &plan::JsonField,
     index: usize,
     request: bool,
-    context: proc_macro2::TokenStream,
-) -> syn::Result<proc_macro2::TokenStream> {
+) -> syn::Result<TokenStream> {
     let ns_json = &paths.json;
     let name = &field.name;
     let class = scalar::Classified::of(&field.ty)?;
@@ -37,9 +40,9 @@ pub(super) fn scalar(
         }
         scalar::Scalar::Token => {
             if field.mode.plain && !field.mode.raw {
-                quote::quote!(value.inline_plain())
+                quote::quote!(#ns_json::Token::plain(value))
             } else {
-                quote::quote!(value.inline_raw())
+                quote::quote!(#ns_json::Token::raw(value))
             }
         }
         scalar::Scalar::F64
@@ -60,7 +63,7 @@ pub(super) fn scalar(
             decode
         };
     let decode = if request && matches!(class.scalar, scalar::Scalar::Shared) {
-        quote::quote!((#decode).into_request(#context))
+        quote::quote!((#decode).into_request(self.__context))
     } else {
         decode
     };
@@ -90,9 +93,9 @@ pub(super) fn release(
     paths: &Paths,
     field: &plan::JsonField,
     ty: &syn::Type,
-    values: [proc_macro2::TokenStream; 2],
-    context: &proc_macro2::TokenStream,
-) -> [proc_macro2::TokenStream; 2] {
+    values: [TokenStream; 2],
+    context: &TokenStream,
+) -> [TokenStream; 2] {
     let ns_json = &paths.json;
     if field.mode.seq && !field.mode.nested {
         return values.map(|value| {
@@ -122,4 +125,53 @@ pub(super) fn release(
             }
         }
     })
+}
+
+#[derive(Default)]
+pub(super) struct Tree {
+    pub(super) ty: TokenStream,
+    pub(super) pattern: TokenStream,
+    pub(super) step: TokenStream,
+    pub(super) release: TokenStream,
+}
+
+pub(super) fn tree(paths: &Paths, leaves: &mut [Tree]) -> Tree {
+    if let [leaf] = leaves {
+        return mem::take(leaf);
+    }
+    let (left, right) = leaves.split_at_mut(leaves.len() / 2);
+    let Tree {
+        ty: a,
+        pattern: p,
+        step: first,
+        release: l,
+    } = tree(paths, left);
+    let Tree {
+        ty: b,
+        pattern: q,
+        step: last,
+        release: r,
+    } = tree(paths, right);
+    let ns_json = &paths.json;
+    let release = match (l.is_empty(), r.is_empty()) {
+        (true, true) => TokenStream::new(),
+        (false, true) => quote::quote! { let place = place.split().0; #l },
+        (true, false) => quote::quote! { let place = place.split().1; #r },
+        (false, false) => quote::quote! {
+            let (left, right) = place.split();
+            { let place = left; #l }
+            { let place = right; #r }
+        },
+    };
+    Tree {
+        ty: quote::quote!((#a, #b)),
+        pattern: quote::quote!((#p, #q)),
+        step: quote::quote! {
+            match place.select() {
+                #ns_json::o3::base::Either::Left(place) => { #first }
+                #ns_json::o3::base::Either::Right(place) => { #last }
+            }
+        },
+        release,
+    }
 }

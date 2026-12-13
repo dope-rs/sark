@@ -1,47 +1,22 @@
 use o3::buffer::segments;
-use sark_core::body::{self, credit};
+use sark_core::body;
 
 use crate::frame::numbers;
 
 #[derive(Debug)]
 pub enum Error {
     Body(body::Error),
-    Segments(segments::Error),
+    Segments(segments::raw::JoinError),
 }
 
 impl Error {
     pub const fn code(&self) -> numbers::ErrorCode {
         match self {
-            Self::Body(body::Error::LengthMismatch { .. } | body::Error::InputFinished) => {
-                numbers::ErrorCode::ProtocolError
+            Self::Body(cause) => numbers::ErrorCode::CODES.body(cause),
+            Self::Segments(segments::raw::JoinError::Foreign) => numbers::ErrorCode::InternalError,
+            Self::Segments(segments::raw::JoinError::Segments(cause)) => {
+                numbers::ErrorCode::CODES.segments(cause)
             }
-            Self::Body(
-                body::Error::TooLarge { .. }
-                | body::Error::Overflow { .. }
-                | body::Error::Credit(
-                    credit::Error::ByteLimit { .. } | credit::Error::ChunkLimit { .. },
-                ),
-            )
-            | Self::Segments(
-                segments::Error::SegmentCapacity(_)
-                | segments::Error::ChainCapacity(_)
-                | segments::Error::Retain(_),
-            ) => numbers::ErrorCode::EnhanceYourCalm,
-            Self::Body(
-                body::Error::SegmentMismatch
-                | body::Error::Credit(
-                    credit::Error::ByteOverflow { .. }
-                    | credit::Error::ChunkOverflow { .. }
-                    | credit::Error::ByteUnderflow { .. }
-                    | credit::Error::ChunkUnderflow { .. },
-                ),
-            )
-            | Self::Segments(
-                segments::Error::Count(_)
-                | segments::Error::Logical(_)
-                | segments::Error::Resident(_)
-                | segments::Error::Boundary(_),
-            ) => numbers::ErrorCode::InternalError,
         }
     }
 }

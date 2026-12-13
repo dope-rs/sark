@@ -1,4 +1,4 @@
-use crate::block::Initial;
+use crate::block::{Initial, Plan};
 use o3::buffer::{resident::State, storage::Shared};
 use sark_core::{life::session, manifold::stream::Section};
 use sark_http::field::metadata::section::rules;
@@ -11,7 +11,7 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Header {
     pub(crate) stream_id: stream::Nonzero,
-    pub(crate) exchange: Option<stream::Key>,
+    pub(crate) exchange: Option<crate::Key>,
     pub(crate) stage: Stage,
 }
 
@@ -26,6 +26,13 @@ const _: () = assert!(core::mem::size_of::<Stage>() == core::mem::size_of::<bool
 const _: () = assert!(core::mem::align_of::<Stage>() == core::mem::align_of::<bool>());
 
 impl Header {
+    pub(crate) fn has_head<'d, F: rules::Policy, E: event::Evidence>(
+        conn: &machine::Connection<'d, Plan, F, Shared<State<'d>>, rules::RejectPush, E>,
+        key: crate::Key,
+    ) -> bool {
+        matches!(conn.ingress.event.get(), Some(event::Event::Head { stream_id, .. }) if *stream_id == key)
+    }
+
     pub(crate) fn read<'d, R, F, C, A, E, P>(
         conn: &machine::Connection<'d, R, F, C, A, E, P>,
     ) -> Option<Self>

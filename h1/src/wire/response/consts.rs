@@ -1,4 +1,4 @@
-use sark_http::payload::response::dispatch::route::{Mode, Policy};
+use sark_http::payload::response::dispatch::route::Policy;
 
 const VARY: &[u8] = b"vary: Accept-Encoding\r\n";
 pub(in crate::wire) const DATE: &[u8] = b"Date: ";
@@ -8,10 +8,7 @@ pub(super) const CLOSE: &[u8] = b"Connection: close\r\n";
 pub(super) const CHUNKED: &[u8] = b"Transfer-Encoding: chunked\r\n";
 
 pub(super) const fn vary(policy: &Policy) -> &[u8] {
-    match policy.mode {
-        Mode::Plain => &[],
-        Mode::Gzip | Mode::RequiredGzip => VARY,
-    }
+    if policy.allows_gzip() { VARY } else { &[] }
 }
 
 const PREFIX: usize = VARY.len() + DATE.len();

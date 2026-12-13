@@ -1,31 +1,21 @@
 use dope::core::Errno;
-use o3::{alloc, buffer::pool};
+use o3::{alloc, buffer::pool, depot::heap::packed};
+use sark_core::manifold::lane::limits;
 use sark_http::payload::compress::dynamic::plan;
 
 use crate::{
-    conn::options::{Arithmetic, Bound, Resource},
-    qpack::{self, ledger},
+    conn::options::{Cause, Resource},
+    qpack,
 };
 
 #[derive(Clone, Debug)]
 pub enum Error {
     Entropy(Errno),
-    Zero(Resource),
-    Below {
-        resource: Resource,
-        actual: usize,
-        minimum: usize,
-    },
+    Limit(limits::Bound<Resource>),
     Capacity {
         resource: Resource,
         requested: usize,
-        error: Bound,
-    },
-    Arithmetic {
-        resource: Resource,
-        operation: Arithmetic,
-        left: usize,
-        right: usize,
+        error: Cause,
     },
     Exceeds {
         resource: Resource,
@@ -33,16 +23,7 @@ pub enum Error {
         limit: Resource,
         maximum: usize,
     },
-    Table {
-        resource: Resource,
-        requested: usize,
-        error: plan::Error,
-    },
-    Tables {
-        encoder: usize,
-        decoder: usize,
-        error: plan::Error,
-    },
+    Tables(plan::Pair),
     SectionPlane {
         offset: usize,
         capacity: usize,
@@ -62,13 +43,9 @@ pub enum Error {
     Queue(alloc::Error),
 }
 
-impl Error {
-    pub(super) fn table(resource: Resource, bytes: usize, error: plan::Error) -> Self {
-        Self::Table {
-            resource,
-            requested: bytes,
-            error,
-        }
+impl From<limits::Bound<Resource>> for Error {
+    fn from(error: limits::Bound<Resource>) -> Self {
+        Self::Limit(error)
     }
 }
 
@@ -84,13 +61,13 @@ impl From<qpack::Storage> for Error {
     }
 }
 
-impl From<ledger::Error> for Error {
-    fn from(error: ledger::Error) -> Self {
+impl From<packed::Error> for Error {
+    fn from(error: packed::Error) -> Self {
         match error {
-            ledger::Error::Capacity(error) => {
-                Resource::QpackSection.capacity(error.requested(), Bound::Depot(error))
+            packed::Error::Capacity(error) => {
+                Resource::QpackSection.capacity(error.requested(), Cause::Depot(error))
             }
-            ledger::Error::Plane {
+            packed::Error::Plane {
                 offset,
                 capacity,
                 width,
@@ -99,8 +76,8 @@ impl From<ledger::Error> for Error {
                 capacity,
                 width,
             },
-            ledger::Error::Length { len } => Self::SectionLength { len },
-            ledger::Error::Overflow(error) => Self::SectionOverflow(error),
+            packed::Error::Length { len } => Self::SectionLength { len },
+            packed::Error::Overflow(error) => Self::SectionOverflow(error),
         }
     }
 }

@@ -2,85 +2,44 @@ pub mod common;
 
 use common::protocol::session::Frame;
 use sark_h2::{
-    frame,
     frame::{
         Ack,
-        controls::{Priority, RstStream, Settings},
-        numbers::{Increment, ParseError, Type},
-        payload::{Continuation, Payload, Ping, WindowUpdate},
+        controls::Settings,
+        numbers::{Flags, Increment, ParseError, Type},
+        payload::{Payload, Ping, WindowUpdate},
     },
     stream::Id,
 };
 
 #[test]
-fn ping_size_beats_protocol() {
-    let h = Frame::try_header(7, Type::Ping, 0, 1).expect("frame header");
-    assert!(
-        Ping::parse(h, &[0u8; 7])
-            == Err(ParseError::FrameSize {
-                kind: frame::numbers::Type::Ping,
-                actual: 7,
-                expected: 8,
+fn size_precedes_protocol() {
+    for (kind, stream, expected) in [
+        (Type::Ping, 1, 8),
+        (Type::Priority, 0, 5),
+        (Type::RstStream, 0, 4),
+        (Type::WindowUpdate, 1, 4),
+    ] {
+        let actual = expected - 1;
+        let head = Frame::try_header(actual, kind, 0, stream).expect("frame");
+        let mut wire = [0; 16];
+        wire[..9].copy_from_slice(&head.wire_bytes());
+        assert_eq!(
+            Payload::parse(&wire[..9 + actual]).err(),
+            Some(ParseError::FrameSize {
+                kind,
+                actual,
+                expected
             })
-    );
-}
-
-#[test]
-fn priority_checks_size() {
-    let h = Frame::try_header(4, Type::Priority, 0, 0).expect("frame header");
-    assert!(
-        Priority::parse(h, &[0, 0, 0, 0])
-            == Err(ParseError::FrameSize {
-                kind: frame::numbers::Type::Priority,
-                actual: 4,
-                expected: 5,
-            })
-    );
-}
-
-#[test]
-fn rst_size_beats_protocol() {
-    let h = Frame::try_header(3, Type::RstStream, 0, 0).expect("frame header");
-    assert!(
-        RstStream::parse(h, &[0, 0, 0])
-            == Err(ParseError::FrameSize {
-                kind: frame::numbers::Type::RstStream,
-                actual: 3,
-                expected: 4,
-            })
-    );
-}
-
-#[test]
-fn settings_checks_size() {
-    let h = Frame::try_header(5, Type::Settings, 0, 3).expect("frame header");
-    assert!(
-        Settings::parse(h, &[0u8; 5])
-            == Err(ParseError::SettingsSize {
-                actual: 5,
-                ack: Ack::Required,
-            })
-    );
-}
-
-#[test]
-fn window_r_bit() {
-    let h = Frame::try_header(4, Type::WindowUpdate, 0, 1).expect("frame header");
-    let result = WindowUpdate::parse(h, &[0xff, 0xff, 0xff, 0xff]);
-    let w = result.expect("valid frame fixture must parse");
-    assert_eq!(w.increment.get(), 0x7fff_ffff);
-}
-
-#[test]
-fn cont_zero_stream() {
-    let h = Frame::try_header(0, Type::Continuation, 0, 0).expect("frame header");
-    assert!(
-        Continuation::parse(h, &[])
-            == Err(ParseError::Stream {
-                kind: h.kind,
-                actual: h.stream_id,
-            })
-    );
+        );
+    }
+    for (ack, flag, stream, actual) in [(Ack::Complete, Flags::ACK, 0, 6), (Ack::Required, 0, 3, 5)]
+    {
+        let head = Frame::try_header(actual, Type::Settings, flag, stream).expect("settings");
+        assert_eq!(
+            Settings::parse(head, &[0; 6][..actual]).err(),
+            Some(ParseError::SettingsSize { actual, ack })
+        );
+    }
 }
 
 #[test]

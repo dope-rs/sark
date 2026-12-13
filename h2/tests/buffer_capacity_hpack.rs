@@ -7,7 +7,7 @@ use crate::common::headers::entry;
 
 pub mod common;
 
-use sark_core::manifold::stream::Boundary;
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h2::{
     conn::{
         DataBlock, Error,
@@ -170,7 +170,7 @@ fn prepared_header_owner() {
             Err(Error::HeaderBusy)
         ));
         let mut writer = Writer::new(server.egress(), next).expect("second stream");
-        let _ = writer.clear();
+        assert!(writer.clear().is_break());
         writer.finish();
         for _ in 0..2 {
             assert!(matches!(
@@ -195,7 +195,7 @@ fn prepared_header_owner() {
                 .expect("cancel the active stream");
         } else if discard {
             let mut writer = Writer::new(server.egress(), key).expect("first stream");
-            let _ = writer.clear();
+            assert!(writer.clear().is_continue());
             writer.finish();
         }
         server.consume(usize::MAX);
@@ -266,13 +266,19 @@ fn section_hint() {
     use sark_core::manifold::client::io::Output;
     use sark_h2::conn::config::capacity::Encoder;
 
-    for (value, retained) in [(b"~".as_slice(), false), (&[b'~'; 320][..], true)] {
+    let large = &[b'~'; 320][..];
+    for (value, retained, pings) in [
+        (b"~".as_slice(), false, 0),
+        (large, true, 0),
+        (large, true, 4),
+    ] {
+        let limit = if pings == 0 { 4096 } else { 384 };
         let (mut client, mut server, id) = capacity::Upload::new(Config {
             hpack_encoder: Encoder {
                 header_list: 512,
                 ..Default::default()
             },
-            outbound_capacity: 4096,
+            outbound_capacity: limit,
             ..Config::default()
         })
         .try_connect()
@@ -281,6 +287,10 @@ fn section_hint() {
             .try_prime()
             .expect("peer settings");
         let key = server.state().streams().get(id).expect("live stream").0;
+        for byte in 0..pings {
+            server.ping([byte; 8]).expect("fill output");
+        }
+        let used = server.protocol().queued();
         let calls = Cell::new(0);
         let fields = Counted {
             calls: &calls,
@@ -292,8 +302,28 @@ fn section_hint() {
         let (writer, result) =
             Writer::headers(server.egress(), key, fields, Boundary::End, &mut false)
                 .expect("admitted stream");
-        assert!(matches!(result, Ok(ControlFlow::Continue(()))));
         writer.finish();
+        if pings == 0 {
+            assert_eq!(result, Ok(ControlFlow::Continue(())));
+        } else {
+            assert_eq!(result, Ok(ControlFlow::Break(DataBlock::Egress)));
+            let Ok(ControlFlow::Break(full)) = server.egress().try_commit(key) else {
+                panic!("pressure")
+            };
+            server.consume(usize::MAX);
+            assert!(matches!(
+                server.egress().try_commit(key),
+                Ok(ControlFlow::Continue(()))
+            ));
+            assert_eq!(
+                Error::from(full),
+                Error::OutputFull(Full {
+                    used,
+                    added: server.protocol().queued(),
+                    limit,
+                })
+            );
+        }
         let mut buf = [0; 512];
         let wire = server.take_write(&mut buf).expect("published response");
         let bytes = match &wire {
@@ -449,11 +479,11 @@ fn reset_commits_hpack_once() {
             &capacity::Fields::new(Id::new(3).expect("construct stream three"), &invalid)
                 .try_encode(&mut encoder)
                 .expect("capacity fixture")
-        ) == Err(Error::OutputFull {
+        ) == Err(Error::OutputFull(Full {
             used: 64,
-            incoming: 0,
+            added: 0,
             limit: 60,
-        })
+        }))
     );
     assert_eq!(server.protocol().queued(), 64);
     assert_eq!(

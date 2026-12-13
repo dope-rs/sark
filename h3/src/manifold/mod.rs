@@ -149,6 +149,7 @@ pub(in crate::manifold) struct BoundNote<'conn> {
 impl<'scope> BoundNote<'scope> {
     pub(in crate::manifold) fn drive<
         'd,
+        const PREPARE: bool,
         P: rules::Policy,
         H: block::Initial,
         const ID: u8,
@@ -178,15 +179,13 @@ impl<'scope> BoundNote<'scope> {
                 return Ok(None);
             }
             Event::Readable { stream_id: id } => {
-                if let Some(handle) = bound {
-                    match handle.try_attach(quic)? {
-                        Attach::Added => {
-                            if id.kind() == Kind::ClientBidi && H::REQUEST {
-                                quic.sender().try_prepare(handle)?;
-                            }
-                        }
-                        Attach::Present => {}
-                    }
+                if let Some(handle) = bound
+                    && handle.try_attach(quic)? == Attach::Added
+                    && PREPARE
+                    && H::REQUEST
+                    && id.kind() == Kind::ClientBidi
+                {
+                    quic.sender().try_prepare(handle)?;
                 }
                 let mut net =
                     flow::Transport::new(quic, &mut session.receive_credits, owner, bound);
@@ -372,7 +371,7 @@ const _: () = assert!(
 
 /// A borrowed local observation; the original error keeps every typed owner.
 ///
-/// Request failures are observed as their own [`requests::Error`], so this type
+/// Request failures are observed as their own `requests::Error`, so this type
 /// only names the resident binding causes that have no request-level error.
 #[derive(Debug)]
 pub enum Diagnostic<'a> {

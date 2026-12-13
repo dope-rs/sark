@@ -53,6 +53,20 @@ impl Peer<'_> {
                 ..config::Config::default()
             },
         )?;
+        let held = peer
+            .client
+            .egress()
+            .request(
+                Self::try_headers(b"/benchmark.BenchmarkService/GetSum").map_err(Failure::Field)?,
+                Boundary::More,
+            )
+            .map_err(Failure::Protocol)?;
+        let sent = peer
+            .client
+            .egress()
+            .try_send(held, &[0; 3], Boundary::More)
+            .map_err(Failure::Protocol)?;
+        assert_eq!(sent, std::ops::ControlFlow::Continue(3));
         let mut codes = [ErrorCode::NoError; N];
         for code in &mut codes {
             let stream = peer

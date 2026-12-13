@@ -107,7 +107,7 @@ impl<'a, 'spec> Execution<'a, 'spec> {
                     let task = Task::new(route, spec);
                     let future = &fiber.future;
                     slabs.push(quote::quote! {
-                        #future: #ns_fiber::dope::core::executor::task::Fiber<'d> + #l_env,
+                        #future: #ns_fiber::dope_fiber::task::Fiber<'d> + #l_env,
                     });
                     if let Some(inline) = &route.entry.inline {
                         let bound = &inline.bound;
@@ -261,7 +261,7 @@ pub(super) fn build(
     spec: &spec::Spec,
     h1: H1<'_>,
     entry: Option<&inputs::Serving>,
-) -> syn::Result<proc_macro2::TokenStream> {
+) -> proc_macro2::TokenStream {
     let plan = ProtocolPlan::new(paths, spec);
     let exec = Execution::new(paths, &plan);
     let surface = match h1 {
@@ -273,10 +273,10 @@ pub(super) fn build(
         .iter()
         .filter_map(|entry| entry.inline.as_ref())
         .map(|inline| inline.definition(paths));
-    let (body, run) = handle::build(paths, &plan, &exec, surface.as_ref(), entry)?;
-    Ok(if entry.is_some() {
+    let (body, run) = handle::build(paths, &plan, &exec, surface.as_ref(), entry);
+    if entry.is_some() {
         quote::quote!({ #(#defs)* #body #run })
     } else {
         quote::quote!(#(#defs)* #body)
-    })
+    }
 }

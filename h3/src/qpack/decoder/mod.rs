@@ -132,19 +132,6 @@ impl From<Infallible> for Error {
     }
 }
 
-impl Error {
-    pub(super) fn integer<const BITS: u8>(len: usize, error: integer::Error) -> Self {
-        match error {
-            integer::Error::NeedMore => Self::Incomplete { available: len },
-            integer::Error::Overflow(cause) => Self::Integer {
-                prefix: BITS,
-                available: len,
-                cause,
-            },
-        }
-    }
-}
-
 pub struct Decoder {
     pub(crate) max_field_section_size: usize,
     pub(crate) encoder_stream: ingress::State,

@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use o3::alloc;
+use o3::{alloc, depot::heap::packed};
 use sark_http::{
     field::metadata::strings,
     payload::compress::dynamic::{hash, mode, plan, table::delta::buffer::Storage},
@@ -15,13 +15,13 @@ pub(in crate::qpack) enum Tracking {
     Disabled,
     Active {
         table: dynamics::Table<mode::Direct>,
-        ledger: ledger::Ledger,
+        ledger: packed::Store<ledger::Id>,
     },
 }
 
 const _: () = assert!(
-    core::mem::size_of::<Tracking>()
-        == core::mem::size_of::<(dynamics::Table<mode::Direct>, ledger::Ledger)>()
+    size_of::<Tracking>()
+        == size_of::<(dynamics::Table<mode::Direct>, packed::Store<ledger::Id>)>()
 );
 
 pub(crate) struct State {
@@ -47,13 +47,13 @@ impl State {
 
     pub(crate) fn try_plan(
         table: plan::Plan<mode::Direct>,
-        sections: ledger::Plan,
+        sections: packed::Plan<ledger::Id>,
         seed: hash::Seed,
     ) -> Result<Self, alloc::Error> {
         let table = dynamics::Table::try_new(table, 0, seed)?;
         Ok(Self::new(Tracking::Active {
             table,
-            ledger: ledger::Ledger::try_new(sections)?,
+            ledger: sections.allocate(())?,
         }))
     }
 
@@ -81,16 +81,16 @@ impl State {
         &mut self,
         proof: &ledger::Deferred,
         stream: u64,
-    ) -> Option<ledger::Occupied<'_>> {
+    ) -> Option<packed::Pending<'_>> {
         match &mut self.outstanding {
-            Tracking::Active { ledger, .. } => ledger.deferred(proof, stream),
+            Tracking::Active { ledger, .. } => ledger.deferred(proof.section, stream),
             Tracking::Disabled => None,
         }
     }
 
     pub(crate) fn cancel(&mut self, stream: u64) {
         if let Tracking::Active { ledger, .. } = &mut self.outstanding {
-            ledger.cancel(stream);
+            ledger.cancel(ledger::Id(stream));
         }
     }
 
@@ -117,11 +117,15 @@ impl State {
     }
 
     pub(crate) fn acknowledge(&mut self, id: u64) -> Result<(), stream::Error> {
-        let received = &mut self.known_received_count;
-        let Tracking::Active { ledger, .. } = &mut self.outstanding else {
-            return Err(stream::Error::UnknownSection { stream_id: id });
+        let head = match &mut self.outstanding {
+            Tracking::Active { ledger, .. } => ledger.pop(ledger::Id(id)),
+            Tracking::Disabled => None,
         };
-        *received = (*received).max(ledger.acknowledge(id, *received)?);
+        let (required, rows) = head.ok_or(stream::Error::UnknownSection { stream_id: id })?;
+        if required > self.known_received_count {
+            rows.advance(self.known_received_count, required);
+            self.known_received_count = required;
+        }
         Ok(())
     }
 
@@ -130,30 +134,30 @@ impl State {
         delta: NonZero<u64>,
     ) -> Result<Increment<'_>, stream::Error> {
         let known = self.known_received_count;
-        let advance = ledger::Advance::from_step(known, delta.get()).ok_or(
-            stream::Error::IncrementOverflow {
+        let received = known
+            .checked_add(delta.get())
+            .ok_or(stream::Error::IncrementOverflow {
                 known,
                 increment: delta.get(),
-            },
-        )?;
+            })?;
         Ok(Increment {
             state: self,
-            advance,
+            received,
         })
     }
 }
 
 pub(crate) struct Increment<'a> {
     state: &'a mut State,
-    advance: ledger::Advance,
+    received: u64,
 }
 
 impl Increment<'_> {
     pub(crate) fn commit(self, pending: Option<u64>) -> Result<(), stream::Error> {
         let visible = pending.unwrap_or_else(|| self.state.insert_count());
-        let received = self.advance.received();
+        let received = self.received;
+        let known = self.state.known_received_count;
         if received > visible {
-            let known = self.state.known_received_count;
             return Err(stream::Error::IncrementBeyondTable {
                 known,
                 increment: received - known,
@@ -161,7 +165,7 @@ impl Increment<'_> {
             });
         }
         if let Tracking::Active { ledger, .. } = &mut self.state.outstanding {
-            ledger.advance(self.advance);
+            ledger.rows().advance(known, received);
         }
         self.state.known_received_count = received;
         Ok(())

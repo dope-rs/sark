@@ -291,8 +291,8 @@ fn foreign_flush_is_atomic() {
         .h3()
         .retained(stream)
         .expect("owned request body retention must be measurable");
-    assert_eq!(charge.logical_bytes, 3);
-    assert_eq!(charge.resident_bytes, 3);
+    assert_eq!(charge.logical, 3);
+    assert_eq!(charge.resident, 3);
     assert_eq!(charge.owners, 1);
     let retained = h3.h3().wire_len();
     assert!(retained > 0);
@@ -347,7 +347,7 @@ fn failed_flush_keeps_owner() {
             )))
         ));
         assert_eq!(h3.h3().wire_len(), wire);
-        assert_eq!(h3.h3().resident_len(), charge.resident_bytes);
+        assert_eq!(h3.h3().resident_len(), charge.resident);
         assert_eq!(h3.h3().retained(id).expect("restored charge"), charge);
         assert_eq!(pool.available(), 0);
     }
@@ -360,24 +360,64 @@ fn failed_flush_keeps_owner() {
 
 #[test]
 fn decoder_control_is_exact() {
-    let Pair { mut server, .. } = Pair::try_new().expect("QUIC bridge fixture");
-    let mut h3 = Session::<_, block::Plan>::with_config(options::Config {
-        qpack: options::Qpack {
-            decoder: options::Decode {
-                table_bytes: 256,
-                ..options::Decode::default()
+    use dope_quic::{
+        conn::life::options::{Config, Options},
+        errors::Code,
+    };
+    use sark_h3::link::Flush;
+
+    for discard in [false, true] {
+        let mut quic = Config::from(Pair::try_config().expect("server config"));
+        quic.streams.send_segments = 1;
+        let Pair { mut server, .. } = Pair::try_with(
+            Options::try_from(quic).expect("one send slot"),
+            Pair::try_config().expect("client config"),
+        )
+        .expect("QUIC bridge fixture");
+        let mut h3 = Session::<_, block::Plan>::with_config(options::Config {
+            qpack: options::Qpack {
+                decoder: options::Decode {
+                    table_bytes: 256,
+                    ..options::Decode::default()
+                },
+                ..options::Qpack::default()
             },
-            ..options::Qpack::default()
-        },
-        ..options::Config::default()
-    })
-    .expect("fixed QPACK decoder configuration must be valid");
+            ..options::Config::default()
+        })
+        .expect("fixed QPACK decoder configuration must be valid");
 
-    let control = server
-        .access(|mut scope| h3.egress().start_scope(&mut scope))
-        .expect("server control stream must be admissible");
+        server.access(|mut scope| {
+            let control = h3
+                .egress()
+                .start_scope(&mut scope)
+                .expect("server control stream must be admissible");
+            assert_eq!(control.get(), 3);
+            let decoder = Id::new(7).expect("decoder stream");
+            assert!(matches!(
+                h3.egress().flush_scope(&mut scope),
+                Ok(Flush::Blocked)
+            ));
+            assert_eq!(h3.h3().wire_len(), 1);
+            assert_eq!(scope.view().try_buffered(decoder), Ok(0));
 
-    assert_eq!(control.get(), 3);
+            let stream = if discard { decoder } else { control };
+            let handle = scope.registry().handle(stream).expect("critical owner");
+            scope
+                .sender()
+                .try_reset(handle, Code::ZERO, &mut ())
+                .expect("release or retire");
+            assert!(matches!(
+                h3.egress().flush_scope(&mut scope),
+                Ok(Flush::Drained)
+            ));
+            assert_eq!(h3.h3().wire_len(), 0);
+            assert_eq!(
+                scope.view().try_buffered(decoder),
+                Ok(usize::from(!discard))
+            );
+            assert_eq!(scope.view().send().charge().segments, 1);
+        });
+    }
 }
 
 #[test]

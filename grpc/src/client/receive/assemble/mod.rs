@@ -2,13 +2,18 @@ use dope::core::driver::schedule::ready::wake::table;
 use o3::{
     alloc,
     buffer::segments,
-    depot::{self, map::keyed::exact::phase, queue::indexed::lanes::entry},
+    depot::{
+        map::keyed::exact::phase,
+        queue::{
+            indexed::lanes::{self, entry},
+            pool,
+        },
+    },
 };
 use sark_core::manifold::{client::event::Shutdown, schedule::LANES, stream::Boundary};
 use sark_h2::{conn::event, stream};
 
 use crate::client::receive::claims::{Claims, Fault};
-use crate::client::receive::sealed::slot;
 use crate::{
     Reason, Retained,
     client::{Connection, config, state::calls},
@@ -46,27 +51,27 @@ impl End {
 
 pub(in crate::client) enum Pending<'d> {
     Head {
-        stream: stream::Key,
+        stream: crate::Key,
         fields: Retained,
         boundary: Boundary,
     },
     Trailers {
-        stream: stream::Key,
+        stream: crate::Key,
         fields: Retained,
     },
     Data {
-        stream: stream::Key,
+        stream: crate::Key,
         data: event::DataPayload<'d>,
         boundary: Boundary,
     },
     Reset {
-        stream: stream::Key,
+        stream: crate::Key,
         status: crate::Status,
     },
 }
 
 impl Pending<'_> {
-    fn stream(&self) -> stream::Key {
+    fn stream(&self) -> crate::Key {
         match self {
             Self::Head { stream, .. }
             | Self::Trailers { stream, .. }
@@ -95,13 +100,16 @@ impl Failure {
         calls: &mut calls::Store<'d>,
         conn: &mut Connection<'d>,
         waiters: &table::Table<'d>,
-        stream: stream::Key,
+        stream: crate::Key,
     ) -> Result<bool, crate::Status> {
         match self {
             Self::Reject(status) => input.fail(calls, conn, waiters, stream, status)?,
             Self::Cancel(status) => {
-                let entry = calls.records.entry(stream).ok_or_else(unknown_event)?;
-                input.cancel(entry.into_inner(), &calls.requests, conn, waiters);
+                let (entry, requests) = calls
+                    .records
+                    .paired_entry(stream)
+                    .ok_or_else(unknown_event)?;
+                input.cancel(entry.into_inner(), requests, conn, waiters);
                 return Err(status);
             }
             Self::Input(status) => return Err(status),
@@ -110,9 +118,11 @@ impl Failure {
     }
 }
 
+type Requests<'a> = lanes::Position<'a, pool::Lanes<calls::Pending>>;
+
 struct Admission<'a, 'd> {
-    entry: entry::raw::Slot<'a, stream::Key, calls::Record<'d>, LANES, phase::Occupied>,
-    requests: &'a depot::raw::Arena<calls::Pending>,
+    entry: entry::raw::Slot<'a, crate::Key, calls::Record<'d>, LANES, phase::Occupied>,
+    requests: Requests<'a>,
     ready: bool,
 }
 
@@ -138,9 +148,9 @@ impl<'d> Assembler<'d> {
         self.pending = None;
         self.end = End::Open;
         if !calls.records.is_empty() {
-            for index in 0..calls.records.capacity() {
-                if let Some(mut slot) = calls.records.entry_at_mut(index)
-                    && let Some(response) = &mut slot.get_mut().response
+            let mut indices = 0..calls.records.capacity();
+            while let Some(mut slot) = calls.records.scan(&mut indices) {
+                if let Some(response) = &mut slot.get_mut().response
                     && let Some(message) = response.message.take()
                 {
                     self.fault
@@ -152,7 +162,7 @@ impl<'d> Assembler<'d> {
     }
 
     /// Releases only this stream's pending event before its call is retired.
-    pub(in crate::client) fn discard(&mut self, stream: stream::Key) {
+    pub(in crate::client) fn discard(&mut self, stream: crate::Key) {
         let matches = self.pending.as_ref().map(Pending::stream) == Some(stream);
         if matches {
             self.pending = None;
@@ -162,14 +172,14 @@ impl<'d> Assembler<'d> {
     fn admission<'a>(
         &self,
         calls: &'a mut calls::Store<'d>,
-        stream: stream::Key,
+        stream: crate::Key,
         missing: Reason,
     ) -> Result<Admission<'a, 'd>, crate::Status> {
-        let mut entry = calls
+        let (entry, requests) = calls
             .records
-            .entry(stream)
-            .ok_or_else(|| crate::Status::new(crate::Code::Internal, missing))?
-            .into_inner();
+            .paired_entry(stream)
+            .ok_or_else(|| crate::Status::new(crate::Code::Internal, missing))?;
+        let mut entry = entry.into_inner();
         let ready = match &entry.get_mut().response {
             Some(response) => self.claims.try_ready(response.target.mode())?,
             None => true,
@@ -177,7 +187,7 @@ impl<'d> Assembler<'d> {
         Ok(Admission {
             entry,
             ready,
-            requests: &calls.requests,
+            requests,
         })
     }
 
@@ -226,20 +236,19 @@ impl<'d> Assembler<'d> {
             Shutdown::Clean => End::Clean(boundary),
             Shutdown::Failed => End::Failed(last),
         };
-        for index in 0..calls.records.capacity() {
-            let Some(mut entry) = calls.records.entry_at_mut(index) else {
-                continue;
-            };
+        let mut indices = 0..calls.records.capacity();
+        while !calls.records.is_empty()
+            && let Some((mut entry, requests)) = calls.records.paired_scan(&mut indices)
+        {
             let Some(reason) = self.end.reason(entry.key().id()) else {
                 continue;
             };
             if entry.get_mut().response.is_none() {
                 continue;
             }
-            let reply =
-                calls::cancel(entry.into_inner(), &calls.requests, conn).ok_or_else(|| {
-                    crate::Status::new(crate::Code::Internal, Reason::TerminalUnknown)
-                })?;
+            let reply = calls::cancel(entry.into_inner(), requests, conn).ok_or_else(|| {
+                crate::Status::new(crate::Code::Internal, Reason::TerminalUnknown)
+            })?;
             self.fault
                 .release(&mut self.claims.budget, reply.message.map(|msg| msg.charge));
             self.claims.shutdown(reply.target, reason)?;
@@ -247,14 +256,14 @@ impl<'d> Assembler<'d> {
                 calls::Target::Unary(key) => key.slot(),
                 calls::Target::Streaming(key) => key.slot(self.claims.offset),
             };
-            slot(waiters, index).wake();
+            waiters.try_slot(index.index())?.wake();
         }
         Ok(())
     }
 
     fn complete(
         &mut self,
-        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, phase::Occupied>,
+        entry: entry::raw::Slot<'_, crate::Key, calls::Record<'d>, LANES, phase::Occupied>,
         waiters: &table::Table<'d>,
         status: crate::Status,
     ) -> Result<(), crate::Status> {
@@ -274,20 +283,20 @@ impl<'d> Assembler<'d> {
         calls: &mut calls::Store<'d>,
         conn: &mut Connection<'d>,
         waiters: &table::Table<'d>,
-        stream: stream::Key,
+        stream: crate::Key,
         status: crate::Status,
     ) -> Result<(), crate::Status> {
-        let entry = calls
+        let (entry, requests) = calls
             .records
-            .entry(stream)
+            .paired_entry(stream)
             .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::ResetUnknown))?;
-        self.reject(entry.into_inner(), &calls.requests, conn, waiters, status)
+        self.reject(entry.into_inner(), requests, conn, waiters, status)
     }
 
     fn reject(
         &mut self,
-        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, phase::Occupied>,
-        requests: &depot::raw::Arena<calls::Pending>,
+        entry: entry::raw::Slot<'_, crate::Key, calls::Record<'d>, LANES, phase::Occupied>,
+        requests: Requests<'_>,
         conn: &mut Connection<'d>,
         waiters: &table::Table<'d>,
         status: crate::Status,
@@ -300,8 +309,8 @@ impl<'d> Assembler<'d> {
 
     pub(in crate::client) fn cancel(
         &mut self,
-        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, phase::Occupied>,
-        requests: &depot::raw::Arena<calls::Pending>,
+        entry: entry::raw::Slot<'_, crate::Key, calls::Record<'d>, LANES, phase::Occupied>,
+        requests: Requests<'_>,
         conn: &mut Connection<'d>,
         waiters: &table::Table<'d>,
     ) -> Option<calls::Target> {

@@ -1,4 +1,4 @@
-use std::pin;
+use std::{ops::ControlFlow, pin};
 
 use dope::core::driver::schedule::clock;
 use dope_quic::{conn::scope, runtime::mux, stream};
@@ -14,7 +14,7 @@ use crate::{
     conn::io::ingress::schedule,
     manifold::{
         self, requests,
-        server::{Session, lane::Plan, rotation, task::ingress::item::Item},
+        server::{Session, lane::Plan, rotation, session, task::ingress::item::Item},
     },
 };
 
@@ -54,46 +54,40 @@ where
             && let Some(ident) = requests::Identity::new(local.local())
             && !schedule::Status::new(state.h3.h3()).is_rejected(local.id())
         {
-            if !state.requests.entries.contains(ident) {
-                if let Err(rotation::Admission::Draining { .. }) =
-                    rotation::State::accepting(&state.rotation)
-                {
-                    state.reject_fresh(
-                        life,
-                        conn,
-                        handle,
-                        local,
-                        crate::frame::ErrorCode::RequestRejected,
-                    );
+            match state
+                .requests
+                .account
+                .enter(|entries, _ledger| entries.admit(ident.id(), &state.rotation))
+            {
+                Ok(ControlFlow::Break(true)) => break 'receive mux::Disposition::Accept,
+                Ok(ControlFlow::Break(false)) => {}
+                Err(error) => {
+                    if error != crate::frame::ErrorCode::RequestRejected {
+                        life.diagnostic(&error);
+                    }
+                    session::reject_fresh(&mut state.h3, life, conn, handle, local, error);
                     break 'receive mux::Disposition::Accept;
                 }
-                let held = match state.requests.entries.reserve(ident) {
-                    Ok(held) => held,
-                    Err(error) => {
+                Ok(ControlFlow::Continue(id)) => {
+                    life.observe(life::Event::ExchangeOpened(exchange::Id::new(
+                        handle,
+                        id.stream_id(),
+                    )));
+                    if FLUSH && let Err(error) = conn.sender().try_prepare(local) {
                         life.diagnostic(&error);
-                        state.reject_fresh(life, conn, handle, local, error);
+                        let error: manifold::Error = error.into();
+                        manifold::close_connection_scoped(conn, error.code());
                         break 'receive mux::Disposition::Accept;
                     }
-                };
-                let id = held.id();
-                life.observe(life::Event::ExchangeOpened(exchange::Id::new(
-                    handle,
-                    id.stream_id(),
-                )));
-                if FLUSH && let Err(error) = conn.sender().try_prepare(local) {
-                    life.diagnostic(&error);
-                    let error: manifold::Error = error.into();
-                    manifold::close_connection_scoped(conn, error.code());
-                    break 'receive mux::Disposition::Accept;
-                }
-                if let Err(error) =
-                    state
-                        .deadline
-                        .stage(id.entry(), timeline::Transition::AwaitingHead, now)
-                {
-                    life.diagnostic(&error);
-                    manifold::close_connection_scoped(conn, crate::frame::ErrorCode::Internal);
-                    break 'receive mux::Disposition::Accept;
+                    if let Err(error) =
+                        state
+                            .deadline
+                            .stage(id.entry(), timeline::Transition::AwaitingHead, now)
+                    {
+                        life.diagnostic(&error);
+                        manifold::close_connection_scoped(conn, crate::frame::ErrorCode::Internal);
+                        break 'receive mux::Disposition::Accept;
+                    }
                 }
             }
             if !FLUSH {
@@ -103,14 +97,15 @@ where
         } else {
             None
         };
-        let report = match note.drive(&mut state.h3, conn, life, handle) {
-            Ok(report) => report,
-            Err(error) => {
-                life.external(Scope::Connection(handle), &error);
-                manifold::close_connection_scoped(conn, error.code());
-                break 'receive mux::Disposition::Accept;
-            }
-        };
+        let report =
+            match note.drive::<false, _, _, _, _, _, _, _>(&mut state.h3, conn, life, handle) {
+                Ok(report) => report,
+                Err(error) => {
+                    life.external(Scope::Connection(handle), &error);
+                    manifold::close_connection_scoped(conn, error.code());
+                    break 'receive mux::Disposition::Accept;
+                }
+            };
         if let Some(report) = report {
             state.account(report);
         }
@@ -123,8 +118,7 @@ where
         }
         mux::Disposition::Accept
     };
-    let deadline = &mut state.deadline;
-    if let (_, Err(error)) = deadline.staging.flush(&mut deadline.state, now) {
+    if let Err(error) = state.deadline.flush(now) {
         life.diagnostic(&error);
         manifold::close_connection_scoped(conn, crate::frame::ErrorCode::Internal);
     }

@@ -1,44 +1,54 @@
 use crate::block::Initial;
-use dope::manifold::network::{conn::egress::exec, listener::conn::{Bundle, Ctx}};
 use core::convert::Infallible;
+use dope::manifold::network::{
+    conn::egress::exec,
+    listener::conn::{Bundle, Ctx},
+};
+use dope::net::link::egress::data::Content;
 use dynamic::{hash, mode, plan};
 use o3::{
-    buffer::{bytes::window::reserve, pool, segments, storage::inline, write::consume},
+    buffer::{
+        self,
+        bytes::window::reserve,
+        pool::{self, owners},
+        segments::{self, scatter},
+        storage::inline,
+        write::consume,
+    },
     depot::{capacity::Count, queue::group::capacity},
 };
+use sark_core::route::fault;
 use sark_http::{payload::compress::dynamic, preface::CLIENT};
 
 use crate::conn::{self, build, event, machine::ops::state::Flow};
 
 pub mod headers;
 pub(crate) mod limits;
-pub(crate) mod modes;
 pub(crate) mod payloads;
-pub(in crate::conn) mod raw;
 pub mod transfer;
 pub(crate) mod wire;
 use crate::{
     Endpoint, flow,
-    frame::{controls, layout, numbers, payload},
+    frame::{self, controls, layout, numbers, payload},
     stream,
 };
 
 type Writer<'a, 'w, 'd, ID, W, B, K, G> =
     Ctx<'a, 'w, 'd, Bundle<'d, ID, W, B, K, exec::Guaranteed<G>>>;
 type Payload<'d> = segments::raw::Data<'d, (), Infallible>;
+type Pair<'a, 's, const C: usize = 0> =
+    reserve::Pair<'a, 's, { limits::Capacity::TERMINAL_SLACK }, { frame::HEADER_LEN }, C>;
+
+pub(crate) trait Carry<'d>: From<Payload<'d>> {}
+
+impl<'d> Carry<'d> for scatter::raw::Retained<'d, (), Infallible> {}
+impl<'d, S, L> Carry<'d> for Content<'d, S, L> where owners::Plain<L>: buffer::raw::Backing {}
 
 pub enum Full {
     Append(consume::Error),
     Barrier,
-    Payloads {
-        used: usize,
-        limit: usize,
-    },
-    Bytes {
-        used: usize,
-        incoming: usize,
-        limit: usize,
-    },
+    Payloads(fault::Full<()>),
+    Bytes(fault::Full),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -73,7 +83,7 @@ impl Egress<'_> {
 }
 
 pub(crate) struct Outbound<'d> {
-    pub(in crate::conn) bytes: reserve::raw::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
+    pub(in crate::conn) bytes: reserve::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
     pub(in crate::conn) payloads: payloads::Ledger<'d>,
     pub(in crate::conn) head: payloads::Mark,
     terminal_barrier: Barrier,
@@ -87,8 +97,10 @@ const _: () = {
     assert!(
         size_of::<Outbound<'static>>()
             == size_of::<(
-                reserve::raw::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
+                reserve::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
                 group::Ledger<payloads::Shared<'static>, 1>,
+                usize,
+                usize,
                 usize,
                 usize,
                 payloads::Mark,
@@ -122,8 +134,7 @@ impl Outbound<'_> {
     ) -> Result<Self, build::Outbound> {
         let (capacity, settings, target) = initial.into_parts();
         let mut outbound = Self {
-            bytes: reserve::raw::Ring::try_new(capacity.storage())
-                .map_err(build::Outbound::Buffer)?,
+            bytes: reserve::Ring::try_new(capacity.storage()).map_err(build::Outbound::Buffer)?,
             payloads: payloads::Ledger::try_new(capacity::Count::new(payloads))
                 .map_err(build::Outbound::Payloads)?,
             head: payloads::Mark::ZERO,
@@ -161,47 +172,50 @@ impl Outbound<'_> {
         }
     }
 
-    pub(in crate::conn) fn room<M: modes::Mode>(&self) -> Option<usize> {
+    fn room(&self, incoming: usize) -> Result<usize, Full> {
         if matches!(self.terminal_barrier, Barrier::Blocked) {
-            return None;
+            return Err(Full::Barrier);
         }
-        if M::RETAINED && self.payloads.is_full() {
-            return None;
+        if let Some(used) = self.payloads.at_limit() {
+            return Err(Full::Payloads(fault::Full::slots(used)));
         }
-        self.limit().checked_sub(self.len())
+        self.space(incoming)
     }
 
-    pub(in crate::conn) fn data_room<M: modes::Mode>(&self) -> Option<usize> {
-        self.room::<M>()?.checked_sub(crate::frame::HEADER_LEN)
+    pub(in crate::conn) fn data_room(&self) -> Option<usize> {
+        self.room(frame::HEADER_LEN).ok()
     }
 
-    fn full<M: modes::Mode>(&self, incoming: usize) -> Full {
-        if matches!(self.terminal_barrier, Barrier::Blocked) {
-            return Full::Barrier;
-        }
-        if M::RETAINED && self.payloads.is_full() {
-            let (used, limit) = self.payloads.bounds();
-            return Full::Payloads { used, limit };
-        }
-        Full::Bytes {
-            used: self.len(),
-            incoming,
-            limit: self.limit(),
-        }
+    fn space(&self, incoming: usize) -> Result<usize, Full> {
+        let used = self.len();
+        let limit = self.limit();
+        limit
+            .checked_sub(used)
+            .and_then(|room| room.checked_sub(incoming))
+            .ok_or(Full::Bytes(fault::Full {
+                used,
+                added: incoming,
+                limit,
+            }))
     }
 
     pub(crate) fn check(&self) -> Result<(), Full> {
-        let used = self.len();
-        let limit = self.limit();
-        if used > limit {
-            Err(Full::Bytes {
-                used,
-                incoming: 0,
-                limit,
-            })
-        } else {
-            Ok(())
-        }
+        self.space(0)?;
+        Ok(())
+    }
+
+    pub(in crate::conn) fn paired<'a, 's>(
+        &'a mut self,
+        slices: [&'s [u8]; 2],
+    ) -> Option<Pair<'a, 's>> {
+        self.bytes.try_pair(withheld(self)?, slices)
+    }
+
+    pub(in crate::conn) fn inline<'a, 's, const B: usize>(
+        &'a mut self,
+        source: &'s mut inline::Prefix<B, 1>,
+    ) -> Option<Pair<'a, 's, 1>> {
+        self.bytes.try_inline(withheld(self)?, source)
     }
 
     pub(crate) fn try_append<'a, 'source, const N: usize>(
@@ -315,8 +329,15 @@ impl Outbound<'_> {
     }
 }
 
+fn withheld(out: &Outbound<'_>) -> Option<usize> {
+    if matches!(out.terminal_barrier, Barrier::Blocked) {
+        return None;
+    }
+    Some(out.payloads.bytes() + limits::Capacity::RESET_SLACK)
+}
+
 fn append<'a, 'source, const N: usize>(
-    bytes: &'a mut reserve::raw::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
+    bytes: &'a mut reserve::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
     retained: usize,
     slices: [&'source [u8]; N],
     limit: usize,

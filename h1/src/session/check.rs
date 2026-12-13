@@ -1,4 +1,4 @@
-use core::{borrow::Borrow, convert::Infallible, ops::ControlFlow};
+use core::{convert::Infallible, ops::ControlFlow};
 use o3::buffer;
 use sark_core::route::guard;
 use sark_http::{
@@ -32,7 +32,7 @@ impl<'d, 'method, S, P, State, G> Check<'d, State, G, &'method method::Method>
     for line::Request<S, P>
 where
     S: buffer::raw::Source,
-    P: Borrow<line::Parts>,
+    P: line::Data,
     G: guard::Guard<State>,
 {
     fn check<'req>(

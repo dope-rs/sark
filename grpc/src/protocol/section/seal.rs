@@ -1,5 +1,3 @@
-use core::{ops, time::Duration};
-
 use sark_http::{
     field::{
         head,
@@ -38,53 +36,17 @@ pub(super) enum Flag {
     Encoding = 1 << 11,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct Span {
-    pub(super) start: u32,
-    pub(super) len: u32,
-}
-
-impl Span {
-    pub(super) fn from_range(range: ops::Range<usize>) -> Option<Self> {
-        let start = range.start + PREFIX;
-        let len = range.len();
-        if start >= u32::MAX as usize || len > u32::MAX as usize {
-            return None;
-        }
-        Some(Self {
-            start: start as u32,
-            len: len as u32,
-        })
-    }
-}
-
-#[repr(C, packed)]
+#[derive(Default)]
 pub(in crate::protocol) struct Header {
     pub(in crate::protocol) grpc: bool,
-    pub(super) code: u8,
-    pub(super) first: Span,
-    pub(super) second: Span,
-    pub(in crate::protocol) http: Option<status::Code>,
-    value: u32,
-    unit: timeout::Unit,
+    pub(in crate::protocol) code: Option<crate::Code>,
+    pub(in crate::protocol) http: status::Code,
+    flags: u16,
 }
 
 impl Header {
-    pub(in crate::protocol) fn code(&self) -> Option<crate::Code> {
-        crate::Code::from_u8(self.code)
-    }
-
     pub(in crate::protocol) fn has_status(&self) -> bool {
-        self.code != u8::MAX || self.first.start != 0 || self.second.start != 0
-    }
-
-    pub(in crate::protocol) fn timeout(&self) -> Option<Duration> {
-        timeout::Value {
-            value: self.value,
-            unit: self.unit,
-        }
-        .duration()
+        self.flags & (Flag::GrpcStatus as u16 | Flag::Message as u16 | Flag::Details as u16) != 0
     }
 }
 
@@ -103,32 +65,29 @@ impl Error {
     }
 }
 
-pub(super) struct Seal<'a> {
-    pub(super) header: &'a mut Header,
+pub(super) struct Seal {
+    header: Header,
     kind: block::Kind,
     fault: Fault,
-    flags: u16,
 }
 
-impl<'a> Seal<'a> {
-    pub(super) fn new(header: &'a mut Header, kind: block::Kind) -> Self {
-        header.code = u8::MAX;
+impl Seal {
+    pub(super) fn new(kind: block::Kind) -> Self {
         Self {
-            header,
+            header: Header::default(),
             kind,
             fault: Fault::None,
-            flags: 0,
         }
     }
 
     pub(super) fn observe(&mut self, flag: Flag) -> Observation {
         let bit = flag as u16;
-        let outcome = if self.flags & bit == 0 {
+        let outcome = if self.header.flags & bit == 0 {
             Observation::First
         } else {
             Observation::Duplicate
         };
-        self.flags |= bit;
+        self.header.flags |= bit;
         outcome
     }
 
@@ -136,28 +95,6 @@ impl<'a> Seal<'a> {
         if self.fault == Fault::None {
             self.fault = fault;
         }
-    }
-
-    pub(super) const fn into_fault(self) -> Fault {
-        self.fault
-    }
-
-    pub(super) const fn has_fault(&self) -> bool {
-        !matches!(self.fault, Fault::None)
-    }
-
-    pub(super) const fn kind(&self) -> block::Kind {
-        self.kind
-    }
-
-    pub(super) fn is_non_ok(&self) -> bool {
-        self.header
-            .http
-            .is_some_and(|status| status != status::Code::OK)
-    }
-
-    pub(super) fn is_info(&self) -> bool {
-        self.header.http.is_some_and(|status| status.is_info())
     }
 }
 
@@ -180,27 +117,27 @@ pub(super) enum Field {
     Details,
 }
 
-impl Seal<'_> {
+impl Seal {
     pub(super) fn field<C: block::Initial>(
         &mut self,
+        extra: &mut [u8; 9],
         name: record::Span<'_>,
-        value: record::Span<'_>,
+        value: &[u8],
     ) -> Result<Field, timeout::Error> {
-        if self.has_fault() || (self.is_info() && !name.starts_with(b":")) {
+        if self.fault != Fault::None
+            || (!C::REQUEST && self.header.http.is_info() && !name.starts_with(b":"))
+        {
             return Ok(Field::Ignore);
         }
-        if C::REQUEST && self.kind() == block::Kind::Initial && name.is_equal(b"grpc-timeout") {
+        if C::REQUEST && self.kind == block::Kind::Initial && name.is_equal(b"grpc-timeout") {
             if self.observe(Flag::Timeout) == Observation::Duplicate {
                 return Err(timeout::Error::Duplicate);
             }
-            let timeout = timeout::Value::parse(value)?;
-            self.header.value = timeout.value;
-            self.header.unit = timeout.unit;
+            timeout::parse(value, extra)?;
             return Ok(Field::Copy);
         }
         let field = self.classify::<C>(name, block::Name::from_span(name).head());
-        self.validate::<C>(field, value);
-        Ok(field)
+        Ok(self.validate::<C>(field, value))
     }
 
     fn classify<C: block::Initial>(&mut self, name: record::Span<'_>, known: head::Name) -> Field {
@@ -259,12 +196,12 @@ impl Seal<'_> {
         };
         let allowed = match field {
             Field::Method | Field::Scheme | Field::Path | Field::Authority | Field::Te => {
-                C::REQUEST && self.kind() == block::Kind::Initial
+                C::REQUEST && self.kind == block::Kind::Initial
             }
-            Field::HttpStatus => !C::REQUEST && self.kind() == block::Kind::Initial,
-            Field::ContentType | Field::Encoding => self.kind() == block::Kind::Initial,
+            Field::HttpStatus => !C::REQUEST && self.kind == block::Kind::Initial,
+            Field::ContentType | Field::Encoding => self.kind == block::Kind::Initial,
             Field::GrpcStatus | Field::Message | Field::Details => {
-                !C::REQUEST && matches!(self.kind(), block::Kind::Initial | block::Kind::Trailers)
+                !C::REQUEST && matches!(self.kind, block::Kind::Initial | block::Kind::Trailers)
             }
             Field::Ignore | Field::Copy | Field::Text | Field::Binary => true,
         };
@@ -283,73 +220,53 @@ impl Seal<'_> {
         }
     }
 
-    fn validate<C: block::Initial>(&mut self, field: Field, value: record::Span<'_>) {
-        let valid = match field {
-            Field::Method => value.is_equal(b"POST"),
-            Field::Scheme => value.is_equal(b"http") || value.is_equal(b"https"),
-            Field::Path => request::is_path(value.iter()),
+    fn validate<C: block::Initial>(&mut self, field: Field, value: &[u8]) -> Field {
+        let fault = match field {
+            Field::Method if value != b"POST" => Fault::Method,
+            Field::Scheme if !matches!(value, b"http" | b"https") => Fault::Metadata,
+            Field::Path if !request::is_path(value.iter()) => Fault::Path,
             Field::HttpStatus => match Self::http_status(value) {
                 Some(status) => {
-                    self.header.http = Some(status);
-                    true
+                    self.header.http = status;
+                    return field;
                 }
-                None => false,
+                None => Fault::HttpStatus,
             },
             Field::ContentType => {
-                let grpc = value.is_media(GRPC_MEDIA_TYPE);
-                if grpc {
-                    self.header.grpc = true;
+                self.header.grpc = record::Span::from_slice(value).is_media(GRPC_MEDIA_TYPE);
+                if self.header.grpc || (!C::REQUEST && self.header.http != status::Code::OK) {
+                    return field;
                 }
-                grpc || self.is_non_ok()
+                Fault::ContentType
             }
-            Field::Te => value.is_equal(b"trailers"),
-            Field::Encoding => value.is_equal(b"identity"),
-            Field::GrpcStatus => match crate::Code::parse_span(value) {
-                Some(code) => {
-                    self.header.code = code.into_u8();
-                    true
+            Field::Te if value != b"trailers" => Fault::Te,
+            Field::Encoding if value != b"identity" => {
+                if C::REQUEST {
+                    Fault::RequestEncoding
+                } else {
+                    Fault::ResponseEncoding
                 }
-                None => false,
-            },
-            Field::Ignore
-            | Field::Copy
-            | Field::Text
-            | Field::Binary
-            | Field::Authority
-            | Field::Message
-            | Field::Details => true,
+            }
+            Field::GrpcStatus => {
+                self.header.code = crate::Code::parse(value);
+                if self.header.code.is_some() {
+                    return field;
+                }
+                Fault::GrpcStatus
+            }
+            _ => return field,
         };
-        if !valid {
-            let fault = match field {
-                Field::Method => Fault::Method,
-                Field::Path => Fault::Path,
-                Field::HttpStatus => Fault::HttpStatus,
-                Field::ContentType => Fault::ContentType,
-                Field::Encoding => {
-                    if C::REQUEST {
-                        Fault::RequestEncoding
-                    } else {
-                        Fault::ResponseEncoding
-                    }
-                }
-                Field::Te => Fault::Te,
-                Field::GrpcStatus => Fault::GrpcStatus,
-                Field::Scheme | Field::Text | Field::Binary => Fault::Metadata,
-                _ => Fault::Capacity,
-            };
-            self.fault(fault);
-        }
+        self.fault(fault);
+        Field::Ignore
     }
 
-    fn http_status(value: record::Span<'_>) -> Option<status::Code> {
-        let mut bytes = value.iter().copied();
-        match (bytes.next(), bytes.next(), bytes.next(), bytes.next()) {
-            (
-                Some(hundreds @ b'0'..=b'9'),
-                Some(tens @ b'0'..=b'9'),
-                Some(ones @ b'0'..=b'9'),
-                None,
-            ) => {
+    fn http_status(value: &[u8]) -> Option<status::Code> {
+        match *value {
+            [
+                hundreds @ b'0'..=b'9',
+                tens @ b'0'..=b'9',
+                ones @ b'0'..=b'9',
+            ] => {
                 let value = u16::from(hundreds - b'0') * 100
                     + u16::from(tens - b'0') * 10
                     + u16::from(ones - b'0');
@@ -359,8 +276,8 @@ impl Seal<'_> {
         }
     }
 
-    pub(super) fn require<C: block::Initial>(&mut self) {
-        let required = match self.kind() {
+    pub(super) fn finish<C: block::Initial>(mut self) -> Result<Header, Error> {
+        let required = match self.kind {
             block::Kind::Initial if C::REQUEST => [
                 (Flag::Method, Fault::Method),
                 (Flag::Path, Fault::Path),
@@ -368,7 +285,7 @@ impl Seal<'_> {
                 (Flag::Te, Fault::Te),
             ]
             .as_slice(),
-            block::Kind::Initial if self.is_non_ok() => {
+            block::Kind::Initial if self.header.http != status::Code::OK => {
                 [(Flag::HttpStatus, Fault::HttpStatus)].as_slice()
             }
             block::Kind::Initial => [
@@ -383,17 +300,19 @@ impl Seal<'_> {
             }
         };
         for &(flag, fault) in required {
-            if self.flags & flag as u16 == 0 {
+            if self.header.flags & flag as u16 == 0 {
                 self.fault(fault);
             }
+        }
+        match self.fault {
+            Fault::None => Ok(self.header),
+            fault => Err(Error::Stored(fault)),
         }
     }
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Span>() == 8);
     assert!(PREFIX == 25);
-    assert!(align_of::<Header>() == 1);
     assert!(core::mem::size_of::<Option<crate::Code>>() == 1);
-    assert!(core::mem::size_of::<Seal<'_>>() == 2 * size_of::<usize>());
+    assert!(core::mem::size_of::<Seal>() == size_of::<usize>());
 };

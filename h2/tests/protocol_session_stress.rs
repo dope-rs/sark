@@ -6,10 +6,7 @@ use common::{
         session::{Frame, Wire},
     },
 };
-use sark_h2::{
-    conn::Continuation,
-    frame::numbers::{Length, Type},
-};
+use sark_h2::conn::Continuation;
 use sark_http::field::metadata::block::Plan;
 use sark_http::literal;
 
@@ -24,11 +21,7 @@ use sark_core::manifold::{
 use sark_h2::{
     conn::{Error, event::Event},
     frame,
-    frame::{
-        Ack,
-        layout::Header,
-        numbers::{ErrorCode, Flags},
-    },
+    frame::{Ack, numbers::ErrorCode},
     stream::Id,
 };
 
@@ -190,41 +183,19 @@ fn late_reset_frames() {
 
 #[test]
 fn rejects_declared_size() {
-    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    let mut hdr = Vec::new();
-    hdr.extend_from_slice(
-        &Header {
-            length: Length::new(16_777_000).expect("fixture domain"),
-            kind: Type::Data,
-            flags: Flags(0),
-            stream_id: Id::FIRST_CLIENT,
-        }
-        .wire_bytes(),
-    );
-    assert!(matches!(
-        conn.ingress().ingest(&hdr),
-        Err(Error::FrameLimit {
-            kind: 0,
-            actual: 16_777_000,
-            limit: 16_384,
-        })
-    ));
-}
-
-#[test]
-fn rejects_unknown_size() {
-    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    let big: u32 = 16_777_000;
-    let mut hdr = vec![(big >> 16) as u8, (big >> 8) as u8, big as u8, 0xFF, 0x00];
-    hdr.extend_from_slice(&0u32.to_be_bytes());
-    assert!(matches!(
-        conn.ingress().ingest(&hdr),
-        Err(Error::FrameLimit {
-            kind: 0xff,
-            actual: 16_777_000,
-            limit: 16_384,
-        })
-    ));
+    let [_, a, b, c] = 16_777_000u32.to_be_bytes();
+    for (kind, stream) in [(0, 1), (0xff, 0)] {
+        let mut conn = Session::<Plan>::try_connect().expect("server");
+        let header = [a, b, c, kind, 0, 0, 0, 0, stream];
+        assert_eq!(
+            conn.ingress().ingest(&header[..]).err(),
+            Some(Error::FrameLimit {
+                kind,
+                actual: 16_777_000,
+                limit: 16_384,
+            })
+        );
+    }
 }
 
 #[test]
@@ -274,7 +245,7 @@ fn caps_continuations() {
 #[test]
 fn default_caps_streams() {
     let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    assert_eq!(conn.state().local().max_concurrent_streams, Some(256));
+    assert_eq!(conn.state().local().max_concurrent_streams.get(), 256);
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     let mut id = 1u32;
     for _ in 0..256 {

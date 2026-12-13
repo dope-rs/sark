@@ -6,7 +6,7 @@ use dope_quic::{
         varint,
     },
 };
-use o3::depot::map::keyed::{self, ring};
+use o3::depot::map::keyed;
 
 use crate::frame;
 
@@ -18,8 +18,9 @@ pub(crate) struct Keyed<B> {
     pub(crate) id: Id,
 }
 
-pub(crate) const fn home(id: u64) -> u64 {
-    id.wrapping_add((id >> Kind::BITS) >> FRONT.trailing_zeros())
+pub(crate) fn home(id: u64) -> u64 {
+    let lap = (id >> Kind::BITS) >> FRONT.trailing_zeros();
+    u64::from((id as u32).wrapping_add(lap as u32))
 }
 
 impl<B> keyed::Probe<Keyed<B>> for Id {
@@ -40,12 +41,6 @@ impl<B> keyed::Key<Keyed<B>> for Id {
             body: rest,
             id: self,
         }
-    }
-}
-
-impl<B> ring::Serial<Keyed<B>> for Id {
-    fn ordinal(self) -> u64 {
-        self.get() >> Kind::BITS
     }
 }
 

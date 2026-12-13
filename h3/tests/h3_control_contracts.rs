@@ -99,6 +99,30 @@ fn sent_goaway_order() {
 }
 
 #[test]
+fn critical_direction() {
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
+    let mut control = conn.control();
+    let wrong = Err(Error::StreamKind { stream_id: 0 });
+    assert_eq!(control.open_encoder(Id::ZERO), wrong);
+    control.open(Id::new(3).expect("control")).expect("control");
+    control
+        .open_encoder(Id::new(7).expect("encoder"))
+        .expect("encoder");
+    control
+        .open_decoder(Id::new(11).expect("decoder"))
+        .expect("decoder");
+    assert_eq!(control.open(Id::ZERO), wrong);
+    assert_eq!(control.open_decoder(Id::ZERO), wrong);
+    assert_eq!(
+        control.open_encoder(Id::ZERO),
+        Err(Error::EncoderExists {
+            existing: 7,
+            attempted: 0,
+        })
+    );
+}
+
+#[test]
 fn goaway_rollback() {
     let mut config = options::Config::default();
     config.egress.write_capacity = 2;

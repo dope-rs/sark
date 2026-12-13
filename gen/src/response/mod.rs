@@ -7,10 +7,13 @@ mod mode;
 
 pub(super) use mode::Mode;
 
-pub(super) fn name(paths: &Paths, value: &syn::LitStr) -> proc_macro2::TokenStream {
+pub(super) fn name(paths: &Paths, value: &syn::LitStr) -> (String, proc_macro2::TokenStream) {
     let ns_http = &paths.http;
-    let value = syn::LitByteStr::new(value.value().to_ascii_lowercase().as_bytes(), value.span());
-    quote::quote_spanned! {value.span()=>
-        #ns_http::literal!(#ns_http::field::storage::Lower::try_header(#value))
-    }
+    let mut lower = value.value();
+    lower.make_ascii_lowercase();
+    let name = syn::LitByteStr::new(lower.as_bytes(), value.span());
+    let key = quote::quote_spanned! {value.span()=>
+        #ns_http::literal!(#ns_http::field::Lower::try_header(#name))
+    };
+    (lower, key)
 }

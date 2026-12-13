@@ -4,11 +4,11 @@ use sark_http::{
     field::metadata::{Metadata, block},
     field::{self, Constant as _},
     literal,
+    payload::response::status,
 };
 
 use crate::{
-    Reason, Retained,
-    metadata::{self, sealed},
+    Reason, Retained, metadata,
     protocol::section::{self, Valid},
 };
 
@@ -33,7 +33,7 @@ impl field::Source for Initial<()> {
 
 impl field::Source for Initial<&metadata::Metadata> {
     fn emit<'field, Out: field::Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
-        sealed::emit(self.0, Initial(()).emit(sink)?)
+        self.0.emit(Initial(()).emit(sink)?)
     }
 }
 
@@ -46,30 +46,24 @@ pub struct Head {
 impl Head {
     pub fn from_fields<S: Metadata + ?Sized>(fields: &S) -> Result<Self, crate::Status> {
         let fields = section::build::<block::Response, _>(fields, block::Kind::Initial)?;
-        Self::from_owner(fields)
+        Ok(Self::from_owner(fields)?.0)
     }
 
-    pub(crate) fn from_owner(fields: Retained) -> Result<Self, crate::Status> {
-        let fields = Valid::admit::<block::Response>(fields, block::Kind::Initial)?;
-        if fields.header().has_status() {
+    pub(crate) fn from_owner(
+        fields: Retained,
+    ) -> Result<(Self, status::Code, bool), crate::Status> {
+        let (fields, header) = Valid::admit::<block::Response>(fields, block::Kind::Initial)?;
+        if header.has_status() {
             return Err(crate::Status::new(
                 crate::Code::Internal,
                 Reason::EarlyStatus,
             ));
         }
-        Ok(Self { fields })
-    }
-
-    pub(crate) fn is_grpc(&self) -> bool {
-        self.fields.header().grpc
-    }
-
-    pub(in crate::protocol) fn owner(&self) -> &Valid {
-        &self.fields
+        Ok((Self { fields }, header.http, header.grpc))
     }
 
     pub fn metadata(&self) -> metadata::View<'_> {
-        metadata::View::from(&self.fields)
+        metadata::View::from(self.fields.owner())
     }
 
     pub(crate) fn into_inner(self) -> metadata::Decoded {

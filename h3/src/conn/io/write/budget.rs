@@ -1,4 +1,5 @@
 use o3::depot::array::Index;
+use sark_core::route::fault::Full;
 
 use crate::{
     conn,
@@ -27,70 +28,47 @@ impl WriteClass {
         critical: output::WriteCharge,
         limit: output::WriteCharge,
     ) -> Result<output::WriteCharge, Refusal> {
-        let wire = Self::total(
+        let wire = self.total::<true>(
             retained.wire_bytes,
             regular.wire_bytes,
             critical.wire_bytes,
             limit.wire_bytes,
-        )
-        .map_err(|(retained, added, wait)| {
-            let limit = limit.wire_bytes;
-            let error = match self {
-                Self::Regular => conn::Error::BudgetRegularWire {
-                    retained,
-                    additional: added,
-                    limit,
-                },
-                Self::Critical => conn::Error::BudgetWire {
-                    retained,
-                    additional: added,
-                    limit,
-                },
-            };
-            Refusal::capacity(error, wait)
-        })?;
-        let resident = Self::total(
+        )?;
+        let resident = self.total::<false>(
             retained.resident_bytes,
             regular.resident_bytes,
             critical.resident_bytes,
             limit.resident_bytes,
-        )
-        .map_err(|(retained, added, wait)| {
-            let limit = limit.resident_bytes;
-            let error = match self {
-                Self::Regular => conn::Error::BudgetRegularResident {
-                    retained,
-                    additional: added,
-                    limit,
-                },
-                Self::Critical => conn::Error::BudgetResident {
-                    retained,
-                    additional: added,
-                    limit,
-                },
-            };
-            Refusal::capacity(error, wait)
-        })?;
+        )?;
         Ok(output::WriteCharge::new(wire, resident))
     }
 
-    fn total(
+    fn total<const WIRE: bool>(
+        self,
         retained: usize,
         regular: usize,
         critical: usize,
         limit: usize,
-    ) -> Result<usize, (usize, usize, bool)> {
-        let subtotal = retained
-            .checked_add(regular)
-            .ok_or((retained, regular, false))?;
-        let total = subtotal
-            .checked_add(critical)
-            .ok_or((subtotal, critical, false))?;
-        if total > limit {
-            let added = total - retained;
-            return Err((retained, added, added <= limit));
-        }
-        Ok(total)
+    ) -> Result<usize, Refusal> {
+        let (used, added, wait) = match retained.checked_add(regular) {
+            None => (retained, regular, false),
+            Some(subtotal) => match subtotal.checked_add(critical) {
+                None => (subtotal, critical, false),
+                Some(total) if total <= limit => return Ok(total),
+                Some(total) => {
+                    let added = total - retained;
+                    (retained, added, added <= limit)
+                }
+            },
+        };
+        let full = Full { used, added, limit };
+        let error = match (self, WIRE) {
+            (Self::Regular, true) => conn::Error::BudgetRegularWire(full),
+            (Self::Regular, false) => conn::Error::BudgetRegularResident(full),
+            (Self::Critical, true) => conn::Error::BudgetWire(full),
+            (Self::Critical, false) => conn::Error::BudgetResident(full),
+        };
+        Err(Refusal::capacity(error, wait))
     }
 }
 
@@ -98,7 +76,7 @@ pub(crate) struct WriteBudget {
     pub(in crate::conn::io) retained: output::WriteCharge,
     pub(in crate::conn::io) regular: output::WriteCharge,
     pub(in crate::conn::io) limit: output::WriteCharge,
-    pub(in crate::conn::io) regular_limit: output::WriteCharge,
+    pub(in crate::conn) regular_limit: output::WriteCharge,
 }
 
 impl WriteBudget {

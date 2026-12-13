@@ -1,29 +1,16 @@
-use crate::session::Admitted;
-use std::slice;
-
 use crate::{
     Counted,
+    session::Admitted,
     wire::{
-        output::{self, Encoder, Error, compress, copied, headers::GZIP},
+        output::{Encoder, Error, Grant, Written, compress, copied},
         response::{self, Writer, framing},
     },
 };
-use dope::{
-    core::driver::route::Identity,
-    manifold::network::{
-        conn::{egress::exec, setup},
-        listener::conn::write,
-        wire,
-    },
-    net::link::egress::data,
-};
-use o3::{
-    buffer::{resident::bound, segments, storage},
-    mem::{self, lease},
-};
+use dope::net::link::egress::data;
+use o3::buffer::{segments, storage, write::Digits};
 use sark_core::{
     life::response::{Capture, Record},
-    manifold::{self, task::response::StreamSlot},
+    manifold::task::response::StreamSlot,
 };
 use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
@@ -43,39 +30,18 @@ use sark_http::{
 };
 
 pub(super) mod encoder;
-mod head;
+pub(super) mod head;
 use head::{compressed, written};
 
-type Native<'turn, 'a, 'w, 'd, ID, W, P, K, M, G, N> =
-    crate::Egress<'turn, 'a, 'w, 'd, ID, W, manifold::Content<'d, P>, K, M, N, G>;
-
-type Target<'out, 'turn, 'a, 'w, 'd, ID, W, P, K, M, G, N, const ROOM: usize> =
-    Admitted<&'out mut Native<'turn, 'a, 'w, 'd, ID, W, P, K, M, G, N>, ROOM>;
-
-type Written<'out, 'turn, 'a, 'w, 'd, ID, W, P, K, M, G, N, I> = output::raw::Written<
-    'd,
-    I,
-    mem::Lease<
-        write::raw::Borrowed<'out, Native<'turn, 'a, 'w, 'd, ID, W, P, K, M, G, N>>,
-        lease::Open,
-    >,
->;
+type Target<'e, 'd, N, C, E, A, R, const POLLED: bool, const ROOM: usize> =
+    Encoder<'e, 'd, Admitted<N, ROOM>, C, E, A, R, POLLED>;
 
 impl<
     'e,
     'req,
-    'out,
-    'turn,
-    'a,
-    'w,
-    'd: 'req + 'a + 'w,
-    ID,
-    W,
+    'd: 'req,
+    N,
     P,
-    K,
-    M,
-    G,
-    N: setup::Native<'d>,
     C,
     E,
     A,
@@ -86,24 +52,10 @@ impl<
     R,
     const POLLED: bool,
     const ROOM: usize,
-> dispatch::Transaction<'req, 'd, S, (), Kind>
-    for Encoder<
-        'e,
-        'd,
-        Target<'out, 'turn, 'a, 'w, 'd, ID, W, P, K, M, G, N, ROOM>,
-        C,
-        E,
-        A,
-        R,
-        POLLED,
-    >
+> dispatch::Transaction<'req, 'd, S, (), Kind> for Target<'e, 'd, N, C, E, A, R, POLLED, ROOM>
 where
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    P: data::raw::Payload<'d>,
-    K: Copy + 'd,
-    M: exec::Mode,
-    G: bound::Bound,
+    N: Grant<Body = crate::Content<'d, P>>,
+    P: data::Payload<'d>,
     C: Compression,
     R: PolicyOf,
     E: Capture<dispatch::Sync>,
@@ -115,7 +67,7 @@ where
     const RESIDENT: bool = true;
 
     fn resident<Status: status::Source>(
-        self,
+        mut self,
         status: Status::Value,
         fields: impl field::Source<Application>,
         body: Chunk<'d>,
@@ -137,7 +89,7 @@ where
                 (self.native.0, self.capture),
                 segments::raw::Data::from(body.into_owner()),
             ),
-            Err(error) => output::raw::Written::Rejected(error.into()),
+            Err(error) => Written::Rejected(self.native.0, error.into()),
         }
     }
 
@@ -154,8 +106,8 @@ where
         let code = Status::code(status);
         match self.omit(code, &fields) {
             Ok(false) => self.resident::<_, Counted<S, Kind>, _, _, _>(code, &fields, body),
-            Ok(true) => output::raw::Written::Inline,
-            Err(error) => output::raw::Written::Rejected(error.into()),
+            Ok(true) => Written::Inline(self.native.0),
+            Err(error) => Written::Rejected(self.native.0, error.into()),
         }
     }
 
@@ -171,16 +123,16 @@ where
         let code = Status::code(status);
         match self.omit(code, &fields) {
             Ok(false) => {}
-            Ok(true) => return output::raw::Written::Inline,
-            Err(error) => return output::raw::Written::Rejected(error.into()),
+            Ok(true) => return Written::Inline(self.native.0),
+            Err(error) => return Written::Rejected(self.native.0, error.into()),
         }
         if self.gzip.is_some() && self.date.is_required() {
             return self.resident::<_, Counted<S, Kind>, _, _, _>(code, &fields, body);
         }
         let mut out = Writer::exact(self.native.0.header());
         match self.date.fixed(&mut out, code, &fields, body.len()) {
-            Ok(()) => output::raw::Written::Fixed(body),
-            Err(error) => output::raw::Written::Rejected(error.into()),
+            Ok(()) => Written::Fixed(self.native.0, body),
+            Err(error) => Written::Rejected(self.native.0, error.into()),
         }
     }
 
@@ -190,26 +142,24 @@ where
         fields: impl field::Source<Application>,
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
-        use o3::buffer::write::raw::Slice;
+        use encoded::Prepared as _;
 
         let error = 'write: {
             let code = Status::code(status);
             match self.omit(code, &fields) {
                 Ok(false) => {}
-                Ok(true) => return output::raw::Written::Inline,
+                Ok(true) => return Written::Inline(self.native.0),
                 Err(error) => break 'write error,
             }
             if EXACT {
                 return self.write_exact::<EXACT, _, _, _>(code, &fields, body);
             }
-            use encoded::raw::Prepared as _;
-
             let body = match body.try_prepare() {
                 Ok(prepared) => prepared,
                 Err(error) => break 'write Error::Size(error.discard().into()),
             };
             let limit = body.limit();
-            let (head, count, group) =
+            let (head, count) =
                 match framing::Padded::plan::<R, _>(self.date.response, code, &fields) {
                     Ok(plan) => plan,
                     Err(error) => break 'write Error::Wire(error),
@@ -221,11 +171,8 @@ where
                 });
             };
             let mut out = self.native.0.header();
-            // SAFETY: only a complete head and initialized body advance the count.
-            let (used, spare) = unsafe { out.spare_parts() };
-            let Some(admitted) = spare.get_mut(..total) else {
-                // SAFETY: this is the original limit of the unchanged preparation.
-                let body = match unsafe { body.build_bound(limit) } {
+            let Ok(mut frame) = out.try_stage(total).and_then(|stage| stage.try_split(head)) else {
+                let body = match body.build_bound(limit) {
                     Ok(body) => body,
                     Err(error) => break 'write Error::Build(error),
                 };
@@ -237,107 +184,67 @@ where
                 };
                 return self.resident::<_, Counted<S, Kind>, _, _, _>(code, &fields, body);
             };
-            // SAFETY: the admitted total covers the entire head and the disjoint body limit.
-            let body_out = unsafe { admitted.get_unchecked_mut(head..) };
-            // SAFETY: this target covers the same preparation's admitted limit.
-            let len = match unsafe { body.write_ref(body_out) } {
-                Some(len) => {
-                    drop(body);
-                    len
-                }
-                // SAFETY: the same preparation still owns its admitted target.
-                None => match unsafe { body.write_bound(body_out) } {
-                    Ok(len) => len,
-                    Err(error) => break 'write Error::Build(error),
-                },
-            };
+            let mut payload = frame.body();
+            if let Err(error) = body.write_to(&mut payload) {
+                break 'write Error::Build(storage::BuildError::Build(error));
+            }
+            let len = payload.len();
             if let Some(gzip) = self.gzip.as_deref_mut()
                 && (const { R::POLICY.is_required() } || count == 0)
             {
                 let required = self.date.is_required();
-                // SAFETY: the preparation initialized the returned prefix in this target.
-                let bytes = unsafe { slice::from_raw_parts(body_out.as_ptr().cast(), len) };
-                match compress(gzip, bytes, required) {
+                match compress(gzip, payload.as_ref(), required) {
                     Ok(None) => {}
                     Err(error) => break 'write error,
                     Ok(Some(zipped)) => {
                         let length = framing::Length::bounded(zipped.wire_len());
-                        let width = if let Some(group) = group {
-                            let fields = group.wire();
-                            // SAFETY: the exact length fits the padded width and the only
-                            // growth is the gzip field. Otherwise the renderer checks spare.
-                            unsafe {
-                                if limit >= GZIP.len() {
-                                    head::declared::<_, true, true, false>(
-                                        &self.date, code, fields, &length, 0, admitted,
-                                    )
-                                } else {
-                                    head::declared::<_, true, false, false>(
-                                        &self.date, code, fields, &length, 0, spare,
-                                    )
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some((width, _)) = width {
-                            *used += width;
-                            if count != 0 {
-                                break 'write Error::Encoding { actual: count + 1 };
-                            }
-                        } else if let Err(error) = self.date.gzip(
-                            &mut Writer::exact(out.reborrow()),
-                            code,
-                            &fields,
-                            &length,
-                        ) {
+                        let mut out = Writer::exact(out);
+                        if let Err(error) = self.date.gzip(&mut out, code, &fields, &length) {
                             break 'write error;
                         }
-                        let mut out = Writer::exact(out);
                         let body = compressed::<POLLED>(&mut out, self.capture, zipped, len);
                         return written(self.native.0, body);
                     }
                 }
             }
-            // SAFETY: the original admission includes the padded head.
-            let head_out = unsafe { admitted.get_unchecked_mut(..head) };
-            let padded = framing::Padded(len);
-            let encoded = if let Some(group) = group {
-                // SAFETY: the padded plan and renderer use the same field and wire widths.
-                unsafe { head::write_padded(&self.date, code, group.wire(), padded, head_out) };
+            let encoded = if let Some(count) = head::grouped(
+                &self.date,
+                code,
+                &fields,
+                &Digits::padded(len),
+                &[],
+                &mut frame.head(),
+            ) {
                 count != 0
             } else {
-                let mut target = Slice::uninit(head_out);
-                let encoded = match self.date.framed::<_, _, bool>(
-                    &mut Writer::exact(target.reborrow()),
+                match self.date.framed(
+                    &mut Writer::exact(frame.head()),
                     code,
                     &fields,
-                    padded,
+                    framing::Padded(len),
                 ) {
                     Ok(encoded) => encoded,
                     Err(error) => break 'write Error::Wire(error),
-                };
-                let actual = target.len();
-                if actual != head {
-                    break 'write Error::Wire(response::Error::HeadLength {
-                        expected: head,
-                        actual,
-                    });
                 }
-                encoded
             };
-            *used += head + len;
+            if let Err(error) = frame.try_commit() {
+                let (required, actual) = error.into_parts();
+                break 'write Error::Wire(response::Error::HeadLength {
+                    expected: required.get(),
+                    actual,
+                });
+            }
             if let Err(error) = self.date.identity(encoded) {
                 break 'write error;
             }
             copied::<POLLED>(self.capture, len, len, evidence::Cause::Inline);
-            return output::raw::Written::Inline;
+            return Written::Inline(self.native.0);
         };
-        output::raw::Written::Rejected(error.into())
+        Written::Rejected(self.native.0, error.into())
     }
 
     fn stream<Status: status::Source>(
-        self,
+        mut self,
         status: Status::Value,
         fields: impl field::Source<Application>,
         source: Option<S>,
@@ -348,7 +255,7 @@ where
         let code = Status::code(status);
         let content = match self.date.content(code) {
             Ok(content) => content,
-            Err(error) => return output::raw::Written::Rejected(error.into()),
+            Err(error) => return Written::Rejected(self.native.0, error.into()),
         };
         let length = content.length::<S, Kind>(code, source.as_ref());
         let declined =
@@ -375,7 +282,7 @@ where
                 .map_err(Error::Wire)
         };
         if let Err(error) = head {
-            return output::raw::Written::Rejected(error.into());
+            return Written::Rejected(self.native.0, error.into());
         }
         let source = source.map(|stream| {
             let mut count = S::Count::default();
@@ -385,78 +292,38 @@ where
             (stream, count)
         });
         match self.stream.insert(source) {
-            Some(member) => output::raw::Written::Stream(member),
-            None => output::raw::Written::Inline,
+            Some(member) => Written::Stream(self.native.0, member),
+            None => Written::Inline(self.native.0),
         }
     }
 }
 
-impl<
-    'place,
-    'e,
-    'out,
-    'turn,
-    'a,
-    'w,
-    'd: 'a + 'w,
-    ID,
-    W,
-    P,
-    K,
-    M,
-    G,
-    N: setup::Native<'d>,
-    C,
-    E,
-    A,
-    S,
-    Key,
-    Member,
-    R,
-    const POLLED: bool,
-    const ROOM: usize,
-> Destination<'place, 'd, S, ()>
-    for Encoder<
-        'e,
-        'd,
-        Target<'out, 'turn, 'a, 'w, 'd, ID, W, P, K, M, G, N, ROOM>,
-        C,
-        E,
-        A,
-        R,
-        POLLED,
-    >
+impl<'place, 'e, 'd, N, P, C, E, A, S, Key, Member, R, const POLLED: bool, const ROOM: usize>
+    Destination<'place, 'd, S, ()> for Target<'e, 'd, N, C, E, A, R, POLLED, ROOM>
 where
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    P: data::raw::Payload<'d>,
-    K: Copy + 'd,
-    M: exec::Mode,
-    G: bound::Bound,
+    N: Grant<Body = crate::Content<'d, P>>,
+    P: data::Payload<'d>,
     C: Compression,
     E: Capture<dispatch::Sync>,
     A: StreamSlot<S, Owner = Option<(Key, Member)>>,
     R: PolicyOf,
 {
-    type Place = (
-        &'out mut Native<'turn, 'a, 'w, 'd, ID, W, P, K, M, G, N>,
-        &'e mut E,
-    );
-    type Stored = Written<'out, 'turn, 'a, 'w, 'd, ID, W, P, K, M, G, N, (Key, Member)>;
+    type Place = (N, &'e mut E);
+    type Stored = Written<'d, (Key, Member), N>;
 
-    fn empty(_: Self::Place) -> Self::Stored {
-        output::raw::Written::Inline
+    fn empty((native, _): Self::Place) -> Self::Stored {
+        Written::Inline(native)
     }
 
     fn owned((native, _): Self::Place, body: storage::NonEmpty<Vec<u8>>) -> Self::Stored {
-        output::raw::Written::External(native.stage_body(body))
+        native.stage(body)
     }
 
     fn allocated(
         (native, _): Self::Place,
         body: storage::NonEmpty<storage::Owned>,
     ) -> Self::Stored {
-        output::raw::Written::External(native.stage_body(body))
+        native.stage(body)
     }
 
     fn shared<const COPIED: bool>(
@@ -469,7 +336,7 @@ where
         {
             *record = Record::Copied(evidence::Copy::borrowed(body.len().get()));
         }
-        output::raw::Written::External(native.stage_body(body))
+        native.stage(body)
     }
 
     fn retained<const INPUT: bool>(
@@ -482,18 +349,18 @@ where
         {
             *record = Record::Linked;
         }
-        output::raw::Written::External(native.stage_body(body))
+        native.stage(body)
     }
 
     fn fixed<const DEFERRED: bool>(
         (native, _): Self::Place,
         body: storage::NonEmpty<&'d [u8]>,
     ) -> Self::Stored {
-        let body = fixed::Body::new(body.into_storage());
+        let body = body.into_storage();
         if DEFERRED {
-            output::raw::Written::Fixed(body)
+            Written::Fixed(native, fixed::Body::new(body))
         } else {
-            output::raw::Written::External(native.stage_body(body))
+            native.stage(body)
         }
     }
 }

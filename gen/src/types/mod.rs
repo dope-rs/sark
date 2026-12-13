@@ -41,7 +41,6 @@ pub(super) enum ValueKind {
     U64,
     Bool,
     Encoding,
-    Query,
 }
 
 #[repr(transparent)]
@@ -128,32 +127,36 @@ impl<'a> View<'a> {
     }
 
     pub(super) fn kind(&self) -> syn::Result<ValueKind> {
-        let inner = self.value();
-        if Self::new(inner).is_named("Shared") {
-            return Ok(ValueKind::Bytes);
+        Self::new(self.value()).builtin().ok_or_else(|| {
+            syn::Error::new_spanned(
+                self.ty,
+                "request fields require Shared, u8, u16, usize, u64, or bool, optionally Option; accept-encoding also supports Option<Qualities>",
+            )
+        })
+    }
+
+    pub(super) fn builtin(&self) -> Option<ValueKind> {
+        let syn::Type::Path(path) = self.ty else {
+            return None;
+        };
+        let name = path.path.segments.last()?.ident.unraw();
+        if name == "Shared" {
+            Some(ValueKind::Bytes)
+        } else if name == "u8" {
+            Some(ValueKind::U8)
+        } else if name == "u16" {
+            Some(ValueKind::U16)
+        } else if name == "usize" {
+            Some(ValueKind::Usize)
+        } else if name == "u64" {
+            Some(ValueKind::U64)
+        } else if name == "bool" {
+            Some(ValueKind::Bool)
+        } else if name == "Qualities" {
+            Some(ValueKind::Encoding)
+        } else {
+            None
         }
-        if Self::new(inner).is_named("u8") {
-            return Ok(ValueKind::U8);
-        }
-        if Self::new(inner).is_named("u16") {
-            return Ok(ValueKind::U16);
-        }
-        if Self::new(inner).is_named("usize") {
-            return Ok(ValueKind::Usize);
-        }
-        if Self::new(inner).is_named("u64") {
-            return Ok(ValueKind::U64);
-        }
-        if Self::new(inner).is_named("bool") {
-            return Ok(ValueKind::Bool);
-        }
-        if Self::new(inner).is_named("Qualities") {
-            return Ok(ValueKind::Encoding);
-        }
-        Err(syn::Error::new_spanned(
-            self.ty,
-            "request fields require Shared, u8, u16, usize, u64, or bool, optionally Option; accept-encoding also supports Option<Qualities>",
-        ))
     }
 }
 

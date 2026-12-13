@@ -2,10 +2,10 @@ pub(super) mod queued;
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use std::iter;
+use std::{iter, mem};
 
 use crate::{
-    app::{route::Method, serve, spec::Spec},
+    app::{serve, spec::Spec},
     macros::tokens::local,
     runtime::paths::Paths,
 };
@@ -34,8 +34,7 @@ impl Flat {
         producer: usize,
     ) -> TokenStream {
         let h1 = &paths.h1;
-        let flat = &self.name;
-        let future = task.phase("Future");
+        let future = case(&self.name, &task.phase("Future"));
         let maker = syn::Index::from(producer);
         let [tasks, quotas, makers, state, timer] =
             ["tasks", "quotas", "task_producers", "state", "timer"].map(local);
@@ -43,16 +42,77 @@ impl Flat {
         quote! {
             let mut app = self.project();
             let mut pool = app.#tasks.as_mut().reborrow();
-            let (admitted, (), quota) = #h1::session::raw::Reserve::reserve((&mut pool, ()), #quota)?;
-            let (key, _) = admitted.insert(#flat::#future {
-                future: (app.#makers.#maker)((request, *app.#state, *app.#timer)),
-                id,
-                response,
-            });
-            quota.charge();
-            #h1::session::output::Activity::park(active, key);
-            Ok(())
+            let permit = match #h1::session::serve::Reserve::reserve((&mut pool, ()), #quota) {
+                ::core::result::Result::Ok(permit) => permit,
+                ::core::result::Result::Err(reason) => return active.reject(reason),
+            };
+            let future = (app.#makers.#maker)((request, *app.#state, *app.#timer));
+            active.install(permit, (#future, future, id, response).into())
         }
+    }
+}
+
+pub(super) fn select(
+    paths: &Paths,
+    flat: &syn::Ident,
+    value: TokenStream,
+    arm: &syn::Ident,
+    arms: &[TokenStream],
+) -> TokenStream {
+    let core = &paths.core;
+    let body = dispatch(&quote!(#core::o3::base::Either), arm, arms);
+    quote! {{
+        let ::core::option::Option::Some(#arm) = #flat::project(#value).task.select()
+        else { ::core::unreachable!("vacant") };
+        #body
+    }}
+}
+
+pub(super) fn dispatch(
+    either: &TokenStream,
+    arm: &syn::Ident,
+    arms: &[TokenStream],
+) -> TokenStream {
+    match arms {
+        [] => quote!(::core::unreachable!("task")),
+        [body] => body.clone(),
+        _ => {
+            let (left, right) = arms.split_at(arms.len() / 2);
+            let left = dispatch(either, arm, left);
+            let right = dispatch(either, arm, right);
+            quote! {
+                match #arm.split() {
+                    #either::Left(#arm) => { #left }
+                    #either::Right(#arm) => { #right }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn shape(slot: &TokenStream, leaves: &[TokenStream]) -> TokenStream {
+    match leaves {
+        [] => unreachable!("shape"),
+        [ty] => quote!(#slot::Leaf<#ty>),
+        _ => {
+            let (left, right) = leaves.split_at(leaves.len() / 2);
+            let left = shape(slot, left);
+            let right = shape(slot, right);
+            quote!(#slot::Fork<#left, #right>)
+        }
+    }
+}
+
+pub(super) fn path(slot: &TokenStream, index: usize, len: usize) -> TokenStream {
+    let mid = len / 2;
+    if len == 1 {
+        quote!(())
+    } else if index < mid {
+        let child = path(slot, index, mid);
+        quote!(#slot::Left<#child>)
+    } else {
+        let child = path(slot, index - mid, len - mid);
+        quote!(#slot::Right<#child>)
     }
 }
 
@@ -64,23 +124,17 @@ pub(super) fn name(spec: &Spec, queued: bool) -> syn::Ident {
     )
 }
 
-pub(super) fn completed(name: &syn::Ident) -> syn::Ident {
-    format_ident!("{}Completed", name)
-}
-
 pub(super) fn case(name: &syn::Ident, variant: &syn::Ident) -> syn::Ident {
     format_ident!("{}{}Case", name, variant)
 }
 
-pub(super) fn end(task: serve::Task<'_, '_>) -> syn::Ident {
+pub(super) fn end(task: serve::Task<'_, '_>, ends: &mut (bool, bool)) -> (syn::Ident, bool) {
     if task.quota().is_some() {
-        task.phase("End")
+        (task.phase("End"), true)
     } else if task.is_stream() {
-        format_ident!("EndAsync")
-    } else if matches!(task.route.mode, serve::Mode::Stream { .. }) {
-        format_ident!("EndSync")
+        (format_ident!("EndAsync"), !mem::replace(&mut ends.0, true))
     } else {
-        format_ident!("EndFixed")
+        (format_ident!("EndSync"), !mem::replace(&mut ends.1, true))
     }
 }
 
@@ -141,15 +195,15 @@ pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>
     let h1 = &paths.h1;
     let core = &paths.core;
     let flat = name(spec, false);
-    let project = format_ident!("{}Projection", flat);
+    let slot = quote!(#core::o3::mem::slot);
+    let child = quote!(#ns::dope_fiber::task::context::Child);
     let lifetime = (!exec.fibers().is_empty()).then(|| quote!('d,));
     let mut params = Vec::new();
     let mut args = Vec::new();
     let mut variants = Vec::new();
-    let mut ends = Vec::new();
+    let mut ends = (false, false);
     let mut cases = Vec::new();
     let mut impls = Vec::new();
-    let mut heads = Vec::new();
     let state = spec.state.ty();
     for task in exec.queued() {
         let case = case(&flat, &task.phase("Task"));
@@ -158,31 +212,29 @@ pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>
             struct #case;
         });
         if let serve::Mode::Fiber { fiber, .. } = &task.route.mode {
-            let future = task.phase("Future");
-            let head = task.phase("Head");
+            let future = self::case(&flat, &task.phase("Future"));
             let f = task.phase("F");
             let o = task.phase("O");
             let actual = &fiber.future;
-            let output = quote!(<#actual as #ns::dope::core::executor::task::Fiber<'d>>::Output);
+            let output = quote!(<#actual as #ns::dope_fiber::task::Fiber<'d>>::Output);
+            let id = quote!(#http::request::Id<'d>);
+            let context = quote!(#h1::wire::response::Context);
             params.push(quote!(#f));
             params.push(quote!(#o));
             args.push(quote!(#actual));
             args.push(output);
-            variants.push(quote! {
-                #future {
-                    #[pin]
-                    future: #f,
-                    id: #http::request::Id<'d>,
-                    response: #h1::wire::response::Context,
-                },
-                #head {
-                    completed: #o,
-                    id: #http::request::Id<'d>,
-                    response: #h1::wire::response::Context,
-                },
-            });
-            heads.push((case.clone(), o, head));
-            if !fiber.stream || task.route.entry.method == Method::Head {
+            cases.push(quote!(struct #future;));
+            variants.push(quote!(#child<#f, (#id, #context)>));
+            impls.push((
+                quote!((#future, #f, #id, #context)),
+                quote!(#child { child: value.1, metadata: (value.2, value.3) }),
+            ));
+            variants.push(quote!(#child<(), (#o, #id, #context)>));
+            impls.push((
+                quote!((#case, #o, #id, #context)),
+                quote!(#child { child: (), metadata: (value.1, value.2, value.3) }),
+            ));
+            if !task.route.is_streaming() {
                 continue;
             }
         }
@@ -190,75 +242,40 @@ pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>
         let route = quote!(<#route as #core::manifold::Route<#state>>);
         args.push(quote!(#route::Stream<'d>));
         args.push(quote!(<#route::Stream<'d> as #http::payload::response::dispatch::Extent<#route::Kind>>::Count));
-        let body = task.phase("Body");
         let s = task.phase("S");
         let count = task.phase("Count");
-        let end = end(task);
+        let (end, emit) = end(task, &mut ends);
         params.push(quote!(#s));
         params.push(quote!(#count));
-        variants.push(quote! {
-            #body {
-                #[pin]
-                stream: #s,
-                counter: #count,
-            },
-        });
+        variants.push(quote!(#child<#s, #count>));
         impls.push((
             quote!(#core::manifold::task::Body<#case, (#s, #count), ()>),
-            quote! {
-                let (stream, counter) = value.stream;
-                Self::#body { stream, counter }
-            },
+            quote!(#child { child: value.stream.0, metadata: value.stream.1 }),
         ));
-        if !ends.contains(&end) {
+        if emit {
             let end_case = self::case(&flat, &end);
             cases.push(quote! {
                 #[derive(Clone, Copy)]
                 struct #end_case;
             });
-            impls.push((
-                quote!(#end_case),
-                quote! {
-                    let _ = value;
-                    Self::#end {}
-                },
-            ));
-            variants.push(quote! {
-                #end {},
-            });
-            ends.push(end);
+            variants.push(quote!(#end_case));
+            impls.push((quote!(#end_case), quote!(value)));
         }
     }
     if variants.is_empty() {
         return Flat::empty(flat);
     }
-    let impls = impls.into_iter().map(|(source, body)| {
+    let count = variants.len();
+    let word = serve::tag_repr(count);
+    let shape = shape(&slot, &variants);
+    let impls = impls.into_iter().enumerate().map(|(idx, (source, body))| {
+        let path = path(&slot, idx, count);
         quote! {
             impl<#lifetime #(#params),*> ::core::convert::From<#source>
                 for #flat<#lifetime #(#params),*>
             {
                 fn from(value: #source) -> Self {
-                    #body
-                }
-            }
-        }
-    });
-    let heads = heads.into_iter().map(|(case, value, head)| {
-        quote! {
-            // SAFETY: each constructor writes the exact supplied slot once before pinning.
-            unsafe impl<#lifetime #(#params),*> #h1::session::raw::Install<
-                'd, #flat<#lifetime #(#params),*>
-            > for #case {
-                type Reply = #value;
-
-                fn defer<'slot>(
-                    self,
-                    place: #core::o3::mem::slot::Vacant<'slot, #flat<#lifetime #(#params),*>>,
-                    reply: #core::o3::mem::slot::Occupied<'_, Self::Reply>,
-                    id: #http::request::Id<'d>,
-                    response: #h1::wire::response::Context,
-                ) -> #core::o3::mem::slot::Occupied<'slot, #flat<#lifetime #(#params),*>> {
-                    place.insert(#flat::#head { completed: reply.into_inner(), id, response })
+                    Self { task: #slot::Sum::new::<#path>(#body) }
                 }
             }
         }
@@ -266,12 +283,12 @@ pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>
     Flat {
         definition: quote! {
             #(#cases)*
-            #[#ns::pin_project::pin_project(project = #project)]
-            enum #flat<#lifetime #(#params),*> {
-                #(#variants)*
+            #[::pin_project::pin_project]
+            struct #flat<#lifetime #(#params),*> {
+                #[pin]
+                task: #slot::Sum<#shape, #word>,
             }
             #(#impls)*
-            #(#heads)*
         },
         ty: quote!(#flat<#lifetime #(#args),*>),
         inferred: TokenStream::new(),

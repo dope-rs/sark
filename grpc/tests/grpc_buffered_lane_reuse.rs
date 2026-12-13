@@ -3,10 +3,9 @@ pub mod common;
 use common::{
     codec::Frames as _,
     grpc::{
-        call::egress::reply::Reply,
         session::{StreamReq, SumReply, SumRequest},
         settings::Settings,
-        wire::Peer,
+        wire::{Peer, deadline::Response},
     },
 };
 use std::ops::ControlFlow;
@@ -36,13 +35,11 @@ fn cancel_and_reuse() {
         move |context, listener| settings.try_serve(context, listener, ()),
         |address| {
             let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
+            let path = b"/benchmark.BenchmarkService/GetSum";
             let pending = peer
                 .client
                 .egress()
-                .request_key(
-                    Peer::try_headers(b"/benchmark.BenchmarkService/GetSum").expect("headers"),
-                    Boundary::More,
-                )
+                .request_key(Peer::try_headers(path).expect("headers"), Boundary::More)
                 .expect("first lane");
             peer.client.ping(*b"admitted").expect("admission fence");
             peer.try_flush().expect("request headers");
@@ -71,15 +68,12 @@ fn cancel_and_reuse() {
             ));
             peer.try_flush().expect("partial request bytes");
 
-            let reply = Reply::try_reuse(
-                &mut peer,
-                b"/benchmark.BenchmarkService/GetSum",
-                &[&sum],
-                true,
-            )
-            .expect("second lane");
-            assert_eq!(reply.status().expect("status").code(), Code::Ok);
-            assert_eq!(reply.messages, [SumReply { result: 3 }.encode_to_vec()]);
+            let reply = Response::try_reuse(&mut peer, path, &[&sum]).expect("second lane");
+            assert_eq!(reply.code, Some(Code::Ok));
+            assert_eq!(
+                reply.body.try_messages().expect("sum"),
+                [SumReply { result: 3 }.encode_to_vec()]
+            );
             peer.client
                 .egress()
                 .try_cancel(pending, ErrorCode::Cancel)
@@ -91,50 +85,38 @@ fn cancel_and_reuse() {
                 count: 2,
             }
             .encode_to_vec();
-            let reply = Reply::try_reuse(
+            let reply = Response::try_reuse(
                 &mut peer,
                 b"/benchmark.BenchmarkService/StreamSum",
                 &[&stream],
-                true,
             )
             .expect("same connection reuse");
-            assert_eq!(reply.status().expect("status").code(), Code::Ok);
+            assert_eq!(reply.code, Some(Code::Ok));
             assert_eq!(
-                reply.messages,
-                [
-                    SumReply { result: 5 }.encode_to_vec(),
-                    SumReply { result: 6 }.encode_to_vec(),
-                ]
+                reply.body.try_messages().expect("stream"),
+                [5, 6].map(|result| SumReply { result }.encode_to_vec())
             );
 
+            let input = sum.as_slice();
             for (messages, code) in [
                 (&[][..], Code::InvalidArgument),
-                (&[sum.as_slice(), sum.as_slice()][..], Code::InvalidArgument),
-                (
-                    &[sum.as_slice(), sum.as_slice(), sum.as_slice()][..],
-                    Code::ResourceExhausted,
-                ),
+                (&[input; 2][..], Code::InvalidArgument),
+                (&[input; 3][..], Code::ResourceExhausted),
                 (&[b"\x08\x80".as_slice()][..], Code::Internal),
+                (&[input][..], Code::Ok),
             ] {
-                let reply = Reply::try_reuse(
-                    &mut peer,
-                    b"/benchmark.BenchmarkService/GetSum",
-                    messages,
-                    true,
-                )
-                .expect("typed input failure");
-                assert_eq!(reply.status().expect("status").code(), code);
-                assert!(reply.messages.is_empty());
+                let reply =
+                    Response::try_reuse(&mut peer, path, messages).expect("reuse input lanes");
+                assert_eq!(reply.code, Some(code));
+                if code == Code::Ok {
+                    assert_eq!(
+                        reply.body.try_messages().expect("sum"),
+                        [SumReply { result: 3 }.encode_to_vec()]
+                    );
+                } else {
+                    assert!(reply.body.is_empty());
+                }
             }
-            let reply = Reply::try_reuse(
-                &mut peer,
-                b"/benchmark.BenchmarkService/GetSum",
-                &[&sum],
-                true,
-            )
-            .expect("reclaimed input lanes");
-            assert_eq!(reply.status().expect("status").code(), Code::Ok);
-            assert_eq!(reply.messages, [SumReply { result: 3 }.encode_to_vec()]);
         },
         |result| result.expect("gRPC server"),
     )

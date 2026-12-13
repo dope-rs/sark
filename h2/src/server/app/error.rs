@@ -15,9 +15,9 @@ impl<A> Error<A> {
 }
 
 impl<A: fmt::Debug> Error<A> {
-    pub fn report<C, R>(&self, report: &mut R, scope: Scope<C, stream::Key>)
+    pub fn report<C, R>(&self, report: &mut R, scope: Scope<C, crate::Key>)
     where
-        R: Report<C, stream::Key, crate::conn::Error>,
+        R: Report<C, crate::Key, crate::conn::Error>,
     {
         match self {
             Self::Connection(error) => report.protocol(scope, error),
@@ -44,4 +44,4 @@ use std::fmt;
 
 use sark_core::life::session::report::{Report, Scope};
 
-use crate::{frame::numbers, stream};
+use crate::frame::numbers;

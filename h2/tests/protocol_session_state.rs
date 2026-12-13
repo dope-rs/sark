@@ -1,4 +1,5 @@
 use crate::common::protocol::Session;
+use common::capacity::RESPONSE_OK;
 use common::{
     hpack::{Fields, GET},
     protocol::{
@@ -6,171 +7,83 @@ use common::{
         session::{Frame, Wire},
     },
 };
-use sark_h2::frame::numbers::{Length, Type};
-
-use crate::common::headers::entry;
 pub mod common;
 
-use sark_core::manifold::stream::Boundary;
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h2::{
     conn::{Error, Protocol},
-    frame,
-    frame::{
-        layout::Header,
-        numbers::{ErrorCode, Flags},
-    },
-    stream,
-    stream::Id,
+    frame::{self, numbers::ErrorCode},
+    stream::{self, Id},
 };
-use sark_http::field::metadata::block::Plan;
-use sark_http::field::metadata::map::record::Entry;
-use sark_http::literal;
+use sark_http::field::metadata::{block::Plan, map::record::Entry};
 
 #[test]
-fn idle_data_is_conn_error() {
-    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    assert!(matches!(
-        conn.ingress()
-            .ingest(&Frame::new(7, b"x").try_data(Boundary::More).expect("protocol fixture")),
-        Err(Error::Protocol(Protocol::Idle(id))) if id == Id::new(7).expect("fixture domain")
-    ));
-}
-
-#[test]
-fn idle_reset_is_conn_error() {
-    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    assert!(matches!(
-        conn.ingress()
-            .ingest(&Control::new(7).try_reset(ErrorCode::Cancel).expect("protocol fixture")),
-        Err(Error::Protocol(Protocol::Idle(id))) if id == Id::new(7).expect("fixture domain")
-    ));
-}
-
-#[test]
-fn idle_window_errors() {
-    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    assert!(matches!(
-        conn.ingress().ingest(&Control::new(7).try_window(100).expect("protocol fixture")),
-        Err(Error::Protocol(Protocol::Idle(id))) if id == Id::new(7).expect("fixture domain")
-    ));
-}
-
-#[test]
-fn reset_rejects_frames() {
-    let block = Fields::new(&GET).try_encode().expect("GET fixture");
-    let request = Frame::new(1, &block)
-        .try_headers(Boundary::More, frame::Block::End)
-        .expect("open request");
-    for (case, data) in [
-        ("reset_data_emits_closed", true),
-        ("reset_headers_close", false),
+fn idle_frames() {
+    for wire in [
+        Frame::new(7, b"x").try_data(Boundary::More).expect("data"),
+        Control::new(7).try_reset(ErrorCode::Cancel).expect("reset"),
+        Control::new(7).try_window(100).expect("window"),
     ] {
-        let mut conn = Session::<Plan>::try_connect().expect(case);
-        let _ = conn.ingress().ingest(&request).expect(case);
-        assert!(
-            Session::new(&mut conn)
-                .try_event()
-                .expect("decode input")
-                .is_some(),
-            "{case}: request event"
-        );
-        let key = conn
-            .state()
-            .streams()
-            .get(Id::FIRST_CLIENT)
-            .map(|(key, _)| key)
-            .expect(case);
-        conn.egress()
-            .try_cancel(key, ErrorCode::Cancel)
-            .expect(case);
-        assert!(
-            !conn.state().streams().get(Id::FIRST_CLIENT).is_some(),
-            "{case}: cancelled stream"
-        );
-        conn.consume(usize::MAX);
-
-        let window = data.then(|| conn.state().flow().recv_window().value());
-        let late = if data {
-            Frame::new(1, b"x").try_data(Boundary::More)
-        } else {
-            Frame::new(1, &block).try_headers(Boundary::End, frame::Block::End)
-        };
-        let _ = conn.ingress().ingest(&late.expect(case)).expect(case);
-        assert_eq!(
-            Wire::new(conn.protocol().output().0)
-                .try_reset()
-                .expect(case),
-            Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
-            "{case}"
-        );
-        if let Some(window) = window {
-            assert_eq!(
-                conn.state().flow().recv_window().value(),
-                window - 1,
-                "{case}"
-            );
-        }
+        let mut conn = Session::<Plan>::try_connect().expect("server");
+        assert!(matches!(
+            conn.ingress().ingest(&wire),
+            Err(Error::Protocol(Protocol::Idle(id))) if id.into_u32() == 7
+        ));
     }
 }
 
 #[test]
-fn closed_rejects_frames() {
-    let block = Fields::new(&GET).try_encode().expect("GET fixture");
-    let request = Frame::new(1, &block)
-        .try_headers(Boundary::End, frame::Block::End)
-        .expect("finished request");
-    for (case, data) in [
-        ("closed_data_emits_reset", true),
-        ("closed_headers_emit_reset", false),
+fn late_frames() {
+    let id = Id::FIRST_CLIENT;
+    let get = Fields::new(&GET).try_encode().expect("request");
+    let tail = Fields::new(&[Entry::new(b"x-trailer", b"v")])
+        .try_encode()
+        .expect("trailer");
+    let data = Frame::new(1, b"x").try_data(Boundary::More).expect("data");
+    for (end, reply, late) in [
+        (Boundary::More, false, &get),
+        (Boundary::End, true, &get),
+        (Boundary::End, false, &tail),
     ] {
-        let mut conn = Session::<Plan>::try_connect().expect(case);
-        let _ = conn.ingress().ingest(&request).expect(case);
-        assert!(
-            Session::new(&mut conn)
-                .try_event()
-                .expect("decode input")
-                .is_some(),
-            "{case}: request event"
-        );
-        conn.egress()
-            .respond(
-                Id::FIRST_CLIENT,
-                [literal!(entry(b":status", b"200"))],
-                Boundary::End,
-            )
-            .expect(case);
-        assert!(
-            !conn.state().streams().get(Id::FIRST_CLIENT).is_some(),
-            "{case}: finished stream"
-        );
-        conn.consume(usize::MAX);
-
-        if data {
+        let request = Frame::new(1, &get)
+            .try_headers(end, frame::Block::End)
+            .expect("request");
+        let headers = Frame::new(1, late)
+            .try_headers(Boundary::End, frame::Block::End)
+            .expect("late headers");
+        for (wire, debit) in [(&data, 1), (&headers, 0)] {
+            let mut conn = Session::<Plan>::try_connect().expect("server");
+            let _ = conn.ingress().ingest(&request).expect("request");
+            Session::new(&mut conn).assert_event();
+            if end == Boundary::More {
+                let (key, _) = conn.state().streams().get(id).expect("active");
+                conn.egress()
+                    .try_cancel(key, ErrorCode::Cancel)
+                    .expect("cancel");
+            } else if reply {
+                conn.egress()
+                    .respond(id, RESPONSE_OK, Boundary::End)
+                    .expect("response");
+            }
+            let remote = end == Boundary::End && !reply;
+            let state = conn
+                .state()
+                .streams()
+                .get(id)
+                .map(|(_, value)| value.state());
+            assert!(state == remote.then_some(stream::State::HalfClosedRemote));
+            conn.consume(usize::MAX);
             let window = conn.state().flow().recv_window().value();
-            let late = Frame::new(1, b"x").try_data(Boundary::More).expect(case);
-            let _ = conn
-                .ingress()
-                .ingest(&late)
-                .expect("closed DATA keeps connection flow control");
-            assert_eq!(
-                conn.state().flow().recv_window().value(),
-                window - 1,
-                "{case}"
-            );
-        } else {
-            let _ = conn
-                .ingress()
-                .ingest(&request)
-                .expect("closed HEADERS keep HPACK state");
+            let _ = conn.ingress().ingest(wire).expect("late frame");
+            Wire::new(conn.protocol().output().0).assert_reset(id, ErrorCode::StreamClosed);
+            assert_eq!(conn.state().flow().recv_window().value(), window - debit);
+            if remote {
+                Session::new(&mut conn).try_drain().expect("drain");
+                assert!(conn.state().streams().get(id).is_none());
+            } else if reply {
+                assert!(conn.next_event().is_none());
+            }
         }
-        assert_eq!(
-            Wire::new(conn.protocol().output().0)
-                .try_reset()
-                .expect(case),
-            Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
-            "{case}"
-        );
-        assert!(conn.next_event().is_none(), "{case}");
     }
 }
 
@@ -192,82 +105,11 @@ fn closed_reset_is_ignored() {
 }
 
 #[test]
-fn remote_end_rejects() {
-    let block = Fields::new(&GET).try_encode().expect("GET fixture");
-    let request = Frame::new(1, &block)
-        .try_headers(Boundary::End, frame::Block::End)
-        .expect("finished request");
-    for (case, data) in [
-        ("remote_data_resets", true),
-        ("remote_headers_reset", false),
-    ] {
-        let mut conn = Session::<Plan>::try_connect().expect(case);
-        let _ = conn.ingress().ingest(&request).expect(case);
-        assert!(
-            Session::new(&mut conn)
-                .try_event()
-                .expect("decode input")
-                .is_some(),
-            "{case}: request event"
-        );
-        assert!(
-            conn.state()
-                .streams()
-                .get(Id::FIRST_CLIENT)
-                .map(|(_, value)| value.state())
-                == Some(stream::State::HalfClosedRemote),
-            "{case}"
-        );
-        conn.consume(usize::MAX);
-
-        let window = data.then(|| conn.state().flow().recv_window().value());
-        let late = if data {
-            Frame::new(1, b"x").try_data(Boundary::More)
-        } else {
-            let trailing = Fields::new(&[Entry::new(b"x-trailer", b"v")])
-                .try_encode()
-                .expect(case);
-            Frame::new(1, &trailing).try_headers(Boundary::End, frame::Block::End)
-        };
-        let _ = conn.ingress().ingest(&late.expect(case)).expect(case);
-        assert_eq!(
-            Wire::new(conn.protocol().output().0)
-                .try_reset()
-                .expect(case),
-            Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
-            "{case}"
-        );
-        if let Some(window) = window {
-            assert_eq!(
-                conn.state().flow().recv_window().value(),
-                window - 1,
-                "{case}"
-            );
-        }
-        Session::new(&mut conn).try_drain().expect(case);
-        assert!(
-            !conn.state().streams().get(Id::FIRST_CLIENT).is_some(),
-            "{case}"
-        );
-    }
-}
-
-#[test]
 fn rejects_bad_reset_size() {
-    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(
-        &Header {
-            length: Length::new(3).expect("fixture domain"),
-            kind: Type::RstStream,
-            flags: Flags(0),
-            stream_id: Id::FIRST_CLIENT,
-        }
-        .wire_bytes(),
-    );
-    bytes.extend_from_slice(&[0u8; 3]);
+    let mut conn = Session::<Plan>::try_connect().expect("server");
+    let bytes = [0, 0, 3, 3, 0, 0, 0, 0, 1, 0, 0, 0];
     assert!(matches!(
-        conn.ingress().ingest(&bytes),
+        conn.ingress().ingest(&bytes[..]),
         Err(Error::ParseError(frame::numbers::ParseError::FrameSize {
             kind: frame::numbers::Type::RstStream,
             actual: 3,
@@ -293,10 +135,10 @@ fn caps_continuations() {
     assert!(matches!(
         conn.ingress()
             .ingest(&Frame::new(1, &flood).try_continue(frame::Block::More).expect("protocol fixture")),
-        Err(Error::HeaderList {
+        Err(Error::HeaderList(Full {
             used,
-            incoming: 4096,
+            added: 4096,
             limit,
-        }) if used == cap - 1 && limit == cap
+        })) if used == cap - 1 && limit == cap
     ));
 }

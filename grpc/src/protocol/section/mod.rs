@@ -14,16 +14,13 @@ use sark_http::field::metadata::{
 
 use crate::{FieldPlan, Reason, Retained};
 
-use seal::Seal;
-
-const JOINED: u32 = 1 << 31;
 const GRPC_MEDIA_TYPE: &[u8] = b"application/grpc";
 
-mod part;
+mod current;
+mod fields;
 pub(crate) mod seal;
-mod sealed;
 
-pub const PREFIX: usize = size_of::<seal::Header>();
+pub const PREFIX: usize = 2 * size_of::<[u32; 2]>() + size_of::<u64>() + 1;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Destination {
@@ -35,7 +32,7 @@ pub enum Destination {
 impl rules::RawSelection for Destination {
     const CONTENT_TYPE: Option<(Self, &'static [u8])> = Some((Self::Grpc, GRPC_MEDIA_TYPE));
 }
-pub(crate) use sealed::{Failure, Terminal, Trailers, Valid};
+pub(crate) use fields::{Failure, Terminal, Trailers, Valid};
 
 pub(crate) fn build<C: block::Initial, S: metadata::Metadata + ?Sized>(
     fields: &S,

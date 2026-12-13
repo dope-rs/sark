@@ -1,7 +1,5 @@
 pub mod common;
 
-use std::{ptr};
-
 use common::{
     capacity::POST,
     protocol::{Session, conn::Controls, session::Frame},
@@ -102,27 +100,21 @@ fn scoped_retains_payload() {
                 for index in 0..if controls { 4 } else { 2 } {
                     let mut consumed = 0;
                     assert!(
-                        // SAFETY: input retains the pool owner and this server is bound to budget.
-                        unsafe {
-                            server
-                                .ingress()
-                                .borrow_scope(&input, &budget.any(), &mut consumed)
-                        }
-                        .expect("retain the final DATA range within budget")
-                        .is_ready()
+                        server
+                            .ingress()
+                            .borrow_scope(&input, &mut consumed)
+                            .expect("retain the final DATA range within budget")
+                            .is_ready()
                     );
                     assert!(consumed > 0);
-                    let mut event = server.next_event().expect("scoped frame");
-                    match unsafe { event.get_mut() } {
+                    match server.next_event().expect("scoped frame").take() {
                         Event::SettingsAck => {
                             assert_eq!(index, 0);
-                            event.discard();
                         }
                         Event::Ping {
                             ack: Ack::Complete, ..
                         } => {
                             assert!(controls && (index == 1 || index == 3));
-                            event.discard();
                         }
                         Event::Data {
                             data: body,
@@ -130,10 +122,7 @@ fn scoped_retains_payload() {
                             ..
                         } => {
                             assert_eq!(index, if controls { 2 } else { 1 });
-                            data = Some(unsafe { ptr::read(body) });
-                            unsafe {
-                                event.finish::<false>(None);
-                            }
+                            data = Some(body);
                         }
                         _ => panic!("scoped settings, ping, or DATA"),
                     }

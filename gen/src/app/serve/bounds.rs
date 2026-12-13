@@ -66,7 +66,7 @@ impl Http {
                     quote!(<#route as #actual>::Output)
                 };
                 makers.extend(quote! {
-                    #future: #fiber::dope::core::executor::task::Fiber<'d, Output = #output>,
+                    #future: #fiber::dope_fiber::task::Fiber<'d, Output = #output>,
                     #maker: ::core::marker::Copy + #env + ::core::ops::FnOnce((
                         <#request as #owned>::Ready, &#env #state,
                         #fiber::dope::core::driver::schedule::clock::timer::Timer<'d>,
@@ -79,7 +79,8 @@ impl Http {
                 continue;
             }
             let duplex = matches!(item.mode, Mode::Duplex { .. });
-            let buffer = quote!(<<#request as #core::route::Schema>::Body as #core::body::flow::raw::Buffer<'d>>);
+            let buffer =
+                quote!(<<#request as #core::route::Schema>::Body as #core::body::flow::Buffer<'d>>);
             let mut require = |lives: TokenStream, storage: TokenStream| {
                 let argument = quote!(&#value mut #buffer::#storage);
                 routes.extend(
@@ -119,6 +120,7 @@ impl Schema {
         let [env, stream] = spec.state_generics.lives(["env", "stream"]);
         let mut routes = TokenStream::new();
         let mut heads = TokenStream::new();
+        let mut checks = TokenStream::new();
         for (index, item) in entries.iter().enumerate() {
             let (invoke, head) =
                 item.entry
@@ -126,23 +128,33 @@ impl Schema {
             routes.extend(invoke);
             routes.extend(head.clone());
             heads.extend(head);
+            let names = spec.route_plan.param_names(index);
+            let count = names.len();
+            if count == 0 && !item.entry.request.path {
+                continue;
+            }
+            let request = &item.schema;
+            let span = item.entry.paths.0.span();
+            let mut errors = TokenStream::new();
+            let mut expected = TokenStream::new();
+            for (slot, name) in names.enumerate() {
+                let error = format!("path schema requires `{name}` at slot {slot}");
+                errors.extend(quote::quote_spanned!(span=> #slot => ::core::panic!(#error),));
+                let name = syn::LitByteStr::new(name.as_bytes(), span);
+                expected.extend(quote!(#name,));
+            }
+            let extra = format!("path schema has an extra parameter at slot {count}");
+            checks.extend(quote::quote_spanned! {span=>
+                const {
+                    if let ::core::option::Option::Some(slot) = #core::route::PathCapture::mismatch(
+                        &[#expected],
+                        <#request as #core::route::Schema>::PATH_NAMES,
+                    ) {
+                        match slot { #errors _ => ::core::panic!(#extra) }
+                    }
+                };
+            });
         }
-        let checks = spec
-            .route_plan
-            .param_names()
-            .map(|(index, names)| {
-                let request = &entries[index].schema;
-                quote! {
-                    const {
-                        ::core::assert!(#core::route::raw::PathCapture::is_schema(
-                            &[ #( #names, )* ],
-                            <<#request as #core::route::Schema>::RawParams
-                                as #core::route::RawParams>::PATH_NAMES,
-                        ), "path schema");
-                    };
-                }
-            })
-            .collect();
         Self {
             routes,
             requests: spec.requests(paths, spec.route_specs.iter()),

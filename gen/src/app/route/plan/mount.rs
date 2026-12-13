@@ -23,7 +23,7 @@ pub(super) fn parse(path: &syn::LitStr, rest: &str) -> syn::Result<(Target, Vec<
         segments.push(route::Seg::Literal(literal.as_bytes().to_vec()));
     }
     let file = Param {
-        name: b"file".to_vec(),
+        name: "file".to_owned(),
         depth: segments.len(),
     };
     Ok((Target::Mount(segments), vec![file]))
@@ -49,9 +49,10 @@ pub(super) fn emit(
     let http = &paths.http;
     let arms = states.into_iter().map(|(mounts, ids)| {
         let choices = mounts.into_iter().flatten().map(|index| {
-            let start = plan.route(index).path.value().trim_end_matches('/').len() + 1;
-            let capture = quote!((unsafe { #core::route::raw::PathCapture::new(#start, #end) },));
-            let result = Plan::matched(choice, variants[plan.route(index).ordinal], end, capture);
+            let route = plan.route(index);
+            let start = route.path.value().trim_end_matches('/').len() + 1;
+            let capture = quote!([#core::route::PathCapture::new(#target, #start..#end)?].into());
+            let result = route.matched(choice, variants, end, capture);
             quote!(if #start < #end { #result })
         });
         quote! {

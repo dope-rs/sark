@@ -1,4 +1,7 @@
-use crate::app::serve;
+use crate::app::{
+    serve::{self, flat},
+    spec::Spec,
+};
 
 #[derive(Clone, Copy)]
 pub(in crate::app::serve) struct Task<'a, 'spec> {
@@ -22,8 +25,9 @@ impl<'a, 'spec> Task<'a, 'spec> {
         self.spec.quota
     }
 
-    pub(in crate::app::serve) fn quota_args(self) -> usize {
-        usize::from(self.quota().is_some())
+    pub(in crate::app::serve) fn future(self, spec: &Spec) -> (syn::Ident, usize) {
+        let case = flat::case(&flat::name(spec, true), &self.phase("Future"));
+        (case, usize::from(self.quota().is_some()))
     }
 
     pub(in crate::app::serve) fn phase(self, phase: &str) -> syn::Ident {

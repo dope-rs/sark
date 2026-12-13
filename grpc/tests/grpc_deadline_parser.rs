@@ -55,44 +55,26 @@ fn units() {
 
 #[test]
 fn invalid() {
-    for (value, expected) in [
-        (b"".as_slice(), Error::Length { actual: 0 }),
-        (b"S", Error::Length { actual: 1 }),
-        (b"123456789S", Error::Length { actual: 10 }),
-        (
-            b"xS",
-            Error::Digit {
-                index: 0,
-                byte: b'x',
-            },
-        ),
-        (b"1s", Error::Unit { byte: b's' }),
-    ] {
+    for value in [b"".as_slice(), b"S", b"123456789S", b"xS", b"1s"] {
         let fields = Fields(&headers::REQUEST, [Entry::new(b"grpc-timeout", value)]);
-        let status = request::Head::from_fields(&fields).err().expect("invalid timeout");
+        let status = request::Head::from_fields(&fields)
+            .err()
+            .expect("invalid timeout");
         assert_eq!(status.code(), Code::InvalidArgument);
-        assert!(
-            match (Diagnostic::from(&status), expected) {
-                (
-                    Diagnostic::Timeout(Error::Length { actual }),
-                    Error::Length { actual: expected },
-                ) => {
-                    *actual == expected
+        let Diagnostic::Timeout(error) = Diagnostic::from(&status) else {
+            panic!("timeout");
+        };
+        match value {
+            b"xS" => std::assert_matches!(
+                error,
+                Error::Digit {
+                    index: 0,
+                    byte: b'x'
                 }
-                (
-                    Diagnostic::Timeout(Error::Digit { index, byte }),
-                    Error::Digit {
-                        index: wantidx,
-                        byte: wantbyte,
-                    },
-                ) => (*index, *byte) == (wantidx, wantbyte),
-                (Diagnostic::Timeout(Error::Unit { byte }), Error::Unit { byte: expected }) => {
-                    *byte == expected
-                }
-                _ => false,
-            },
-            "wrong timeout diagnostic"
-        );
+            ),
+            b"1s" => std::assert_matches!(error, Error::Unit { byte: b's' }),
+            _ => std::assert_matches!(error, Error::Length { actual } if *actual == value.len()),
+        }
     }
     let fields = Fields(
         &headers::REQUEST,
@@ -101,7 +83,9 @@ fn invalid() {
             Entry::new(b"grpc-timeout", b"2S"),
         ],
     );
-    let status = request::Head::from_fields(&fields).err().expect("duplicate timeout");
+    let status = request::Head::from_fields(&fields)
+        .err()
+        .expect("duplicate timeout");
     assert!(matches!(
         Diagnostic::from(&status),
         Diagnostic::Timeout(Error::Duplicate)

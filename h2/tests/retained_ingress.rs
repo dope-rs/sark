@@ -1,9 +1,9 @@
-use std::{num::NonZero, ops::ControlFlow, ptr};
+use std::{num::NonZero, ops::ControlFlow};
 
 use o3::{
     base::cell::region,
     buffer::{pool::Pool, resident, segments, storage::Shared},
-    depot,
+    mem::credit,
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -106,22 +106,18 @@ fn reuses_retained_owners() {
                     lease.freeze().into_shared(),
                 ))
                 .expect("record ingress");
-            while let Some(mut event) = Session::new(&mut server).try_next().expect("record frames")
+            while let Some(event) = Session::new(&mut server)
+                .try_event()
+                .expect("record frames")
             {
                 if let Event::Data {
                     data,
                     boundary: Boundary::More,
                     ..
-                } = unsafe { event.get_mut() }
+                } = event
                 {
-                    let data = unsafe { ptr::read(data) };
-                    unsafe {
-                        event.finish::<false>(None);
-                    }
                     assert!(data.chunks().flatten().eq([b'x'; 512].as_slice()));
                     bodies.push(data);
-                } else {
-                    event.discard();
                 }
             }
         }
@@ -218,7 +214,7 @@ fn preserves_owners() {
             break data;
         }
     };
-    assert!((data.count()) == (segments::Count::TWO));
+    assert_eq!(data.count(), segments::Count::new(2));
     let mut joined = Vec::new();
     for segment in data.chunks() {
         joined.extend_from_slice(segment);
@@ -286,8 +282,8 @@ fn resumes_frame() {
     let error = server.ingress().ingest(retained);
     assert!(
         error.err()
-            == Some(Error::Segments(segments::Error::SegmentCapacity(
-                depot::capacity::Shortage {
+            == Some(Error::Segments(segments::Error::SegmentCap(
+                credit::Error {
                     requested: NonZero::new(second.len()).expect("frame has physical owners"),
                     available: 2
                 }

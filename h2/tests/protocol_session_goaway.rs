@@ -7,14 +7,24 @@ use common::{
     protocol::session::{Frame, Wire},
 };
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{frame, frame::numbers::ErrorCode, stream::Id};
+use sark_h2::{
+    conn::{config::Config, machine::Connection},
+    frame,
+    frame::numbers::ErrorCode,
+    stream::Id,
+};
 
 #[test]
 fn post_goaway_refuses_head() {
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     let id = Id::new(3).expect("fixture domain");
     for split in [block.len(), block.len() / 2] {
-        let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
+        let mut conn = Connection::<Plan>::with_config(Config {
+            recv_window_target: 4,
+            ..Config::default()
+        })
+        .expect("two-byte refill threshold");
+        Session::new(&mut conn).try_prime().expect("preface");
         conn.goaway(ErrorCode::NoError);
         conn.consume(usize::MAX);
 
@@ -37,12 +47,16 @@ fn post_goaway_refuses_head() {
         Wire::new(conn.protocol().output().0).assert_reset(id, ErrorCode::RefusedStream);
         conn.consume(usize::MAX);
 
-        let window = conn.state().flow().recv_window().value();
-        Session::new(&mut conn)
-            .try_feed(Frame::new(3, b"x").try_data(Boundary::More))
-            .expect("refused stream remains closed");
-        assert_eq!(conn.state().flow().recv_window().value(), window - 1);
-        conn.consume(usize::MAX);
+        for update in [None, Some(2)] {
+            Session::new(&mut conn)
+                .try_feed(Frame::new(3, b"x").try_data(Boundary::More))
+                .expect("refused stream remains closed");
+            assert_eq!(
+                Wire::new(conn.protocol().output().0).try_window(),
+                Ok(update)
+            );
+            conn.consume(usize::MAX);
+        }
 
         Session::new(&mut conn)
             .try_feed(Frame::new(3, &block).try_headers(Boundary::More, frame::Block::End))

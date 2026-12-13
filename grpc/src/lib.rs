@@ -1,6 +1,10 @@
 pub use o3;
 use o3::buffer::{pool, storage};
+use o3::depot::arena::slab;
+use sark_h2::stream;
 use sark_http::{field, literal};
+
+type Key = slab::raw::Packed<stream::Id, stream::Issuer>;
 
 pub mod client;
 pub mod details;
@@ -120,24 +124,16 @@ impl Code {
         self as u8
     }
 
-    pub(crate) fn parse_span(input: record::Span<'_>) -> Option<Self> {
-        if input.is_empty() || input.len() > 2 {
-            return None;
-        }
-        let mut value = 0u8;
-        for byte in input.iter().copied() {
-            if !byte.is_ascii_digit() {
-                return None;
-            }
-            value = value * 10 + (byte - b'0');
-        }
+    pub(crate) fn parse(input: &[u8]) -> Option<Self> {
+        let value = match *input {
+            [digit @ b'0'..=b'9'] => digit - b'0',
+            [tens @ b'0'..=b'1', ones @ b'0'..=b'9'] => (tens - b'0') * 10 + (ones - b'0'),
+            _ => return None,
+        };
         Self::from_u8(value)
     }
 }
-use sark_http::field::metadata::{
-    map::record,
-    section::{self, rules},
-};
+use sark_http::field::metadata::section::{self, rules};
 
 use crate::protocol::section::PREFIX;
 

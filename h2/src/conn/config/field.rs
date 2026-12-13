@@ -4,4 +4,6 @@ pub enum Field {
     Hpack,
     Inbound,
     Outbound,
+    Chunks,
+    Retention,
 }

@@ -3,6 +3,7 @@ use std::mem;
 use dope_quic::wire::{stream::Id, varint::VarInt};
 use o3::{
     alloc,
+    depot::capacity::Full,
     depot::map::{
         self,
         keyed::{self, inline},
@@ -219,7 +220,7 @@ fn entry(store: &mut Option<Table>, plan: map::Plan, id: u64) -> Result<Slot<'_>
         Some(entries) => entries,
         empty @ None => empty.insert(Table::try_new(plan).map_err(Error::Allocation)?),
     };
-    entries.entry(id).map_err(|keyed::Full| Error::Capacity {
+    entries.entry(id).map_err(|Full| Error::Capacity {
         push_id: id,
         capacity: plan.capacity().get(),
     })

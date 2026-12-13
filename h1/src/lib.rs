@@ -4,13 +4,14 @@ use dope::manifold::network::{
     conn::egress::exec,
     listener::conn::{self, write},
 };
-use o3::buffer::bytes::window::Snapshot;
+use o3::buffer::bytes::window::{self, Snapshot};
 use std::{convert::Infallible, mem, num::NonZero, ops};
 
-use o3::buffer::{self, bytes::scope, storage, write::consume::Consume};
+use dope::net::link::egress::data;
+use o3::buffer::{self, bytes::scope, pool, storage};
 use sark_http::{
     h1,
-    payload::{fixed, response::dispatch},
+    payload::{compress::Gzip, fixed, response::dispatch},
 };
 use storage::range;
 use wire::{InputError, recv::BODY_CAPACITY};
@@ -23,8 +24,10 @@ pub mod wire;
 
 pub use sark_ws;
 
-type Egress<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, G = <M as exec::Mode>::Bound> =
-    write::raw::Turn<'turn, 'a, 'w, 'd, conn::Bundle<'d, ID, W, B, K, M, N>, G, true>;
+type Slots = pool::Fixed<{ Gzip::SLOTS.get() }, { Gzip::CAPACITY.get() }>;
+type Content<'d, S> = data::Content<'d, S, Slots>;
+type Bound<'d, X> = <<X as conn::Spec<'d>>::Mode as exec::Mode>::Bound;
+type Egress<'turn, 'a, 'w, 'd, X, G = Bound<'d, X>> = write::Turn<'turn, 'a, 'w, 'd, X, G, true>;
 
 type Counted<S, K> = (S, <S as dispatch::Extent<K>>::Count);
 
@@ -41,17 +44,7 @@ pub enum View<'a> {
     Buffered(buffer::View<'a, Snapshot<BODY_CAPACITY>>),
 }
 
-pub enum Cursor<'a, 'input> {
-    Borrowed((&'a mut Snapshot<BODY_CAPACITY>, &'input [u8])),
-    Buffered(&'a mut Snapshot<BODY_CAPACITY>),
-}
-
-fn advance(source: &mut impl Consume, used: usize) -> Result<(), InputError> {
-    source.try_consume(used).map_err(|error| {
-        let (required, len) = error.into_parts();
-        InputError::Range(range::Error::new(0..required.get(), len))
-    })
-}
+type Cursor<'a, 'input> = window::Cursor<'a, 'input, BODY_CAPACITY>;
 
 impl<'a> View<'a> {
     pub fn as_slice(&self) -> &'a [u8] {
@@ -72,20 +65,6 @@ impl<'a> View<'a> {
         }
     }
 
-    pub fn advance(&mut self, used: usize) -> Result<(), InputError> {
-        match self {
-            Self::Borrowed(bytes) => advance(bytes, used),
-            Self::Buffered(view) => advance(view, used),
-        }
-    }
-
-    pub fn consume_max(&mut self, max: usize) -> usize {
-        match self {
-            Self::Borrowed(bytes) => bytes.consume_max(max),
-            Self::Buffered(view) => Consume::consume_max(view, max),
-        }
-    }
-
     pub(crate) fn try_retain(self) -> Result<storage::Shared, InputError> {
         match self {
             Self::Borrowed(bytes) => storage::Shared::try_copy(bytes).map_err(InputError::Storage),
@@ -100,76 +79,41 @@ impl<'a> View<'a> {
     }
 }
 
-impl Cursor<'_, '_> {
-    pub fn view(&self) -> View<'_> {
-        match self {
-            Self::Borrowed((_, bytes)) => View::Borrowed(bytes),
-            Self::Buffered(source) => View::Buffered(buffer::View::new(&**source)),
-        }
-    }
-
-    pub fn advance(&mut self, used: usize) -> Result<(), InputError> {
-        match self {
-            Self::Borrowed((_, bytes)) => advance(bytes, used),
-            Self::Buffered(source) => advance(*source, used),
-        }
-    }
-
-    pub fn consume_max(&mut self, max: usize) -> usize {
-        match self {
-            Self::Borrowed((_, bytes)) => bytes.consume_max(max),
-            Self::Buffered(source) => source.consume_max(max),
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        match self {
-            Self::Borrowed((source, _)) | Self::Buffered(source) => {
-                **source = Snapshot::<BODY_CAPACITY>::default();
-            }
-        }
-    }
-
-    pub(crate) fn settle<H>(
-        &mut self,
-        handoff: Option<H>,
-        origin: usize,
-        discard: bool,
-    ) -> Result<pump::Tail<H>, pump::Reject> {
-        match (self, handoff) {
-            (input, None) if discard => {
-                input.clear();
-                Ok(pump::Tail::Empty)
-            }
-            (Self::Buffered(source), _) => {
-                if source.is_empty() {
-                    **source = Snapshot::<BODY_CAPACITY>::new();
-                }
-                Ok(pump::Tail::Empty)
-            }
-            (Self::Borrowed((_, bytes)), Some(staged)) if !bytes.is_empty() => {
-                Ok(pump::Tail::Handoff {
-                    staged,
-                    range: origin - bytes.len()..origin,
-                })
-            }
-            (Self::Borrowed(_), Some(_)) => Ok(pump::Tail::Empty),
-            (Self::Borrowed((source, bytes)), None) => {
-                if let Some(len) = NonZero::new(bytes.len()) {
-                    **source = Snapshot::<BODY_CAPACITY>::try_copy(bytes, len)
-                        .map_err(|cause| pump::Operation::Append.reject(cause))?;
-                }
-                Ok(pump::Tail::Empty)
-            }
-        }
-    }
+fn clear(input: &mut Cursor<'_, '_>) {
+    let (Cursor::Borrowed((source, _)) | Cursor::Buffered(source)) = input;
+    **source = Snapshot::default();
 }
 
-impl AsRef<[u8]> for Cursor<'_, '_> {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Borrowed((_, bytes)) => bytes,
-            Self::Buffered(source) => (**source).as_ref(),
+fn settle<H>(
+    input: &mut Cursor<'_, '_>,
+    handoff: Option<H>,
+    origin: usize,
+    discard: bool,
+) -> Result<pump::Tail<H>, pump::Reject> {
+    match (input, handoff) {
+        (input, None) if discard => {
+            clear(input);
+            Ok(pump::Tail::Empty)
+        }
+        (Cursor::Buffered(source), _) => {
+            if source.is_empty() {
+                **source = Snapshot::new();
+            }
+            Ok(pump::Tail::Empty)
+        }
+        (Cursor::Borrowed((_, bytes)), Some(staged)) if !bytes.is_empty() => {
+            Ok(pump::Tail::Handoff {
+                staged,
+                range: origin - bytes.len()..origin,
+            })
+        }
+        (Cursor::Borrowed(_), Some(_)) => Ok(pump::Tail::Empty),
+        (Cursor::Borrowed((source, bytes)), None) => {
+            if let Some(len) = NonZero::new(bytes.len()) {
+                **source = Snapshot::try_copy(bytes, len)
+                    .map_err(|cause| pump::Operation::Append.reject(cause))?;
+            }
+            Ok(pump::Tail::Empty)
         }
     }
 }

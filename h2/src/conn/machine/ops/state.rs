@@ -1,6 +1,6 @@
 use core::{marker, mem::replace};
 
-use o3::mem;
+use o3::{depot::capacity::Count, mem::slot};
 use sark_http::field::metadata::section::Policy;
 
 use sark_core::{
@@ -19,7 +19,7 @@ use crate::{
         ingress::{events, input},
         machine::ops,
         outputs::{self, transfer::Tail},
-        registry::{self, history},
+        registry::{self, history, states},
     },
     flow,
     frame::{self, layout, numbers, payload},
@@ -27,16 +27,16 @@ use crate::{
 };
 
 pub struct State<R: Initial> {
-    pub(in crate::conn::machine) local: config::Settings,
+    pub(in crate::conn::machine) local: config::Settings<Count>,
     pub(in crate::conn::machine) peer: config::Settings,
     pub(in crate::conn::machine) flow: Flow,
     pub(in crate::conn::machine) lifecycle: Lifecycle<R>,
-    pub(in crate::conn::machine) active_streams: registry::raw::Streams<R>,
+    pub(in crate::conn::machine) active_streams: states::Streams<R>,
     pub(in crate::conn::machine) stream_history: history::History<R>,
 }
 
 impl<R: Initial> State<R> {
-    pub fn local(&self) -> &config::Settings {
+    pub fn local(&self) -> &config::Settings<Count> {
         &self.local
     }
 
@@ -56,10 +56,7 @@ impl<R: Initial> State<R> {
         &self.active_streams.store
     }
 
-    pub(in crate::conn) fn new(
-        config: &config::Validated<R>,
-        streams: registry::raw::Streams<R>,
-    ) -> Self {
+    pub(in crate::conn) fn new(config: &config::Validated<R>, streams: states::Streams<R>) -> Self {
         let local = config.local;
         let recv = config.recv_window_target;
         let mut peer = config::Settings::DEFAULT;
@@ -83,7 +80,7 @@ impl<R: Initial> State<R> {
         }
     }
 
-    pub(in crate::conn) fn poll_wake(&mut self) -> Option<schedule::Wake<stream::Key>> {
+    pub(in crate::conn) fn poll_wake(&mut self) -> Option<schedule::Wake<crate::Key>> {
         if matches!(self.flow.take_wake(), ops::Opened::Ready) {
             return Some(schedule::Wake::Connection);
         }
@@ -129,7 +126,7 @@ impl<R: Initial> State<R> {
     pub(in crate::conn::machine) fn finish_reset<'d, P: Policy, E: event::Evidence>(
         &mut self,
         egress: &mut outputs::Egress<'d>,
-        key: stream::Key,
+        key: crate::Key,
         error: numbers::ErrorCode,
         notify: Option<events::Reset<'_, 'd, P, E, R>>,
     ) -> Result<(), conn::Error> {
@@ -145,18 +142,18 @@ impl<R: Initial> State<R> {
     pub(in crate::conn) fn retire_reset<E: event::Evidence>(
         &mut self,
         egress: &mut outputs::Egress<'_>,
-        key: stream::Key,
+        key: crate::Key,
         retired: &mut Option<E::Retired>,
     ) {
         egress.retire::<E>(key.id(), &mut self.flow, retired);
-        egress.outbound.tail().flush(&mut self.active_streams);
+        egress.outbound.tail().flush(self.active_streams.resets());
     }
 
     pub(in crate::conn::machine) fn receive<'a, 'd, C, P: Policy, E, I>(
         &mut self,
         header: layout::Header,
         input: &'a mut I,
-        event: mem::raw::Vacant<'a, event::Event<'d, R, P, E>>,
+        event: slot::Vacant<'a, event::Event<'d, R, P, E>, (), slot::Tagged>,
         egress: &mut outputs::Egress<'d>,
     ) -> Result<(), conn::Error>
     where
@@ -172,25 +169,25 @@ impl<R: Initial> State<R> {
         let boundary = header.boundary();
         let total = frame::HEADER_LEN + flow.into_usize();
 
-        let target = self.flow.recv_window_target;
         let base = self.local.initial_window_size;
         let Self {
-            flow: Flow {
-                recv_window: recv, ..
-            },
+            flow: windows,
             active_streams: active,
             stream_history: history,
+            lifecycle: phase,
             ..
-        } = &mut *self;
+        } = self;
+        let target = windows.recv_window_target;
+        let recv = &mut windows.recv_window;
 
-        let (key, record) = match active.store.lookup(history, proof) {
-            registry::Lookup::Active(key, record) => (key, record),
-            registry::Lookup::Class(history::Past::Idle) => {
+        let mut entry = match states::Transition::find(&mut active.store, history, proof) {
+            Ok(entry) => entry,
+            Err(history::Past::Idle) => {
                 return input
                     .prepare(total)?
                     .reject(conn::Error::Protocol(conn::Protocol::Idle(id)));
             }
-            registry::Lookup::Class(history::Past::Closed) => {
+            Err(history::Past::Closed) => {
                 let receive = match flow::Endpoint::receive_data(recv, flow, target) {
                     Ok(receive) => receive,
                     Err(error) => {
@@ -209,6 +206,7 @@ impl<R: Initial> State<R> {
                 return Ok(());
             }
         };
+        let (key, record) = entry.parts();
         let next = match record.state.recv(stream::Event::Data { boundary }) {
             Ok(next) if matches!(record.section(), Section::Trailing) => Ok(next),
             Ok(_) => Err(numbers::ErrorCode::ProtocolError),
@@ -237,6 +235,7 @@ impl<R: Initial> State<R> {
                 (base / 2).max(1),
                 flow,
                 boundary,
+                !phase.is_acked(),
             )
             .map(|stream| (next, left, stream))
             .map_err(|cause| conn::Error::Receive(cause).code())
@@ -251,10 +250,9 @@ impl<R: Initial> State<R> {
                 conn.commit();
                 frame.commit();
                 let mut retired = None;
-                egress.retire::<E>(key.id(), &mut self.flow, &mut retired);
+                egress.retire::<E>(id, windows, &mut retired);
                 events::Reset::new(event, None).commit(key, error, retired);
-                self.active_streams
-                    .remove_key(key, matches!(Endpoint::of::<R>(), Endpoint::Server));
+                entry.remove(matches!(Endpoint::of::<R>(), Endpoint::Server));
                 return Ok(());
             }
         };
@@ -266,6 +264,11 @@ impl<R: Initial> State<R> {
                 .outbound
                 .data_control(proof, conn_up, peer_up, None)?;
         }
+        data.event.insert(event::Event::Data {
+            stream_id: key,
+            data: data.payload,
+            boundary,
+        });
         conn.commit();
         stream.commit();
         record.state = next;
@@ -274,13 +277,8 @@ impl<R: Initial> State<R> {
             record.queue_end();
         }
         data.frame.commit();
-        data.event.insert(event::Event::Data {
-            stream_id: key,
-            data: data.payload,
-            boundary,
-        });
         if next == stream::State::Closed {
-            active.remove_key(key, false);
+            entry.remove(false);
         }
         Ok(())
     }

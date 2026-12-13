@@ -5,7 +5,7 @@ use std::mem;
 use dope::{
     core::driver::{
         route::{Identity, KeyTag},
-        schedule::{clock, ready::task::owner},
+        schedule::{clock, ready::node::owner},
     },
     manifold::network::listener::conn,
 };
@@ -92,7 +92,7 @@ impl<'d, ID: Identity> Domain<'d, ID> {
         capacity: owner::Capacity,
     ) -> Result<Self, alloc::Error> {
         let capacity = capacity.count().get() as usize;
-        let mut slots: Vec<Option<Bound<'d, ID>>> = alloc::VecExt::try_new(capacity)?;
+        let mut slots: Vec<Option<Bound<'d, ID>>> = alloc::Global.try_vec(capacity)?;
         slots.resize(capacity, None);
         Ok(Self {
             config,

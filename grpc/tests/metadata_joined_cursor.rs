@@ -18,12 +18,11 @@ fn retains_following_field() {
         ],
     );
     let status = Status::from_fields(&fields).expect("joined metadata");
-    assert_eq!(
+    assert!(
         status
             .metadata()
             .entries()
             .map(|entry| (entry.name, entry.value, entry.indexing))
-            .collect::<Vec<_>>(),
-        headers::JOINED,
+            .eq(headers::JOINED)
     );
 }

@@ -8,6 +8,7 @@ use conn::{
 };
 use dope::core::driver::schedule::{clock, ready};
 use dope_quic::{conn, errors::Code, stream};
+use o3::depot::arena::slab::key;
 use requests::Identity;
 use requests::exchange::Stop;
 use sark_core::{
@@ -17,12 +18,11 @@ use sark_core::{
         Outcome::{Cancelled, Rejected},
         session::report::{Report, Scope},
     },
-    manifold::stream::Boundary,
 };
 use session::{Drive, egress::Work};
 
 use crate::{
-    conn::{event, io::Step, io::ingress::schedule::Status},
+    conn::{event, io::ingress::schedule::Status},
     frame::ErrorCode,
     manifold::{
         self,
@@ -32,8 +32,8 @@ use crate::{
             self, failure,
             lane::Plan,
             rotation::{self, Expired, Failure},
-            session,
-            task::ingress::head::Head,
+            run, session,
+            task::ingress::head,
         },
     },
 };
@@ -79,10 +79,9 @@ where
         if self.conn.view().output().lifecycle.state.is_closing() {
             return;
         }
-        match self.state.h3.ingress().poll(self.conn) {
-            Ok(Step::Item(event)) => dispatch::run(self, event, received),
-            Ok(Step::More | Step::Idle) => {}
-            Err(error) => self.failed(error),
+        if let Err(error) = dispatch::run(self, received) {
+            self.life.external(Scope::Connection(self.handle), &error);
+            manifold::close_connection_scoped(self.conn, error.code());
         }
     }
 
@@ -92,153 +91,139 @@ where
         owner: Option<Identity>,
         error: event::Rejection,
     ) {
-        let Some(id) = self.resolve(owner, Boundary::More) else {
-            failure::unbound(self.life, self.conn, owner);
-            return;
-        };
-        let stream = id.stream_id();
-        self.life.diagnostic(&error.into_error(stream));
-        if let Err(error) = self.state.h3.ingress().reject(self.conn, stream) {
-            manifold::close_connection_scoped(self.conn, error.code());
-            return;
-        }
-        if let Err(error) =
-            session::discard_response(&mut self.state.h3, self.life, self.handle, stream)
-        {
-            manifold::close_connection_scoped(self.conn, error.code::<false>());
-            return;
-        }
-        let code = ErrorCode::Message;
-        if let Err(error) = self
-            .conn
-            .sender()
-            .try_stop(resident, Code::from_u16(code.wire_code()))
-        {
-            let error: manifold::Error = error.into();
-            manifold::close_connection_scoped(self.conn, error.code());
-            return;
-        }
-        Projection::new(self.life, self.handle).reset_bound(self.conn, resident, code);
-        self.state.requests.retire(
-            id,
-            self.app.as_mut(),
-            Rejected,
-            &mut Head::<X, ID> {
-                h3: &mut self.state.h3,
-                deadline: &mut self.state.deadline,
-                clock: &self.state.clock,
-                life: self.life,
-                conn: self.conn,
-                handle: self.handle,
-                now: self.now,
-            },
-        );
-    }
-
-    fn failed(&mut self, error: manifold::Error) {
-        self.life.external(Scope::Connection(self.handle), &error);
-        manifold::close_connection_scoped(self.conn, error.code());
-    }
-
-    fn terminal(
-        &mut self,
-        handle: Handle<'scope>,
-        owner: Option<Identity>,
-        boundary: Boundary,
-    ) -> ControlFlow<()> {
-        if owner.is_none_or(|owner| {
-            boundary == Boundary::End && !self.state.requests.entries.contains(owner)
-        }) && (boundary == Boundary::End
-            || !Status::new(self.state.h3.h3()).contains(handle.local()))
-        {
-            if let Err(fault) = handle.try_release(self.conn) {
-                let error: manifold::Error = fault.into();
+        self.state.requests.account.enter(|entries, mut ledger| {
+            let Some(selected) = entries.resolve(owner, false) else {
+                failure::unbound(self.life, self.conn, owner);
+                return;
+            };
+            let stream = selected.id().stream_id();
+            self.life.diagnostic(&error.into_error(stream));
+            if let Err(error) = self.state.h3.ingress().reject(self.conn, stream) {
                 manifold::close_connection_scoped(self.conn, error.code());
+                return;
             }
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
+            if let Err(error) =
+                session::discard_response(&mut self.state.h3, self.life, self.handle, stream)
+            {
+                manifold::close_connection_scoped(self.conn, error.code::<false>());
+                return;
+            }
+            let code = ErrorCode::Message;
+            if let Err(error) = self
+                .conn
+                .sender()
+                .try_stop(resident, Code::from_u16(code.wire_code()))
+            {
+                let error: manifold::Error = error.into();
+                manifold::close_connection_scoped(self.conn, error.code());
+                return;
+            }
+            Projection::new(self.life, self.handle).reset_bound(self.conn, resident, code);
+            run::Book::retire(
+                selected,
+                &mut ledger,
+                self.app.as_mut(),
+                Rejected,
+                &mut head::bind::<X, ID, _>(
+                    &mut self.state.h3,
+                    &mut self.state.deadline,
+                    &self.state.clock,
+                    self.life,
+                    self.conn,
+                    self.handle,
+                    self.now,
+                ),
+            );
+        });
     }
 
     fn stopped(
         &mut self,
         handle: Handle<'scope>,
         owner: Option<Identity>,
-        boundary: Boundary,
         cancel: Option<event::Cancellation>,
     ) {
         use sark_core::life::exchange::Id;
 
-        if self.terminal(handle, owner, boundary).is_break() {
+        let status = Status::new(self.state.h3.h3());
+        if owner.is_none() && !status.contains(handle.local()) {
+            failure::release(self.conn, handle);
             return;
         }
 
         let stream = handle.id();
-        if Status::new(self.state.h3.h3()).is_rejected(stream) {
+        if status.is_rejected(stream) {
             return;
         }
         let Some(owner) = owner else {
-            server::raw::stop_stream::<_, ID, true>(self.conn, handle, stream);
+            run::stop_stream::<_, ID, true>(self.conn, handle, stream);
             return;
         };
-        let id = match self.resolve(Some(owner), Boundary::More) {
-            Some(id) => id,
-            None => {
-                let eof = match self.conn.registry().try_recv_eof(handle) {
-                    Ok(eof) => eof,
-                    Err(error) => {
-                        let error: manifold::Error = error.into();
-                        manifold::close_connection_scoped(self.conn, error.code());
-                        return;
-                    }
-                };
-                if eof {
-                    if let Err(error) = self.state.h3.ingress().discard(self.conn, stream) {
-                        manifold::close_connection_scoped(self.conn, error.code());
-                        return;
-                    }
-                    if let Err(error) = handle.try_release(self.conn) {
-                        let error: manifold::Error = error.into();
-                        manifold::close_connection_scoped(self.conn, error.code());
-                    }
-                    return;
-                }
-                let id = match self.state.requests.entries.stopped(owner) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        self.state
-                            .reject_fresh(self.life, self.conn, self.handle, handle, error);
-                        return;
-                    }
-                };
-                match handle.try_attach(self.conn) {
-                    Ok(Attach::Added | Attach::Present) => id,
-                    Err(error) => {
-                        if let Ok(fresh) = self.state.requests.entries.entry(id) {
-                            fresh.remove::<false>();
-                        }
-                        let error: manifold::Error = error.into();
-                        manifold::close_connection_scoped(self.conn, error.code());
-                        return;
-                    }
-                }
-            }
-        };
         let span = Id::new(self.handle, stream);
-        let stop = match server::raw::Book::stop::<_, _, _, _, true>(
-            self.state,
-            id,
-            self.app.as_mut(),
-            self.life,
-            self.conn,
-            (handle, cancel),
-            span,
-        ) {
-            Ok(stop) => stop,
-            Err(error) => {
-                manifold::close_connection_scoped(self.conn, error.code());
-                return;
+        let stopped = self.state.requests.account.enter(|entries, mut ledger| {
+            let selected = match entries.resolve(Some(owner), false) {
+                Some(entry) => entry,
+                None => {
+                    let eof = match self.conn.registry().try_recv_eof(handle) {
+                        Ok(eof) => eof,
+                        Err(error) => {
+                            let error: manifold::Error = error.into();
+                            manifold::close_connection_scoped(self.conn, error.code());
+                            return None;
+                        }
+                    };
+                    if eof {
+                        if let Err(error) = self.state.h3.ingress().discard(self.conn, stream) {
+                            manifold::close_connection_scoped(self.conn, error.code());
+                            return None;
+                        }
+                        failure::release(self.conn, handle);
+                        return None;
+                    }
+                    let fresh = match entries.reserve(owner.id()) {
+                        Ok(row) => row,
+                        Err(error) => {
+                            session::reject_fresh(
+                                &mut self.state.h3,
+                                self.life,
+                                self.conn,
+                                self.handle,
+                                handle,
+                                error,
+                            );
+                            return None;
+                        }
+                    };
+                    match handle.try_attach(self.conn) {
+                        Ok(Attach::Added | Attach::Present) => fresh,
+                        Err(error) => {
+                            fresh.remove();
+                            let error: manifold::Error = error.into();
+                            manifold::close_connection_scoped(self.conn, error.code());
+                            return None;
+                        }
+                    }
+                }
+            };
+            let id = selected.id();
+            match run::Book::stop::<_, _, true, _>(
+                selected,
+                (&mut self.state.h3, &mut ledger),
+                self.app.as_mut(),
+                self.life,
+                self.conn,
+                (handle, cancel),
+                span,
+            ) {
+                Ok((stop, removed)) => Some((id, stop, removed)),
+                Err(error) => {
+                    manifold::close_connection_scoped(self.conn, error.code());
+                    None
+                }
             }
+        });
+        let Some((id, stop, removed)) = stopped else {
+            return;
         };
         match stop {
             Stop::Task => {}
@@ -256,25 +241,22 @@ where
             manifold::close_connection_scoped(self.conn, error.code());
             return;
         }
-        if let Err(code) = self
-            .state
-            .finish(self.conn, id, self.life, span, Cancelled, self.now)
-        {
+        if let Err(code) = self.state.finish(
+            self.conn,
+            (id, removed),
+            self.life,
+            span,
+            Cancelled,
+            self.now,
+        ) {
             manifold::close_connection_scoped(self.conn, code);
         }
     }
 
-    fn resolve(&mut self, owner: Option<Identity>, boundary: Boundary) -> Option<requests::Id> {
-        self.state
-            .requests
-            .entries
-            .resolve(owner, boundary == Boundary::End)
-            .map(|entry| entry.id())
-    }
-
-    pub(in crate::manifold::server) fn drive(&mut self, lifetime: &L, parent: ready::Target<'d>)
+    pub(in crate::manifold::server) fn drive<E>(&mut self, lifetime: &L, parent: ready::Target<'d>)
     where
-        X::Timers: control::State<'d, X::Key, Due: Into<control::Due<X::Key>>>,
+        X: Plan<'d, ID, Timers = E>,
+        E: control::State<'d, key::Handle<requests::Tag>, Due: Into<control::Due<X::Key>>>,
     {
         use crate::manifold::server::rotation::State;
 
@@ -324,12 +306,15 @@ where
                 return;
             }
             Some(Work::Resume) => {
-                state.requests.entries.resume();
+                state
+                    .requests
+                    .account
+                    .enter(|entries, _ledger| entries.resume());
                 return;
             }
             None => {}
         }
-        let input = match server::raw::Entry::drive::<X, L, ID>(
+        let input = match run::Entry::drive::<X, L, ID>(
             state,
             router.as_mut(),
             life,

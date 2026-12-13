@@ -1,17 +1,13 @@
-use o3::base::num::bounded;
+use o3::{base::num::bounded, buffer::write::Digits};
 use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
     field::{
         self,
         date::{Stamp, Value},
     },
-    h1::{
-        CONTENT_LENGTH,
-        codec::numbers::{Decimal, Wire as _},
-    },
+    h1::CONTENT_LENGTH,
     payload::response::{Content, headers, status::Code},
 };
-use std::mem::MaybeUninit;
 
 use crate::wire::response::{Context, Error, Writer, consts, sealed, writer::Measure};
 
@@ -19,7 +15,7 @@ pub trait Framing {
     fn write(&self, out: &mut Writer<'_>) -> Result<(), Error>;
 }
 
-pub struct Length<const SHORT: bool = false>(pub(super) Decimal<SHORT>);
+pub struct Length<const SHORT: bool = false>(pub(in crate::wire) Digits<SHORT>);
 
 #[derive(Clone, Copy)]
 pub enum Empty {
@@ -48,57 +44,54 @@ impl Framing for Empty {
 
 impl<const SHORT: bool> Framing for Length<SHORT> {
     fn write(&self, out: &mut Writer<'_>) -> Result<(), Error> {
-        if sealed::put_length(&mut out.reborrow(), self).is_ok() {
-            return Ok(());
-        }
-        out.put(CONTENT_LENGTH)?;
-        out.init(self.0.digits())?;
-        out.put(consts::CRLF)
+        write_length(out, &self.0)
     }
+}
+
+fn write_length<const SHORT: bool, const PAD: bool>(
+    out: &mut Writer<'_>,
+    digits: &Digits<SHORT, PAD>,
+) -> Result<(), Error> {
+    if digits
+        .try_group(&mut out.reborrow(), [CONTENT_LENGTH], [consts::CRLF])
+        .is_ok()
+    {
+        return Ok(());
+    }
+    out.put(CONTENT_LENGTH)?;
+    out.init(digits)?;
+    out.put(consts::CRLF)
 }
 
 impl Length {
     pub fn new(value: u64) -> Self {
-        Self(Decimal::new(value))
+        Self(Digits::new(value))
     }
 
     pub(in crate::wire) fn bounded<const MIN: u32, const MAX: u32>(
         value: bounded::raw::U32<MIN, MAX>,
     ) -> Self {
-        Self(Decimal::from_bounded(value))
+        Self(Digits::from_bounded(value))
     }
 }
 
 impl Length<true> {
     pub(in crate::wire) fn short(value: bounded::raw::U32<0, 99>) -> Self {
-        Self(Decimal::short(value))
+        Self(Digits::short(value))
     }
 }
-
-impl<const SHORT: bool> Length<SHORT> {
-    pub(in crate::wire) fn width(&self) -> usize {
-        CONTENT_LENGTH.len() + self.0.width() + consts::CRLF.len()
-    }
-}
-
-pub(super) const WIDTH: usize = 20;
 
 pub(in crate::wire) struct Padded(pub(in crate::wire) usize);
 
 impl Padded {
-    pub(in crate::wire) const WIRE_LEN: usize = CONTENT_LENGTH.len() + WIDTH + consts::CRLF.len();
-
-    pub(super) fn digits<'a>(&self, target: &'a mut MaybeUninit<[u8; WIDTH]>) -> &'a [u8; WIDTH] {
-        let digits = target.write([b'0'; WIDTH]);
-        self.0.decimal(digits);
-        digits
-    }
+    const WIRE_LEN: usize =
+        CONTENT_LENGTH.len() + Digits::padded(0).width().get() + consts::CRLF.len();
 
     pub(in crate::wire) fn plan<P, H>(
         response: Context,
         status: Code,
         headers: &H,
-    ) -> Result<(usize, usize, Option<&headers::Group<'_>>), Error>
+    ) -> Result<(usize, usize), Error>
     where
         P: PolicyOf,
         H: field::Source<headers::Application>,
@@ -109,14 +102,13 @@ impl Padded {
             return Ok((
                 fixed + group.wire().len() + Writer::status_len(status) + conn,
                 group.encodings(),
-                Some(group),
             ));
         }
         let mut measure = Measure::default();
         headers.emit(&mut measure)?;
         let status = Writer::status_len(status);
         if let Some(len) = measure.len.checked_add(status + conn + fixed) {
-            return Ok((len, measure.encodings, None));
+            return Ok((len, measure.encodings));
         }
         measure.add(status)?;
         measure.add(Self::WIRE_LEN)?;
@@ -128,14 +120,13 @@ impl Padded {
             measure.add(consts::CRLF.len())?;
         }
         measure.add(consts::CRLF.len())?;
-        Ok((measure.len, measure.encodings, None))
+        Ok((measure.len, measure.encodings))
     }
 }
 
 impl Framing for Padded {
     fn write(&self, out: &mut Writer<'_>) -> Result<(), Error> {
-        let mut digits = MaybeUninit::uninit();
-        out.put_parts([CONTENT_LENGTH, self.digits(&mut digits), consts::CRLF])
+        write_length(out, &Digits::padded(self.0))
     }
 }
 

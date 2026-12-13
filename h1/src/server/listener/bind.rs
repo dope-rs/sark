@@ -21,7 +21,7 @@ pub enum Error {
 pub trait Bind<'w, 'd: 'w, ID: Identity>: Sized {
     type Wire: wire::Spec;
     type Input;
-    type Egress: data::raw::Payload<'d> + 'd;
+    type Egress: data::Payload<'d> + 'd;
     type Error;
     type Application<'c, D>: handler::Application<
             'w,

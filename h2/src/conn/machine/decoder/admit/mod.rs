@@ -4,7 +4,11 @@ use sark_core::{
     life::session,
     manifold::stream::{Boundary, Section},
 };
-use sark_http::field::metadata::{block, section::rules};
+use sark_http::field::metadata::{
+    block,
+    hpack::decode::Admission,
+    section::{rules, state::decode::Final},
+};
 
 use crate::{
     Endpoint, conn,
@@ -60,17 +64,13 @@ where
         stream_history: history,
         ..
     } = &mut *state;
-    let limit = match local.max_concurrent_streams {
-        Some(limit) => limit as usize,
-        None => usize::MAX,
-    };
     let outcome;
     'open: {
         let admitted = registry::Admission::new(
             &mut active.store,
             history,
             stream,
-            limit,
+            local.max_concurrent_streams.get(),
         );
         let opening = match admitted {
             registry::Admission::Active(entry) => {
@@ -103,11 +103,9 @@ where
                         let vacancy = event;
                         headers.discard(input)?;
                         let reset = events::Reset::new(vacancy, None);
-                        let key = entry.key();
-                        entry.reset(
+                        let (key, _) = entry.reset(
                             error,
-                            &mut active.pending_reset,
-                            &mut active.reset_count,
+                            &mut active.pending,
                             matches!(Endpoint::of::<R>(), Endpoint::Server),
                         );
                         break 'active Outcome::Reset(key, error, Some(reset));
@@ -120,8 +118,7 @@ where
                         event,
                         boundary,
                         matches!(Endpoint::of::<R>(), Endpoint::Server),
-                        &mut active.pending_reset,
-                        &mut active.reset_count,
+                        &mut active.pending,
                     )?
                 };
                 outcome = done;
@@ -207,16 +204,42 @@ where
         };
         let prepared = headers.prepare::<C, A>(&input, block::Kind::Initial)?;
         input.consume()?;
-        fresh::fresh::<R, F, E>(
-            vacant,
-            opening,
-            prepared,
-            event,
-            (peer, local),
-            boundary,
-            &mut egress.outbound,
-        )?;
         outcome = Outcome::Done;
+        let cause = match prepared {
+            (Final::Initial(head, framing), Admission::Admitted) => {
+                match fresh::open(vacant, framing, (peer, local), boundary) {
+                    Ok(key) => {
+                        opening.commit();
+                        event.insert(event::Event::Head {
+                            stream_id: key,
+                            head,
+                            boundary,
+                        });
+                        break 'open;
+                    }
+                    Err(error) => error,
+                }
+            }
+            (Final::Other(head, framing), Admission::Admitted) => {
+                match fresh::open(vacant, framing, (peer, local), boundary) {
+                    Ok(key) => {
+                        opening.commit();
+                        event.insert(event::Event::Trailers {
+                            stream_id: key,
+                            head,
+                            boundary,
+                        });
+                        break 'open;
+                    }
+                    Err(error) => error,
+                }
+            }
+            (head, _) => {
+                drop(head);
+                numbers::ErrorCode::ProtocolError
+            }
+        };
+        egress.outbound.reset(opening.commit(), cause)?;
     }
     match outcome {
         Outcome::Done => {}

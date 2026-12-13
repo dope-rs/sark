@@ -2,6 +2,7 @@ use common::{
     hpack::{Fields, GET},
     protocol::{
         Session,
+        conn::Controls,
         session::{Frame, Wire},
     },
 };
@@ -9,7 +10,6 @@ use sark_h2::{
     conn::event::Event,
     frame::numbers::{Limit, Type},
 };
-use std::ptr;
 pub mod common;
 
 use sark_core::manifold::stream::Boundary;
@@ -48,19 +48,14 @@ fn data_emits_updates() {
 
     let payload = b"hello world!";
     Session::new(&mut conn).assert_feed(Frame::new(1, payload).try_data(Boundary::More));
-    let mut ready = Session::new(&mut conn)
-        .try_next()
-        .expect("decode input")
-        .expect("DATA");
-    let (id, data, end) = match unsafe { ready.get_mut() } {
-        Event::Data {
-            stream_id: sid,
-            data,
-            boundary,
-        } => (*sid, unsafe { ptr::read(data) }, *boundary),
-        _ => panic!("expected DATA"),
+    let Some(Event::Data {
+        stream_id: id,
+        data,
+        boundary: end,
+    }) = Session::new(&mut conn).try_event().expect("decode input")
+    else {
+        panic!("expected DATA")
     };
-    unsafe { ready.finish::<false>(matches!(end, Boundary::End).then_some(id)) };
     assert!((id) == (Id::FIRST_CLIENT));
     assert!(data.chunks().flatten().eq(payload.iter()));
     assert!(matches!(end, Boundary::More));
@@ -161,6 +156,7 @@ fn data_closes_remote() {
             b"x".as_slice(),
         ),
         (0, 0, b"".as_slice()),
+        (0, 65_535, b"x".as_slice()),
         (Window::MAX as u32, Window::MAX as u32, b"x".as_slice()),
     ] {
         let mut conn = Session::try_get(Config {
@@ -183,7 +179,7 @@ fn data_closes_remote() {
         assert!(conn.state().flow().recv_window() == Window::with(before - payload.len() as i32));
         assert!(
             entry.map(|(_, value)| value.recv_window())
-                == Some(Window::with(initial as i32 - payload.len() as i32))
+                == Some(Window::with((initial as i32 - payload.len() as i32).max(0)))
         );
     }
 }
@@ -219,6 +215,26 @@ fn rejects_recv_overflow() {
 }
 
 #[test]
+fn unacked_remaining() {
+    let mut conn = Session::try_get(Config {
+        local_settings: Settings {
+            initial_window_size: 4,
+            max_frame_size: Limit::MAX,
+            ..Settings::DEFAULT
+        },
+        ..Config::default()
+    })
+    .expect("open GET stream");
+    Session::new(&mut conn).assert_event();
+    Session::new(&mut conn).assert_feed(Frame::new(1, b"x").try_data(Boundary::More));
+    Session::new(&mut conn).assert_event();
+    assert_eq!(conn.protocol().queued(), 0);
+    let bytes = vec![0; 65_535];
+    Session::new(&mut conn).assert_feed(Frame::new(1, &bytes).try_data(Boundary::More));
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::FlowControl);
+}
+
+#[test]
 fn backpressure_keeps_flow() {
     let mut conn = Session::try_get(Config {
         local_settings: Settings {
@@ -231,6 +247,7 @@ fn backpressure_keeps_flow() {
     })
     .expect("open GET stream");
     Session::new(&mut conn).assert_event();
+    Controls::assert_ack(&mut conn);
     conn.consume(usize::MAX);
     for opaque in 0..3 {
         (conn.ping([opaque; 8]))

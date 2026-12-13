@@ -1,7 +1,5 @@
 use std::time::Duration;
 
-use sark_http::field::metadata::map::record;
-
 #[derive(Debug)]
 pub enum Error {
     Length { actual: usize },
@@ -10,69 +8,47 @@ pub enum Error {
     Duplicate,
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub(in crate::protocol) enum Unit {
-    Absent,
-    Hours,
-    Minutes,
-    Seconds,
-    Millis,
-    Micros,
-    Nanos,
-}
+const SECONDS: u8 = 1;
+const NANOS: u8 = 2;
 
-#[derive(Clone, Copy)]
-pub(in crate::protocol) struct Value {
-    pub(in crate::protocol) value: u32,
-    pub(in crate::protocol) unit: Unit,
-}
-
-impl Value {
-    pub(in crate::protocol) const NONE: Self = Self {
-        value: 0,
-        unit: Unit::Absent,
+/// The length admission bounds every decimal prefix to at most eight digits.
+pub(in crate::protocol) fn parse(input: &[u8], out: &mut [u8; 9]) -> Result<(), Error> {
+    let (digits, unit) = match input {
+        [digits @ .., unit] if (1..=8).contains(&digits.len()) => (digits, *unit),
+        _ => {
+            return Err(Error::Length {
+                actual: input.len(),
+            });
+        }
     };
-
-    /// The length admission bounds every decimal prefix to at most eight digits.
-    pub(in crate::protocol) fn parse(input: record::Span<'_>) -> Result<Self, Error> {
-        let len = input.len();
-        if !(2..=9).contains(&len) {
-            return Err(Error::Length { actual: len });
-        }
-        let mut timeout = Self::NONE;
-        for (index, byte) in input.iter().copied().enumerate() {
-            if index == len - 1 {
-                timeout.unit = match byte {
-                    b'H' => Unit::Hours,
-                    b'M' => Unit::Minutes,
-                    b'S' => Unit::Seconds,
-                    b'm' => Unit::Millis,
-                    b'u' => Unit::Micros,
-                    b'n' => Unit::Nanos,
-                    _ => return Err(Error::Unit { byte }),
-                };
-            } else {
-                let digit = match byte {
-                    b'0'..=b'9' => u32::from(byte - b'0'),
-                    _ => return Err(Error::Digit { index, byte }),
-                };
-                timeout.value = timeout.value.wrapping_mul(10).wrapping_add(digit);
-            }
-        }
-        Ok(timeout)
+    let mut value = 0u64;
+    for (index, &byte) in digits.iter().enumerate() {
+        let digit = match byte {
+            b'0'..=b'9' => u64::from(byte - b'0'),
+            _ => return Err(Error::Digit { index, byte }),
+        };
+        value = value * 10 + digit;
     }
+    let (scale, count) = match unit {
+        b'H' => (SECONDS, value * 3_600),
+        b'M' => (SECONDS, value * 60),
+        b'S' => (SECONDS, value),
+        b'm' => (NANOS, value * 1_000_000),
+        b'u' => (NANOS, value * 1_000),
+        b'n' => (NANOS, value),
+        byte => return Err(Error::Unit { byte }),
+    };
+    let [word @ .., tag] = out;
+    *word = count.to_ne_bytes();
+    *tag = scale;
+    Ok(())
+}
 
-    pub(in crate::protocol) fn duration(self) -> Option<Duration> {
-        let value = u64::from(self.value);
-        Some(match self.unit {
-            Unit::Absent => return None,
-            Unit::Hours => Duration::from_secs(value * 3_600),
-            Unit::Minutes => Duration::from_secs(value * 60),
-            Unit::Seconds => Duration::from_secs(value),
-            Unit::Millis => Duration::from_millis(value),
-            Unit::Micros => Duration::from_micros(value),
-            Unit::Nanos => Duration::from_nanos(value),
-        })
+pub(in crate::protocol) fn duration(bytes: &[u8; 9]) -> Option<Duration> {
+    let [word @ .., tag] = bytes;
+    match *tag {
+        0 => None,
+        SECONDS => Some(Duration::from_secs(u64::from_ne_bytes(*word))),
+        NANOS.. => Some(Duration::from_nanos(u64::from_ne_bytes(*word))),
     }
 }

@@ -2,9 +2,9 @@ pub mod common;
 
 use std::num::NonZero;
 
+use common::head::Request;
 use o3::buffer::{self, bytes::scope::Source, bytes::window::Snapshot};
 use sark_h1::View;
-use sark_http::h1::head::line;
 
 #[test]
 fn retains_selected_head() {
@@ -14,13 +14,15 @@ fn retains_selected_head() {
     for buffered in [true, false] {
         let mut bytes = [b'a'; 1024];
         bytes[192..704].copy_from_slice(&expected);
-        let owner = Snapshot::try_copy(&bytes, NonZero::<usize>::MIN).expect("source");
-        let window = buffer::View::new(&owner)
-            .try_get(128..896)
-            .expect("guard window");
+        let owner;
         let input = if buffered {
+            owner = Snapshot::try_copy(&bytes, NonZero::<usize>::MIN).expect("source");
+            let window = buffer::View::new(&owner)
+                .try_get(128..896)
+                .expect("guard window");
             View::Buffered(window)
         } else {
+            owner = Snapshot::default();
             View::Borrowed(&bytes[128..896])
         };
         let source = &input.as_slice()[64..576];
@@ -28,9 +30,7 @@ fn retains_selected_head() {
         let data = selected.as_slice();
         assert_eq!(data, source);
         let head = &data[..wire.len()];
-        let parsed = line::Request::parse_with(head, u8::MAX)
-            .expect("valid request line")
-            .expect("complete request line");
+        let parsed = Request::line(head).expect("selected request line");
         let path = parsed.path().expect("origin path");
         let query = parsed.plan().query_span().expect("query span");
         assert_eq!(head, wire);

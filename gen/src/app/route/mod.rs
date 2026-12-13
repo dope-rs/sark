@@ -1,8 +1,6 @@
 use crate::runtime::paths::Paths;
 
-mod plan;
-
-pub(super) use plan::Plan;
+pub(super) mod plan;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,7 +22,7 @@ pub(super) enum Seg {
 }
 
 struct Param {
-    name: Vec<u8>,
+    name: String,
     depth: usize,
 }
 
@@ -40,15 +38,15 @@ impl Seg {
             match segment.strip_prefix(':') {
                 Some(name) => {
                     Self::parameter(name, path.span())?;
-                    if params.iter().any(|prior| prior.name == name.as_bytes()) {
+                    if params.iter().any(|prior| prior.name == name) {
                         return Err(syn::Error::new_spanned(
                             path,
-                            format!("duplicate path parameter `{name}`"),
+                            format!("duplicate path parameter `{name}` at segment {depth}"),
                         ));
                     }
                     segments.push(Self::Param);
                     params.push(Param {
-                        name: name.as_bytes().to_vec(),
+                        name: name.to_owned(),
                         depth,
                     });
                 }
@@ -112,16 +110,6 @@ impl Method {
             value,
             "unsupported method; use one of GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS/CONNECT/WS",
         ))
-    }
-
-    pub(super) fn lines(span: proc_macro2::Span) -> Vec<(Self, syn::LitByteStr)> {
-        Self::ALL
-            .into_iter()
-            .filter(|(method, _wire, _ident)| *method != Self::Connect)
-            .map(|(method, wire, _ident)| {
-                (method, syn::LitByteStr::new(format!("{wire} ").as_bytes(), span))
-            })
-            .collect()
     }
 
     pub(super) fn key_token(self, paths: &Paths) -> proc_macro2::TokenStream {

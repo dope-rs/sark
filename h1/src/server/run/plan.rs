@@ -4,19 +4,18 @@ use dope::core::driver;
 use dope::core::driver::route::Identity;
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
-use dope::core::io::socket::Listener;
 use dope::manifold::app::env::quota;
 use dope::manifold::app::{creation, env, receive};
 use dope::manifold::network::conn::egress::exec;
 use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::conn::pool::recv::input;
-use dope::manifold::network::listener::{Domain, Install, handler, native};
+use dope::manifold::network::listener::{Domain, handler, native, topology::Install};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
 use dope::manifold::timing;
 use dope::manifold::timing::interval;
 use dope::net::link::egress::data;
-use dope::net::tcp::Tcp;
+use dope::net::{Listen, tcp::Tcp};
 use dope::runtime::random::HashState;
 use dope::{core, net};
 use o3::base::cell::region;
@@ -29,12 +28,12 @@ use crate::server::{
 };
 use sark_http::field::date;
 
-type Environment<W, P, N> = env::Bundle<Tcp, W, P, P, quota::Standard, N>;
-type Installation<'w, ID, W, P, R, D, N> = (Install<'w, ID, Environment<W, P, N>, R>, D);
+type Environment<W, P, N, T> = env::Bundle<T, W, P, P, quota::Standard, N>;
+type Installation<'w, ID, W, P, R, D, N, T> = (Install<'w, ID, Environment<W, P, N, T>, R>, D);
 
-type Preparation<'w, 'd, ID, Date, W, P, R, B, K, M, I, D, N> = Result<
+type Preparation<'w, 'd, ID, Date, W, P, R, B, K, M, I, D, N, T> = Result<
     (
-        Prepared<'w, 'd, ID, Date, Environment<W, P, N>, R, B, K, M, I>,
+        Prepared<'w, 'd, ID, Date, Environment<W, P, N, T>, R, B, K, M, I>,
         D,
     ),
     creation::Error,
@@ -48,23 +47,25 @@ pub struct Plan<
     I = receive::Delivery<receive::Borrowed, false, true>,
     D = policies::Input,
     N: native::Policy = native::Fixed,
+    T: Listen<Prepared: quota::Family> = Tcp,
 > where
     P: settings::Profile + timing::Policy,
     I: receive::Resources,
 {
-    listener: Config<ListenerId, P, N>,
-    bound: Option<Listener>,
+    listener: Config<ListenerId, P, N, T>,
+    bound: Option<T::BoundListener>,
     input: marker::PhantomData<fn() -> (I, DateId)>,
     deadline: D,
 }
 
-impl<ListenerId: Identity, DateId: Identity, P, I, D, N: native::Policy>
-    Plan<ListenerId, DateId, P, I, D, N>
+impl<ListenerId: Identity, DateId: Identity, P, I, D, N: native::Policy, T>
+    Plan<ListenerId, DateId, P, I, D, N, T>
 where
     P: settings::Profile + timing::Policy,
+    T: Listen<Prepared: quota::Family>,
     I: receive::Resources,
 {
-    pub(crate) fn new(listener: Config<ListenerId, P, N>, deadline: D) -> Self {
+    pub(crate) fn new(listener: Config<ListenerId, P, N, T>, deadline: D) -> Self {
         Self {
             listener,
             bound: None,
@@ -74,7 +75,7 @@ where
     }
 
     #[must_use]
-    pub fn with_bound(mut self, listener: Listener) -> Self {
+    pub fn with_bound(mut self, listener: T::BoundListener) -> Self {
         self.bound = Some(listener);
         self
     }
@@ -86,7 +87,7 @@ where
     }
 
     /// Replaces the static exchange-deadline policy without changing resources.
-    pub fn policy<T>(self, deadline: T) -> Plan<ListenerId, DateId, P, I, T, N> {
+    pub fn policy<U>(self, deadline: U) -> Plan<ListenerId, DateId, P, I, U, N, T> {
         Plan {
             listener: self.listener,
             bound: self.bound,
@@ -124,7 +125,10 @@ where
         claim::Needs::from_tree(tree)?.resolve::<P>()
     }
 
-    pub fn into_install<'w, 'd, W, R>(self, wire: R) -> Installation<'w, ListenerId, W, P, R, D, N>
+    pub fn into_install<'w, 'd, W, R>(
+        self,
+        wire: R,
+    ) -> Installation<'w, ListenerId, W, P, R, D, N, T>
     where
         W: wire::Spec,
         D: policies::Policy<'d, ListenerId>,
@@ -135,8 +139,7 @@ where
             None => handler::Timing::Managed,
         };
         (
-            Install::new(config.listener, wire)
-                .with_bound(self.bound)
+            Install::select(config.listener, wire, self.bound)
                 .with_life(config.lifetime)
                 .with_timing(timing),
             self.deadline,
@@ -149,12 +152,12 @@ where
         clock: &'w date::Clock,
         driver: &mut driver::Local<'d>,
         seed: region::Seed<'d, ListenerId::Path>,
-    ) -> Preparation<'w, 'd, ListenerId, DateId, W, P, R, B, K, M, I, D, N>
+    ) -> Preparation<'w, 'd, ListenerId, DateId, W, P, R, B, K, M, I, D, N, T>
     where
         ListenerId: 'd,
         W: wire::Spec + 'd,
         R: change::Prepare<'w, 'd, ListenerId, W>,
-        B: data::raw::Payload<'d>,
+        B: data::Payload<'d>,
         D: policies::Policy<'d, ListenerId>,
         I: input::Mode<W>,
     {
@@ -174,14 +177,15 @@ where
     }
 }
 
-impl<ListenerId: Identity, DateId: Identity, P, D, N: native::Policy>
-    Plan<ListenerId, DateId, P, receive::Delivery<receive::Borrowed, false, true>, D, N>
+impl<ListenerId: Identity, DateId: Identity, P, D, N: native::Policy, T>
+    Plan<ListenerId, DateId, P, receive::Delivery<receive::Borrowed, false, true>, D, N, T>
 where
     P: settings::Profile + timing::Policy,
+    T: Listen<Prepared: quota::Family>,
 {
     pub fn gated_scoped(
         self,
-    ) -> Plan<ListenerId, DateId, P, receive::Delivery<receive::Scoped, true, true>, D, N> {
+    ) -> Plan<ListenerId, DateId, P, receive::Delivery<receive::Scoped, true, true>, D, N, T> {
         Plan {
             listener: self.listener,
             bound: self.bound,
@@ -191,10 +195,11 @@ where
     }
 }
 
-impl<ListenerId: Identity, DateId: Identity, P, I, D, N: native::Policy> settings::Resource
-    for Plan<ListenerId, DateId, P, I, D, N>
+impl<ListenerId: Identity, DateId: Identity, P, I, D, N: native::Policy, T> settings::Resource
+    for Plan<ListenerId, DateId, P, I, D, N, T>
 where
     P: settings::Profile + timing::Policy,
+    T: Listen<Prepared: quota::Family>,
     I: receive::Resources,
 {
     type Domains = I::Domains;

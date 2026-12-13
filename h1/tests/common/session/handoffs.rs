@@ -1,5 +1,6 @@
+use crate::common::Content;
 use dope::manifold::network::listener::native;
-use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin};
+use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin};
 
 use dope::{
     core::{
@@ -22,27 +23,30 @@ use dope::{
         },
     },
 };
-use dope_test::harness::signals::Gate;
+use dope_test::harness::signals::LocalGate;
 use o3::buffer::{
+    Residency, View,
     bytes::TryRetain,
+    hold,
     resident::bound,
-    storage::{self, range},
+    storage::{self, provided::account, range},
 };
-use sark_core::manifold::Content;
+use o3::mem::Rejected;
 use sark_h1::switch::{self, Engine};
-use sark_http::{h1::switch::Kind, payload::fixed};
+use sark_http::h1::switch::Kind;
+use sark_ws::server::{self, app::Sink};
 
 const SWITCH_LEN: usize = 1024 * 1024;
 pub static SWITCH_BYTES: [u8; SWITCH_LEN] = [b'S'; SWITCH_LEN];
 
 #[derive(Default)]
 pub struct Facts {
+    pub sent: LocalGate,
+    pub moved: LocalGate,
+    pub closed: LocalGate,
     pub raw: Cell<Vec<u8>>,
     pub owner: Cell<Option<u8>>,
-    pub first: Cell<Option<u8>>,
-    pub raw_owner: Cell<Option<Result<u8, (u8, u8)>>>,
-    pub mode: Cell<Option<switch::Mode>>,
-    pub replaced: Cell<bool>,
+    pub raw_owner: Cell<Option<u8>>,
     pub error: Cell<Option<Error>>,
 }
 
@@ -67,70 +71,17 @@ type Native<'a, 'w, 'd, ID> = conn::Ctx<
     conn::Bundle<'d, ID, Identity, Content<'d>, (), exec::Guaranteed<bound::Unbounded>>,
 >;
 
-pub struct App<'a> {
-    pub sent: Gate,
-    pub moved: Gate,
-    pub closed: Gate,
-    pub facts: &'a Facts,
-}
-
-impl App<'_> {
+impl Facts {
     fn absorb_raw(&self, bytes: &[u8]) {
         if !bytes.is_empty() {
-            let mut raw = self.facts.raw.take();
+            let mut raw = self.raw.take();
             raw.extend_from_slice(bytes);
-            self.facts.raw.set(raw);
+            self.raw.set(raw);
         }
-    }
-
-    fn try_receive<'w, 'd: 'w, ID: route::Identity, R: TryRetain>(
-        &self,
-        state: &mut switch::Enabled<Staged>,
-        native: &mut Native<'_, 'w, 'd, ID>,
-        chunk: R,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<(), Error> {
-        if let Ok(raw) = state.raw() {
-            self.facts.raw_owner.set(match self.facts.raw_owner.get() {
-                None => Some(Ok(raw.owner)),
-                Some(Ok(first)) if first != raw.owner => Some(Err((first, raw.owner))),
-                observed => observed,
-            });
-            self.absorb_raw(chunk.as_ref());
-            native.close_after(Stated::Handler);
-            return Ok(());
-        }
-        self.facts.first.set(chunk.as_ref().first().copied());
-        let length = chunk.as_ref().len();
-        let mut output = MaybeUninit::uninit();
-        let output = write::raw::Turn::try_admit::<false>(native, driver, &mut output)
-            .map_err(Error::Output)?;
-        state
-            .try_stage(switch::Transition::new(
-                Kind::Connect,
-                Staged {
-                    owner: 7,
-                    tail: None,
-                },
-            ))
-            .map_err(Error::Stage)?;
-        let output = write::raw::Turn::stage(output, fixed::Body::new(&SWITCH_BYTES));
-        write::raw::Staged::try_publish(output, (), End::Open).map_err(Error::Publish)?;
-        let retained = chunk.try_retain().map_err(Error::Retain)?;
-        let tail = match retained.project(1..length) {
-            Ok(tail) => tail,
-            Err(error) => return Err(Error::Project(error.discard())),
-        };
-        let staged = state.staged_mut().map_err(Error::Attach)?;
-        if staged.tail.replace(tail).is_some() {
-            self.facts.replaced.set(true);
-        }
-        self.sent.hit();
-        Ok(())
     }
 }
 
-impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App<'observe> {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for &Facts {
     type Conn = switch::Enabled<Staged>;
     type Build = Infallible;
     type Wire = Identity;
@@ -169,22 +120,61 @@ impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for 
     where
         'w: 'call,
     {
-        let this = self.get_mut();
-        match this.try_receive(state, &mut native, chunk, driver) {
+        if let Ok(raw) = state.raw() {
+            if let Some(first) = self.raw_owner.replace(Some(raw.owner)) {
+                assert_eq!(raw.owner, first);
+            }
+            self.absorb_raw(chunk.as_ref());
+            native.close_after(Stated::Handler);
+            return receive::Outcome::Continue;
+        }
+        match self.stage(state, &mut native, chunk, driver) {
             Ok(()) => receive::Outcome::Continue,
-            Err(error) => {
-                this.facts
-                    .error
-                    .set(this.facts.error.take().or(Some(error)));
+            Err(cause) => {
+                self.error.set(self.error.take().or(Some(cause)));
                 receive::Outcome::CloseAfter
             }
         }
     }
 }
 
-impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self>
-    for App<'observe>
-{
+impl Facts {
+    fn stage<'w, 'd: 'w, ID: route::Identity, R: TryRetain>(
+        &self,
+        state: &mut switch::Enabled<Staged>,
+        native: &mut Native<'_, 'w, 'd, ID>,
+        chunk: R,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<(), Error> {
+        assert_eq!(chunk.as_ref().first(), Some(&b'R'));
+        let length = chunk.as_ref().len();
+        let mut output = MaybeUninit::uninit();
+        let output =
+            write::Turn::try_admit::<false>(native, driver, &mut output).map_err(Error::Output)?;
+        state
+            .try_stage(switch::Transition::new(
+                Kind::Connect,
+                Staged {
+                    owner: 7,
+                    tail: None,
+                },
+            ))
+            .map_err(Error::Stage)?;
+        let output = write::Turn::stage(output, SWITCH_BYTES.as_slice());
+        write::Staged::try_publish(output, (), End::Open).map_err(Error::Publish)?;
+        let retained = chunk.try_retain().map_err(Error::Retain)?;
+        let tail = retained
+            .project(1..length)
+            .map_err(Rejected::discard)
+            .map_err(Error::Project)?;
+        let staged = state.staged_mut().map_err(Error::Attach)?;
+        assert!(staged.tail.replace(tail).is_none());
+        self.sent.handle().hit();
+        Ok(())
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for &Facts {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut switch::Enabled<Staged>,
@@ -196,29 +186,66 @@ impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID,
             let Ok(_drained) = native.try_drain() else {
                 return;
             };
-            let this = self.get_mut();
             if let Some(staged) = state.commit() {
                 if let Some(tail) = staged.tail.take() {
-                    this.absorb_raw(tail.as_ref());
+                    self.absorb_raw(tail.as_ref());
                 }
-                this.facts.owner.set(Some(staged.owner));
-                this.facts.mode.set(Some(state.mode()));
-                this.moved.hit();
+                self.owner.set(Some(staged.owner));
+                assert_eq!(state.mode(), switch::Mode::Raw(Kind::Connect));
+                self.moved.handle().hit();
             }
         }
     }
 }
 
-impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self>
-    for App<'observe>
-{
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for &Facts {
     fn closing(
         self: Pin<&mut Self>,
         _: &mut switch::Enabled<Staged>,
         end: events::End<'_, 'd, ID>,
     ) {
         if let events::End::Closing { .. } = end {
-            self.get_mut().closed.hit();
+            self.closed.handle().hit();
         }
+    }
+}
+
+pub struct RejectCopy;
+
+pub const COPY_ERROR: hold::Error =
+    hold::Error::Account(account::Cause::Exhausted { count: 1, limit: 0 });
+
+impl AsRef<[u8]> for RejectCopy {
+    fn as_ref(&self) -> &[u8] {
+        b"x"
+    }
+}
+
+impl Residency for RejectCopy {
+    fn resident(&self) -> usize {
+        0
+    }
+}
+
+impl hold::raw::Slice for RejectCopy {
+    fn try_admit(view: View<'_, Self>) -> Result<(), hold::Error> {
+        assert!(view.is_empty());
+        Err(COPY_ERROR)
+    }
+}
+
+impl Sink for RejectCopy {
+    type Capacity = usize;
+
+    fn message(
+        &self,
+        _: server::Message<'_>,
+        _: server::Response<'_>,
+    ) -> Result<ControlFlow<()>, server::Error> {
+        unreachable!("message")
+    }
+
+    fn failed(&self, _: server::Error) {
+        unreachable!("failure")
     }
 }

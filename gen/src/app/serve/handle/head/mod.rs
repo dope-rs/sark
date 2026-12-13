@@ -39,8 +39,7 @@ impl Head {
         ]);
         let [iter, first, field, range] =
             symbols.idents(["__field_iter", "__first_regular", "__field", "__range"]);
-        let [raw, headers, length, path_end, captures, error, code] = symbols.idents([
-            "__raw",
+        let [headers, length, path_end, captures, error, code] = symbols.idents([
             "__raw_headers",
             "__content_length",
             "__path_end",
@@ -163,11 +162,11 @@ impl Head {
             };
             let query = item.entry.request.query;
             let read = if planned {
-                quote!(#core::request::raw::Parsed::<_, #request>::tagged::<#query>(
+                quote!(#core::request::binding::Parsed::<_, #request>::tagged::<#query>(
                     &mut #headers, #iter, #plan.form(), &#target, #path_end,
                 ))
             } else {
-                quote!(#core::request::raw::Parsed::<_, #request>::named::<#query>(
+                quote!(#core::request::binding::Parsed::<_, #request>::named::<#query>(
                     &mut #headers, #first.into_iter().chain(#iter), &mut #host,
                     #plan.form(), &#target, #path_end,
                 ))
@@ -183,12 +182,6 @@ impl Head {
                     #fault::Schema(#error) => #schema_e,
                 });)
             };
-            let params = if spec.route_plan.has_params(index) {
-                quote!(<<#request as #core::route::Schema>::RawParams
-                    as #core::route::Params>::from_match(#captures))
-            } else {
-                quote!(())
-            };
             let reader = if item.entry.guards.is_empty() {
                 quote!(<#request as #core::route::Schema>::Head)
             } else {
@@ -203,16 +196,12 @@ impl Head {
             };
             let project = quote! {{
                 #tagged
-                let #raw = #params;
                 let mut #headers = <<#request as #http::request::Fields>::RawHeaders
                     as ::core::default::Default>::default();
                 if let ::core::result::Result::Err(#error) = #read { #field_e }
-                // SAFETY: the sealed decoder owns the unchanged field ranges and schema input.
-                match unsafe {
-                    <#reader as #core::request::raw::Compressed<#request>>::compressed(
-                        #head, #path_r, #path_end, #peer, #host, #raw, #headers,
-                    )
-                } {
+                match <#reader as #core::request::binding::Compressed<#request>>::compressed(
+                    #head, #path_r, #path_end, #peer, #host, #captures, #headers,
+                ) {
                     ::core::result::Result::Ok(#head) => #head,
                     ::core::result::Result::Err(#error) => { #bind_e }
                 }
@@ -226,7 +215,7 @@ impl Head {
                     quote!(return ::core::result::Result::Err(#schema_e);)
                 };
                 quote! {
-                    match #input.map_break(<#reader as #core::request::raw::Compressed<#request>>::from_query) {
+                    match #input.map_break(<#reader as #core::request::binding::Compressed<#request>>::from_query) {
                         ::core::ops::ControlFlow::Break(::core::result::Result::Ok(values)) => {
                             ::core::mem::drop(#head);
                             values
@@ -290,6 +279,19 @@ impl Head {
                 "__SARK_PROTOCOL",
             ]);
             let key = &self.method;
+            let media = native.is_some().then(|| {
+                let fallback = symbols.ident("__Fallback");
+                let post = if entries.iter().any(|item| item.entry.method == Method::Post) {
+                    quote!(#method_k == ::core::option::Option::Some(#http::method::Known::Post))
+                } else {
+                    quote!(#method_b.is_equal(b"POST"))
+                };
+                quote! {
+                    if #post && #fallback::is_route(#route_t) {
+                        break #bad #http::literal!(#http::payload::response::status::Code::from_u16(415));
+                    }
+                }
+            });
             quote! {
                 const #method_n: &[::core::primitive::u8] = #http::field::head::Name::Method.wire();
                 const #path_n: &[::core::primitive::u8] = #http::field::head::Name::Path.wire();
@@ -340,13 +342,13 @@ impl Head {
                     ::core::option::Option::None => ::core::option::Option::None,
                 };
                 #key
-                let #method = match #method_k {
-                    ::core::option::Option::Some(#method) => #method,
-                    ::core::option::Option::None => { #missing }
-                };
-                if let ::core::option::Option::Some(matched) = <#policy>::select::<false, false>(#method, #route_t, #protocol) {
+                if let ::core::option::Option::Some(#method) = #method_k
+                    && let ::core::option::Option::Some(matched) =
+                        <#policy>::select::<false>(#method, #route_t, #protocol)
+                {
                     match matched { #(#arms,)* }
                 }
+                #media
                 #missing
             }
         };

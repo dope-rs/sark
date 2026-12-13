@@ -24,6 +24,7 @@ pub(super) fn constructors(
     let fail = quote!(#h2::server::runtime::startup::Failure);
     let never = quote!(::core::convert::Infallible);
     let ns_core = &paths.core;
+    let key_ty = paths.h2_key();
     let ns_fiber = &paths.fiber;
     let http = &paths.http;
     let vis = spec.vis.member();
@@ -59,7 +60,8 @@ pub(super) fn constructors(
         "__bytes",
         "__core_h2",
     ]);
-    let prepare = quote!(#ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::PrepareError);
+    let prepare =
+        quote!(#ns_fiber::dope_fiber::task::storage::fixed::schedule::queue::PrepareError);
     let connect = matches!(
         source.duplex.connect(),
         crate::app::serve::duplex::Connect::Enabled
@@ -103,9 +105,7 @@ pub(super) fn constructors(
                     quote!(#selected::Failure),
                     quote!(#selected::Build),
                     quote! {
-                        #g_rpc: #grpc::server::call::raw::Application<'d>,
-                        for<'__item> &'__item <#g_rpc::Producer as ::core::iter::Iterator>::Item:
-                            #grpc::encode::raw::Payload,
+                        #g_rpc: #grpc::server::call::Application<'d> + #h2::server::task::run::Fallback,
                     },
                 )
             } else {
@@ -148,7 +148,7 @@ pub(super) fn constructors(
                     #g_mode: #h2::server::task::Transport<'d, #g_id> + #l_env,
                     #g_fault: #ns_core::life::session::report::Report<
                         #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-                        #h2::stream::Key,
+                        #key_ty,
                         #h2::conn::Error,
                         Sink: #h2::server::app::link::Wire<
                             'd, #g_wire, #g_id,
@@ -174,7 +174,6 @@ pub(super) fn constructors(
     quote! {
         #(#entries)*
 
-        #[inline(always)]
         fn #helper<
             #g_brand: #l_env, #l_env, #method_d
             #g_id, #g_wire,
@@ -188,7 +187,7 @@ pub(super) fn constructors(
             #v_bytes: usize,
         ) -> ::core::result::Result<
             (
-                impl #h2::server::task::raw::Worker<
+                impl #h2::server::task::run::Worker<
                     'd, #g_id, Registry = #reg_ty,
                 > + #l_env,
                 #plan,

@@ -1,17 +1,17 @@
 use std::mem;
 
-use dope::core::{Errno, driver::Seed};
+use dope::core::Errno;
 use o3::{
     alloc,
-    alloc::VecExt as _,
     buffer::{
         storage::inline,
         write::{self, Reserved, Sink, Staged},
     },
+    depot::heap::packed,
 };
 use sark_http::{
     self, field,
-    field::metadata::strings,
+    field::metadata::{block::encode::Lines, strings},
     payload::compress::dynamic::{hash, mode, plan},
 };
 
@@ -78,14 +78,14 @@ impl Encoder {
     /// The initial capacity instruction is returned by [`Self::take_wire`].
     pub fn try_bounded(table: usize, sections: usize) -> Result<Self, BuildError> {
         let plan = plan::Plan::<mode::Direct>::new(table).map_err(BuildError::Table)?;
-        let sections = ledger::Plan::new(sections)?;
-        let seed = Seed::acquire().map_err(BuildError::Entropy)?;
+        let sections = packed::Plan::try_new(sections)?;
+        let seed = hash::Seed::try_acquire().map_err(BuildError::Entropy)?;
         let capacity = Capacity::new(table);
         Ok(Self {
             state: State::new(Tracking::Active {
-                table: dynamics::Table::try_new(plan, table, hash::Seed::new(&seed))
+                table: dynamics::Table::try_new(plan, table, seed)
                     .map_err(BuildError::Allocation)?,
-                ledger: ledger::Ledger::try_new(sections).map_err(BuildError::Allocation)?,
+                ledger: sections.allocate(()).map_err(BuildError::Allocation)?,
             }),
             pending: frame::Prefix::Inline(capacity.pack()),
         })
@@ -180,13 +180,13 @@ pub enum BuildError {
     Allocation(alloc::Error),
 }
 
-impl From<ledger::Error> for BuildError {
-    fn from(error: ledger::Error) -> Self {
+impl From<packed::Error> for BuildError {
+    fn from(error: packed::Error) -> Self {
         match error {
-            ledger::Error::Capacity(error) => Self::SectionCapacity {
+            packed::Error::Capacity(error) => Self::SectionCapacity {
                 requested: error.requested(),
             },
-            ledger::Error::Plane {
+            packed::Error::Plane {
                 offset,
                 capacity,
                 width,
@@ -195,8 +195,8 @@ impl From<ledger::Error> for BuildError {
                 capacity,
                 width,
             },
-            ledger::Error::Length { len } => Self::SectionLength { len },
-            ledger::Error::Overflow(error) => Self::SectionOverflow(error),
+            packed::Error::Length { len } => Self::SectionLength { len },
+            packed::Error::Overflow(error) => Self::SectionOverflow(error),
         }
     }
 }
@@ -314,7 +314,7 @@ impl<'a> Commit<'a> {
             let required = expected
                 .checked_add(bytes.len())
                 .ok_or(alloc::Error::Overflow)?;
-            let mut owned = Vec::try_new(required)?;
+            let mut owned = alloc::Global.try_vec(required)?;
             owned.extend_from_slice(bytes.as_ref());
             *pending = frame::Prefix::Owned(owned);
         }

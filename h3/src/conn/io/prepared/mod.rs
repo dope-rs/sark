@@ -4,22 +4,23 @@ use dope_quic::stream::release;
 use o3::{
     buffer::hold::evidence,
     depot::{capacity, queue::ring},
-    mem::Rejected,
 };
-use sark_core::manifold::stream::Boundary;
+use sark_core::{manifold::stream::Boundary, route::fault};
 
 pub(in crate::conn) use section::Section;
 
 use crate::{
-    conn::io::{
-        replies, sealed,
-        write::{self, Entry, Stage as _, budget},
-    },
     conn::{
         self, Refusal,
+        io::{
+            replies,
+            write::{self, Batch, Entry, Stage as _, budget},
+        },
         output::{Overflow, WriteCharge},
     },
-    frame, stream,
+    frame,
+    qpack::encoder,
+    stream,
 };
 
 pub struct Prepared<'a, 'd> {
@@ -67,25 +68,13 @@ impl<'a, 'd> Prepared<'a, 'd> {
         let trailing = body.map(|body| Entry::new(body.plan.into_content(), boundary));
         if let Some(entry) = trailing.as_ref()
             && regular.is_err()
-            && let Err(error) = self
-                .fields
-                .content
-                .retained()
-                .try_add(entry.content.retained())
+            && let Err(error) =
+                fault::Overflow::try_add(self.fields.content.retained(), entry.content.retained())
         {
             self.discard();
             return Err(Refusal::Fatal(conn::Error::Retention(error)));
         }
-        let (qpack, critical) = match qpack {
-            Some((target, prefix)) => {
-                let charge = prefix.charge();
-                (
-                    Some((target, Entry::single(prefix, Boundary::More))),
-                    charge,
-                )
-            }
-            None => (None, WriteCharge::default()),
-        };
+        let qpack = qpack.map(|(target, prefix)| (target, Entry::single(prefix, Boundary::More)));
         let Self { fields, queues, .. } = self;
         let Section {
             target,
@@ -100,23 +89,16 @@ impl<'a, 'd> Prepared<'a, 'd> {
                 boundary
             },
         );
+        let first = (target, fields);
         let written = match (qpack, trailing) {
-            (None, None) => publish::<M, 1, false>(queues, [(target, fields)], regular, critical),
-            (Some(qpack), None) => {
-                publish::<M, 2, true>(queues, [qpack, (target, fields)], regular, critical)
+            (None, None) => Batch::regular([first], regular).publish::<M>(queues),
+            (Some(qpack), None) => Batch::critical([qpack, first], regular).publish::<M>(queues),
+            (None, Some(body)) => {
+                Batch::regular([first, (target, body)], regular).publish::<M>(queues)
             }
-            (None, Some(trailing)) => publish::<M, 2, false>(
-                queues,
-                [(target, fields), (target, trailing)],
-                regular,
-                critical,
-            ),
-            (Some(qpack), Some(trailing)) => publish::<M, 3, true>(
-                queues,
-                [qpack, (target, fields), (target, trailing)],
-                regular,
-                critical,
-            ),
+            (Some(qpack), Some(body)) => {
+                Batch::critical([qpack, first, (target, body)], regular).publish::<M>(queues)
+            }
         };
         match written {
             Ok(retained) => {
@@ -165,11 +147,11 @@ impl<'a, 'd> Prepared<'a, 'd> {
 
     fn regular(&self, charge: WriteCharge, count: usize) -> Result<WriteCharge, conn::Error> {
         if count > self.queues.regular_write_limit {
-            return Err(conn::Error::QueueRegular {
-                queued: 0,
-                additional: count,
+            return Err(conn::Error::QueueRegular(fault::Full {
+                used: 0,
+                added: count,
                 limit: self.queues.regular_write_limit,
-            });
+            }));
         }
         self.queues
             .write_budget
@@ -178,16 +160,13 @@ impl<'a, 'd> Prepared<'a, 'd> {
     }
 
     pub(in crate::conn::io) fn stage_qpack(&mut self) -> Result<(), conn::Error> {
-        let Some((target, mut prefix)) = self.encode_qpack()? else {
+        let Some((target, prefix)) = self.encode_qpack()? else {
             return Ok(());
         };
-        let critical = prefix.charge();
-        if self.pending.as_ref().is_none_or(ring::Fifo::is_empty) {
-            let rejected = match self.queues.try_write::<evidence::Off, _, 1, true>(
-                [(target, prefix)],
-                Ok(WriteCharge::default()),
-                critical,
-            ) {
+        let (prefix, critical) = if self.pending.as_ref().is_none_or(ring::Fifo::is_empty) {
+            let batch = Batch::control(target, prefix);
+            let critical = batch.debit();
+            let rejected = match self.queues.try_write::<evidence::Off, _, 1, true>(batch) {
                 Ok([]) => return Ok(()),
                 Err(rejected) => rejected,
             };
@@ -195,22 +174,25 @@ impl<'a, 'd> Prepared<'a, 'd> {
             if let Refusal::Fatal(error) = error {
                 return Err(error);
             }
-            prefix = owner;
-        }
+            (owner, critical)
+        } else {
+            let critical = prefix.charge();
+            (prefix, critical)
+        };
         self.queues
             .write_budget
             .check(critical, budget::WriteClass::Critical)?;
-        sealed::enqueue(self, prefix)
+        let queue = match &mut *self.pending {
+            Some(queue) => queue,
+            vacant @ None => vacant.insert(
+                ring::Fifo::try_new(self.capacity)
+                    .map_err(|error| conn::Error::Encode(encoder::Error::Allocation(error)))?,
+            ),
+        };
+        queue
+            .try_vacant()
+            .map_err(conn::Error::QueueEncoder)?
+            .push_back((prefix, self.fields.qpack.base()));
+        Ok(())
     }
-}
-
-fn publish<'d, M: release::Mode, const N: usize, const CRITICAL_FIRST: bool>(
-    queues: &mut write::Queues<'d>,
-    entries: [(stream::Target, Entry<'d>); N],
-    regular: Result<WriteCharge, Overflow>,
-    critical: WriteCharge,
-) -> Result<M::Projection, Refusal> {
-    queues
-        .try_write::<M, _, N, CRITICAL_FIRST>(entries, regular, critical)
-        .map_err(Rejected::discard)
 }

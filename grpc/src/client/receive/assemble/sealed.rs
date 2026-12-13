@@ -1,9 +1,9 @@
-use std::{mem::size_of, ptr, task::Poll};
+use std::{mem::size_of, task::Poll};
 
 use dope::core::driver::schedule::ready::wake::table;
 use o3::{
     buffer::{resident, segments, storage::Shared},
-    depot::capacity,
+    mem::credit,
 };
 use sark_core::manifold::{
     client::event::{Classify as _, Error::Blocked, Shutdown},
@@ -11,9 +11,11 @@ use sark_core::manifold::{
     stream::Boundary,
 };
 use sark_h2::{
-    conn::event::{self, Event},
+    conn::{
+        event::{self, Event},
+        machine::ready,
+    },
     frame::numbers::ErrorCode,
-    stream,
 };
 
 use crate::{
@@ -133,13 +135,11 @@ where
             } else {
                 None
             };
-            // SAFETY: This exclusive H2 event is retired before connection reentry. Move only
-            // the active payload, including the debug lease held across GOAWAY.
-            let blocked = match unsafe { event.get_mut() } {
+            let blocked = match event.get() {
                 Event::Head {
                     stream_id: stream,
-                    head,
                     boundary,
+                    ..
                 } => {
                     let (stream, boundary) = (*stream, *boundary);
                     if front == Some(stream) {
@@ -149,15 +149,16 @@ where
                     if waiting && !grant.ready {
                         break;
                     }
-                    let head = unsafe { ptr::read(head) };
-                    let conn = unsafe { event.finish::<false>(None) };
+                    let Ok((head, conn)) = event.finish_head::<ready::RequestHead>() else {
+                        unreachable!("head")
+                    };
                     let (fields, (), _) = head.into_parts();
                     head::ingest::<false>(input, grant, conn, waiters, fields, boundary)?
                 }
                 Event::Trailers {
                     stream_id: stream,
-                    head,
                     boundary,
+                    ..
                 } => {
                     let (stream, boundary) = (*stream, *boundary);
                     if matches!(boundary, Boundary::More) {
@@ -179,8 +180,9 @@ where
                         }
                         Some(grant)
                     };
-                    let head = unsafe { ptr::read(head) };
-                    let conn = unsafe { event.finish::<false>(None) };
+                    let Ok((head, conn)) = event.finish_head::<ready::TrailersHead>() else {
+                        unreachable!("trailers")
+                    };
                     let (fields, (), ()) = head.into_parts();
                     let Some(grant) = grant else {
                         input.pending = Some(Pending::Trailers { stream, fields });
@@ -201,11 +203,15 @@ where
                         }
                         break;
                     }
+                    let Some(data) = event.data_mut() else {
+                        unreachable!("data")
+                    };
                     match deframe(input, calls, waiters, (stream, boundary), [data]) {
                         Ok(Poll::Pending) if waiting => break,
                         Ok(Poll::Pending) => {
-                            let data = unsafe { ptr::read(data) };
-                            let _conn = unsafe { event.finish::<false>(None) };
+                            let Ok((data, _)) = event.finish_data() else {
+                                unreachable!("data")
+                            };
                             input.pending = Some(Pending::Data {
                                 stream,
                                 data,
@@ -245,14 +251,15 @@ where
                 Event::GoAway {
                     last_stream_id: last,
                     error,
-                    debug,
+                    ..
                 } => {
                     if waiting {
                         break;
                     }
                     let (last, error) = (*last, *error);
-                    let debug = unsafe { ptr::read(debug) };
-                    let conn = unsafe { event.finish::<false>(None) };
+                    let Ok((debug, conn)) = event.finish_data() else {
+                        unreachable!("debug")
+                    };
                     let shutdown = input.goaway(
                         calls,
                         conn,
@@ -310,9 +317,12 @@ fn deframe<'d, const N: usize>(
     input: &mut Assembler<'d>,
     calls: &mut calls::Store<'d>,
     waiters: &table::Table<'d>,
-    (stream, boundary): (stream::Key, Boundary),
+    (stream, boundary): (crate::Key, Boundary),
     mut data: [&mut event::DataPayload<'d>; N],
-) -> Result<Poll<()>, Failure> {
+) -> Result<Poll<()>, Failure>
+where
+    [(); N]: event::AtMostOne,
+{
     let mut entry = calls
         .records
         .entry(stream)
@@ -349,10 +359,10 @@ fn deframe<'d, const N: usize>(
                     reason,
                 )));
             }
-            Err(message::Error::Transfer(segments::Error::SegmentCapacity(cause))) => {
+            Err(message::Error::Transfer(segments::Error::SegmentCap(cause))) => {
                 return storage(input, calls, Resource::Segments, cause);
             }
-            Err(message::Error::Transfer(segments::Error::ChainCapacity(cause))) => {
+            Err(message::Error::Transfer(segments::Error::ChainCap(cause))) => {
                 return storage(input, calls, Resource::Chains, cause);
             }
             Err(
@@ -422,7 +432,7 @@ fn storage(
     input: &Assembler<'_>,
     calls: &calls::Store<'_>,
     resource: Resource,
-    cause: capacity::Shortage,
+    cause: credit::Error,
 ) -> Result<Poll<()>, Failure> {
     let mut used = segments::Plan {
         segments: 0,
@@ -444,12 +454,9 @@ fn storage(
     let (room, error) = match resource {
         Resource::Segments => (
             cap.segments - used.segments,
-            segments::Error::SegmentCapacity(cause),
+            segments::Error::SegmentCap(cause),
         ),
-        Resource::Chains => (
-            cap.chains - used.chains,
-            segments::Error::ChainCapacity(cause),
-        ),
+        Resource::Chains => (cap.chains - used.chains, segments::Error::ChainCap(cause)),
     };
     if cause.requested.get() <= room {
         return Ok(Poll::Pending);

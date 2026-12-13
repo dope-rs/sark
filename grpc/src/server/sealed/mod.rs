@@ -1,13 +1,14 @@
 pub(super) mod bank;
 
-use crate::server::{Marked, config, runtime::state};
+use crate::server::{Marked, SETS, config, runtime::state};
 use bank::Bank;
-use sark_h2::server::app;
-use std::{cell, mem, ptr};
+use o3::depot::{map, queue::indexed::lanes::Issuer};
+use std::{cell, mem};
 
 struct Node {
     value: Marked,
-    next: cell::Cell<Option<ptr::NonNull<Node>>>,
+    index: u32,
+    next: cell::Cell<u32>,
 }
 
 #[must_use = "dropping the lease returns its reservation"]
@@ -19,23 +20,21 @@ pub(in crate::server) struct Lease<'a, G> {
 impl<'a, G> Lease<'a, G> {
     pub(in crate::server) fn take(
         bank: &'a Bank<G>,
-        capacity: app::Capacity,
-    ) -> Result<Self, state::Error> {
-        let first = bank.free.get().ok_or(state::Error::Connections {
-            capacity: *bank.block.extent(),
-        })?;
-        // SAFETY: every free-list node lives in the bank's fixed block for this borrow.
-        let node = unsafe { first.as_ref() };
-        let extent = node.value.capacity();
-        let asked = capacity.streams().capacity();
-        if extent != asked.get() {
-            return Err(state::Error::Extent {
-                requested: asked,
-                capacity: extent,
-            });
-        }
+        streams: map::Plan,
+    ) -> Result<(Self, Issuer<'a, config::Call, SETS>), state::Error> {
+        let node = bank
+            .block
+            .get(bank.free.get() as usize)
+            .ok_or(state::Error::Connections {
+                capacity: *bank.block.extent(),
+            })?;
+        let issuer =
+            Issuer::try_new(streams, &node.value).map_err(|error| state::Error::Extent {
+                requested: error.index,
+                capacity: error.capacity,
+            })?;
         bank.free.set(node.next.get());
-        Ok(Self { owner: bank, node })
+        Ok((Self { owner: bank, node }, issuer))
     }
 
     pub(in crate::server) fn parts(&self) -> (&'a Marked, &'a config::Limits) {
@@ -45,8 +44,7 @@ impl<'a, G> Lease<'a, G> {
 
 impl<G> Drop for Lease<'_, G> {
     fn drop(&mut self) {
-        self.node.next.set(self.owner.free.get());
-        self.owner.free.set(Some(ptr::NonNull::from(self.node)));
+        self.node.next.set(self.owner.free.replace(self.node.index));
     }
 }
 

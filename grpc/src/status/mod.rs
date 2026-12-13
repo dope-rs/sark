@@ -5,12 +5,13 @@ use dope::core::driver::schedule::clock;
 use o3::{
     buffer::{pool, storage, write::consume},
     depot::{
+        Bounds,
         heap::{self, keyed},
-        queue::pool::Missing,
+        map::keyed::exact,
     },
 };
-use sark_core::manifold::{client::event, schedule, stream::Section};
-use sark_h2::{conn, stream};
+use sark_core::manifold::{client::event, stream::Section};
+use sark_h2::conn;
 use sark_http::{
     field::{
         metadata::{Metadata, block, lower::plain, map},
@@ -83,14 +84,7 @@ impl Status {
                 429 | 502 | 503 | 504 => crate::Code::Unavailable,
                 _ => crate::Code::Unknown,
             },
-            Repr::RichStatus(_) => crate::Code::Internal,
-            Repr::Insert { cause, reset } => match (cause, reset) {
-                (schedule::Insert::Full { .. }, Ok(())) => crate::Code::ResourceExhausted,
-                (schedule::Insert::Full { .. }, Err(_))
-                | (schedule::Insert::Occupied { .. } | schedule::Insert::Excluded { .. }, _) => {
-                    crate::Code::Internal
-                }
-            },
+            Repr::RichStatus(_) | Repr::Insert { .. } => crate::Code::Internal,
             Repr::Local { code, .. } => *code,
             Repr::Metadata(_) => crate::Code::Internal,
             Repr::Message(error) => error.code(),
@@ -138,7 +132,7 @@ impl Status {
                 crate::Code::ResourceExhausted
             }
             Repr::Pack(_) | Repr::Length { .. } => crate::Code::Internal,
-            Repr::Wire(wire) => wire.code(),
+            Repr::Wire(code, _) => *code,
         }
     }
 
@@ -167,8 +161,8 @@ impl Status {
         initial: Option<status::Code>,
     ) -> Result<Self, Self> {
         Ok(match Terminal::new(owner, section, initial)? {
-            Terminal::Trailers(wire) => Self {
-                repr: Repr::Wire(wire),
+            Terminal::Trailers(code, wire) => Self {
+                repr: Repr::Wire(code, wire),
             },
             Terminal::Http(status) => Self::from(status),
         })
@@ -247,8 +241,8 @@ impl From<pool::CreateError> for Status {
     }
 }
 
-impl From<Missing> for Status {
-    fn from(error: Missing) -> Self {
+impl From<Bounds> for Status {
+    fn from(error: Bounds) -> Self {
         Self {
             repr: Repr::Lane(error),
         }
@@ -286,7 +280,7 @@ impl From<map::Error> for Status {
 }
 
 impl Status {
-    pub(crate) fn settle(terminal: conn::Error, stream: stream::Key) -> Self {
+    pub(crate) fn settle(terminal: conn::Error, stream: crate::Key) -> Self {
         Self {
             repr: Repr::Settle { terminal, stream },
         }
@@ -317,8 +311,8 @@ impl From<heap::Error> for Status {
     }
 }
 
-impl From<keyed::Error<stream::Key>> for Status {
-    fn from(error: keyed::Error<stream::Key>) -> Self {
+impl From<keyed::Error<crate::Key>> for Status {
+    fn from(error: keyed::Error<crate::Key>) -> Self {
         Self {
             repr: Repr::Deadline(error),
         }
@@ -326,14 +320,11 @@ impl From<keyed::Error<stream::Key>> for Status {
 }
 
 impl Status {
-    pub(crate) fn insert(
-        cause: schedule::Insert<stream::Key, ()>,
-        reset: Result<(), stream::Key>,
-    ) -> Self {
+    pub(crate) fn insert(cause: exact::Refusal<crate::Key>, reset: Result<(), crate::Key>) -> Self {
         Self {
             repr: Repr::Insert { cause, reset },
         }
     }
 }
 
-const _: () = assert!(mem::size_of::<Status>() <= mem::size_of::<(conn::Error, stream::Key, u8)>());
+const _: () = assert!(mem::size_of::<Status>() <= mem::size_of::<(conn::Error, crate::Key, u8)>());

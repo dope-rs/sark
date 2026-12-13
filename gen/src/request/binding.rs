@@ -33,7 +33,6 @@ fn defaults(
                 "a Qualities header cannot declare a default",
             ));
         }
-        types::ValueKind::Query => unreachable!("query"),
         types::ValueKind::Bool => {
             use syn::LitBool;
             let raw = default.value();
@@ -69,63 +68,43 @@ where
 
 fn field(
     paths: &Paths,
-    ty: &syn::Type,
+    spec: &fields::Field,
     kind: types::ValueKind,
-    default: Option<&syn::LitStr>,
+    slot: usize,
     ident: &proc_macro2::Ident,
     req: &syn::Ident,
 ) -> syn::Result<[proc_macro2::TokenStream; 2]> {
-    let ns_core = &paths.core;
-    let [range, value] = ["range", "value"].map(local);
-    let default = if types::View::new(ty).is_optional() {
-        None
-    } else {
-        let default = default.ok_or_else(|| {
-            let message = match kind {
-                types::ValueKind::Bytes => {
-                    "non-Option request header/query Shared fields require default = \"...\""
-                }
-                _ => "non-Option request header/query typed fields require default = \"...\"",
-            };
-            syn::Error::new_spanned(ty, message)
-        })?;
-        Some(defaults(paths, kind, default, req)?)
+    let reads = match kind {
+        types::ValueKind::Bytes => {
+            let ns_core = &paths.core;
+            let read = quote!(#req.field::<#slot>());
+            [
+                read.clone(),
+                quote!(#read.map_err(#ns_core::route::Input::Retain)?),
+            ]
+        }
+        _ => [quote!(#ident), quote!(#ident)],
     };
-    Ok([true, false].map(|borrowed| {
-        let read = if borrowed {
-            quote::quote!(get())
-        } else {
-            quote::quote!(try_get()?)
-        };
-        let read = quote::quote! {
-            unsafe { #ns_core::request::frame::raw::Bound::new(#req, #range) }.#read
-        };
-        let fallback = default
-            .as_ref()
-            .map(|[view, own]| if borrowed { view } else { own });
-        match (kind, fallback) {
-            (types::ValueKind::Bytes, None) => quote::quote! {
-                match #ident {
-                    ::core::option::Option::Some(#range) => ::core::option::Option::Some(#read),
-                    ::core::option::Option::None => ::core::option::Option::None,
-                }
-            },
-            (types::ValueKind::Bytes, Some(fallback)) => {
-                quote::quote! {
-                    match #ident {
-                        ::core::option::Option::Some(#range) => #read,
-                        ::core::option::Option::None => #fallback,
-                    }
-                }
+    if types::View::new(&spec.ty).is_optional() {
+        return Ok(reads);
+    }
+    let default = spec.default.as_ref().ok_or_else(|| {
+        let message = match kind {
+            types::ValueKind::Bytes => {
+                "non-Option request header/query Shared fields require default = \"...\""
             }
-            (_, None) => quote::quote! { #ident },
-            (_, Some(fallback)) => {
-                quote::quote! {
-                    match #ident {
-                        ::core::option::Option::Some(#value) => #value,
-                        ::core::option::Option::None => #fallback,
-                    }
-                }
+            _ => "non-Option request header/query typed fields require default = \"...\"",
+        };
+        syn::Error::new_spanned(&spec.ty, message)
+    })?;
+    let [view, own] = defaults(paths, kind, default, req)?;
+    let [borrowed, retained] = reads;
+    let value = local("value");
+    Ok([(borrowed, view), (retained, own)].map(|(read, fallback)| {
+        quote! {
+            match #read {
+                ::core::option::Option::Some(#value) => #value,
+                ::core::option::Option::None => #fallback,
             }
         }
     }))
@@ -133,13 +112,13 @@ fn field(
 
 pub(super) struct Binding {
     pub(super) declaration: TokenStream,
-    pub(super) code: TokenStream,
+    pub(super) width: usize,
+    pub(super) layout: Option<TokenStream>,
     pub(super) view: TokenStream,
-    pub(super) kinds: Vec<types::ValueKind>,
-    pub(super) projection: TokenStream,
+    pub(super) headers: Vec<types::ValueKind>,
+    pub(super) queries: Vec<Option<types::ValueKind>>,
     pub(super) scalar: TokenStream,
-    pub(super) wire: bool,
-    pub(super) capture: TokenStream,
+    pub(super) capture: Option<TokenStream>,
 }
 
 pub(super) fn build(
@@ -153,67 +132,80 @@ pub(super) fn build(
     let fields::Declaration {
         paths,
         vis,
-        schema,
         symbols,
+        ..
     } = *decl;
     let ordered = ordered && !fields.queries.is_empty();
     let entries = fields.headers.iter().chain(&fields.queries);
     let ns_core = &paths.core;
-    let ns_http = &paths.http;
     let req = symbols.ident("req");
     let query = symbols.ident("__query");
-    use syn::Type;
     let names: Vec<&syn::Ident> = entries.clone().map(|field| &field.ident).collect();
     let head = fields.peer.is_some() || !fields.paths.is_empty();
+    let first = 2 - usize::from(fields.peer.is_some());
     if names.is_empty() {
         return Ok(Binding {
             declaration: TokenStream::new(),
-            code: TokenStream::new(),
+            width: first,
+            layout: None,
             view: TokenStream::new(),
-            kinds: Vec::new(),
-            projection: if head {
-                quote!(Wire)
-            } else {
-                quote!(Values<()>)
-            },
+            headers: Vec::new(),
+            queries: Vec::new(),
             scalar: (!head).into_token_stream(),
-            capture: quote!(()),
-            wire: head,
+            capture: head.then(|| quote!(())),
         });
     }
     let locals: Vec<_> = (0..names.len())
         .map(|index| symbols.ident(&format!("__sark_field{index}")))
         .collect();
-    let tys: Vec<&Type> = entries.clone().map(|field| &field.ty).collect();
-    let modes: Vec<Type> = tys.iter().map(|ty| types::retained(ty, paths)).collect();
-    let mut kinds = Vec::with_capacity(tys.len());
-    let raw_ty: Vec<Type> = entries
-        .clone()
-        .enumerate()
-        .map(|(index, field)| {
+    let headers = fields
+        .headers
+        .iter()
+        .map(|field| types::View::new(&field.ty).kind())
+        .collect::<syn::Result<Vec<_>>>()?;
+    let queries = fields
+        .queries
+        .iter()
+        .map(|field| {
             let view = types::View::new(&field.ty);
-            let kind = match view.kind() {
-                Err(_) if index >= fields.headers.len()
-                    && view.is_optional()
-                    && field.default.is_none() =>
-                {
-                    types::ValueKind::Query
-                }
-                kind => kind?,
-            };
-            kinds.push(kind);
-            Ok(view.raw(paths, kind))
+            if field.default.is_none()
+                && let Some(inner) = view.option()
+            {
+                return Ok(types::View::new(inner).builtin());
+            }
+            view.kind().map(Some)
         })
-        .collect::<syn::Result<_>>()?;
+        .collect::<syn::Result<Vec<_>>>()?;
     let state = if ordered {
         quote::quote! { #query: ::core::primitive::u8, }
     } else {
         quote::quote! {}
     };
-    let mut views = Vec::new();
-    let mut owned = Vec::new();
-    for ((spec, kind), local) in entries.zip(&kinds).zip(&locals) {
-        let [view, own] = field(paths, &spec.ty, *kind, spec.default.as_ref(), local, &req)?;
+    let kinds = headers
+        .iter()
+        .copied()
+        .map(Some)
+        .chain(queries.iter().copied());
+    let mut storage = TokenStream::new();
+    let mut views = Vec::with_capacity(names.len());
+    let mut owned = Vec::with_capacity(names.len());
+    let mut spans = Vec::new();
+    let mut scalars = Vec::new();
+    for ((spec, kind), local) in entries.clone().zip(kinds).zip(&locals) {
+        let (ty, [view, own]) = match kind {
+            Some(kind) => (
+                types::View::new(&spec.ty).raw(paths, kind),
+                field(paths, spec, kind, first + spans.len(), local, &req)?,
+            ),
+            None => (spec.ty.clone(), [quote!(#local), quote!(#local)]),
+        };
+        let name = &spec.ident;
+        storage.extend(quote!(#name: #ty,));
+        if matches!(kind, Some(types::ValueKind::Bytes)) {
+            spans.push(local);
+        } else {
+            scalars.push((local, ty));
+        }
         views.push(view);
         owned.push(own);
     }
@@ -223,12 +215,11 @@ pub(super) fn build(
             .zip(&locals)
             .map(|(name, value)| quote::quote!(#name: #value)),
     );
-    let bytes = kinds
-        .iter()
-        .any(|kind| matches!(kind, types::ValueKind::Bytes));
-    let wire = head || bytes;
-    let (early, scalar) = if !wire && fields.headers.is_empty() {
-        let values = tys.iter().map(|ty| types::View::new(ty).value());
+    let modes = entries
+        .clone()
+        .map(|field| types::retained(&field.ty, paths));
+    let (early, scalar) = if !head && spans.is_empty() && fields.headers.is_empty() {
+        let values = entries.map(|field| types::View::new(&field.ty).value());
         (
             quote! {
                 impl #raw {
@@ -243,23 +234,25 @@ pub(super) fn build(
     };
     let pattern = quote!(#raw { #(#names: #locals,)* .. });
     let task = local("request");
-    let (code, view, capture) = if bytes {
-        let frame = quote!(<#schema<'static> as #ns_core::route::Schema>::Frame);
-        let read = quote!(let #pattern = *#req.headers(););
+    let count = spans.len();
+    let (code, view, capture, layout) = if !spans.is_empty() {
+        let types = scalars.iter().map(|field| &field.1);
+        let data = quote!(#ns_core::request::frame::Fields<(#(#types,)*), #count>);
+        let values = scalars.iter().map(|field| field.0);
+        let tuple = quote!((#(#values,)*));
+        let read = (!scalars.is_empty()).then(|| quote!(let #tuple = *#req.headers();));
         let code = quote! {
-            impl #raw {
-                fn try_from_task<'d>(#req: &#ns_core::request::raw::Parsed<
-                    #ns_core::request::Parts<'d, #frame>, #schema<'static>,
-                >) -> ::core::result::Result<#inner<'d>, #ns_http::o3::mem::rc::Error> {
-                    #read
-                    ::core::result::Result::Ok((#(#owned,)*))
+            impl ::core::convert::From<#raw> for #data {
+                fn from(#pattern: #raw) -> Self {
+                    Self::new(#tuple, [#(#spans),*])
                 }
             }
         };
         (
             code,
             quote!(#read #(let #locals = #views;)*),
-            quote!(#raw::try_from_task(&#task).map_err(#ns_core::route::Input::Retain)?),
+            Some(quote!({ let #req = &#task; #read (#(#owned,)*) })),
+            Some(data),
         )
     } else {
         let code = quote! {
@@ -267,34 +260,30 @@ pub(super) fn build(
                 fn from(#pattern: #raw) -> Self { (#(#views,)*) }
             }
         };
-        let input = if head {
-            quote!(#inner::from(*#req.headers()))
+        let (input, capture) = if head {
+            (
+                quote!(super::#inner::from(*#req.headers())),
+                Some(quote!(super::#inner::from(*#task.headers()))),
+            )
         } else {
-            quote!(*#req)
+            (quote!(*#req), None)
         };
-        (
-            code,
-            quote!(let (#(#locals,)*) = #input;),
-            quote!(#inner::from(*#task.headers())),
-        )
+        (code, quote!(let (#(#locals,)*) = #input;), capture, None)
     };
     Ok(Binding {
         declaration: quote! {
             #vis type #inner<'d> = (#(#modes,)*);
             #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::default::Default)]
-            #vis struct #raw { #( #names: #raw_ty, )* #state }
+            #vis struct #raw { #storage #state }
             #early
+            #code
         },
-        code,
+        width: first + count,
+        layout,
         view,
-        kinds,
-        projection: if wire {
-            quote!(Wire)
-        } else {
-            quote!(Values<#inner<'static>>)
-        },
+        headers,
+        queries,
         scalar,
         capture,
-        wire,
     })
 }

@@ -70,22 +70,14 @@ impl Content<'_> {
     }
 
     pub(crate) fn retained(&self) -> hold::Charge {
-        *self.retained_in(&mut MaybeUninit::uninit())
-    }
-
-    pub(in crate::conn) fn retained_in<'out>(
-        &self,
-        out: &'out mut MaybeUninit<hold::Charge>,
-    ) -> &'out mut hold::Charge {
-        let charge = match self {
+        match self {
             Self::Wire { prefix, payload } => wire_retained(prefix, payload.as_ref()),
             Self::Data {
                 payload: Some(payload),
                 ..
-            } => return payload.write_charge(out),
+            } => *payload.write_charge(&mut MaybeUninit::uninit()),
             Self::Data { payload: None, .. } => hold::Charge::default(),
-        };
-        out.write(charge)
+        }
     }
 }
 
@@ -98,8 +90,8 @@ pub(in crate::conn) fn wire_retained(prefix: &Prefix, payload: Option<&Vec<u8>>)
         hold::Charge::from_owner(bytes.len(), bytes.capacity())
     });
     hold::Charge::from_commit(
-        head.logical_bytes + tail.logical_bytes,
-        head.resident_bytes + tail.resident_bytes,
+        head.logical + tail.logical,
+        head.resident + tail.resident,
         head.owners + tail.owners,
     )
 }

@@ -10,8 +10,7 @@ use crate::manifold::{Phase, server::failure::Build};
 pub(super) mod egress;
 pub(in crate::manifold) mod retire;
 mod timers;
-use crate::manifold::server::task::ingress::head;
-use std::{ops::ControlFlow, pin};
+use std::pin;
 pub(in crate::manifold) use timers::Timers;
 
 use dope::core::driver::schedule::clock;
@@ -44,7 +43,7 @@ use crate::{
     manifold,
     manifold::{
         flow, owners, requests,
-        server::{self, lane::Plan, rotation, startup},
+        server::{rotation, run, startup},
     },
 };
 
@@ -58,11 +57,6 @@ pub(super) enum Drive {
     Idle,
     Progress,
 }
-
-type TaskParts<'a, 'scope, 'd, X, const ID: u8> = (
-    server::raw::Occupied<'a, 'd, <X as Plan<'d, ID>>::App, <X as Plan<'d, ID>>::Retention, ID>,
-    head::Head<'a, 'scope, 'd, X, ID>,
-);
 
 pub(in crate::manifold) fn discard_response<C: Copy>(
     h3: &mut manifold::Session<'_, impl rules::Policy, block::Plan>,
@@ -80,22 +74,22 @@ pub(in crate::manifold) fn discard_response<C: Copy>(
 
 pub struct Session<
     'd,
-    A: server::raw::Application<'d, ID>,
+    A: run::Application<'d, ID>,
     const ID: u8,
     L: rotation::Policy<'d> = session::Disabled,
-    E = (),
+    E: control::State<'d, key::Handle<requests::Tag>> = (),
     M: release::Mode = evidence::Off,
 > {
     pub(in crate::manifold) h3: manifold::Session<'d, A::Plan, block::Plan>,
-    pub(in crate::manifold) requests: server::raw::Book<'d, A, M, ID>,
+    pub(in crate::manifold) requests: run::Book<'d, A, M, ID>,
     pub(super) rotation: L::Drain,
-    pub(in crate::manifold) deadline: Timers<E>,
+    pub(in crate::manifold) deadline: Timers<'d, E>,
     pub(in crate::manifold) clock: date::Sampled,
 }
 
 impl<
     'd,
-    A: server::raw::Application<'d, ID>,
+    A: run::Application<'d, ID>,
     L: rotation::Policy<'d>,
     E: control::State<'d, key::Handle<requests::Tag>>,
     M: release::Mode,
@@ -109,9 +103,9 @@ impl<
     ) -> Result<Self, Build> {
         let mut h3 =
             manifold::Session::from_seed(config.protocol.clone(), seed).map_err(Build::Protocol)?;
-        let requests = server::raw::Book::try_new(config).map_err(Build::Requests)?;
+        let requests = run::Book::try_new(config).map_err(Build::Requests)?;
         let deadline = policy
-            .try_state(config.rows.capacity())
+            .try_state(config.protocol.ready_plan().capacity())
             .map_err(Build::Deadlines)?;
         schedule::Credit::new(h3.h3_mut()).hold();
         Ok(Self {
@@ -150,12 +144,15 @@ impl<
         let Some(owner) = requests::Identity::new(handle.local()) else {
             return Ok(Phase::Missing);
         };
-        Ok(self.requests.entries.phase(owner))
+        Ok(self
+            .requests
+            .account
+            .inspect(|entries| entries.phase(owner)))
     }
 
     pub(super) fn expire_due<O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>, R>(
         &mut self,
-        mut app: pin::Pin<&mut A>,
+        app: pin::Pin<&mut A>,
         life: &mut O,
         conn: &mut scope::Access<'_, 'd, ID, R>,
         handle: id::Handle<id::Driver<'d>, ID>,
@@ -170,47 +167,51 @@ impl<
             Poll::Renewed => return Ok(Drive::Progress),
             Poll::Expired(due) => due.into(),
         };
-        let Some(id) = self.requests.entries.try_id(due.key) else {
-            return Ok(Drive::Progress);
-        };
-        let flow = exchange::Id::new(handle, id.stream_id());
-        let expiry = flow.begin_expiry(life, due.phase);
-        let resident = self
-            .h3
-            .bind(conn, id.local())
-            .map_err(|error| error.code())?;
-        discard_response(&mut self.h3, life, handle, id.stream_id())
-            .map_err(|error| error.code::<false>())?;
-        let held = match self.requests.entries.entry(id) {
-            Ok(entry) if entry.entry.phase() == Phase::Reserved => Some(entry),
-            _ => None,
-        };
-        self.h3
-            .ingress()
-            .reject(conn, id.stream_id())
-            .map_err(|error| error.code())?;
-        let code = frame::ErrorCode::RequestCancelled;
-        let reason = errors::Code::from_u16(code.wire_code());
-        conn.sender()
-            .try_stop(resident, reason)
-            .map_err(|error| manifold::Error::from(error).code())?;
-        Projection::new(life, handle).reset_bound(conn, resident, code);
-        match held {
-            Some(entry) => entry.remove::<false>(),
-            None => {
-                server::raw::Book::stop::<_, _, _, _, false>(
-                    self,
-                    id,
-                    app.as_mut(),
+        let expired = self.requests.account.enter(|entries, mut ledger| {
+            let Some(selected) = entries.selected(due.key) else {
+                return Ok::<_, frame::ErrorCode>(None);
+            };
+            let id = selected.id();
+            let flow = exchange::Id::new(handle, id.stream_id());
+            let expiry = flow.begin_expiry(life, due.phase);
+            let resident = self
+                .h3
+                .bind(conn, id.local())
+                .map_err(|error| error.code())?;
+            discard_response(&mut self.h3, life, handle, id.stream_id())
+                .map_err(|error| error.code::<false>())?;
+            self.h3
+                .ingress()
+                .reject(conn, id.stream_id())
+                .map_err(|error| error.code())?;
+            let code = frame::ErrorCode::RequestCancelled;
+            let reason = errors::Code::from_u16(code.wire_code());
+            conn.sender()
+                .try_stop(resident, reason)
+                .map_err(|error| manifold::Error::from(error).code())?;
+            Projection::new(life, handle).reset_bound(conn, resident, code);
+            let removed = if selected.entry.phase() == Phase::Reserved {
+                selected.remove();
+                true
+            } else {
+                let (_, removed) = run::Book::stop::<_, _, false, _>(
+                    selected,
+                    (&mut self.h3, &mut ledger),
+                    app,
                     life,
                     conn,
                     (resident, None),
                     flow,
                 )
                 .map_err(|error| error.code())?;
-            }
-        }
-        let retired = self.release(conn, id, now);
+                removed
+            };
+            Ok(Some(((id, removed), expiry)))
+        })?;
+        let Some((request, expiry)) = expired else {
+            return Ok(Drive::Progress);
+        };
+        let retired = self.release(conn, request, now);
         expiry.finish(life);
         retired?;
         Ok(Drive::Progress)
@@ -219,11 +220,11 @@ impl<
     fn release<R: stream::Recv>(
         &mut self,
         quic: &mut scope::Access<'_, 'd, ID, R>,
-        id: requests::Id,
+        (id, removed): (requests::Id, bool),
         now: clock::Moment<'d>,
     ) -> Result<(), frame::ErrorCode> {
         retire::retained(&mut self.deadline, id, now)?;
-        if !self.requests.entries.contains(id.identity()) {
+        if removed {
             retire::slot(&mut self.h3, quic, id, false)?;
         }
         Ok(())
@@ -232,7 +233,7 @@ impl<
     pub(in crate::manifold::server) fn finish<R, O>(
         &mut self,
         quic: &mut scope::Access<'_, 'd, ID, R>,
-        id: requests::Id,
+        retired: (requests::Id, bool),
         life: &mut O,
         flow: exchange::Id<id::Handle<id::Driver<'d>, ID>, Id>,
         outcome: life::Outcome,
@@ -242,56 +243,9 @@ impl<
         R: stream::Recv,
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
     {
-        let retired = self.release(quic, id, now);
+        let retired = self.release(quic, retired, now);
         flow.retire(life, outcome);
         retired
-    }
-
-    pub(super) fn task<'a, 'scope, X>(
-        &'a mut self,
-        target: server::Handle<'d, ID>,
-        life: &'a mut X::Mode,
-        conn: &'a mut scope::Access<'scope, 'd, ID, X::Recv>,
-        now: clock::Moment<'d>,
-    ) -> Option<TaskParts<'a, 'scope, 'd, X, ID>>
-    where
-        X: Plan<'d, ID, App = A, Timers = E, Retention = M>,
-    {
-        match self.requests.entries.entry(target.request()) {
-            Ok(entry) => Some((
-                entry,
-                head::Head {
-                    h3: &mut self.h3,
-                    deadline: &mut self.deadline,
-                    clock: &self.clock,
-                    life,
-                    conn,
-                    handle: target.connection(),
-                    now,
-                },
-            )),
-            Err(error) => {
-                manifold::close_connection_scoped(conn, error.code());
-                None
-            }
-        }
-    }
-
-    pub(super) fn settle_task<O, B: stream::Retain<'d>>(
-        &mut self,
-        flush: ControlFlow<()>,
-        life: &mut O,
-        conn: &mut scope::Access<'_, 'd, ID, B>,
-        handle: id::Handle<id::Driver<'d>, ID>,
-    ) where
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
-            + report::Report<id::Handle<id::Driver<'d>, ID>, Id, conn::Error>,
-    {
-        if flush.is_continue() {
-            self.flush_h3(life, conn, handle);
-        }
-        conn.set_ready(self.has_work());
-        conn.set_deadline(self.deadline());
     }
 
     pub(in crate::manifold) fn flush_h3<
@@ -352,58 +306,58 @@ impl<
 
     pub(in crate::manifold::server) fn has_work(&self) -> bool {
         schedule::Status::new(self.h3.h3()).has_work()
-            || !self.requests.entries.is_empty::<false>()
+            || self
+                .requests
+                .account
+                .inspect(|entries| !entries.is_empty::<false>())
             || self.egress_work().is_some()
     }
 
     pub(super) fn egress_work(&self) -> Option<egress::Work> {
         let h3 = self.h3.h3();
-        match (
-            h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.is_pending(),
-            h3.session.write_gate(),
-            !self.requests.entries.is_empty::<true>(),
-        ) {
-            (true, Gate::Open, _) => Some(egress::Work::Flush),
-            (false, _, true) => Some(egress::Work::Resume),
-            _ => None,
+        if h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.is_pending() {
+            matches!(h3.session.write_gate(), Gate::Open).then_some(egress::Work::Flush)
+        } else {
+            self.requests
+                .account
+                .inspect(|entries| !entries.is_empty::<true>())
+                .then_some(egress::Work::Resume)
         }
     }
 
     pub(super) fn account(&mut self, report: Report) {
         if report.has_release() || report.flush() == Flush::Drained {
-            self.requests.entries.resume();
+            self.requests
+                .account
+                .enter(|entries, _ledger| entries.resume());
         }
     }
+}
 
-    pub(in crate::manifold::server) fn reject_fresh<
-        'scope,
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
-        R: stream::Recv,
-    >(
-        &mut self,
-        life: &mut O,
-        quic: &mut scope::Access<'scope, 'd, ID, R>,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        resident: Handle<'scope>,
-        code: frame::ErrorCode,
-    ) {
-        let stream = resident.id();
-        let flow = exchange::Id::new(handle, stream);
-        life.observe(life::Event::ExchangeOpened(flow));
-        let rejected: Result<(), manifold::Error> = 'reject: {
-            if let Err(error) = self.h3.ingress().reject(quic, stream) {
-                break 'reject Err(error);
-            }
-            let app = errors::Code::from_u16(code.wire_code());
-            if let Err(error) = quic.sender().try_stop(resident, app) {
-                break 'reject Err(error.into());
-            }
-            Projection::new(life, handle).reset_bound(quic, resident, code);
-            Ok(())
-        };
-        flow.retire(life, life::Outcome::Rejected);
-        if let Err(error) = rejected {
-            manifold::close_connection_scoped(quic, error.code());
+pub(in crate::manifold::server) fn reject_fresh<'scope, 'd, const ID: u8, R: stream::Recv>(
+    h3: &mut manifold::Session<'d, impl rules::Policy, block::Plan>,
+    life: &mut impl life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: release::Mode>,
+    quic: &mut scope::Access<'scope, 'd, ID, R>,
+    handle: id::Handle<id::Driver<'d>, ID>,
+    resident: Handle<'scope>,
+    code: frame::ErrorCode,
+) {
+    let stream = resident.id();
+    let flow = exchange::Id::new(handle, stream);
+    life.observe(life::Event::ExchangeOpened(flow));
+    let rejected: Result<(), manifold::Error> = 'reject: {
+        if let Err(error) = h3.ingress().reject(quic, stream) {
+            break 'reject Err(error);
         }
+        let app = errors::Code::from_u16(code.wire_code());
+        if let Err(error) = quic.sender().try_stop(resident, app) {
+            break 'reject Err(error.into());
+        }
+        Projection::new(life, handle).reset_bound(quic, resident, code);
+        Ok(())
+    };
+    flow.retire(life, life::Outcome::Rejected);
+    if let Err(error) = rejected {
+        manifold::close_connection_scoped(quic, error.code());
     }
 }

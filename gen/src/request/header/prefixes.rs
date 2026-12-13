@@ -193,11 +193,13 @@ impl Group {
                     case.body.clone()
                 } else {
                     let ident = local("tail");
-                    let cond = bytes::folded(&ident, &case.tail);
-                    let len = self.probe.len;
+                    let cond = bytes::folded(&ident, &case.tail, 8);
+                    let total = proc_macro2::Literal::usize_unsuffixed(total);
                     let body = &case.body;
                     quote::quote! {
-                        if let ::core::option::Option::Some(#ident) = #rest.get(#len..#total) {
+                        if let ::core::option::Option::Some(#ident) =
+                            #rest.first_chunk::<#total>()
+                        {
                             if #cond {
                                 #body
                             }

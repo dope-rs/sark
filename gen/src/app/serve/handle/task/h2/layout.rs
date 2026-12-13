@@ -1,119 +1,147 @@
 use crate::{
     app::{
-        serve::{
-            handle::{
-                self,
-                task::h2::input::{Input, Products, Reset},
-            },
-            tag_repr,
-        },
+        serve::handle::{self, task::h2::Input},
         spec,
     },
     runtime::paths::Paths,
 };
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
-
-fn lane_views(name: &syn::Ident, input: &Input<'_>, repr: &syn::Ident) -> TokenStream {
-    let phase = &input.phase;
-    let mut build = TokenStream::new();
-    let mut guarded = TokenStream::new();
-    for route in &input.routes {
-        let tags = |pair: &[_; 2]| quote!(#(#pair = #phase::#pair as #repr,)*);
-        if route.item.kind == spec::Kind::Fiber {
-            build.extend(tags(&route.phases));
-        }
-        if let Some(guard) = &route.guard {
-            guarded.extend(tags(&guard.phases));
-        }
-    }
-    let mut decls = TokenStream::new();
-    for (suffix, cases) in [("Build", build), ("Guarded", guarded)] {
-        let name = format_ident!("{name}{suffix}");
-        decls.extend(if cases.is_empty() {
-            quote!(type #name=::core::convert::Infallible;)
-        } else {
-            quote! {
-                #[derive(Clone,Copy)]
-                #[repr(#repr)]
-                enum #name { #cases }
-            }
-        });
-    }
-    decls
-}
+use quote::quote;
 
 pub(super) fn incoming_definition(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
     input: &Input<'_>,
     ty: &TokenStream,
-    prods: Products,
+    decl: &TokenStream,
+    preds: &TokenStream,
+    mut variants: TokenStream,
 ) -> TokenStream {
-    let Products { name, scope, defs } = prods;
     let h2 = &paths.h2;
     let core = &paths.core;
+    let http = &paths.http;
     let phase = &input.phase;
-    let visible = context.plan.spec.vis.item([phase, &name]);
-    let decl = scope.declaration();
-    let call_a = scope.application();
-    let preds = &scope.predicates;
-    let conds = (!preds.is_empty()).then(|| quote!(where #(#preds,)*));
-    let mut members = Vec::new();
-    let mut phases = TokenStream::new();
-    let mut drops = TokenStream::new();
-    for (index, case) in input.cases().enumerate() {
-        let member = format_ident!("v{index}");
-        let ty = &case.ty;
-        members.push(quote!(#member: ::core::mem::ManuallyDrop<#ty>,));
-        phases.extend(quote!(#case,));
-        drops.extend(quote! {
-            #phase::#case => unsafe { ::core::mem::ManuallyDrop::drop(&mut self.#member) },
-        });
+    let spec = context.plan.spec;
+    let visible = spec.vis.item([]);
+    let [value, state, origin] = spec
+        .state_generics
+        .idents(["__value", "__state", "__Origin"]);
+    let charged = &input.charged;
+    let bound = quote!(<#decl #origin: #core::body::credit::Origin>);
+    let decl = if charged.is_empty() {
+        quote!(<#decl>)
+    } else {
+        bound.clone()
+    };
+    let status = quote!(#http::payload::response::status::Code);
+    let head = quote!(#h2::server::response::Head<'d>);
+    let pending = quote!(#h2::server::response::Pending<'d>);
+    let body = quote!(#core::manifold::task::response::State);
+    let mut markers = TokenStream::new();
+    for (enabled, end, name) in [
+        (input.end, true, quote!(End)),
+        (input.task, false, quote!(Task)),
+    ] {
+        if enabled {
+            variants.extend(quote!(#name,));
+            markers.extend(quote! {
+                impl #decl #h2::server::task::run::Marker<#end> for #ty #preds {
+                    const VALUE: Self = Self::#name;
+                }
+            });
+        }
     }
-    let repr = tag_repr(members.len().saturating_sub(1));
-    let reset = reset_definition(paths, context.plan.spec, input);
-    let views = lane_views(&name, input, &repr);
-    quote! {
-        #[derive(Clone, Copy)]
-        #[repr(#repr)]
-        #visible enum #phase { #phases }
-        #defs
-        #[repr(C)]
-        #visible union #name #decl #conds {
-            tag: #phase,
-            #(#members)*
-        }
-        impl #decl Drop for #name #call_a #conds {
-            fn drop(&mut self) {
-                match unsafe { self.tag } { #drops }
-            }
-        }
-        unsafe impl #decl #h2::server::task::raw::Incoming<'d> for #ty
-        where #(#preds,)* {
-            #reset
-            type Tag = #phase;
-            type BufferedPrefix = ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>;
-            type BodyState = #core::manifold::task::response::State;
-            fn state(value: &Self::BodyState) -> #core::manifold::task::response::State {
-                match value {
-                    #core::manifold::task::response::State::Complete(value) =>
-                        #core::manifold::task::response::State::Complete(*value),
-                    #core::manifold::task::response::State::Streaming =>
-                        #core::manifold::task::response::State::Streaming,
+    let fixed = input.routes.iter().filter_map(|route| {
+        let (name, reply, case) = route.fixed.as_ref()?;
+        let output = quote!(#core::manifold::task::Head<#case, #reply, #http::request::Id<'d>>);
+        Some(quote! {
+            impl #decl ::core::convert::From<#output> for #ty #preds {
+                fn from(#value: #output) -> Self {
+                    Self::#name(#value.id, #value.completed)
                 }
             }
-            const HEAD: Self::Tag = #phase::Head;
-            const STATUS: Self::Tag = #phase::Status;
-            const BODY: Self::Tag = #phase::Body;
+        })
+    });
+    let held = input.duplex.as_ref().map(|data| {
+        let active = quote!(#h2::server::response::active);
+        let owner = quote!(#active::DuplexState<#data>);
+        variants.extend(quote!(Duplex(#owner),));
+        quote! {
+            impl #decl #active::Held<#data> for #ty #preds {
+                fn held_mut(&mut self) -> &mut #owner {
+                    match self {
+                        Self::Duplex(#value) => #value,
+                        _ => ::core::unreachable!("duplex"),
+                    }
+                }
+                fn into_held(self) -> #owner {
+                    match self {
+                        Self::Duplex(#value) => #value,
+                        _ => ::core::unreachable!("duplex"),
+                    }
+                }
+                fn begin(#value: #owner) -> Self {
+                    Self::Duplex(#value)
+                }
+            }
         }
-        #views
+    });
+    let reset = reset_definition(paths, spec, input);
+    quote! {
+        #visible enum #phase #decl #preds {
+            #variants
+            Status(#status),
+            Head(#head),
+            Body(#pending, #body),
+        }
+        #markers
+        #(#fixed)*
+        #held
+        impl #bound #h2::server::task::run::Reset<'d,#origin> for #ty #preds {
+            fn release(self) -> #core::body::credit::Release<#origin> {
+                match self {
+                    #(Self::#charged(#value) => #value.release(),)*
+                    _ => ::core::unreachable!("credit"),
+                }
+            }
+            #reset
+        }
+        impl #decl #h2::server::task::run::Incoming<'d> for #ty #preds {
+            type BodyState = #body;
+            fn status(#value: #status) -> Self {
+                Self::Status(#value)
+            }
+            fn head(#value: #head) -> Self {
+                Self::Head(#value)
+            }
+            fn head_mut(&mut self) -> &mut #head {
+                match self {
+                    Self::Head(#value) => #value,
+                    _ => ::core::unreachable!("head"),
+                }
+            }
+            fn body(#value: #pending, #state: #body) -> Self {
+                Self::Body(#value, #state)
+            }
+            fn body_mut(&mut self) -> (&mut #pending, &Self::BodyState) {
+                match self {
+                    Self::Body(#value, #state) => (#value, #state),
+                    _ => ::core::unreachable!("body"),
+                }
+            }
+            fn state(#value: &Self::BodyState) -> #body {
+                match #value {
+                    #body::Complete(#state) => #body::Complete(*#state),
+                    #body::Streaming => #body::Streaming,
+                }
+            }
+        }
     }
 }
 
 fn reset_definition(paths: &Paths, spec: &spec::Spec, input: &Input<'_>) -> TokenStream {
-    let phase = &input.phase;
-    let [owner_t, fields, evidence, origin, mode_t, local, closed] = spec.state_generics.idents([
+    let names = &spec.state_generics;
+    let [owner_t, fields, evidence, origin, mode_t, local, closed] = names.idents([
         "__Owner",
         "__Fields",
         "__Evidence",
@@ -125,20 +153,8 @@ fn reset_definition(paths: &Paths, spec: &spec::Spec, input: &Input<'_>) -> Toke
     let core = &paths.core;
     let h2 = &paths.h2;
     let http = &paths.http;
-    let [
-        input_v,
-        ledger_v,
-        conn_v,
-        owner_v,
-        key_v,
-        mode_v,
-        code_v,
-        ptr_v,
-        output_v,
-        wait_v,
-        write_v,
-        error_v,
-    ] = spec.state_generics.idents([
+    let key_ty = paths.h2_key();
+    let [row, ledger, conn, owner, key, mode, code] = names.idents([
         "__reset_input",
         "__reset_ledger",
         "__reset_connection",
@@ -146,83 +162,67 @@ fn reset_definition(paths: &Paths, spec: &spec::Spec, input: &Input<'_>) -> Toke
         "__reset_key",
         "__reset_mode",
         "__reset_code",
-        "__reset_pointer",
-        "__reset_output",
-        "__reset_pending",
-        "__reset_retired",
-        "__reset_error",
     ]);
-    let retire = quote! {
-        if #local && !#closed {
-            if let Some(#write_v) = #conn_v.egress().retire(#key_v, #code_v) {
-                #write_v.release(#mode_v, #owner_v, #http::owner::cause::Staging::Reset);
+    let [claim, value, head, pending] = names.idents([
+        "__reset_claim",
+        "__reset_output",
+        "__reset_head",
+        "__reset_pending",
+    ]);
+    let tail = quote!(#owner, #key, #mode, #code);
+    let release =
+        quote!(<Self as #h2::server::task::run::Incoming<'d>>::release::<_,_,_,#local,#closed>);
+    let charged = &input.charged;
+    let fixed = input.routes.iter().filter_map(|route| {
+        let (variant, ..) = route.fixed.as_ref()?;
+        Some(quote! {
+            Self::#variant(_, #value) => {
+                #release(#conn.egress(), (#value, None), #tail, false);
+                return Ok(());
+            }
+        })
+    });
+    let duplex = input.duplex.is_some().then(|| {
+        quote! {
+            Self::Duplex(#value) => {
+                let (#value, #claim, #head) = #value.into_parts();
+                #release(#conn.egress(), (#value, Some(#claim)), #tail, #head);
+                return Ok(());
             }
         }
-    };
-    let mut arms = Vec::new();
-    let tail = quote!(#owner_v, #key_v, #mode_v, #code_v);
-    for case in input.cases() {
-        let selected = &case.ty;
-        let op = match case.reset {
-            Reset::Retire => quote! {
-                #retire
-                #input_v.into_uninit();
-                return Ok(());
-            },
-            Reset::Pending => quote! {
-                let #ptr_v = #ptr_v.cast::<#selected>();
-                let #wait_v = unsafe { #input_v.project(::core::ptr::NonNull::new_unchecked(
-                    ::core::ptr::addr_of_mut!((*#ptr_v.as_ptr()).pending),
-                )) };
-                #h2::server::response::raw::Pending::release::<_,_,_,#local,#closed>(#wait_v, #conn_v.egress(), #tail);
-                return Ok(());
-            },
-            Reset::Output { head, duplex } => {
-                let field = match (head, duplex) {
-                    (_, true) => quote!(input),
-                    (true, false) => quote!(head),
-                    (false, false) => quote!(output),
-                };
-                quote! {
-                    let #ptr_v = #ptr_v.cast::<#selected>();
-                    let #output_v = unsafe { #input_v.project(::core::ptr::NonNull::new_unchecked(
-                        ::core::ptr::addr_of_mut!((*#ptr_v.as_ptr()).#field),
-                    )) };
-                    unsafe { Self::release::<_,_,_,_,#head,#duplex,#local,#closed>(#conn_v.egress(), #output_v, #tail) };
-                    return Ok(());
-                }
-            }
-            Reset::Discard => {
-                quote! {
-                    unsafe { #input_v.project(#ptr_v.cast::<#selected>()) };
-                }
-            }
-            Reset::Abandon => quote! {
-                let #input_v = unsafe { #input_v.project(#ptr_v.cast::<#selected>()) };
-                if let Err(#error_v) = #input_v.release().try_abandon(
-                    #ledger_v, &mut #mode_v.body(#core::life::exchange::Id::new(#owner_v, #key_v)),
-                ) {
-                    return Err(#h2::server::payload::Error::Body(#core::body::Error::Credit(#error_v)));
-                }
-            },
-        };
-        arms.push(quote!(#phase::#case => { #op },));
-    }
+    });
     quote! {
-        fn reset<#owner_t: Copy, #fields, #evidence, #origin, #mode_t, const #local: bool, const #closed: bool>(
-            mut #input_v: #core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, Self>, #origin>,
-             #ledger_v: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-             #conn_v: &mut #h2::conn::machine::Connection<'d,#http::field::metadata::block::Plan,#fields,
+        fn reset<#owner_t: Copy, #fields, #evidence, #mode_t, const #local: bool, const #closed: bool>(
+            #row: Self,
+            #ledger: &mut #core::body::credit::Ledger<'_, #origin>,
+            #conn: &mut #h2::conn::machine::Connection<'d,#http::field::metadata::block::Plan,#fields,
                 #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,#http::field::metadata::section::rules::RejectPush,#evidence>,
-             #owner_v: #owner_t, #key_v: #h2::stream::Key,  #mode_v: &mut #mode_t, #code_v: #h2::frame::numbers::ErrorCode,
+            #owner: #owner_t, #key: #key_ty, #mode: &mut #mode_t, #code: #h2::frame::numbers::ErrorCode,
         ) -> Result<(), #h2::server::payload::Error>
         where #fields: #http::field::metadata::section::rules::Policy,
-            #evidence: #h2::conn::event::Evidence, #origin: #core::body::credit::Origin,
-            #mode_t: #core::life::Mode<#owner_t,#h2::stream::Key>,
+            #evidence: #h2::conn::event::Evidence,
+            #mode_t: #core::life::Mode<#owner_t,#key_ty>,
         {
-            let #ptr_v = #input_v.as_mut_ptr();
-            match unsafe { ::core::ptr::addr_of!((*#ptr_v.as_ptr()).tag).read() } { #(#arms)* }
-            #retire
+            match #row {
+                Self::Head(#value) => {
+                    #release(#conn.egress(), (#value, None), #tail, true);
+                    return Ok(());
+                }
+                Self::Body(#pending, _) => {
+                    #pending.settle::<_,_,#local,#closed>(#conn.egress(), #tail);
+                    return Ok(());
+                }
+                #(#fixed)*
+                #duplex
+                #(Self::#charged(#value) => #value.release().try_abandon(
+                    #ledger, &mut #mode.body(#core::life::exchange::Id::new(#owner, #key)),
+                ),)*
+                _ => {
+                    ::core::mem::drop(#row);
+                    Ok(())
+                }
+            }.map_err(#core::body::Error::Credit).map_err(#h2::server::payload::Error::Body)?;
+            #release(#conn.egress(), ((), None), #tail, false);
             Ok(())
         }
     }

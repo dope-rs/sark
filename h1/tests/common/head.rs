@@ -1,31 +1,33 @@
-use o3::buffer::bytes::window::Snapshot;
-use std::{cell::Cell, convert::Infallible};
+use o3::buffer::{self, bytes::window, storage::Shared};
+use std::{cell::Cell, convert::Infallible, num::NonZero};
 
-use dope_test::harness::observe::VecCellExt as _;
+use dope_test::alloc::Tracker;
 use sark_core::{
-    body,
     request::{Projection, Wire, frame::proof},
     route::{self, field::query},
 };
-use sark_h1::wire::{head::Header, recv::BODY_CAPACITY};
+use sark_h1::{
+    session::serve::ReadHead,
+    wire::{Failure, head::Header, recv::BODY_CAPACITY},
+};
 use sark_http::field::head::{Flags, Qualities};
 use sark_http::h1::{
-    field::Cursor,
+    field::{Cursor, End, syntax},
     head::{self, request::Fields},
 };
-use sark_http::request::{self, Prefix, Slot, Source, Tag};
+use sark_http::request::{self, Form, Layout, Prefix, Slot, Source, Tag};
 use sark_http::{
     field::metadata::{map::record, section::storage},
-    h1::head::line,
+    h1::head::line::{self, error},
     request::span::Span,
 };
 use sark_ws::upgrade;
 
 thread_local! {
-    pub static SETS: Cell<Vec<Vec<u8>>> = const { Cell::new(Vec::new()) };
+    pub static EXPECTED: Cell<Option<&'static [u8]>> = const { Cell::new(None) };
 }
 
-pub struct Request<const START: usize = 0>;
+pub struct Request;
 
 #[derive(Clone, Copy, Default)]
 pub struct Admission {
@@ -46,8 +48,6 @@ impl head::Admission for Admission {
     }
 }
 
-pub const PREFIX_HOST: &[u8] = b"HoSt: local\r\n\r\n";
-pub const PREFIX_LENGTH: &[u8] = b"Content-Length: invalid\r\n\r\n";
 pub const OWNED: &[u8] =
     b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\nX-Count: once\r\n\r\n";
 pub const CSV_FIELD: &[u8] =
@@ -72,36 +72,104 @@ pub const TRANSFER_CODINGS: &[(&[u8], bool)] = &[
     (b"gzip\r\nTransfer-Encoding: chunked", false),
 ];
 
-impl Request {
-    pub fn capture<A>(
-        source: line::Request<Snapshot<BODY_CAPACITY>>,
-        cursor: Cursor,
-        permit: A,
-        canon: Fields,
-        flags: Flags,
-    ) -> Header<Self, Wire, line::Parts, A> {
-        Header {
-            source,
-            cursor,
-            admission: permit,
-            canonical: canon,
-            flags,
+type Captured<A> = Header<Request, Wire, line::Parts, A>;
+type ResultOf<T, A> = Result<T, head::Error<Infallible, <A as head::Admission>::Error>>;
+type Retained = <Wire as Projection<Request>>::Data<Shared>;
+
+#[derive(Debug)]
+pub enum Setup {
+    Line(error::Request),
+    Incomplete,
+    Cursor(syntax::Error),
+    Layout(request::Error),
+    Retain(Failure),
+}
+
+pub struct Scan<'a, A> {
+    line: line::Request<&'a [u8]>,
+    cursor: Cursor,
+    permit: A,
+    pub canonical: Fields,
+    flags: Flags,
+}
+
+impl<'a, A: head::Admission> Scan<'a, A> {
+    pub fn try_new(line: line::Request<&'a [u8]>) -> Result<Self, Setup> {
+        Ok(Self {
+            line,
+            cursor: Cursor::after(&line, 128).map_err(Setup::Cursor)?,
+            permit: A::default(),
+            canonical: Fields::default(),
+            flags: Flags::default(),
+        })
+    }
+
+    pub fn read(&mut self) -> ResultOf<Option<End>, A> {
+        self.cursor.scan::<Request, A, false>(
+            &mut (),
+            &mut self.permit,
+            &mut self.canonical,
+            &mut self.flags,
+            self.line.as_ref(),
+            self.line.version(),
+        )
+    }
+
+    pub fn capture(self) -> ResultOf<Captured<A>, A> {
+        let len = NonZero::new(self.line.as_ref().len()).ok_or(head::Error::Length { len: 0 })?;
+        Ok(Header {
+            source: self.line.try_snapshot(len).map_err(head::Error::Storage)?,
+            cursor: self.cursor,
+            admission: self.permit,
+            canonical: self.canonical,
+            flags: self.flags,
             raw: Default::default(),
             token: (),
             params: (),
-        }
+        })
     }
 
-    pub fn field_block(len: usize) -> Vec<u8> {
-        let mut wire = b"Host: local\r\n".to_vec();
-        while len - wire.len() > 2 {
-            let value = (len - wire.len() - 10).min(1024);
-            wire.extend_from_slice(b"x-pad:");
-            wire.resize(wire.len() + value, b'x');
-            wire.extend_from_slice(b"\r\n");
+    pub fn pending(mut self) -> ResultOf<Captured<A>, A> {
+        assert!(self.read()?.is_none());
+        self.capture()
+    }
+
+    pub fn complete(mut self, suffix: &[u8]) -> ResultOf<(Fields, A), A> {
+        if self.read()?.is_some() {
+            return Ok((self.canonical, self.permit));
         }
-        wire.extend_from_slice(b"\r\n");
-        wire
+        let version = self.line.version();
+        let mut header = self.capture()?;
+        assert!(header.resume::<false>(suffix)?.is_some());
+        assert_eq!(header.source.request().version(), version);
+        Ok((header.canonical, header.admission))
+    }
+}
+
+impl Request {
+    pub fn line<S: buffer::raw::Source>(source: S) -> Result<line::Request<S>, Setup> {
+        line::Request::parse_with(source, u8::MAX)
+            .map_err(Setup::Line)?
+            .ok_or(Setup::Incomplete)
+    }
+
+    pub fn retain(
+        mut cursor: window::Cursor<'_, '_, BODY_CAPACITY>,
+        len: usize,
+    ) -> Result<(Retained, usize), Setup> {
+        let origin = Self::line(&mut cursor)?;
+        let layout = Layout::try_new(
+            Form::Path,
+            origin.target_span(),
+            None,
+            Some(origin.plan().path_span()),
+        )
+        .map_err(Setup::Layout)?;
+        let end = NonZero::new(len as u32).ok_or(Setup::Incomplete)?;
+        let (owner, count) = Tracker::count(|| {
+            ReadHead::<Self, Wire, line::Parts>::retained(&origin, end, layout, (), ())
+        });
+        Ok((owner.map_err(Setup::Retain)?, count))
     }
 
     pub const PREFIX: &[u8] = b"GET / HTTP/1.1\r\nHost: local\r\n";
@@ -124,9 +192,16 @@ impl Request {
     }
 
     pub fn bounded(limit: usize, extra: usize) -> Vec<u8> {
-        let mut input = b"GET / HTTP/1.1\r\n".to_vec();
-        input.extend(Self::field_block(limit + extra - input.len()));
-        input.resize(input.len() + 128 * 1024, 0xa5);
+        let len = limit + extra;
+        let mut input = Vec::with_capacity(len + 128 * 1024);
+        input.extend_from_slice(Self::PREFIX);
+        while input.len() + 2 < len {
+            input.extend_from_slice(b"x-pad:");
+            input.resize((input.len() + 1024).min(len - 4), b'x');
+            input.extend_from_slice(b"\r\n");
+        }
+        input.extend_from_slice(b"\r\n");
+        input.resize(len + 128 * 1024, 0xa5);
         input
     }
 
@@ -161,7 +236,7 @@ impl Slot for Field {
     }
 }
 
-impl<const START: usize> request::Fields for Request<START> {
+impl request::Fields for Request {
     type Header = Field;
     type RawHeaders = ();
     type Error = Infallible;
@@ -180,7 +255,7 @@ impl<const START: usize> request::Fields for Request<START> {
             {
                 Prefix::User(Field, 7)
             }
-            Some(_) => Prefix::Miss(START),
+            Some(_) => Prefix::Miss(0),
             None => Prefix::Short,
         }
     }
@@ -206,40 +281,19 @@ impl<const START: usize> request::Fields for Request<START> {
         _: Span,
         _: Option<Qualities>,
     ) -> Result<(), Infallible> {
-        SETS.with(|values| values.push(value.to_vec()));
+        assert_eq!(EXPECTED.take(), Some(value));
         Ok(())
     }
 }
 
-impl<const START: usize> route::Schema for Request<START> {
+impl route::Schema for Request {
     type Query = query::Discard;
     type RawParams = ();
     type Body = ();
-    type Frame = proof::Maybe;
+    type Frame = proof::Plan;
     type Head = Wire;
     type View<'req, 'd, O: Source + 'req, B>
-        = usize
+        = ()
     where
         'd: 'req;
-}
-
-impl<'d, 'value, Ranges: Copy + 'd, const START: usize>
-    route::Project<'d, &'value mut body::Len, Ranges> for Request<START>
-{
-    type Error<'body> = Infallible;
-
-    fn reject<'body>(error: Infallible) -> route::Reject {
-        match error {}
-    }
-
-    fn try_view<'req, 'body: 'req, O: Source + 'req>(
-        _: &'req <Self::Head as Projection<Self>>::Data<O>,
-        body: &'value mut body::Len,
-    ) -> Result<usize, Infallible>
-    where
-        'd: 'body,
-        &'value mut body::Len: 'body,
-    {
-        Ok(body.len())
-    }
 }

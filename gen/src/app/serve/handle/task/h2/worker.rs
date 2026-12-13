@@ -20,12 +20,13 @@ pub(in crate::app::serve::handle::task) fn build(
     dispatch: &dispatch::Dispatch,
     parser: &head::Head,
     h2_queue: &flat::Flat,
-) -> syn::Result<(TokenStream, TokenStream)> {
+) -> (TokenStream, TokenStream) {
     let Some((h2, calls)) = &context.h2 else {
-        return Ok(Default::default());
+        return Default::default();
     };
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
+    let key_ty = paths.h2_key();
     let fiber = &paths.fiber;
     let http = &paths.http;
     let name = &context.name;
@@ -69,9 +70,8 @@ pub(in crate::app::serve::handle::task) fn build(
         &h2_queue.ty,
     );
     let ctor = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
-    let (input, incoming, def) = task_input(paths, context)?;
+    let (input, incoming, def) = task_input(paths, context);
     let (life_op, rows) = h2::task(paths, context, parser, h2, &input, &h2_queue.ty, &ctor);
-    drop(input);
     let request = quote!(#core_id #call_a);
     let queue_t = if active {
         h2_queue.ty.clone()
@@ -80,10 +80,10 @@ pub(in crate::app::serve::handle::task) fn build(
     };
     let actual_b = quote!(#bounds #routes #makers);
     let selected = if active {
-        let contract = quote!(#h2::server::task::raw::Queued<'d, #id, #request>);
-        let methods = emit(paths, context, h2_queue, &incoming, &contract);
+        let contract = quote!(#h2::server::task::run::Queued<'d, #id, #request>);
+        let methods = emit(h2, context, h2_queue, &incoming, &contract);
         quote! {
-            unsafe impl #params #contract for #queue_t
+            impl #params #contract for #queue_t
             where #actual_b {
                 #methods
             }
@@ -91,6 +91,7 @@ pub(in crate::app::serve::handle::task) fn build(
     } else {
         proc_macro2::TokenStream::new()
     };
+    drop(input);
     let task = names.ident("__task");
     let [call, observe] = names.idents(["__call", "__observe"]);
     let this = names.ident("this");
@@ -99,14 +100,16 @@ pub(in crate::app::serve::handle::task) fn build(
     let [capacity, stream, owner, cause] =
         names.idents(["__capacity", "__stream", "__owner", "__cause"]);
     let removed = names.lifetime("__removed");
-    let (idx_type, reg_type, new_idx, count, take, close) = if active {
+    let (idx_type, reg_type, new_idx, count, take, close, report) = if active {
+        let report = names.ident("__report");
         (
-            quote!(#core::o3::depot::map::keyed::exact::Table<#h2::stream::Key, #full<#brand, 'd, #id>>),
+            quote!(#core::o3::depot::map::keyed::exact::Table<#key_ty, #full<#brand, 'd, #id>>),
             quote!(#h2::server::task::registry::Table),
             quote!(#core::o3::depot::map::keyed::exact::Table::try_new(#capacity)),
             quote!(#index.len()),
             quote!(#registry.take_stream(#index, #stream)),
-            quote!(#registry.close(self.as_mut(), #index, #requests, #owner, #observe);),
+            quote!(#registry.close(self.as_mut(), #index, #requests, #owner, #observe, #report);),
+            quote!(#report),
         )
     } else {
         (
@@ -116,6 +119,7 @@ pub(in crate::app::serve::handle::task) fn build(
             quote!(0),
             quote!(::core::option::Option::None),
             proc_macro2::TokenStream::new(),
+            quote!(_),
         )
     };
     let quotas = super::quotas(context.plan.quotas.len(), &this);
@@ -123,16 +127,14 @@ pub(in crate::app::serve::handle::task) fn build(
         (
             quote! {
                 let #this = self.project();
-                <#queue_t as #h2::server::task::raw::Queued<'d, #id, Self>>::drive(
-                    &mut #h2::server::task::raw::Batch { book: #requests, native: #carrier, turn: #native, table: #registry, index: #index, sent: false },
+                <#queue_t as #h2::server::task::run::Queued<'d, #id, Self>>::drive(
+                    &mut #h2::server::task::run::Batch { book: #requests, native: #carrier, turn: #native, table: #registry, index: #index, sent: false },
                     #this.#f_tasks, #quotas, #driver,
                 )
             },
             quote! {
                 let #this = self.project();
-                unsafe {
-                    #task.cancel(#this.#f_tasks.reborrow(), #quotas, #call, #observe)
-                }
+                #task.cancel(#this.#f_tasks.reborrow(), #quotas, #call, #observe)
             },
         )
     } else {
@@ -158,8 +160,8 @@ pub(in crate::app::serve::handle::task) fn build(
     };
     let (own, ret) = if active {
         (
-            quote!(#fiber::dope::core::executor::task::storage::fixed::schedule::queue::OwnerCause),
-            quote!(#fiber::dope::core::executor::task::storage::fixed::schedule::queue::RetireCause),
+            quote!(#fiber::dope_fiber::task::storage::fixed::schedule::queue::OwnerCause),
+            quote!(#fiber::dope_fiber::task::storage::fixed::schedule::queue::RetireCause),
         )
     } else {
         (
@@ -177,30 +179,38 @@ pub(in crate::app::serve::handle::task) fn build(
     let (has, awake) = if active {
         (
             quote!(match self.project_ref().#f_tasks.as_pin_ref().owners().readiness(#scope) {
-                #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Idle => false,
-                #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Ready
-                | #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Pending => true,
+                #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Idle => false,
+                #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Ready
+                | #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Pending => true,
             }),
             quote!(self.project().#f_tasks.as_mut().reborrow().as_mut().try_wake(#scope)),
         )
     } else {
         (
             quote!(false),
-            quote!(#fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Idle),
+            quote!(#fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Idle),
         )
     };
     let oarg = if active { quote!(#owner) } else { quote!(_) };
     let sarg = if active { quote!(#scope) } else { quote!(_) };
     let effects = quote! {
-        fn register(self: ::core::pin::Pin<&Self>, #oarg: #fiber::dope::core::driver::schedule::ready::task::owner::Owner<#target>) -> Result<(), Self::OwnerCause> { #register }
-        fn try_retire(self: ::core::pin::Pin<&Self>, #oarg: #fiber::dope::core::driver::schedule::ready::task::owner::Owner<#target>) -> Result<(), Self::RetireCause> { #retire }
-        fn has_work(self: ::core::pin::Pin<&Self>, #sarg: #fiber::dope::core::driver::schedule::ready::task::owner::Scope<#target>) -> bool { #has }
-        fn wake(self: ::core::pin::Pin<&mut Self>, #sarg: #fiber::dope::core::driver::schedule::ready::task::owner::Scope<#target>) -> #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake { #awake }
+        fn register(self: ::core::pin::Pin<&Self>, #oarg: #fiber::dope::core::driver::schedule::ready::node::owner::Owner<#target>) -> Result<(), Self::OwnerCause> { #register }
+        fn try_retire(self: ::core::pin::Pin<&Self>, #oarg: #fiber::dope::core::driver::schedule::ready::node::owner::Owner<#target>) -> Result<(), Self::RetireCause> { #retire }
+        fn has_work(self: ::core::pin::Pin<&Self>, #sarg: #fiber::dope::core::driver::schedule::ready::node::owner::Scope<#target>) -> bool { #has }
+        fn wake(self: ::core::pin::Pin<&mut Self>, #sarg: #fiber::dope::core::driver::schedule::ready::node::owner::Scope<#target>) -> #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake { #awake }
     };
     let app = h2::application(paths, context, h2);
+    let lanes = h2::lanes(h2);
+    let origin = names.ident("__Origin");
+    let brand = quote!(#origin: #core::body::credit::Origin);
+    let book = quote!(#h2::server::task::run::Book<'_, Self::Incoming<#origin>, #origin, #lanes>);
     let worker = quote! {
         #app
-        impl #params #h2::server::task::raw::Worker<'d, #id> for #request
+        impl #params #h2::server::task::run::Family<'d> for #request
+        where #actual_b {
+            type Incoming<#brand> = #incoming;
+        }
+        impl #params #h2::server::task::run::Worker<'d, #id> for #request
         where #actual_b {
             type Task = #task_t;
             type Plan = #plan;
@@ -216,30 +226,31 @@ pub(in crate::app::serve::handle::task) fn build(
             fn take_task<#removed>(
                 #registry: &#removed mut Self::Registry,
                 #index: &mut Self::Index,
-                #stream: #h2::stream::Key,
-            ) -> ::core::option::Option<#h2::server::task::registry::raw::Removed<#removed, Self::Task>> {
+                #stream: #key_ty,
+            ) -> ::core::option::Option<#h2::server::task::registry::Removed<#removed, Self::Task>> {
                 #take
             }
 
-            fn close_tasks<#mode>(
+            fn close_tasks<#brand, #mode>(
                 #mutable self: ::core::pin::Pin<&mut Self>,
                 #registry: &mut Self::Registry,
                 #index: &mut Self::Index,
-                #requests: &mut #h2::server::task::raw::Requests<Self::Incoming, 9>,
+                #requests: &mut #book,
                 #owner: #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
                 #observe: &mut #mode,
+                #report: ::core::option::Option<&mut #core::life::session::report::Close>,
             )
             where
                 #mode: #core::life::Mode<
                     #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
-                    #h2::stream::Key,
+                    #key_ty,
                 >,
             {
                 #close
                 if let ::core::result::Result::Err(#cause) =
-                    <Self as #h2::server::task::raw::Worker<'d, #id>>::try_retire(
+                    <Self as #h2::server::task::run::Worker<'d, #id>>::try_retire(
                         self.as_ref(),
-                        #fiber::dope::core::driver::schedule::ready::task::owner::Owner::from(#owner),
+                        #fiber::dope::core::driver::schedule::ready::node::owner::Owner::from(#owner),
                     )
                 {
                     #core::life::Mode::diagnostic(#observe, &#cause);
@@ -248,25 +259,25 @@ pub(in crate::app::serve::handle::task) fn build(
             #effects
             fn cancel<#mode>(
                 self: ::core::pin::Pin<&mut Self>,
-                #task: #h2::server::task::registry::raw::Removed<'_, Self::Task>,
+                #task: #h2::server::task::registry::Removed<'_, Self::Task>,
                 #call: #core::life::exchange::Id<
                     #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
-                    #h2::stream::Key,
+                    #key_ty,
                 >,
                 #observe: &mut #mode,
             )
             where #mode: #core::life::Mode<
                 #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
-                #h2::stream::Key,
+                #key_ty,
             > { #cancel }
-            fn drive_tasks<#turn, #lane>(
+            fn drive_tasks<#turn, #brand, #lane>(
                 self: ::core::pin::Pin<&mut Self>,
-                #native: &mut #h2::server::task::raw::Turn<'_, #turn, 'd, #lane>,
+                #native: &mut #h2::server::task::run::Turn<'_, #turn, 'd, #lane>,
                 #carrier: &mut #h2::conn::machine::Connection<
                     'd, #http::field::metadata::block::Plan, #lane::Fields,
                     #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                 >,
-                #requests: &mut #h2::server::task::raw::Requests<Self::Incoming, 9>,
+                #requests: &mut #book,
                 #registry: &mut Self::Registry,
                 #index: &mut Self::Index,
                 #driver: &mut #fiber::dope::core::driver::Local<'d>,
@@ -279,10 +290,9 @@ pub(in crate::app::serve::handle::task) fn build(
             { #drive }
             #life_op
         }
-        unsafe impl #params #h2::server::task::raw::Select<'d, #id, 9>
+        impl #params #h2::server::task::run::Select<'d, #id, #lanes>
             for #request
         where #actual_b {
-            type Incoming = #incoming;
             type Evidence = #h2::conn::event::Retirement;
             type Index = #idx_type;
             type Registry = #reg_type;
@@ -296,5 +306,5 @@ pub(in crate::app::serve::handle::task) fn build(
         }
         #selected
     };
-    Ok((def, worker))
+    (def, worker)
 }

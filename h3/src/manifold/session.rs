@@ -1,4 +1,3 @@
-use dope::core::driver::Seed;
 use dope_quic::{
     conn::{
         scope,
@@ -33,8 +32,8 @@ impl<H: block::Initial> Session<'_, rules::RetainRaw, H> {
 
 impl<P: rules::Policy, H: block::Initial> Session<'_, P, H> {
     pub fn from_plan(config: plan::Config) -> Result<Self, options::Error> {
-        let seed = Seed::acquire().map_err(options::Error::Entropy)?;
-        Self::from_seed(config, hash::Seed::new(&seed))
+        let seed = hash::Seed::try_acquire().map_err(options::Error::Entropy)?;
+        Self::from_seed(config, seed)
     }
 
     pub fn from_seed(config: plan::Config, seed: hash::Seed) -> Result<Self, options::Error> {

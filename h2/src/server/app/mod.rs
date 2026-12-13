@@ -8,9 +8,8 @@ use crate::{
         Connection,
         lane::Plan,
         runtime::input,
-        task::{self, response::Deadline},
+        task::{response::Deadline, run},
     },
-    stream,
 };
 use dope::core::driver::{self, route::Identity, schedule::clock};
 use dope::manifold::app::receive;
@@ -20,7 +19,7 @@ use sark_core::{
     deadline::control,
     life::{
         self, exchange,
-        session::report::{Report, Scope},
+        session::report::{Close, Report, Scope},
     },
     manifold::{schedule, server::drain},
 };
@@ -51,7 +50,7 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
 
     fn accept<M>(self: Pin<&Self>, owner: Id<'d, ID>, mode: &mut M) -> receive::Outcome
     where
-        M: life::Mode<Id<'d, ID>, stream::Key>,
+        M: life::Mode<Id<'d, ID>, crate::Key>,
     {
         mode.observe(life::Event::SessionOpened(owner));
         receive::Outcome::Continue
@@ -60,9 +59,9 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
     fn drive<'s, 'w, 'work, W, X>(
         self: Pin<&mut Self>,
         state: &mut Self::State,
-        input: input::raw::Ingress<'_, 's, 'w, 'd, Self::Fields, Self::Evidence, W, ID::Path>,
+        input: input::Ingress<'_, 's, 'w, 'd, ID, Self, W>,
         workload: &mut Self::Work,
-        turn: task::raw::Turn<'_, 'work, 'd, X, Self::Config>,
+        turn: run::Turn<'_, 'work, 'd, X, Self::Config>,
         driver: &mut driver::Local<'d>,
         egress: schedule::Egress,
     ) -> Result<drain::Progress, Error<Self::Failure>>
@@ -76,12 +75,12 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
         state: &mut Self::State,
         native: &mut Connection<'d, Self::Fields, Self::Evidence>,
         owner: Id<'d, ID>,
-        mode: &mut control::Project<'_, 'd, M, S, stream::Key>,
+        mode: &mut control::Project<'_, 'd, M, S, crate::Key>,
         egress: &mut schedule::Egress,
     ) -> Deadline
     where
-        M: life::Mode<Id<'d, ID>, stream::Key>,
-        S: control::State<'d, stream::Key, Due: Into<Self::Due>>;
+        M: life::Mode<Id<'d, ID>, crate::Key>,
+        S: control::State<'d, crate::Key, Due: Into<Self::Due>>;
 
     fn has_work(
         self: Pin<&Self>,
@@ -92,7 +91,7 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
         false
     }
 
-    fn activity(state: &Self::State) -> schedule::Quiescence;
+    fn activity(state: &Self::State, egress: schedule::Egress) -> schedule::Quiescence;
 
     fn deadline(&self, state: &Self::State) -> Option<clock::Deadline<'d>>;
 
@@ -102,8 +101,9 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
         native: &mut Connection<'d, Self::Fields, Self::Evidence>,
         owner: Id<'d, ID>,
         mode: &mut M,
+        close: Option<&mut Close>,
     ) where
-        M: life::Mode<Id<'d, ID>, stream::Key>;
+        M: life::Mode<Id<'d, ID>, crate::Key>;
 
     fn retired<M>(
         self: Pin<&Self>,
@@ -112,7 +112,7 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
         owner: Id<'d, ID>,
         mode: &mut M,
     ) where
-        M: life::Mode<Id<'d, ID>, stream::Key>,
+        M: life::Mode<Id<'d, ID>, crate::Key>,
     {
         mode.observe(life::Event::SessionClosed(owner));
     }
@@ -162,12 +162,12 @@ impl Capacity {
 
 pub(in crate::server) fn respond<C: Copy, M, P>(
     mode: &mut M,
-    call: exchange::Id<C, stream::Key>,
+    call: exchange::Id<C, crate::Key>,
     cause: &crate::conn::Error,
     report: &mut P,
 ) where
-    M: life::Mode<C, stream::Key>,
-    P: Report<C, stream::Key, crate::conn::Error>,
+    M: life::Mode<C, crate::Key>,
+    P: Report<C, crate::Key, crate::conn::Error>,
 {
     if M::ENABLED {
         mode.diagnostic(cause);

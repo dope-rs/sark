@@ -3,14 +3,13 @@
 use std::alloc::Layout;
 
 use dope_quic::wire::varint::VarInt;
-use o3::depot::{capacity, map};
 use sark_http::field::metadata::block;
 
-mod bound;
+mod cause;
 mod error;
 pub mod plan;
 
-pub use bound::Bound;
+pub use cause::Cause;
 pub use error::Error;
 
 const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -128,12 +127,6 @@ pub struct Config {
     pub qpack: Qpack,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Arithmetic {
-    Add,
-    Mul,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Resource {
     Frame,
@@ -143,7 +136,6 @@ pub enum Resource {
     FieldSection,
     QpackSection,
     QpackDecoderTable,
-    QpackEncoderTable,
     BlockedStream,
     ReadyStream,
     ReceiveCredit,
@@ -154,7 +146,7 @@ pub enum Resource {
 }
 
 impl Resource {
-    pub(super) fn capacity(self, size: usize, error: Bound) -> Error {
+    pub(super) fn capacity(self, size: usize, error: Cause) -> Error {
         Error::Capacity {
             resource: self,
             requested: size,
@@ -163,19 +155,10 @@ impl Resource {
     }
 
     pub(super) fn layout<T>(self, slots: usize) -> Result<Layout, Error> {
-        Layout::array::<T>(slots).map_err(|error| self.capacity(slots, Bound::Layout(error)))
+        Layout::array::<T>(slots).map_err(|error| self.capacity(slots, Cause::Layout(error)))
     }
 
     pub(super) fn wire(self, value: usize) -> Result<VarInt, Error> {
-        VarInt::from_usize(value).ok_or(self.capacity(value, Bound::Wire))
-    }
-
-    pub(super) fn map(self, slots: usize) -> Result<map::Plan, Error> {
-        map::Plan::new(slots).map_err(|error| self.capacity(error.requested(), Bound::Depot(error)))
-    }
-
-    pub(super) fn count(self, slots: usize) -> Result<capacity::Count, Error> {
-        capacity::Count::try_from(slots)
-            .map_err(|error| self.capacity(error.requested(), Bound::Depot(error)))
+        VarInt::from_usize(value).ok_or(self.capacity(value, Cause::Wire))
     }
 }

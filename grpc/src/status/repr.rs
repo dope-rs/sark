@@ -3,12 +3,13 @@ use dope::core::driver::schedule::clock;
 use o3::{
     buffer::{pool, storage, write::consume},
     depot::{
+        Bounds,
         heap::{self, keyed},
-        queue::pool::Missing,
+        map::keyed::exact,
     },
 };
-use sark_core::manifold::{client::event, schedule};
-use sark_h2::{conn, stream};
+use sark_core::manifold::client::event;
+use sark_h2::conn;
 use sark_http::{
     field::{
         metadata::{lower::plain, map},
@@ -35,7 +36,7 @@ pub(crate) enum Repr {
     Decode(prost::DecodeError),
     Alloc(storage::AllocError),
     Pool(pool::CreateError),
-    Lane(Missing),
+    Lane(Bounds),
     Capacity {
         reason: Reason,
         error: consume::Error,
@@ -49,26 +50,26 @@ pub(crate) enum Repr {
     Connection(conn::Error),
     Settle {
         terminal: conn::Error,
-        stream: stream::Key,
+        stream: crate::Key,
     },
     Clock(clock::Range),
     DeadlineBook(heap::Error),
-    Deadline(keyed::Error<stream::Key>),
+    Deadline(keyed::Error<crate::Key>),
     Insert {
-        cause: schedule::Insert<stream::Key, ()>,
-        reset: Result<(), stream::Key>,
+        cause: exact::Refusal<crate::Key>,
+        reset: Result<(), crate::Key>,
     },
     Reset(event::Reset),
     Length {
         reason: Reason,
         actual: usize,
     },
-    Wire(Trailers),
+    Wire(crate::Code, Trailers),
 }
 
 impl Repr {
     pub(super) fn wire(&self) -> Option<&Trailers> {
-        if let Self::Wire(wire) = self {
+        if let Self::Wire(_, wire) = self {
             Some(wire)
         } else {
             None

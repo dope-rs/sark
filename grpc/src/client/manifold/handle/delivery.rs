@@ -35,6 +35,19 @@ impl<'app, 'd, P: ?Sized + 'app, T> Delivery<'app, 'd, P, T> {
         }
     }
 
+    pub fn into_decoded<D: crate::Codec>(
+        self,
+        codec: &mut D,
+    ) -> Result<Delivery<'app, 'd, P, T::Output>, crate::Status>
+    where
+        T: receive::Decode<'d, D>,
+    {
+        Ok(Delivery {
+            value: self.value.into_decoded(codec)?,
+            fence: self.fence,
+        })
+    }
+
     /// Releases the retained response owners and resumes ingress now.
     pub fn release(self) {
         drop(self);
@@ -46,46 +59,6 @@ impl<P: ?Sized, T> ops::Deref for Delivery<'_, '_, P, T> {
 
     fn deref(&self) -> &Self::Target {
         &self.value
-    }
-}
-
-impl<'app, 'd, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResult<'d>> {
-    pub fn into_payload(
-        mut self,
-    ) -> Result<Delivery<'app, 'd, P, crate::message::Frame<'d>>, crate::Status> {
-        let value = self.value.take_payload()?;
-        Ok(Delivery {
-            value,
-            fence: self.fence,
-        })
-    }
-}
-
-impl<'app, 'd, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResult<'d>> {
-    pub fn into_decoded<D: crate::Codec>(
-        self,
-        codec: &mut D,
-    ) -> Result<Delivery<'app, 'd, P, D::Decode<'d>>, crate::Status> {
-        let value = self.value.into_decoded(codec)?;
-        Ok(Delivery {
-            value,
-            fence: self.fence,
-        })
-    }
-}
-
-impl<'app, 'd, P: ?Sized + 'app>
-    Delivery<'app, 'd, P, receive::Decoded<crate::message::Frame<'d>>>
-{
-    pub fn into_decoded<D: crate::Codec>(
-        self,
-        codec: &mut D,
-    ) -> Result<Delivery<'app, 'd, P, receive::Decoded<D::Decode<'d>>>, crate::Status> {
-        let value = self.value.into_decoded(codec)?;
-        Ok(Delivery {
-            value,
-            fence: self.fence,
-        })
     }
 }
 

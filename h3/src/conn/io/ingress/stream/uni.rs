@@ -31,11 +31,12 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
     id: Id,
     resume: Resume,
 ) -> Result<link::Status, conn::Error> {
-    if let Some(recv) = streams.recv_mut(id)
-        && !recv.buf.is_empty()
-        && recv.has_credit()
-        && parts.ingress.receive_credits.is_full()
-    {
+    let missing = || conn::Error::StreamMissing {
+        stream_id: id.get(),
+    };
+    let mut current = streams.uni_mut(id).ok_or_else(missing)?;
+    let recv = current.recv();
+    if !recv.buf.is_empty() && recv.has_credit() && parts.ingress.receive_credits.is_full() {
         parts.park(id, recv)?;
         return Ok(link::Status::Suspended);
     }
@@ -43,11 +44,9 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
     let mut requeue = false;
     let mut wake = None;
     let mut barrier = false;
-    let (boundary, kind) =
+    let (recv, kind) =
         loop {
-            match streams.uni_mut(id).ok_or(conn::Error::StreamMissing {
-                stream_id: id.get(),
-            })? {
+            match current {
                 table::Uni::Unclassified(mut stream) => {
                     let recv = stream.recv();
                     let (kind, width) = match frame::decode_varint_source(&recv.buf) {
@@ -57,8 +56,8 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
                             | frame::ParseError::VarInt(varint::Error::Underflow { .. }),
                         ) => match recv.boundary {
                             Boundary::End => {
-                                released = recv.clear(&mut parts.ingress.budget)?;
-                                break (Boundary::End, stream::UniType::Unknown(0));
+                                current = stream.finish();
+                                continue;
                             }
                             Boundary::More => return Ok(link::Status::Open),
                         },
@@ -66,25 +65,39 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
                     };
                     let kind = stream::UniType::from_wire(kind);
                     recv.consume(width, &mut released, &mut parts.ingress.budget)?;
-                    stream.classify(kind, event::Role::for_head::<H>())?;
+                    current = stream.classify(kind, event::Role::for_head::<H>())?;
                 }
                 table::Uni::Control(recv) => {
-                    let boundary = recv.boundary;
                     control::ingest(parts, id, recv, &mut released)?;
-                    break (boundary, stream::UniType::Control);
+                    break (recv, stream::UniType::Control);
                 }
-                table::Uni::Push(recv, state) => {
-                    let boundary = recv.boundary;
-                    wake = match state.ingest(parts, id, recv, &mut released) {
-                        Ok(wake) => wake,
-                        Err(error) => {
-                            parts.release(id, released, Resume::Idle)?;
-                            return Err(error);
+                table::Uni::Local(body) => match body.parts() {
+                    (_, table::State::Request(_)) => return Err(missing()),
+                    (recv, table::State::Uni) => {
+                        released = recv.clear(&mut parts.ingress.budget)?;
+                        break (recv, stream::UniType::Unknown(0));
+                    }
+                    (recv, table::State::Unknown) => {
+                        let bytes = recv.clear(&mut parts.ingress.budget)?;
+                        released = conn::try_add_credit(released, bytes)?;
+                        break (recv, stream::UniType::Unknown(0));
+                    }
+                    (recv, table::State::Push(state)) => {
+                        match state.ingest(parts, id, recv, &mut released) {
+                            Ok((status, next)) => {
+                                wake = next;
+                                barrier = status == link::Status::Suspended
+                                    || resume == Resume::Ready
+                                        && (state.is_blocked() || parts.qpack.blocked.contains(id));
+                            }
+                            Err(error) => {
+                                parts.release(id, released, Resume::Idle)?;
+                                return Err(error);
+                            }
                         }
-                    };
-                    barrier = state.is_blocked();
-                    break (boundary, stream::UniType::Push);
-                }
+                        break (recv, stream::UniType::Push);
+                    }
+                },
                 table::Uni::QpackEncoder(recv) => {
                     let fragment = match recv.buf.front() {
                         Some(fragment) => fragment,
@@ -106,7 +119,7 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
                     if matches!(progress.feedback, Status::Blocked(_)) {
                         parts.defer(id, recv)?;
                     }
-                    break (recv.boundary, stream::UniType::QpackEncoder);
+                    break (recv, stream::UniType::QpackEncoder);
                 }
                 table::Uni::QpackDecoder(recv) => {
                     const MAX_INSTRUCTION: usize = 11;
@@ -178,34 +191,29 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
                         left -= consumed;
                         requeue = true;
                     }
-                    break (recv.boundary, stream::UniType::QpackDecoder);
-                }
-                table::Uni::Unknown(recv) => {
-                    let bytes = recv.clear(&mut parts.ingress.budget)?;
-                    released = conn::try_add_credit(released, bytes)?;
-                    break (recv.boundary, stream::UniType::Unknown(0));
+                    break (recv, stream::UniType::QpackDecoder);
                 }
             }
         };
 
+    let boundary = recv.boundary;
     if matches!(boundary, Boundary::End) && kind.is_critical() {
         return Err(conn::Error::ClosedCriticalStream(id.get()));
     }
-    if let Some(ready) = wake {
-        let recv = streams.recv_mut(ready).ok_or(conn::Error::StreamMissing {
+    let recv = if let Some(ready) = wake {
+        let target = streams.recv_mut(ready).ok_or(conn::Error::StreamMissing {
             stream_id: ready.get(),
         })?;
-        parts.park(ready, recv)?;
-    }
-
-    let recv = streams.recv_mut(id).ok_or(conn::Error::StreamMissing {
-        stream_id: id.get(),
-    })?;
+        parts.park(ready, target)?;
+        streams.recv_mut(id).ok_or_else(missing)?
+    } else {
+        recv
+    };
     if requeue && !recv.buf.is_empty() && recv.wait.is_none() {
         parts.park(id, recv)?;
     }
 
-    let held = barrier || parts.qpack.blocked.contains(id) || recv.wait.is_some();
+    let held = barrier || recv.wait.is_some();
     let resume = if matches!(resume, Resume::Ready) && !held && matches!(boundary, Boundary::More) {
         Resume::Ready
     } else {

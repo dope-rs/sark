@@ -3,7 +3,6 @@ use std::mem::{align_of, replace, size_of};
 
 use dope::core::driver::schedule::ready::wake::table;
 use o3::depot::arena::slab::{self, key};
-use sark_h2::stream;
 
 use crate::{
     Reason,
@@ -22,7 +21,7 @@ mod sealed;
 pub(in crate::client) use claims::Claims;
 pub(crate) use claims::Error;
 use claims::{Completion, EventTag, Node, Stream, Tail};
-pub(in crate::client) use sealed::Progress;
+pub(in crate::client) use sealed::{Progress, Sealed};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -46,7 +45,7 @@ pub struct UnaryResult<'d> {
 }
 
 impl<'d> UnaryResult<'d> {
-    pub(in crate::client) fn take_payload(&mut self) -> Result<message::Frame<'d>, crate::Status> {
+    fn take_payload(&mut self) -> Result<message::Frame<'d>, crate::Status> {
         if self.status.code() != crate::Code::Ok {
             return Err(replace(&mut self.status, crate::Status::ok()));
         }
@@ -58,11 +57,18 @@ impl<'d> UnaryResult<'d> {
             )),
         }
     }
+}
 
-    pub fn into_decoded<D: crate::Codec>(
-        mut self,
-        codec: &mut D,
-    ) -> Result<D::Decode<'d>, crate::Status> {
+pub trait Decode<'d, D: crate::Codec>: Sealed {
+    type Output;
+
+    fn into_decoded(self, codec: &mut D) -> Result<Self::Output, crate::Status>;
+}
+
+impl<'d, D: crate::Codec> Decode<'d, D> for UnaryResult<'d> {
+    type Output = D::Decode<'d>;
+
+    fn into_decoded(mut self, codec: &mut D) -> Result<Self::Output, crate::Status> {
         let frame = self.take_payload()?;
         drop(self);
         codec.decode(frame)
@@ -78,11 +84,10 @@ pub enum Decoded<T> {
     Trailers { status: crate::Status },
 }
 
-impl<'d> Decoded<message::Frame<'d>> {
-    pub fn into_decoded<D: crate::Codec>(
-        self,
-        codec: &mut D,
-    ) -> Result<Decoded<D::Decode<'d>>, crate::Status> {
+impl<'d, D: crate::Codec> Decode<'d, D> for Decoded<message::Frame<'d>> {
+    type Output = Decoded<D::Decode<'d>>;
+
+    fn into_decoded(self, codec: &mut D) -> Result<Self::Output, crate::Status> {
         Ok(match self {
             Self::Headers { metadata } => Decoded::Headers { metadata },
             Self::Message { message } => Decoded::Message {
@@ -197,7 +202,7 @@ impl<'d> Consume<'d> for UnaryKey {
 
     fn consume(
         ready: Self::Ready<'_>,
-        call: &mut Option<(stream::Key, Self)>,
+        call: &mut Option<(crate::Key, Self)>,
         _: (),
     ) -> Result<Self::Output, crate::Status> {
         let value = ready.remove().value;
@@ -213,7 +218,7 @@ impl<'a, 'd, D: crate::Codec> Consume<'d, &'a mut D> for UnaryKey {
 
     fn consume(
         mut ready: Self::Ready<'_>,
-        call: &mut Option<(stream::Key, Self)>,
+        call: &mut Option<(crate::Key, Self)>,
         codec: &'a mut D,
     ) -> Result<Self::Output, crate::Status> {
         let frame = match &mut ready.get_mut().value {
@@ -307,7 +312,7 @@ impl<'d> Consume<'d> for StreamKey {
 
     fn consume(
         node: Self::Ready<'_>,
-        _: &mut Option<(stream::Key, Self)>,
+        _: &mut Option<(crate::Key, Self)>,
         _: (),
     ) -> Result<Self::Output, crate::Status> {
         node.remove().delivery.value

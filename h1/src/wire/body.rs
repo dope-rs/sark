@@ -1,6 +1,10 @@
-use std::{collections, mem, num::NonZero, ptr::NonNull};
+use crate::wire::read::Borrowed;
+use std::{collections, mem, num::NonZero};
 
-use o3::mem::slot;
+use o3::{
+    buffer::hold::{self, ranges},
+    mem::Rejected,
+};
 use sark_core::body::{
     Segmented,
     admit::{Bound, Length},
@@ -47,6 +51,7 @@ pub enum Decode {
         maximum: usize,
     },
     Framing,
+    Ranges(ranges::Error),
     Ingress(ingress::Error),
     Reserve(collections::TryReserveError),
 }
@@ -57,22 +62,67 @@ impl From<ingress::Error> for Decode {
     }
 }
 
-pub(crate) enum Payload<'ranges, 'pages, 'd, C: flow::raw::Codec<'d>> {
+impl<S> From<Rejected<S, ranges::Error>> for Decode {
+    fn from(error: Rejected<S, ranges::Error>) -> Self {
+        Self::Ranges(error.discard())
+    }
+}
+
+impl From<hold::raw::OrderError> for Decode {
+    fn from(error: hold::raw::OrderError) -> Self {
+        match error {
+            hold::raw::OrderError::Range { start, end } => Self::Range {
+                start,
+                end,
+                maximum: u32::MAX as usize,
+            },
+            hold::raw::OrderError::Reserve(error) => Self::Reserve(error),
+        }
+    }
+}
+
+type Fixed = Bound<NonZero<usize>>;
+
+pub(crate) enum Immediate<'a> {
+    Body(&'a [u8]),
+    Discard(NonZero<usize>),
+}
+
+pub(crate) trait Inline<'a> {
+    fn admit(bound: Fixed, bytes: Option<&'a [u8]>) -> Self;
+}
+
+impl<'a> Inline<'a> for Immediate<'a> {
+    fn admit(bound: Fixed, bytes: Option<&'a [u8]>) -> Self {
+        match bytes {
+            Some(bytes) => Self::Body(bytes),
+            None => Self::Discard(bound.declared()),
+        }
+    }
+}
+
+impl Inline<'_> for Fixed {
+    fn admit(bound: Fixed, _: Option<&[u8]>) -> Self {
+        bound
+    }
+}
+
+pub(crate) enum Payload<'ranges, 'pages, 'd, C: flow::Codec<'d>, I = Fixed> {
     Empty,
-    Inline(Bound<NonZero<usize>>, NonNull<u8>),
-    Chunked(crate::wire::raw::Borrowed<'ranges>),
+    Inline(I),
+    Chunked(Borrowed<'ranges>),
     Streamed(
-        slot::Occupied<'pages, <C::Buffer as flow::raw::Buffer<'d>>::Ingress>,
+        flow::Flushed<'pages, <C::Buffer as flow::Buffer<'d>>::Ingress>,
         usize,
     ),
     Discarded(usize),
 }
 
-impl<'d, C: flow::raw::Codec<'d>> Payload<'_, '_, 'd, C> {
+impl<'d, C: flow::Codec<'d>> Payload<'_, '_, 'd, C> {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Inline(bound, _) => bound.declared().get(),
+            Self::Inline(bound) => bound.declared().get(),
             Self::Discarded(len) => *len,
             Self::Chunked(body) => body.len(),
             Self::Streamed(_, len) => *len,
@@ -82,7 +132,7 @@ impl<'d, C: flow::raw::Codec<'d>> Payload<'_, '_, 'd, C> {
     pub(crate) fn length(&self) -> Length {
         match self {
             Self::Empty => Length::Known(0),
-            Self::Inline(bound, _) => Length::Known(bound.declared().get()),
+            Self::Inline(bound) => Length::Known(bound.declared().get()),
             Self::Chunked(..) | Self::Streamed(..) | Self::Discarded(..) => Length::Unknown,
         }
     }
@@ -90,6 +140,10 @@ impl<'d, C: flow::raw::Codec<'d>> Payload<'_, '_, 'd, C> {
 
 const _: () = {
     assert!(size_of::<Payload<'static, 'static, 'static, Segmented>>() == 3 * size_of::<usize>());
+    assert!(
+        size_of::<Payload<'static, 'static, 'static, Segmented, Immediate<'static>>>()
+            == 3 * size_of::<usize>()
+    );
     assert!(mem::needs_drop::<
         Payload<'static, 'static, 'static, Segmented>,
     >());

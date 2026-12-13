@@ -18,7 +18,7 @@ use sark_h2::{
     stream::Id,
 };
 use sark_http::{
-    field::{self, storage::Lower},
+    field::{self, Lower},
     field::{
         base64,
         metadata::{hpack::huffman::source, map::record::Entry, section::rules::Push},

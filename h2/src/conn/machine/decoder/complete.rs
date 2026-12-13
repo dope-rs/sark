@@ -1,4 +1,3 @@
-use o3::mem;
 use sark_core::manifold::stream::{Boundary, Section};
 use sark_http::{
     field::metadata::{
@@ -14,7 +13,7 @@ use crate::{
     conn::{
         event,
         ingress::events,
-        registry::{self, record::Active},
+        registry::{record::Active, states},
     },
     frame::numbers,
     stream,
@@ -27,27 +26,25 @@ use crate::{
 pub(super) enum Outcome<'a, 'd, P: rules::Policy, E: event::Evidence, R: block::Initial> {
     Done,
     Reset(
-        stream::Key,
+        crate::Key,
         numbers::ErrorCode,
         Option<events::Reset<'a, 'd, P, E, R>>,
     ),
 }
 
 fn rejected<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Evidence>(
-    entry: registry::raw::Transition<'_>,
-    slot: mem::raw::Vacant<'a, event::Event<'d, R, F, E>>,
+    entry: states::Transition<'_>,
+    slot: super::Slot<'a, 'd, R, F, E>,
     check: Option<event::Rejected>,
     error: numbers::ErrorCode,
     queued: bool,
-    head: &mut Option<stream::Key>,
-    resets: &mut usize,
+    pending: &mut states::Pending,
 ) -> Outcome<'a, 'd, F, E, R> {
-    let key = entry.key();
     let notify = match Endpoint::of::<R>() {
         Endpoint::Client => true,
         Endpoint::Server => matches!(entry.get().section(), Section::Trailing),
     };
-    entry.reset(error, head, resets, queued && notify);
+    let (key, _) = entry.reset(error, pending, queued && notify);
     let reset = if notify {
         Some(events::Reset::new(slot, check))
     } else {
@@ -117,25 +114,19 @@ fn advance<R: block::Initial>(
 }
 
 pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Evidence>(
-    mut entry: registry::raw::Transition<'_>,
+    mut entry: states::Transition<'_>,
     decoded: (Final<F, R>, Admission),
-    slot: mem::raw::Vacant<'a, event::Event<'d, R, F, E>>,
+    slot: super::Slot<'a, 'd, R, F, E>,
     boundary: Boundary,
     queued: bool,
-    head: &mut Option<stream::Key>,
-    resets: &mut usize,
+    pending: &mut states::Pending,
 ) -> Result<Outcome<'a, 'd, F, E, R>, conn::Error> {
-    let key = entry.key();
+    let (key, record) = entry.parts();
     let cause = 'apply: {
         let next = match decoded {
             (Final::Initial(fields, framing), Admission::Admitted) => {
-                let next = match advance(
-                    entry.active(),
-                    framing,
-                    Some(fields.control()),
-                    boundary,
-                    queued,
-                ) {
+                let next = match advance(record, framing, Some(fields.control()), boundary, queued)
+                {
                     Ok(next) => next,
                     Err(cause) => break 'apply cause,
                 };
@@ -147,7 +138,7 @@ pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Ev
                 next
             }
             (Final::Other(fields, framing), Admission::Admitted) => {
-                let next = match advance::<R>(entry.active(), framing, None, boundary, queued) {
+                let next = match advance::<R>(record, framing, None, boundary, queued) {
                     Ok(next) => next,
                     Err(cause) => break 'apply cause,
                 };
@@ -175,8 +166,7 @@ pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Ev
                     check,
                     numbers::ErrorCode::ProtocolError,
                     queued,
-                    head,
-                    resets,
+                    pending,
                 ));
             }
         };
@@ -188,7 +178,7 @@ pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Ev
     match cause {
         Failure::Transition(cause) => Err(conn::Error::Transition(key.id(), cause)),
         Failure::Reset(code) => Ok(rejected::<R, F, E>(
-            entry, slot, None, code, queued, head, resets,
+            entry, slot, None, code, queued, pending,
         )),
     }
 }

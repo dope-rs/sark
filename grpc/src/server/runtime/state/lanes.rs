@@ -39,12 +39,8 @@ impl Schedule {
             let next = plane.next();
             let ready = match plane {
                 Kind::Protocol => protocol.then_some(Kind::Protocol),
-                Kind::Semantic => {
-                    (!readyset.get::<SEMANTIC>().is_empty()).then_some(Kind::Semantic)
-                }
-                Kind::Output(()) if !readyset.get::<OUTPUT>().is_empty() => {
-                    Some(Kind::Output(None))
-                }
+                Kind::Semantic => (!readyset.is_empty(SEMANTIC)).then_some(Kind::Semantic),
+                Kind::Output(()) if !readyset.is_empty(OUTPUT) => Some(Kind::Output(None)),
                 Kind::Output(()) => self.blocked(readyset).map(|row| Kind::Output(Some(row))),
             };
             if let Some(ready) = ready {
@@ -62,12 +58,11 @@ impl Schedule {
     }
 
     pub(in crate::server) fn blocked<'a>(&self, readyset: &'a Marked) -> Option<Ready<'a>> {
-        let plane = readyset.get::<BLOCKED>();
-        if self.retries == 0 || plane.is_empty() {
+        if self.retries == 0 || readyset.is_empty(BLOCKED) {
             return None;
         }
         let tail = readyset.capacity() - self.waiting;
-        if let Some(entry) = plane.find(index::Ordinal::new(self.waiting))
+        if let Some(entry) = readyset.find(BLOCKED, index::Ordinal::new(self.waiting))
             && entry.index().raw() - self.waiting < self.retries.min(tail)
         {
             return Some(entry);
@@ -75,7 +70,7 @@ impl Schedule {
         if self.retries <= tail {
             return None;
         }
-        match plane.find(index::Ordinal::new(0)) {
+        match readyset.find(BLOCKED, index::Ordinal::new(0)) {
             Some(entry) if entry.index().raw() < self.retries - tail => Some(entry),
             _ => None,
         }
@@ -94,7 +89,7 @@ impl Schedule {
                 entry
             }
             None => {
-                let ready = set::Entry::take_front(readyset, set::Id::at::<OUTPUT>())?;
+                let ready = set::Entry::take_front(readyset, OUTPUT)?;
                 self.retry_next = true;
                 return Some(ready.into_entry());
             }
@@ -107,7 +102,7 @@ impl Schedule {
             readyset.capacity() - self.waiting + index + 1
         };
         self.retries -= rows;
-        entry.clear(set::Id::at::<BLOCKED>());
+        entry.clear(BLOCKED);
         let next = index + 1;
         self.waiting = if next == readyset.capacity() { 0 } else { next };
         Some(entry)

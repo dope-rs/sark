@@ -22,7 +22,7 @@ use o3::depot::arena::slab::key;
 
 pub(in crate::manifold) fn removed<'d, P, E, const ID: u8, R>(
     h3: &mut manifold::Session<'d, P, block::Plan>,
-    deadline: &mut Timers<E>,
+    deadline: &mut Timers<'d, E>,
     now: clock::Moment<'d>,
     quic: &mut scope::Access<'_, 'd, ID, R>,
     id: requests::Id,
@@ -38,7 +38,7 @@ where
 }
 
 pub(in crate::manifold) fn retained<'d, E: control::State<'d, key::Handle<requests::Tag>>>(
-    deadline: &mut Timers<E>,
+    deadline: &mut Timers<'d, E>,
     id: requests::Id,
     now: clock::Moment<'d>,
 ) -> Result<(), frame::ErrorCode> {

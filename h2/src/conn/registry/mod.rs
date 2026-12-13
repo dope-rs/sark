@@ -4,15 +4,16 @@ use o3::{
     alloc,
     base::num::bounded,
     depot::{
+        capacity::Full,
         map::{
             self,
             keyed::{
-                Cells, Fixed, Full, Slab, inline,
-                pool::{self, Pool},
+                Cells, Fixed, inline,
+                pool::{self, Owner as _, Pool, fifo::Queued},
                 spool,
             },
         },
-        queue::{indexed::keyed, links},
+        queue::links,
     },
 };
 use sark_core::manifold::stream::Boundary;
@@ -33,18 +34,11 @@ use crate::{
 };
 
 pub(crate) mod history;
-pub(crate) mod raw;
 pub mod record;
-
-pub(in crate::conn) enum Send {}
-
-pub(crate) enum Lookup<'a> {
-    Active(stream::Key, &'a mut Active),
-    Class(Past),
-}
+pub(crate) mod states;
 
 pub(in crate::conn) enum Admission<'s, 'h, R: Initial> {
-    Active(raw::Transition<'s>),
+    Active(states::Transition<'s>),
     Past(Past),
     Open(Vacant<'s, R>, Peer<'h, R>),
     Full(Peer<'h, R>),
@@ -55,12 +49,7 @@ struct Counts {
     server: usize,
 }
 
-struct Side {
-    counts: Counts,
-    wakes: keyed::Fifo<stream::Key, Send>,
-}
-
-type Rows = pool::Sided<Slab<Row, (), 1, true, record::Mark>, Side>;
+type Rows = pool::Sided<Queued<Row, record::Mark>, Counts>;
 
 type Seat = Option<spool::Tie<stream::Nonzero>>;
 
@@ -104,21 +93,15 @@ pub struct Store<R: Initial> {
     role: marker::PhantomData<R>,
 }
 
-fn mint(id: stream::Nonzero, slot: NonZero<u32>) -> stream::Key {
-    stream::Key {
-        id,
-        slot: bounded::raw::U32::from_one(slot),
-    }
+fn mint(id: stream::Nonzero, slot: NonZero<u32>) -> crate::Key {
+    id.key(bounded::raw::U32::from_one(slot))
 }
 
 impl<R: Initial> Store<R> {
     fn try_new(plan: map::Plan) -> Result<Self, alloc::Error> {
-        let side = Side {
-            counts: Counts {
-                client: 0,
-                server: 0,
-            },
-            wakes: keyed::Fifo::new(),
+        let side = Counts {
+            client: 0,
+            server: 0,
         };
         Ok(Self {
             table: spool::Spool::new(
@@ -130,58 +113,36 @@ impl<R: Initial> Store<R> {
         })
     }
 
-    pub(in crate::conn) fn key(&self, id: stream::Nonzero) -> Option<stream::Key> {
-        Some(mint(id, self.table.slot(id)?))
-    }
-
-    pub(crate) fn lookup<'a>(
-        &'a mut self,
-        history: &History<R>,
-        proof: stream::Nonzero,
-    ) -> Lookup<'a> {
-        let Some(row) = self.table.occupied(proof) else {
-            return Lookup::Class(history.classify(proof));
-        };
-        let key = mint(proof, row.slot());
-        match row.detach().state.active_mut() {
-            Some(active) => Lookup::Active(key, active),
-            None => Lookup::Class(Past::Closed),
-        }
-    }
-
-    pub fn get(&self, id: stream::Id) -> Option<(stream::Key, &Active)> {
+    pub fn get(&self, id: stream::Id) -> Option<(crate::Key, &Active)> {
         self.find(id.nonzero()?)
     }
 
-    pub(crate) fn find(&self, id: stream::Nonzero) -> Option<(stream::Key, &Active)> {
+    pub(crate) fn find(&self, id: stream::Nonzero) -> Option<(crate::Key, &Active)> {
         let row = self.table.get(id)?;
-        Some((row.key, row.state.active()?))
+        Some((row.key, &row.active))
     }
 
-    pub fn record_at(&self, key: stream::Key) -> Option<&Active> {
-        match self.table.pool().lodged(links::Index::from(key).position())? {
+    pub fn record_at(&self, key: crate::Key) -> Option<&Active> {
+        match self
+            .table
+            .pool()
+            .lodged(links::Index::from(key).position())?
+        {
             map::Entry::Occupied(row) => {
                 let row = row.get();
-                if row.key == key {
-                    row.state.active()
-                } else {
-                    None
-                }
+                (row.key == key).then_some(&row.active)
             }
             map::Entry::Vacant(_) => None,
         }
     }
 
-    pub(crate) fn active_mut(&mut self, key: stream::Key) -> Option<&mut Active> {
-        let row = self
-            .table
-            .held(links::Index::from(key).position())?
-            .detach();
-        if row.key == key {
-            row.state.active_mut()
-        } else {
-            None
-        }
+    fn held(&mut self, key: crate::Key) -> Option<Held<'_>> {
+        let held = self.table.held(links::Index::from(key).position())?;
+        (held.get().key == key).then_some(held)
+    }
+
+    pub(crate) fn active_mut(&mut self, key: crate::Key) -> Option<&mut Active> {
+        Some(&mut self.held(key)?.detach().active)
     }
 
     pub fn capacity(&self) -> usize {
@@ -189,31 +150,27 @@ impl<R: Initial> Store<R> {
     }
 
     pub fn active_len(&self) -> usize {
-        let counts = &self.table.pool().side.counts;
+        let counts = &self.table.pool().side;
         counts.client + counts.server
     }
 
     pub(crate) fn local_len(&self) -> usize {
-        let counts = &self.table.pool().side.counts;
+        let counts = &self.table.pool().side;
         match Endpoint::of::<R>() {
             Endpoint::Client => counts.client,
             Endpoint::Server => counts.server,
         }
     }
 
-    pub(crate) fn has_owner(&self, key: stream::Key) -> bool {
+    pub(crate) fn has_owner(&self, key: crate::Key) -> bool {
         match self.table.pool().lodged(links::Index::from(key).position()) {
-            Some(map::Entry::Occupied(row)) => {
+            Some(map::Entry::Occupied(row)) => row.get().key == key,
+            Some(map::Entry::Vacant((row, _))) => {
                 let row = row.get();
-                row.key == key && !matches!(row.state, record::State::Reset(_, None))
+                row.key == key && row.active.is_held()
             }
-            Some(map::Entry::Vacant((row, _))) => row.get().key == key,
             None => false,
         }
-    }
-
-    pub(crate) fn release(&mut self, key: stream::Key, notice: record::Notice) {
-        record::Release::Event(notice).apply(&mut self.table, key);
     }
 }
 
@@ -226,12 +183,12 @@ impl Store<Response> {
         recv: u32,
         source: impl field::Source,
         boundary: Boundary,
-    ) -> Result<stream::Key, conn::Error> {
+    ) -> Result<crate::Key, conn::Error> {
         let proof = next.id();
         let id = proof.get();
         let full = conn::Admission::Full {
             stream: id,
-            used: self.table.pool().pool.rows().len(),
+            used: self.table.pool().pool.len(),
             limit: self.table.pool().limit(),
         };
         let free = match self.table.entry(proof) {
@@ -242,7 +199,7 @@ impl Store<Response> {
             Err(Full) => return Err(conn::Error::Admission(full)),
         };
         let key = mint(proof, free.slot());
-        let method = headers::raw::encode(
+        let method = headers::encode(
             &mut egress.headers,
             &mut egress.outbound,
             key,
@@ -258,7 +215,7 @@ impl Store<Response> {
             0,
             false,
         ));
-        *held.split().1.counts.local::<Response>() += 1;
+        *held.split().1.local::<Response>() += 1;
         next.commit();
         Ok(key)
     }
@@ -272,12 +229,12 @@ impl<R: Initial> Vacant<'_, R> {
         recv: u32,
         left: u64,
         end: bool,
-    ) -> stream::Key {
+    ) -> crate::Key {
         let key = mint(self.free.key(), self.free.slot());
         let mut held = self
             .free
             .insert(Row::new(key, stream, send, recv, left, end));
-        *held.split().1.counts.peer::<R>() += 1;
+        *held.split().1.peer::<R>() += 1;
         key
     }
 }
@@ -290,12 +247,7 @@ impl<'s, 'h, R: Initial> Admission<'s, 'h, R> {
         limit: usize,
     ) -> Self {
         let free = match store.table.entry(proof) {
-            Ok(map::Entry::Occupied(row)) => {
-                return match raw::Transition::found(row) {
-                    Ok(row) => Self::Active(row),
-                    Err(past) => Self::Past(past),
-                };
-            }
+            Ok(map::Entry::Occupied(row)) => return Self::Active(states::Transition::from(row)),
             Ok(map::Entry::Vacant(free)) => Some(free),
             Err(Full) => None,
         };
@@ -306,7 +258,7 @@ impl<'s, 'h, R: Initial> Admission<'s, 'h, R> {
         let Some(free) = free else {
             return Self::Full(peer);
         };
-        let counts = &free.pool().side.counts;
+        let counts = &free.pool().side;
         let open = match Endpoint::of::<R>() {
             Endpoint::Client => counts.server,
             Endpoint::Server => counts.client,

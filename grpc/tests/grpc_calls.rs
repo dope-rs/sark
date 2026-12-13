@@ -1,3 +1,4 @@
+use crate::common::Probe as _;
 pub mod common;
 
 use common::{
@@ -9,7 +10,7 @@ use common::{
     messages::{Observed, Probe},
 };
 use dope::core::io::socket::Listener;
-use dope_test::fibers::TEST;
+use dope_test::turn::TEST;
 use sark_grpc::{
     Code,
     client::{

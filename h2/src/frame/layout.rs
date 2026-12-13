@@ -38,7 +38,7 @@ impl Header {
         Self::read(buf).map_err(|error| numbers::ParseError::BadType(error.actual))
     }
 
-    pub(crate) fn assemble<C: buffer::raw::Segment>(
+    pub(crate) fn assemble<C: buffer::raw::Retained>(
         source: queue::Array<'_, C, HEADER_LEN>,
     ) -> Result<Self, Unknown> {
         Self::read(source.read(&mut MaybeUninit::uninit()))
@@ -59,7 +59,7 @@ impl Header {
     }
 
     pub fn wire_bytes(&self) -> [u8; HEADER_LEN] {
-        let len = self.length.wire_bytes();
+        let len = numbers::low24(self.length.into_u32());
         let stream = self.stream_id.wire_bytes();
         [
             len[0],
@@ -184,18 +184,6 @@ impl Priority {
         }
         let bytes = raw.to_be_bytes();
         [bytes[0], bytes[1], bytes[2], bytes[3], self.weight]
-    }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) struct Parts<'a> {
-    pub(crate) first: &'a [u8],
-    pub(crate) second: &'a [u8],
-}
-
-impl<'a> Parts<'a> {
-    pub(crate) const fn new(first: &'a [u8], second: &'a [u8]) -> Self {
-        Self { first, second }
     }
 }
 

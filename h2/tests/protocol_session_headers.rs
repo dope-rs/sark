@@ -8,7 +8,6 @@ use common::{
     },
 };
 use sark_h2::conn::{Continuation, event::Event};
-use std::ptr;
 pub mod common;
 
 use sark_core::manifold::{
@@ -179,19 +178,14 @@ fn continuation_assembles() {
     Session::new(&mut conn).assert_feed(Frame::new(1, split_b).try_continue(frame::Block::More));
     assert!(conn.next_event().is_none());
     Session::new(&mut conn).assert_feed(Frame::new(1, split_c).try_continue(frame::Block::End));
-    let mut ev = Session::new(&mut conn)
-        .try_next()
-        .expect("decode input")
-        .expect("headers");
-    let (id, head, end) = match unsafe { ev.get_mut() } {
-        Event::Head {
-            stream_id: sid,
-            head,
-            boundary,
-        } => (*sid, unsafe { ptr::read(head) }, *boundary),
-        _ => panic!("expected headers"),
+    let Some(Event::Head {
+        stream_id: id,
+        head,
+        ..
+    }) = Session::new(&mut conn).try_event().expect("decode input")
+    else {
+        panic!("expected headers")
     };
-    unsafe { ev.finish::<false>(matches!(end, Boundary::End).then_some(id)) };
     assert_eq!(id, Id::FIRST_CLIENT);
     assert!(head.fields().iter().any(|field| field.name == b":method"));
     let bytes = head.fields().as_bytes().as_ptr();

@@ -42,12 +42,12 @@ impl<'a> Lifetimes<'a> {
         })
     }
 
-    pub(crate) fn session(&self, source: Option<&syn::Lifetime>, ident: &str) -> syn::Type {
+    pub(crate) fn session(&self, source: Option<&syn::Lifetime>, ident: &syn::Ident) -> syn::Type {
         self.rewrite(|lifetime| {
-            let selected =
-                source.is_some_and(|source| source.ident.unraw() == lifetime.ident.unraw());
-            if lifetime.ident == "_" || selected {
-                lifetime.ident = quote::format_ident!("{}", ident);
+            if lifetime.ident == "_"
+                || source.is_some_and(|source| source.ident.unraw() == lifetime.ident.unraw())
+            {
+                lifetime.ident = ident.clone();
             }
         })
     }
