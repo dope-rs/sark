@@ -2,10 +2,8 @@ use std::{convert::Infallible, iter, num::NonZero, ops::ControlFlow, str, task::
 
 use dope_core::driver::{Binding, schedule::ready::node::owner::Capacity, settings};
 use dope_test::{alloc::Tracker, harness::Executor, reclaim::Events};
-use sark_http::request::Seq;
-pub mod common;
-
 use o3::buffer::{View, hold::raw::Set, segments::raw::Data, storage::Shared};
+use sark_http::request::Seq;
 use sark_json::{
     parsing::{Decode, Error, Request},
     segment,
@@ -13,9 +11,6 @@ use sark_json::{
 };
 
 use crate::common::{Bytes as _, nested::*, segment::DecoderExt as _};
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn recursive_depth() {

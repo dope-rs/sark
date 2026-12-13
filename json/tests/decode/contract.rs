@@ -1,7 +1,4 @@
-use std::{num::NonZero, ops::ControlFlow, task::Poll};
-pub mod common;
-
-use common::{
+use crate::common::{
     Bytes as _,
     members::OwnedItem,
     nested::Node,
@@ -24,9 +21,7 @@ use sark_json::{
     segment::{Decoder, Field, Order, Projection, Schema},
     writing::TryEncode,
 };
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
+use std::{num::NonZero, ops::ControlFlow, task::Poll};
 
 #[test]
 fn borrowed_scalars() {

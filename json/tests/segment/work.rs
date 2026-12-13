@@ -1,8 +1,6 @@
 use std::{convert::Infallible, num::NonZero, ops::ControlFlow, task::Poll};
 
-pub mod common;
-
-use common::{Bytes as _, segment::Number};
+use crate::common::{Bytes as _, segment::Number};
 use o3::buffer::{segments::raw::Data, storage::Shared};
 use sark_json::segment::Decoder;
 

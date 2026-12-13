@@ -1,17 +1,12 @@
-use std::num::NonZero;
-use std::{ops::ControlFlow, task::Poll};
-pub mod common;
-
-use common::{
+use crate::common::{
     Bytes as _,
     segment::{DecoderExt as _, Projected, RawField},
 };
 use dope_test::alloc::Tracker;
 use o3::buffer::{View, hold::raw::Set, segments::raw::Data, storage::Shared};
 use sark_json::{Error, parsing, segment::Decoder};
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
+use std::num::NonZero;
+use std::{ops::ControlFlow, task::Poll};
 
 #[test]
 fn scalar_has_no_raw_owner() {

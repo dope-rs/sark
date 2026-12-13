@@ -2,8 +2,6 @@ use std::borrow;
 
 pub(crate) mod sealed;
 
-use o3::{buffer::storage, mem::Rejected};
-
 /// JSON bytes that borrow the request when possible and own only decoded escapes.
 #[repr(transparent)]
 #[derive(Debug)]
@@ -18,15 +16,6 @@ impl<'req> Bytes<'req> {
     #[must_use]
     pub fn owned(bytes: Vec<u8>) -> Self {
         Self(borrow::Cow::Owned(bytes))
-    }
-
-    /// Transfers owned bytes or copies a borrowed view, returning the input on failure.
-    pub fn try_share(mut self) -> Result<storage::Shared, Rejected<Self, storage::AllocError>> {
-        let result = match &mut self.0 {
-            borrow::Cow::Borrowed(bytes) => storage::Shared::try_copy(bytes),
-            borrow::Cow::Owned(bytes) => storage::Shared::try_from(bytes).map_err(Into::into),
-        };
-        result.map_err(|error| Rejected::new(self, error))
     }
 }
 

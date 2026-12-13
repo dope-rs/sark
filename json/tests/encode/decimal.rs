@@ -1,6 +1,4 @@
-pub mod common;
-
-use common::encode::{Signed, Widths};
+use crate::common::encode::{Signed, Widths};
 use o3::buffer::{storage::BuildError, write};
 use sark_http::payload::response::{Encoded, encoded};
 use sark_json::writing::{TryEncode, TrySize, Write as _};

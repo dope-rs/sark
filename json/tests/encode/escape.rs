@@ -1,5 +1,4 @@
-pub mod common;
-use common::{
+use crate::common::{
     encode::SPELLING,
     nested::{Empty, Stock},
 };
@@ -11,33 +10,38 @@ use sark_json::{
 };
 use std::num::NonZero;
 
-fn check(out: &mut Vec<u8>, value: &str, expected: &[u8]) {
+fn check(out: &mut Vec<u8>, value: &str, expected: &[&str]) {
     out.clear();
     assert!(out.put_str(value).is_ok());
-    assert_eq!(out.as_slice(), expected);
+    let mut rest = out.strip_prefix(b"\"").expect("opening quote");
+    for part in expected {
+        let (written, tail) = rest.split_at(part.len());
+        assert_eq!(written, part.as_bytes(), "{value:?}");
+        rest = tail;
+    }
+    assert_eq!(rest, b"\"");
     assert_eq!(value.try_size().expect("size"), out.len());
 }
 
 #[test]
 fn escapes_each_offset() {
+    const ASCII: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN";
+    let mut value = ASCII.to_owned();
     let mut out = Vec::new();
     let mut direct = Vec::new();
-    for len in 0..=40usize {
-        let plain = &"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN"[..len];
-        let mut expected = format!("\"{plain}\"");
-        check(&mut out, plain, expected.as_bytes());
+    for len in 0..=ASCII.len() {
+        let plain = &ASCII[..len];
+        check(&mut out, plain, &[plain]);
         let admitted = Plain::try_new(plain.as_bytes()).expect("plain");
         direct.clear();
         assert!(direct.put_plain(&admitted).is_ok());
         assert_eq!(direct, out);
-        let mut value = plain.to_owned();
         for at in 0..len {
-            let original = &plain[at..=at];
+            let (prefix, rest) = plain.split_at(at);
+            let (original, suffix) = rest.split_at(1);
             for (stop, escape) in [("\"", "\\\""), ("\\", "\\\\"), ("\u{1f}", "\\u001f")] {
                 value.replace_range(at..=at, stop);
-                expected.replace_range(at + 1..=at + 1, escape);
-                check(&mut out, &value, expected.as_bytes());
-                expected.replace_range(at + 1..=at + escape.len(), original);
+                check(&mut out, &value[..len], &[prefix, escape, suffix]);
             }
             value.replace_range(at..=at, original);
         }
@@ -46,21 +50,13 @@ fn escapes_each_offset() {
     check(
         &mut out,
         "\0\u{8}\u{c}\n\r\t\"\\\u{1f}é",
-        r#""\u0000\b\f\n\r\t\"\\\u001fé""#.as_bytes(),
+        &[r#"\u0000\b\f\n\r\t\"\\\u001fé"#],
     );
     let all: String = (0u8..=0x1f).map(char::from).collect();
     for (pos, spelling) in (0..0x1f).zip(SPELLING) {
-        check(
-            &mut out,
-            &all[pos..=pos],
-            format!("\"{spelling}\"").as_bytes(),
-        );
+        check(&mut out, &all[pos..=pos], &[spelling]);
     }
-    check(
-        &mut out,
-        &all,
-        format!("\"{}\"", SPELLING.concat()).as_bytes(),
-    );
+    check(&mut out, &all, &SPELLING);
 
     for value in [
         "\u{7f}",
@@ -70,11 +66,10 @@ fn escapes_each_offset() {
         "\u{fffd}",
         "\u{10ffff}",
         "a\u{7f}b",
-        "é\u{1f}漢",
     ] {
-        let expected = value.replace('\u{1f}', "\\u001f");
-        check(&mut out, value, format!("\"{expected}\"").as_bytes());
+        check(&mut out, value, &[value]);
     }
+    check(&mut out, "é\u{1f}漢", &[r"é\u001f漢"]);
 }
 
 #[test]

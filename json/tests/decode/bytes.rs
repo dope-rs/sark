@@ -1,8 +1,6 @@
-pub mod common;
-
 use std::{num::NonZero, str};
 
-use common::{
+use crate::common::{
     decode::INVALID,
     nested::Node,
     values::{ESCAPED_TEXT, INVALID_PLAIN, INVALID_RAW, INVALID_TEXT, RAW_TEXT},
@@ -10,9 +8,6 @@ use common::{
 use dope_test::alloc::Tracker;
 use o3::{buffer::write, mem::Rejected};
 use sark_json::{Plain, PlainError, Raw, Text, writing::Write as _};
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 fn rejected<T, E>(input: &[u8], ptr: *const u8, result: Result<T, Rejected<Vec<u8>, E>>) -> E {
     let (owner, error) = result.err().expect("invalid input").into_parts();

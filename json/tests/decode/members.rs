@@ -1,15 +1,10 @@
-pub mod common;
-
-use common::members::{
+use crate::common::members::{
     Envelope, Generic, ITEM_VIEW, Item, ItemView, Joined, OWNED_ITEM, Offer, OwnedItem, Price,
 };
-use common::nested::Rating;
+use crate::common::nested::Rating;
 use dope_test::alloc::Tracker;
 use sark_json::parsing::Decode as _;
 use sark_json::writing::{Members, TryEncode, TrySize};
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 fn joined<T: Members + TryEncode + TrySize>(fields: T, expected: &[u8]) {
     let (wire, usage) = Tracker::usage(|| fields.try_encode().expect("encode"));

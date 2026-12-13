@@ -1,9 +1,6 @@
 use dope_test::alloc::Tracker;
 use sark_json::dynamic::{Document, Error};
 
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
-
 fn render(body: &[u8], k: u32) -> Vec<u8> {
     let mut doc = Document::parse(body).expect("document");
     doc.reorder(k).expect("reorder");

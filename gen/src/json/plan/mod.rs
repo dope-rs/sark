@@ -46,6 +46,18 @@ impl Emission {
 }
 
 impl Plan<'_> {
+    pub(super) fn declarations(&self, paths: &Paths) -> syn::Result<TokenStream> {
+        self.fields
+            .iter()
+            .map(|field| {
+                let ident = &field.ident;
+                let ty = field::proof_type(paths, &field.ty, field.mode)?;
+                let vis = &field.vis;
+                Ok(quote!(#vis #ident: #ty,))
+            })
+            .collect()
+    }
+
     pub(super) fn locals(&self, paths: &Paths) -> syn::Result<Vec<proc_macro2::TokenStream>> {
         if matches!(self.mode.kind, mode::JsonKind::Ordered) {
             return Ok(Vec::new());

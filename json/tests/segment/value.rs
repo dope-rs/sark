@@ -1,8 +1,6 @@
 use std::{num::NonZero, ops::ControlFlow};
 
-pub mod common;
-
-use common::{
+use crate::common::{
     decode::Strings,
     nested::Message,
     segment::{ARRAY, COPIED, DecoderExt as _, ESCAPED_ARRAY, ESCAPED_VALUE, MESSAGE},

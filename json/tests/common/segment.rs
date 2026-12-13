@@ -125,7 +125,9 @@ impl<'d, const CANCEL: bool> ProjectState<'d, CANCEL> {
         if CANCEL {
             for nested in [false, true] {
                 assert!(self.project.select(0)?);
-                let Poll::Ready((_, input)) = self.project.advance(&mut PROJECT.len())? else {
+                let Poll::Ready(ControlFlow::Break((_, _, input))) =
+                    self.project.poll(&mut PROJECT.len())?
+                else {
                     return Err(sark_json::Error::Invalid.into());
                 };
                 if nested {
@@ -170,10 +172,13 @@ impl<'d, const CANCEL: bool> segment::Materialize<'d, Projected<CANCEL>>
         if self.pending == 0 {
             self.select()?;
         }
-        if CANCEL && (1..=3).contains(&self.pending) {
-            let _ = self.project.retire(&mut 0);
+        if CANCEL && self.pending != 0 {
+            if self.pending <= 3 {
+                let _ = self.project.retire(&mut 0);
+            }
             let _ = self.project.retire(&mut left);
-        } else if self.project.advance(&mut left)?.is_ready() {
+        } else if let Poll::Ready(phase) = self.project.poll(&mut left)? {
+            assert!(phase.is_break());
             return Poll::Ready(Ok(Projected {
                 pending: self.pending,
             }));

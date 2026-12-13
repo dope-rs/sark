@@ -19,6 +19,7 @@ pub(in crate::json) fn expand(
     } = item;
     let ns_json = &paths.json;
     let scoped = quote::format_ident!("{}Scoped", name);
+    let life = syn::parse_quote!('d);
     let mapped = plan
         .fields
         .iter()
@@ -28,7 +29,7 @@ pub(in crate::json) fn expand(
                 bind: source.bind.clone(),
                 ty: source
                     .mode
-                    .task_type(paths, &source.ty, &syn::parse_quote!('d))?,
+                    .project(paths, &source.ty, field::Projection::Task(&life))?,
                 vis: source.vis.clone(),
                 name: source.name.clone(),
                 mode: source.mode,
@@ -39,16 +40,7 @@ pub(in crate::json) fn expand(
         mode: plan.mode,
         fields: mapped,
     };
-    let decls = shape
-        .fields
-        .iter()
-        .map(|field| {
-            let ident = &field.ident;
-            let ty = field::proof_type(paths, &field.ty, field.mode)?;
-            let vis = &field.vis;
-            Ok(quote::quote!(#vis #ident: #ty))
-        })
-        .collect::<syn::Result<Vec<_>>>()?;
+    let decls = shape.declarations(paths)?;
     let mut req_gens = generics.clone();
     req_gens.params.insert(0, syn::parse_quote!('d));
     let (req_impl, req_ty, req_pred) = req_gens.split_for_impl();
@@ -58,7 +50,7 @@ pub(in crate::json) fn expand(
     Ok(quote::quote! {
         #[doc(hidden)]
         #vis struct #scoped #req_impl #req_pred {
-            #(#decls,)*
+            #decls
             #[doc(hidden)]
             pub #marker: ::core::marker::PhantomData<&'d ()>,
         }

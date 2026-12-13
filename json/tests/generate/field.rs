@@ -1,7 +1,4 @@
-use std::{num::NonZero, ops::ControlFlow, task::Poll};
-pub mod common;
-
-use common::{
+use crate::common::{
     Bytes as _,
     members::OwnedItem,
     nested::Node,
@@ -17,6 +14,7 @@ use sark_json::{
     parsing::{self, Decode, Request},
     segment::Decoder,
 };
+use std::{num::NonZero, ops::ControlFlow, task::Poll};
 
 #[test]
 fn signed_fields() {

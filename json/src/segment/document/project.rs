@@ -37,13 +37,6 @@ impl<'d, F: Layout, W: Default, K: Copy + Into<usize>> Project<'d, F, W, K> {
         }
     }
 
-    pub fn stage(&self) -> ControlFlow<K, &W> {
-        match &self.state {
-            State::Work(work) => ControlFlow::Continue(work),
-            State::Transfer(field, _) => ControlFlow::Break(*field),
-        }
-    }
-
     pub fn parts(&mut self) -> ControlFlow<K, (&Document<'d, F>, &mut W)> {
         match &mut self.state {
             State::Work(work) => ControlFlow::Continue((&self.doc, work)),
@@ -65,21 +58,6 @@ impl<'d, F: Layout, W: Default, K: Copy + Into<usize>> Project<'d, F, W, K> {
 
     pub fn reset(&mut self) {
         self.state = State::Work(W::default());
-    }
-
-    pub fn advance(
-        &mut self,
-        budget: &mut usize,
-    ) -> crate::Result<Poll<(Vacated<'_, 'd, W, K>, Admitted<'d>)>> {
-        if self.closing {
-            let _ = self.retire(budget);
-            return Ok(Poll::Pending);
-        }
-        match self.poll(budget)? {
-            Poll::Pending => Ok(Poll::Pending),
-            Poll::Ready(ControlFlow::Break((_, slot, input))) => Ok(Poll::Ready((slot, input))),
-            Poll::Ready(ControlFlow::Continue(_)) => Err(Error::Invalid),
-        }
     }
 
     pub fn poll(&mut self, budget: &mut usize) -> crate::Result<Poll<Progress<'_, 'd, F, W, K>>> {

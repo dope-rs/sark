@@ -12,6 +12,12 @@ pub(super) struct FieldMode {
     pub(super) flatten: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Projection<'a> {
+    Task(&'a syn::Lifetime),
+    Request,
+}
+
 impl FieldMode {
     pub(super) fn from_field(
         field: &syn::Field,
@@ -84,90 +90,50 @@ impl FieldMode {
         Ok((mode, name))
     }
 
-    pub(super) fn task_type(
+    pub(super) fn project(
         self,
         paths: &Paths,
         ty: &syn::Type,
-        life: &syn::Lifetime,
+        target: Projection<'_>,
     ) -> syn::Result<syn::Type> {
-        let ns_json = &paths.json;
-        use crate::types;
-        let view = types::View::new(ty);
-        if self.seq {
-            let elem = view.vector().ok_or_else(|| {
-                syn::Error::new_spanned(ty, "#[field(seq)] requires a Vec<T> field")
-            })?;
-            let elem = if self.nested {
-                syn::parse_quote!(
-                    <#elem as #ns_json::segment::IntoRequest>::Request<#life>
-                )
-            } else {
-                Self::to_task(paths, elem, life)
-            };
-            return Ok(syn::parse_quote!(::std::vec::Vec<#elem>));
-        }
-        if self.nested {
-            return Ok(syn::parse_quote!(
-                <#ty as #ns_json::segment::IntoRequest>::Request<#life>
-            ));
-        }
-        if let Some(inner) = view.option() {
-            let inner = Self::to_task(paths, inner, life);
-            return Ok(syn::parse_quote!(::core::option::Option<#inner>));
-        }
-        Ok(Self::to_task(paths, ty, life))
-    }
-
-    fn to_task(paths: &Paths, ty: &syn::Type, life: &syn::Lifetime) -> syn::Type {
-        let ns_http = &paths.http;
-        if crate::types::View::new(ty).is_named("Shared") {
-            syn::parse_quote!(#ns_http::request::Bytes<#life>)
+        use crate::types::View;
+        let json = &paths.json;
+        let http = &paths.http;
+        let view = View::new(ty);
+        let inner = if self.seq || self.nested {
+            None
         } else {
-            ty.clone()
-        }
-    }
-}
-
-fn request_scalar_type(paths: &Paths, ty: &syn::Type, mode: FieldMode) -> syn::Type {
-    let ns_json = &paths.json;
-    if crate::types::View::new(ty).is_named("Shared") {
-        if mode.raw || mode.plain {
-            return syn::parse_quote!(&'req [::core::primitive::u8]);
-        }
-        return syn::parse_quote!(#ns_json::Bytes<'req>);
-    }
-    ty.clone()
-}
-
-pub(super) fn request_type(
-    paths: &Paths,
-    ty: &syn::Type,
-    mode: FieldMode,
-) -> syn::Result<syn::Type> {
-    let ns_json = &paths.json;
-    use crate::types;
-    let view = types::View::new(ty);
-    if mode.seq {
-        let elem = view
-            .vector()
-            .ok_or_else(|| syn::Error::new_spanned(ty, "#[field(seq)] requires a Vec<T> field"))?;
-        let elem = if mode.nested {
-            syn::parse_quote!(<#elem as #ns_json::parsing::Request>::View<'req>)
-        } else {
-            request_scalar_type(paths, elem, mode)
+            view.option()
         };
-        return Ok(syn::parse_quote!(::std::vec::Vec<#elem>));
+        let item = if self.seq {
+            view.vector().ok_or_else(|| {
+                syn::Error::new_spanned(ty, "#[field(seq)] requires a Vec<T> field")
+            })?
+        } else {
+            inner.unwrap_or(ty)
+        };
+        let mapped = match target {
+            Projection::Task(life) if self.nested => {
+                syn::parse_quote!(<#item as #json::segment::IntoRequest>::Request<#life>)
+            }
+            Projection::Request if self.nested => {
+                syn::parse_quote!(<#item as #json::parsing::Request>::View<'req>)
+            }
+            _ if !View::new(item).is_named("Shared") => item.clone(),
+            Projection::Task(life) => syn::parse_quote!(#http::request::Bytes<#life>),
+            Projection::Request if self.raw || self.plain => {
+                syn::parse_quote!(&'req [::core::primitive::u8])
+            }
+            Projection::Request => syn::parse_quote!(#json::Bytes<'req>),
+        };
+        Ok(if self.seq {
+            syn::parse_quote!(::std::vec::Vec<#mapped>)
+        } else if inner.is_some() {
+            syn::parse_quote!(::core::option::Option<#mapped>)
+        } else {
+            mapped
+        })
     }
-    if mode.nested {
-        return Ok(syn::parse_quote!(
-            <#ty as #ns_json::parsing::Request>::View<'req>
-        ));
-    }
-    if let Some(inner) = view.option() {
-        let inner = request_scalar_type(paths, inner, mode);
-        return Ok(syn::parse_quote!(::core::option::Option<#inner>));
-    }
-    Ok(request_scalar_type(paths, ty, mode))
 }
 
 /// Preserves the admitted byte domain in the generated public field.

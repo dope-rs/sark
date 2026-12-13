@@ -1,4 +1,4 @@
-pub mod common;
+use crate::common;
 
 use common::{Bytes as _, encode::Quoted};
 use dope_test::alloc::Tracker;
@@ -8,9 +8,6 @@ use sark_json::{
     parsing::Depth,
     writing::{TrySize, Write as _},
 };
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn frame_storage() {

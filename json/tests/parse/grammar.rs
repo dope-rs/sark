@@ -1,7 +1,4 @@
-use std::num::NonZero;
-pub mod common;
-
-use common::{
+use crate::common::{
     Bytes as _,
     decode::{self, General, Selective},
     segment::DecoderExt as _,
@@ -11,6 +8,7 @@ use sark_json::{
     parsing::{self, Request},
     segment::Decoder,
 };
+use std::num::NonZero;
 
 #[test]
 fn raw_value_spans() {

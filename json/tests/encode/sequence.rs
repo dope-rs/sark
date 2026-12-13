@@ -1,6 +1,4 @@
-pub mod common;
-
-use common::sequence::{Borrowed, Containers, Document, Row, Rows, Slice};
+use crate::common::sequence::{Borrowed, Containers, Document, Row, Rows, Slice};
 use o3::buffer::write;
 use sark_json::writing::{EncodeError, TryEncode};
 
