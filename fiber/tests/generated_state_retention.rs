@@ -10,55 +10,15 @@ use common::{
 };
 use dope::manifold::network::wire;
 use dope::{
-    core::{
-        driver::route::KeyTag,
-        executor::{session::OBSERVE},
-    },
+    core::{driver::route::KeyTag, executor::session::OBSERVE},
     manifold::{network::listener, timing::interval::Interval},
     runtime::random::HashState,
 };
 use dope_test::harness::server::Pair;
-use o3::base::cell::region::Token;
+use o3::base::cell::region::Seed;
 use sark_core::life::mode::Disabled;
 use sark_fiber::Config;
 use sark_h1::server::run::Root;
-
-#[test]
-fn retains_generic_body() {
-    let harness = Pair::bind().expect("bind isolated listener");
-    let plan = server::Plan::new(harness.addr(), Duration::from_secs(5)).build();
-    harness
-        .run(
-            |context, listener| {
-                let first = String::from("generic ");
-                let second = String::from("response");
-                let encoded = Cell::new(0);
-                let state = generics::State::<_, 2> {
-                    source: task::State {
-                        first: first.as_bytes(),
-                        second: second.as_bytes(),
-                        encoded: &encoded,
-                    },
-                };
-                server::Plan::try_serve::<generics::App<_, _>, _>(
-                    plan.with_bound(listener),
-                    context,
-                    state,
-                    sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                )
-                .expect("server claims and reclamation");
-                assert_eq!(encoded.get(), 1);
-                Ok::<(), Infallible>(())
-            },
-            |address| {
-                let response = address
-                    .try_eof(task::CASES[0].0, Duration::from_secs(3))
-                    .expect("generic response");
-                assert!(response.ends_with(b"generic response"));
-            },
-        )
-        .expect("generic task harness");
-}
 
 #[test]
 fn retains_scoped_body() {
@@ -87,7 +47,8 @@ fn retains_scoped_body() {
                                 encoded: &encoded,
                             },
                         };
-                        Token::scope(|brand| {
+                        Seed::scope(&mut (), |seed, ()| {
+                            let brand = seed.token();
                             let (install, deadline) = plan.into_install(wire::Identity);
                             let hash =
                                 HashState::new(session.driver(), listener::Domain::for_listener(0));
@@ -144,43 +105,59 @@ fn retains_scoped_body() {
 
 #[test]
 fn retains_state_to_finish() {
-    let harness = Pair::bind().expect("bind isolated listener");
-    let plan = server::Plan::new(harness.addr(), Duration::from_secs(5)).build();
-    harness
-        .run(
-            |context, listener| {
-                let first = String::from("retained ");
-                let second = String::from("response");
-                let encoded = Cell::new(0);
-                let state = task::State {
-                    first: first.as_bytes(),
-                    second: second.as_bytes(),
-                    encoded: &encoded,
-                };
-                server::Plan::try_serve::<task::App, _>(
-                    plan.with_bound(listener),
-                    context,
-                    state,
-                    sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                )
-                .expect("server claims and reclamation");
-                assert_eq!(encoded.get(), task::CASES.len());
-                Ok::<(), Infallible>(())
-            },
-            |address| {
-                for (request, status) in task::CASES {
-                    let response = address
-                        .try_eof(request, Duration::from_secs(3))
-                        .expect("task response");
-                    assert!(response.starts_with(status));
-                    let body = response
-                        .windows(4)
-                        .position(|bytes| bytes == b"\r\n\r\n")
-                        .expect("response headers")
-                        + 4;
-                    assert_eq!(&response[body..], b"retained response");
-                }
-            },
-        )
-        .expect("task harness");
+    for generic in [true, false] {
+        let cases = if generic {
+            &task::CASES[..1]
+        } else {
+            &task::CASES[..]
+        };
+        let harness = Pair::bind().expect("bind isolated listener");
+        let plan = server::Plan::new(harness.addr(), Duration::from_secs(5)).build();
+        harness
+            .run(
+                |context, listener| {
+                    let first = String::from(if generic { "generic " } else { "retained " });
+                    let second = String::from("response");
+                    let encoded = Cell::new(0);
+                    let state = task::State {
+                        first: first.as_bytes(),
+                        second: second.as_bytes(),
+                        encoded: &encoded,
+                    };
+                    let plan = plan.with_bound(listener);
+                    let config = Config::new(server::MAX_CONNECTIONS);
+                    if generic {
+                        let state = generics::State::<_, 2> { source: state };
+                        server::Plan::try_serve::<generics::App<_, _>, _>(
+                            plan, context, state, config,
+                        )
+                    } else {
+                        server::Plan::try_serve::<task::App, _>(plan, context, state, config)
+                    }
+                    .expect("server claims and reclamation");
+                    assert_eq!(encoded.get(), cases.len());
+                    Ok::<(), Infallible>(())
+                },
+                |address| {
+                    let expected = if generic {
+                        b"generic response".as_slice()
+                    } else {
+                        b"retained response"
+                    };
+                    for &(request, status) in cases {
+                        let response = address
+                            .try_eof(request, Duration::from_secs(3))
+                            .expect("task response");
+                        assert!(response.starts_with(status));
+                        let body = response
+                            .windows(4)
+                            .position(|bytes| bytes == b"\r\n\r\n")
+                            .expect("response headers")
+                            + 4;
+                        assert_eq!(&response[body..], expected);
+                    }
+                },
+            )
+            .expect("task harness");
+    }
 }

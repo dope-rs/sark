@@ -2,15 +2,15 @@ use std::{num::NonZero, time::Duration};
 
 use dope::core::client;
 
-use dope::core::driver::schedule::ready::wake::queue;
+use dope::core::driver::schedule::{clock::timer::delay, ready::wake::queue};
 use dope::core::driver::{route::Identity, schedule::clock::Check};
-use dope::core::executor::task::{
-    Fiber, PollFn,
-    context::Context,
-    time::{budget, clock, sleep},
-};
 use dope::manifold::network::wire::{self, terminal};
 use dope_fiber::reply::recv::attach;
+use dope_fiber::task::{
+    Fiber, PollFn,
+    context::Context,
+    time::{budget, clock, sleep::Sleep},
+};
 use sark_http::method::Method;
 
 use crate::{
@@ -100,12 +100,12 @@ impl<'app, 'd, B: ?Sized, P, ID: Identity, S> Client<'app, 'd, ID> for Handle<'a
 where
     P: Kind<'d, ID>,
     Self: Backend<'app, 'd, Stream = S>,
-    S: phases::Events<'d>,
+    S: phases::Events<'d> + 'app,
 {
     type Stream = S;
 
-    fn sleep(&self, duration: Duration) -> Result<sleep::Sleep<'d>, sleep::Error> {
-        sleep::Sleep::new((*self).exchange().timer, duration)
+    fn sleep(&self, duration: Duration) -> Result<Sleep<'d>, delay::Error> {
+        Sleep::new((*self).exchange().timer, duration)
     }
 
     fn stream_with<'r>(
@@ -155,10 +155,10 @@ where
     }
 }
 
-impl<'app, 'w: 'app, 'd, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w>
-    crate::Once<'app, 'd, ID> for Handle<'app, 'd, B, channel::Port<'w, 'd, ID, W, F>>
+impl<'app, 'w: 'app, 'd, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'app, P: 'd>
+    crate::Once<'app, 'd, ID> for Handle<'app, 'd, B, channel::Port<'w, 'd, ID, W, F, P>>
 where
-    F: report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
     fn send_once<'r>(
         &'r self,
@@ -171,10 +171,10 @@ where
     }
 }
 
-impl<'app, 'w: 'app, 'd, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w> crate::Ready<'d>
-    for Handle<'app, 'd, B, channel::Port<'w, 'd, ID, W, F>>
+impl<'app, 'w: 'app, 'd, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'app, P: 'd>
+    crate::Ready<'d> for Handle<'app, 'd, B, channel::Port<'w, 'd, ID, W, F, P>>
 where
-    F: report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
     type Error = Error;
 

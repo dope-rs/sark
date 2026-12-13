@@ -56,7 +56,7 @@ pub(crate) fn sync_segments<'state, #[body] B>(
         }
         _ => None,
     };
-    if count != segments::Count::TWO
+    if count != segments::Count::new(2)
         || first != Some(b"abc".as_slice())
         || second != Some(b"defg".as_slice())
         || whole.is_some_and(|bytes| Some(bytes.as_ptr_range()) != span)

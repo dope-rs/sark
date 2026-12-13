@@ -100,26 +100,39 @@ impl<P: Peer> Inbound<P> {
         bytes: &[u8],
         max: usize,
     ) -> Result<Decode<'state, P>, Fault> {
+        Ok(match self.select(bytes, max)? {
+            Some((frame, _, _)) => Decode::Ready(frame),
+            None => Decode::NeedMore,
+        })
+    }
+
+    pub(crate) fn select<S: frame::Wire>(
+        &mut self,
+        bytes: S,
+        max: usize,
+    ) -> Result<Option<(Admission<'_, P>, S, S)>, Fault> {
+        let room = bytes.len();
         if let Some(end) = self.pending_end
-            && bytes.len() < end.get()
+            && room < end.get()
         {
-            return Ok(Decode::NeedMore);
+            return Ok(None);
         }
 
-        let Some(head) = frame::Head::parse(bytes, 0, usize::MAX)? else {
+        let Some((head, payload)) = frame::Head::read(bytes, 0, usize::MAX)? else {
             if let Some(end) = self.pending_end {
                 return Err(Fault::Changed {
                     expected: end.get(),
-                    actual: bytes.len(),
+                    actual: room,
                 });
             }
-            return Ok(Decode::NeedMore);
+            return Ok(None);
         };
 
         let (kind, mask) = valid::check::<P>(&self.fragments, &head)?;
-        if head.payload_len() > max {
+        let len = head.payload_len();
+        if len > max {
             return Err(Fault::Frame(frame::Error::Payload {
-                actual: head.payload_len(),
+                actual: len,
                 maximum: max,
             }));
         }
@@ -135,16 +148,16 @@ impl<P: Peer> Inbound<P> {
 
         self.pending_end = Some(head.payload_end());
 
-        if bytes.len() < head.payload_end().get() {
-            return Ok(Decode::NeedMore);
-        }
-
-        Ok(Decode::Ready(Admission {
+        let Some((body, tail)) = payload.cut(len) else {
+            return Ok(None);
+        };
+        let frame = Admission {
             inbound: self,
             span: head.start()..head.payload_end(),
             kind,
             mask,
-        }))
+        };
+        Ok(Some((frame, body, tail)))
     }
 }
 

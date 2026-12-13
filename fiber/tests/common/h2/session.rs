@@ -5,7 +5,7 @@ use std::convert::Infallible;
 
 use crate::common::h2::apps::{DuplexEcho, STATIC_DUPLEX_BODY, STATIC_DUPLEX_INPUT};
 
-impl<'d> duplex::Session<'d> for DuplexEcho {
+impl<'d> duplex::Session<'d> for DuplexEcho<'_> {
     fn receive(
         &mut self,
         input: segments::raw::Data<'d, (), Infallible>,
@@ -29,15 +29,15 @@ impl<'d> duplex::Session<'d> for DuplexEcho {
         _: &mut Vec<u8>,
         pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
     ) -> duplex::Directive {
-        match self.0 {
-            1 => {
+        match self {
+            Self::Late => {
                 *pending = segments::raw::Data::new(Shared::<resident::State<'_>>::from(
                     b"late".as_slice(),
                 ));
                 duplex::Directive::Wait
             }
-            3 => duplex::Directive::Wait,
-            _ => duplex::Directive::FinishOutput,
+            Self::Wait => duplex::Directive::Wait,
+            Self::Echo(_) => duplex::Directive::FinishOutput,
         }
     }
 
@@ -47,9 +47,9 @@ impl<'d> duplex::Session<'d> for DuplexEcho {
         _: &mut Vec<u8>,
         _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
     ) -> duplex::Directive {
-        match self.0 {
-            1 | 3 => duplex::Directive::FinishOutput,
-            _ => duplex::Directive::Wait,
+        match self {
+            Self::Late | Self::Wait => duplex::Directive::FinishOutput,
+            Self::Echo(_) => duplex::Directive::Wait,
         }
     }
 }

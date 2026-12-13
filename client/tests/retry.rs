@@ -1,30 +1,40 @@
-use std::num::NonZero;
-
-use sark_client::{RequestError, protocol};
 use sark_http::method::Method;
+use std::{num::NonZero, time::Duration};
 
 pub mod common;
 
-use std::time::Duration;
-
-use common::retry::AGGRESSIVE;
+use common::retry::{AGGRESSIVE, STALE};
 use dope::core::Errno;
-use dope::core::executor::task::time::budget;
-use dope::manifold::client::attempt;
+use dope::manifold::client::attempt::ConnectFault;
 use dope::manifold::client::close::LocalOrigin;
 use dope::manifold::client::conn::open::Exhaustion;
 use dope::manifold::network::conn::event;
+use dope_fiber::task::time::budget;
 use dope_test::alloc::Tracker;
 use sark_client::channel::dynamic;
 use sark_client::{
-    Error, Failure, Safety, conn,
+    Error, Failure, RequestError, Safety, conn,
     conn::connect,
-    exchange::timeout,
-    protocol::retry::{Policy, State},
+    exchange::{capacity, timeout},
+    protocol::{
+        self,
+        retry::{Backoff, Policy, State},
+    },
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
+
+fn admitted(state: State, failure: &Failure, millis: u64) -> Backoff {
+    let backoff = state.retry_after(failure).ok().expect("retry admitted");
+    assert_eq!(backoff.delay(), Duration::from_millis(millis));
+    backoff
+}
+
+fn denied<E, M>(state: State, failure: Failure<E, M>) -> Failure<E, M> {
+    let retry = state.retry_after(&failure).err().expect("terminal failure");
+    retry.finish(failure)
+}
 
 #[test]
 fn attempt_failures_final() {
@@ -34,9 +44,9 @@ fn attempt_failures_final() {
         actual: key::Generation::MIN,
     };
     for cause in [
-        attempt::ConnectFault::RuntimeShutdown,
-        attempt::ConnectFault::Attempt(observed),
-        attempt::ConnectFault::Cleanup {
+        ConnectFault::RuntimeShutdown,
+        ConnectFault::Attempt(observed),
+        ConnectFault::Cleanup {
             cause: event::ConnectError::Connect(Errno::NO_BUFFER_SPACE),
             error: observed,
         },
@@ -46,98 +56,115 @@ fn attempt_failures_final() {
                 Error::Connect(connect::Error::Attempt(cause)),
                 Safety::BeforeSubmit,
             );
-            let retry = State::new(AGGRESSIVE, &Method::GET);
-            let retry = retry.retry_after(&failure).err().expect("terminal failure");
-            retry.finish(failure)
+            denied(State::new(AGGRESSIVE, &Method::GET), failure)
         });
         assert_eq!(counts, [0; 4]);
-        match failure.cause() {
-            Error::Connect(connect::Error::Attempt(attempt::ConnectFault::RuntimeShutdown)) => {}
-            Error::Connect(connect::Error::Attempt(attempt::ConnectFault::Attempt(actual))) => {
-                assert!((*actual) == (observed))
+        let Error::Connect(connect::Error::Attempt(actual)) = failure.cause() else {
+            unreachable!("attempt")
+        };
+        match (cause, *actual) {
+            (ConnectFault::RuntimeShutdown, ConnectFault::RuntimeShutdown) => {}
+            (ConnectFault::Attempt(_), ConnectFault::Attempt(error)) => assert!(error == observed),
+            (
+                ConnectFault::Cleanup { .. },
+                ConnectFault::Cleanup {
+                    cause: event::ConnectError::Connect(errno),
+                    error,
+                },
+            ) => {
+                assert_eq!(errno, Errno::NO_BUFFER_SPACE);
+                assert!(error == observed);
             }
-            Error::Connect(connect::Error::Attempt(attempt::ConnectFault::Cleanup {
-                cause: event::ConnectError::Connect(errno),
-                error: actual,
-            })) => {
-                assert_eq!(*errno, Errno::NO_BUFFER_SPACE);
-                assert!((*actual) == (observed));
-            }
-            _ => panic!("both the connection cause and cleanup observation survive"),
+            _ => unreachable!("cause"),
         }
     }
 }
 
 #[test]
 fn timeouts_are_final() {
-    let terminal = |retry: State, cause, safety, expected, attempt| {
-        let failure: Failure = Failure::new(Error::Timeout(cause), safety);
-        let retry = retry.retry_after(&failure).err().expect("terminal timeout");
-        let failure = retry.finish(failure);
-        assert!(matches!(failure.cause(), Error::Timeout(error) if *error == cause));
-        assert_eq!(failure.attempt(), attempt);
-        assert_eq!(failure.safety(), expected);
+    let head = Tracker::no_alloc(|| -> Failure {
+        Failure::new(
+            Error::Timeout(timeout::Phase::Head.expire(budget::Elapsed::Budget)),
+            Safety::PossiblyCommitted,
+        )
+    });
+    let Error::Timeout(cause) = *head.cause() else {
+        unreachable!("timeout")
     };
-    terminal(
-        State::new(AGGRESSIVE, &Method::GET),
-        timeout::Phase::Head.expire(budget::Elapsed::Budget),
-        Safety::PossiblyCommitted,
-        Safety::PossiblyCommitted,
-        1,
+    assert!(cause.phase() == timeout::Phase::Head);
+    assert!(cause.elapsed() == budget::Elapsed::Budget);
+    assert_eq!(head.safety(), Safety::PossiblyCommitted);
+    let failed = denied(State::new(AGGRESSIVE, &Method::GET), head);
+    assert!(matches!(failed.cause(), Error::Timeout(error) if *error == cause));
+    assert_eq!(
+        (failed.attempt(), failed.safety()),
+        (1, Safety::PossiblyCommitted)
     );
     let dispatch = timeout::Phase::Dispatch.expire(budget::Elapsed::Limit);
-    let stale: Failure = Failure::new(Error::NotConnected, Safety::BeforeSubmit);
     for method in [Method::GET, Method::POST] {
         for prior in [Safety::BeforeSubmit, Safety::PossiblyCommitted] {
-            let retry = State::new(AGGRESSIVE, &method)
-                .retry_after(&stale)
-                .ok()
-                .expect("second dispatch admitted")
+            let retry = admitted(State::new(AGGRESSIVE, &method), &STALE, 25)
                 .start()
                 .with_prior(prior);
-            terminal(retry, dispatch, Safety::BeforeSubmit, prior, 2);
+            let failure: Failure = Failure::new(Error::Timeout(dispatch), Safety::BeforeSubmit);
+            let failure = denied(retry, failure);
+            assert!(matches!(failure.cause(), Error::Timeout(error) if *error == dispatch));
+            assert_eq!((failure.attempt(), failure.safety()), (2, prior));
         }
     }
 }
 
 #[test]
-fn reply_domain_is_final() {
-    use dope_fiber::reply::{self};
+fn connect_ids_are_final() {
+    use dope::manifold::client::attempt::queue::mailbox;
+    use dope::manifold::client::port::error::Open;
+    use dope_fiber::reply::store;
+    use o3::depot::arena::slab::Vacancy;
 
-    let cause = reply::raw::Error::Lane {
-        index: reply::raw::LaneIndex::new::<1>(),
+    let lane = store::Error::Lane {
+        index: store::LaneIndex::new::<1>(),
         capacity: NonZero::<u32>::MIN,
     };
+    let cause: mailbox::Error<'_> = mailbox::Error::Queue(Vacancy::NoIdentity);
     for method in [Method::GET, Method::POST] {
-        let failure: Failure = Failure::new(
-            Error::Connect(connect::Error::Reply(cause)),
-            Safety::BeforeSubmit,
-        );
-        let retry = State::new(AGGRESSIVE, &method);
-        let retry = retry.retry_after(&failure).err().expect("terminal failure");
-        let failure: Failure<Errno> = retry.finish(failure).generalize();
-        assert!(matches!(failure.cause(),
-            Error::Connect(connect::Error::Reply(observed)) if *observed == cause
+        let check = |error| -> Failure<Errno> {
+            let failure = Failure::new(Error::Connect(error), Safety::BeforeSubmit);
+            denied(State::new(AGGRESSIVE, &method), failure).generalize()
+        };
+        let reply = check(connect::Error::Reply(lane));
+        assert!(matches!(reply.cause(),
+            Error::Connect(connect::Error::Reply(observed)) if *observed == lane
+        ));
+        let id = dynamic::Failure::Exhausted(Exhaustion::Identity);
+        assert!(matches!(
+            check(id.into()).cause(),
+            Error::Connect(connect::Error::IdentityExhausted)
+        ));
+        let open = dynamic::Failure::Activation(connect::Open::Transport(Open::Exhausted));
+        assert!(matches!(
+            check(open.into()).cause(),
+            Error::Connect(connect::Error::Activation(Open::Exhausted))
+        ));
+        let failure = Tracker::no_alloc(|| {
+            Failure::<Errno, _>::new(
+                Error::Connect(connect::Error::Mailbox(cause)),
+                Safety::BeforeSubmit,
+            )
+        });
+        let (error, safety) = denied(State::new(AGGRESSIVE, &method), failure).into_parts();
+        assert_eq!(safety, Safety::BeforeSubmit);
+        assert!(matches!(
+            error,
+            Error::Connect(connect::Error::Mailbox(observed)) if observed == cause
         ));
     }
 }
 
 #[test]
-fn pre_submit_can_retry() {
-    let failure: Failure = Failure::new(Error::NotConnected, Safety::BeforeSubmit);
-    let retry = State::new(Policy::default(), &Method::POST);
-
-    assert!(failure.safety() == Safety::BeforeSubmit);
-    let backoff = retry.retry_after(&failure).ok().expect("retry admitted");
-    assert_eq!(backoff.delay(), Duration::from_millis(25));
-    assert!(backoff.start().retry_after(&failure).is_err());
-}
-
-#[test]
 fn connect_before_only() {
     for cause in [
-        attempt::ConnectFault::Transport(event::ConnectError::Connect(Errno::NO_BUFFER_SPACE)),
-        attempt::ConnectFault::ConnectTimeout,
+        ConnectFault::Transport(event::ConnectError::Connect(Errno::NO_BUFFER_SPACE)),
+        ConnectFault::ConnectTimeout,
     ] {
         let failure: Failure = Failure::new(
             Error::Connect(connect::Error::Attempt(cause)),
@@ -145,18 +172,12 @@ fn connect_before_only() {
         );
         for method in [Method::GET, Method::POST] {
             let retry = State::new(Policy::default(), &method);
-            let backoff = retry.retry_after(&failure).ok().expect("retry admitted");
-            assert_eq!(backoff.delay(), Duration::from_millis(25));
+            admitted(retry, &failure, 25);
         }
-        let after: Failure = Failure::new(
-            Error::Connect(connect::Error::Attempt(cause)),
-            Safety::PossiblyCommitted,
-        );
-        let retry = State::new(AGGRESSIVE, &Method::POST);
-        let retry = retry.retry_after(&after).err().expect("terminal failure");
-        let terminal = retry.finish(after);
-        assert!(terminal.safety() == Safety::PossiblyCommitted);
-        assert!(matches!(terminal.cause(), Error::Connect(_)));
+        let after = Failure::new(failure.into_parts().0, Safety::PossiblyCommitted);
+        let after = denied(State::new(AGGRESSIVE, &Method::POST), after);
+        assert_eq!(after.safety(), Safety::PossiblyCommitted);
+        assert!(matches!(after.cause(), Error::Connect(_)));
     }
 }
 
@@ -175,108 +196,70 @@ fn idempotent_obeys_limit() {
         Method::DELETE,
     ] {
         let retry = State::new(Policy::default(), &method);
-        let backoff = retry.retry_after(&failure).ok().expect("retry admitted");
-        assert_eq!(backoff.delay(), Duration::from_millis(25));
-        let retry = backoff.start();
-        let backoff = retry.retry_after(&failure).ok().expect("retry admitted");
-        assert_eq!(backoff.delay(), Duration::from_millis(50));
+        let retry = admitted(retry, &failure, 25).start();
+        let backoff = admitted(retry, &failure, 50);
         assert!(backoff.start().retry_after(&failure).is_err());
+    }
+    for method in [
+        Method::POST,
+        Method::PATCH,
+        Method::from_bytes(b"CUSTOM-EXTENSION-METHOD").expect("extension method"),
+    ] {
+        assert!(
+            State::new(AGGRESSIVE, &method)
+                .retry_after(&failure)
+                .is_err()
+        );
     }
 }
 
 #[test]
 fn last_attempt_is_terminal() {
-    let failure = || -> Failure { Failure::new(Error::NotConnected, Safety::BeforeSubmit) };
     let policy = Policy {
         idempotent_attempts: NonZero::<u8>::MAX,
         ..Policy::default()
     };
     let mut retry = State::new(policy, &Method::GET);
     for attempt in 1..u8::MAX {
-        assert_eq!(retry.finish(failure()).attempt(), attempt);
+        assert_eq!(retry.finish(STALE).attempt(), attempt);
         retry = retry
-            .retry_after(&failure())
+            .retry_after(&STALE)
             .ok()
             .expect("remaining attempt")
             .start();
     }
-    let retry = retry.retry_after(&failure()).err().expect("attempt limit");
-    assert_eq!(retry.finish(failure()).attempt(), u8::MAX);
+    assert_eq!(denied(retry, STALE).attempt(), u8::MAX);
 }
 
 #[test]
 fn backoff_keeps_attempt() {
-    let retry = State::new(Policy::default(), &Method::GET);
-    let failure: Failure = Failure::new(Error::NotConnected, Safety::BeforeSubmit);
-    let backoff = retry.retry_after(&failure).ok().expect("retry admitted");
-    assert_eq!(backoff.delay(), Duration::from_millis(25));
+    assert_eq!(STALE.safety(), Safety::BeforeSubmit);
+    let [get, post] = [Method::GET, Method::POST]
+        .map(|method| admitted(State::new(Policy::default(), &method), &STALE, 25));
+    assert!(post.start().retry_after(&STALE).is_err());
     let expired: Failure = Failure::new(
         Error::Timeout(timeout::Phase::Backoff.expire(budget::Elapsed::Budget)),
         Safety::BeforeSubmit,
     );
-    assert_eq!(backoff.finish(expired).attempt(), 1);
-    assert_eq!(backoff.start().finish(failure).attempt(), 2);
+    assert_eq!(get.finish(expired).attempt(), 1);
+    assert_eq!(get.start().finish(STALE).attempt(), 2);
 }
 
 #[test]
 fn permanent_is_not_retried() {
-    let failure: Failure = Failure::new(
-        Error::Request(RequestError::CrossOrigin),
-        Safety::PossiblyCommitted,
-    );
-    let retry = State::new(AGGRESSIVE, &Method::GET);
-
-    let retry = retry.retry_after(&failure).err().expect("terminal failure");
+    let safety = Safety::PossiblyCommitted;
+    let request: Failure = Failure::new(Error::Request(RequestError::CrossOrigin), safety);
     assert!(matches!(
-        retry.finish(failure).cause(),
+        denied(State::new(AGGRESSIVE, &Method::GET), request).cause(),
         Error::Request(RequestError::CrossOrigin)
     ));
-}
-
-#[test]
-fn identity_is_terminal() {
-    use sark_client::exchange::capacity;
-
-    let failure: Failure = Failure::new(
-        Error::Capacity(capacity::Error::IdentityExhausted),
-        Safety::PossiblyCommitted,
-    );
-    let retry = State::new(AGGRESSIVE, &Method::GET);
-    let retry = retry.retry_after(&failure).err().expect("terminal failure");
-    let failure: Failure<Errno> = retry.finish(failure).generalize();
+    let capacity = Failure::new(Error::Capacity(capacity::Error::IdentityExhausted), safety);
+    let failure: Failure<Errno> =
+        denied(State::new(AGGRESSIVE, &Method::GET), capacity).generalize();
     assert!(matches!(
         failure.cause(),
         Error::Capacity(capacity::Error::IdentityExhausted)
     ));
-}
-
-#[test]
-fn connect_ids_are_final() {
-    use dope::manifold::client::port::error::Open;
-
-    for method in [Method::GET, Method::POST] {
-        for cause in [
-            dynamic::Failure::Exhausted(Exhaustion::Identity),
-            dynamic::Failure::Activation(connect::Open::Transport(Open::Exhausted)),
-        ] {
-            let active = matches!(cause, dynamic::Failure::Activation(_));
-            let failure: Failure = Failure::new(Error::Connect(cause.into()), Safety::BeforeSubmit);
-            let retry = State::new(AGGRESSIVE, &method);
-            let retry = retry.retry_after(&failure).err().expect("terminal failure");
-            let failure: Failure<Errno> = retry.finish(failure).generalize();
-            assert!(if active {
-                matches!(
-                    failure.cause(),
-                    Error::Connect(connect::Error::Activation(Open::Exhausted))
-                )
-            } else {
-                matches!(
-                    failure.cause(),
-                    Error::Connect(connect::Error::IdentityExhausted)
-                )
-            });
-        }
-    }
 }
 
 #[test]
@@ -285,7 +268,7 @@ fn submit_cause_is_kept() {
     use dope::manifold::client::conn::Transmit;
     use o3::depot::arena::slab::Vacancy;
 
-    for vacancy in [Vacancy::Full, Vacancy::IdentityExhausted] {
+    for vacancy in [Vacancy::Full, Vacancy::NoIdentity] {
         let error = SubmitError::from(vacancy);
         let cause = error.cause();
         for error in [
@@ -310,30 +293,13 @@ fn submit_cause_is_kept() {
                     error: Transmit::Rejected(event::SendFailure::Queued(error)),
                     ..
                 })
-                | Error::Connect(connect::Error::Attempt(attempt::ConnectFault::Transport(
+                | Error::Connect(connect::Error::Attempt(ConnectFault::Transport(
                     event::ConnectError::Admission(error),
                 ))) => Some(error.cause()),
                 _ => None,
             };
             assert_eq!(actual, Some(cause));
         }
-    }
-}
-
-#[test]
-fn policy_cannot_replay() {
-    let failure: Failure = Failure::new(
-        Error::Transport(conn::Error::Classified(conn::Kind::RemoteEof)),
-        Safety::PossiblyCommitted,
-    );
-
-    for method in [
-        Method::POST,
-        Method::PATCH,
-        Method::from_bytes(b"CUSTOM-EXTENSION-METHOD").expect("extension method"),
-    ] {
-        let retry = State::new(AGGRESSIVE, &method);
-        assert!(retry.retry_after(&failure).is_err());
     }
 }
 
@@ -355,18 +321,6 @@ fn local_stop_is_not_stale() {
 
 #[test]
 fn failure_preserves_facts() {
-    let timeout: Failure = Failure::new(
-        Error::Timeout(timeout::Phase::Head.expire(budget::Elapsed::Budget)),
-        Safety::PossiblyCommitted,
-    );
-    assert!(matches!(
-        timeout.cause(),
-        Error::Timeout(error)
-            if error.phase() == timeout::Phase::Head
-                && error.elapsed() == budget::Elapsed::Budget
-    ));
-    assert!(timeout.safety() == Safety::PossiblyCommitted);
-
     let protocol: Failure = Failure::new(
         Error::Protocol(protocol::Error::IncompleteHead),
         Safety::PossiblyCommitted,
@@ -376,15 +330,7 @@ fn failure_preserves_facts() {
         cause,
         Error::Protocol(protocol::Error::IncompleteHead)
     ));
-    assert!(safety == Safety::PossiblyCommitted);
-
-    let (_, cost) = Tracker::usage(|| -> Failure {
-        Failure::new(
-            Error::Timeout(timeout::Phase::Head.expire(budget::Elapsed::Budget)),
-            Safety::PossiblyCommitted,
-        )
-    });
-    assert_eq!(cost, (0, 0));
+    assert_eq!(safety, Safety::PossiblyCommitted);
     assert_eq!(
         size_of::<Failure>(),
         size_of::<Error>() + align_of::<Error>()
@@ -403,35 +349,9 @@ fn state_accumulates_safety() {
         Error::Timeout(timeout::Phase::Head.expire(budget::Elapsed::Limit)),
         Safety::PossiblyCommitted,
     );
-    let backoff = retry.retry_after(&after).ok().expect("retry admitted");
-    assert_eq!(backoff.delay(), Duration::from_millis(25));
+    let backoff = admitted(retry, &after, 25);
 
-    let before: Failure = Failure::new(Error::NotConnected, Safety::BeforeSubmit);
-    let terminal = backoff.finish(before);
+    let terminal = backoff.finish(STALE);
     assert!(terminal.safety() == Safety::PossiblyCommitted);
     assert!(matches!(terminal.cause(), Error::NotConnected));
-}
-
-#[test]
-fn mailbox_preserves_cause() {
-    use dope::manifold::client::attempt::queue::mailbox;
-    use o3::depot::arena::slab::Vacancy;
-
-    let cause: mailbox::Error<'_> = mailbox::Error::Queue(Vacancy::IdentityExhausted);
-    for method in [Method::GET, Method::POST] {
-        let failure = Tracker::no_alloc(|| {
-            Failure::<Errno, _>::new(
-                Error::Connect(connect::Error::Mailbox(cause)),
-                Safety::BeforeSubmit,
-            )
-        });
-        let retry = State::new(AGGRESSIVE, &method);
-        let retry = retry.retry_after(&failure).err().expect("terminal failure");
-        let (error, safety) = retry.finish(failure).into_parts();
-        assert!(safety == Safety::BeforeSubmit);
-        assert!(matches!(
-            error,
-            Error::Connect(connect::Error::Mailbox(observed)) if observed == cause
-        ));
-    }
 }

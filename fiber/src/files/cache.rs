@@ -9,16 +9,17 @@ use std::{
 use dope::{
     core::{
         Backend,
-        dope_sys::io::file,
+        dope_sys::io::file::native::Dir,
         driver::schedule::clock::Moment,
-        executor::task::Fiber,
         io::{fs, transfer},
     },
     manifold::file::read,
 };
+use dope_fiber::task::Fiber;
 use o3::{
-    alloc::BoxExt,
+    alloc::Global,
     buffer::{resident, storage},
+    depot::capacity::Full,
     depot::map::{
         self,
         keyed::{self, inline},
@@ -30,11 +31,11 @@ use sark_http::field::{Value, head::Qualities};
 use crate::files::{Coding, Error};
 
 pub(super) const CAPACITY: usize = 2 * 1024 * 1024;
-pub(super) const SUPPORTED: bool = <Backend as file::raw::Directory>::WATCH_CHANGES;
+pub(super) const SUPPORTED: bool = Backend::WATCH_CHANGES;
 const MAX_BODY: usize = 128 * 1024;
 const CELLS: usize = 256;
 
-type Watch = <Backend as file::raw::Directory>::Watch;
+type Watch = <Backend as Dir>::Watch;
 type Data<'d> = storage::Shared<resident::State<'d>>;
 type Output<'d> = storage::Owned<resident::Budget<'d>>;
 type Fill<'d> = read::Read<read::Release<Output<'d>>>;
@@ -46,11 +47,11 @@ pub(super) struct Cache<'d> {
     filling: Cell<bool>,
 }
 
-pub(super) struct Filling<'a>(&'a Cell<bool>);
+pub(super) struct Filling<'a, 'd>(&'a Cache<'d>);
 
-impl Drop for Filling<'_> {
+impl Drop for Filling<'_, '_> {
     fn drop(&mut self) {
-        self.0.set(false);
+        self.0.filling.set(false);
     }
 }
 
@@ -159,17 +160,20 @@ impl<'d> Cache<'d> {
         budget: Option<resident::Budget<'d>>,
     ) -> Option<Box<Self>> {
         let budget = budget?;
-        BoxExt::try_new(Self {
-            state: RefCell::new(State {
-                watch: Some(<Backend as file::raw::Directory>::watch_dir(dir.as_fd()).ok()??),
-                entries: Entries::new(),
-                generation: 0,
-                drained: None,
-            }),
-            budget,
-            filling: Cell::new(false),
-        })
-        .ok()
+        let watch = Backend::watch_dir(dir.as_fd()).ok()?;
+        watch.as_ref()?;
+        Global
+            .try_box(Self {
+                state: RefCell::new(State {
+                    watch,
+                    entries: Entries::new(),
+                    generation: 0,
+                    drained: None,
+                }),
+                budget,
+                filling: Cell::new(false),
+            })
+            .ok()
     }
 
     pub(super) fn find<'a>(
@@ -215,7 +219,7 @@ impl<'d> Cache<'d> {
         &self,
         file: fs::File,
         length: fs::Len,
-    ) -> Result<(Fill<'d>, Filling<'_>), fs::File> {
+    ) -> Result<(Fill<'d>, Filling<'_, 'd>), fs::File> {
         let Ok(bytes) = usize::try_from(fs::Offset::from(length).get()) else {
             return Err(file);
         };
@@ -238,14 +242,16 @@ impl<'d> Cache<'d> {
         match read::Read::try_new(file, output, fs::Offset::fixed::<0>()) {
             Ok(request) => {
                 self.filling.set(true);
-                Ok((request, Filling(&self.filling)))
+                Ok((request, Filling(self)))
             }
             Err(rejected) => Err(rejected.into_parts().0.0),
         }
     }
+}
 
-    pub(super) fn publish(&self, miss: Miss<'_>, asset: &Asset<'d>) {
-        let state = &mut *self.state.borrow_mut();
+impl<'d> Filling<'_, 'd> {
+    pub(super) fn publish(self, miss: Miss<'_>, asset: &Asset<'d>) {
+        let state = &mut *self.0.state.borrow_mut();
         if state.watch.is_none() || state.generation != miss.generation {
             return;
         }
@@ -253,7 +259,7 @@ impl<'d> Cache<'d> {
             match state.entries.entry(miss.key) {
                 Ok(map::Entry::Vacant(vacant)) => break vacant,
                 Ok(map::Entry::Occupied(_)) => return,
-                Err(keyed::Full) => state.entries.clear(),
+                Err(Full) => state.entries.clear(),
             }
         };
         let Ok(name) = storage::Shared::try_copy(vacant.key().name.bytes) else {
@@ -273,7 +279,7 @@ impl<'d> State<'d> {
     fn drain(watch: &Watch, entries: &mut Entries<'d>, epoch: &mut u64) -> Result<(), Invalidated> {
         let mut buffer = [MaybeUninit::uninit(); 4096];
         for _ in 0..4 {
-            match <Backend as file::raw::Directory>::read_changes(watch, &mut buffer) {
+            match Backend::read_changes(watch, &mut buffer) {
                 Ok(events) => {
                     *epoch = epoch.checked_add(1).ok_or(Invalidated)?;
                     for name in events {

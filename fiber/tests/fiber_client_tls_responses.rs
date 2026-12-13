@@ -1,3 +1,4 @@
+use dope_fiber::session::Drive as _;
 use o3::buffer::raw::Chunks as _;
 pub mod common;
 
@@ -7,11 +8,10 @@ use common::client::{
     Shutdown,
     response::head::PIPELINED_RESPONSES,
     runtime::{server::Server, tls::Plan},
-    tls::{Keys, SEED, XML},
+    tls::{Keys, XML},
 };
-use dope::{core::platform::thread, runtime::process};
+use dope::{core::dope_sys::thread, runtime::process};
 use dope_test::harness::server::Pair;
-use dope_tls::tls::endpoint;
 use sark_client::Client as _;
 use sark_client::protocol::response::Event;
 use sark_client::{Ready, config};
@@ -26,7 +26,6 @@ fn payload_has_no_prefix() {
             Plan::new(
                 addr,
                 config::Config::try_new("test.local").expect("HTTP host allocation"),
-                endpoint::Config::from(Keys::new(&SEED).try_plan().expect("TLS client plan")),
                 1,
                 1,
                 1,
@@ -36,36 +35,33 @@ fn payload_has_no_prefix() {
                 |mut app| {
                     let client = app.handle;
                     app.wait().expect("TLS client readiness");
-                    let stream = app
+                    let mut stream = app
                         .app
-                        .drive((),client.stream_get("/xml"))
-                        .expect("TLS stream driver");
-                    assert!(stream.is_ok(), "TLS response stream");
-                    let mut stream = stream.ok().expect("checked TLS response stream");
-                    let mut hints = 0;
-                    let mut streamed = Vec::new();
-                    let mut tails = 0;
-                    while let Some(event) = app.app.drive((),&mut stream).expect("TLS event driver") {
-                        assert!(event.is_ok(), "TLS response event");
-                        match event.ok().expect("checked TLS response event") {
+                        .drive((), client.stream_get("/xml"))
+                        .expect("TLS stream driver")
+                        .ok()
+                        .expect("TLS response stream");
+                    let mut rest = XML;
+                    while let Some(event) =
+                        app.app.drive((), &mut stream).expect("TLS event driver")
+                    {
+                        match event.ok().expect("TLS response event") {
                             Event::Head(head) => assert_eq!(head.status(), status::Code::OK),
                             Event::Data(data) => {
-                                assert!(!data.as_slice().starts_with(b"HTTP/1.1"));
-                                streamed.extend_from_slice(data.as_slice());
+                                let part = data.as_slice();
+                                assert!(!part.starts_with(b"HTTP/1.1"));
+                                rest = rest.strip_prefix(part).expect("XML payload");
                             }
-                            Event::Informational(_) => hints += 1,
-                            Event::Trailers(_) => tails += 1,
+                            Event::Informational(_) | Event::Trailers(_) => unreachable!("event"),
                         }
                     }
-                    assert_eq!(hints, 0, "unexpected informational TLS response");
-                    assert_eq!(tails, 0, "unexpected TLS response trailers");
-                    assert_eq!(streamed, XML);
+                    assert!(rest.is_empty());
                     let response = app
                         .app
-                        .drive((),client.get("/xml"))
-                        .expect("TLS buffered driver");
-                    assert!(response.is_ok(), "TLS buffered response");
-                    let response = response.ok().expect("checked TLS buffered response");
+                        .drive((), client.get("/xml"))
+                        .expect("TLS buffered driver")
+                        .ok()
+                        .expect("TLS buffered response");
                     assert_eq!(response.contiguous(), Some(XML));
                 },
                 &mut Shutdown,
@@ -90,7 +86,6 @@ fn lanes_reuse_connection() {
                         .expect("HTTP host allocation")
                         .timeout(Duration::from_secs(2))
                         .inflight(1),
-                    endpoint::Config::from(Keys::new(&SEED).try_plan().expect("TLS client plan")),
                     lanes,
                     8,
                     1,
@@ -102,15 +97,18 @@ fn lanes_reuse_connection() {
                         app.wait().expect("TLS client readiness");
                         let result = app
                             .app
-                            .drive((),dope_fiber::fiber!('_ => async move {
-                                for _ in 0..4 {
-                                    let response = client.get("/chunk").await?;
-                                    assert_eq!(response.status(), status::Code::OK);
-                                    assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
-                                    assert_eq!(client.connections(), 1);
-                                }
-                                Ok::<_, sark_client::Failure<_>>(())
-                            }))
+                            .drive(
+                                (),
+                                dope_fiber::fiber!('_ => async move {
+                                    for _ in 0..4 {
+                                        let response = client.get("/chunk").await?;
+                                        assert_eq!(response.status(), status::Code::OK);
+                                        assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
+                                        assert_eq!(client.connections(), 1);
+                                    }
+                                    Ok::<_, sark_client::Failure<_>>(())
+                                }),
+                            )
                             .expect("sequential chunked TLS driver");
                         assert!(result.is_ok(), "sequential chunked TLS responses");
                     },
@@ -140,20 +138,20 @@ fn reuses_connection() {
         let addr = listener.local_addr().expect("raw TLS server address");
         let server = move || {
             Server { listener }.try_run(
-                Keys::new(&SEED)
-                    .try_server([], None)
-                    .expect("TLS server config"),
                 [()],
                 |mut peer, ()| {
                     peer.try_ready()?;
                     let body = [b'x'; 0xc000];
+                    let full = format!("{:08X}\r\n", body.len());
+                    let tail = format!("{:08X}\r\n", BODY_LEN % body.len());
                     for path in MARKETS_PATHS {
                         peer.try_request("GET", path)?;
                         peer.try_write(b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nConnection: keep-alive\r\n\r\n")?;
                         let mut left = BODY_LEN;
                         while left != 0 {
                             let len = left.min(body.len());
-                            peer.try_write(format!("{len:08X}\r\n").as_bytes())?;
+                            let size = if len == body.len() { &full } else { &tail };
+                            peer.try_write(size.as_bytes())?;
                             peer.try_write(&body[..len])?;
                             peer.try_write(b"\r\n")?;
                             left -= len;
@@ -165,34 +163,37 @@ fn reuses_connection() {
             )
         };
         let served = thread::Join::scope(server, process::STACK, |join| {
-        Plan::new(
-            addr,
-            config::Config::try_new("test.local").expect("HTTP host allocation").timeout(Duration::from_secs(5)).inflight(1),
-            endpoint::Config::from(Keys::new(&SEED).try_plan().expect("TLS client plan")),
-            lanes,
-            8,
-            1,
-        )
-        .expect("multi-lane TLS client topology")
-        .enter(|mut app| {
-                let client = app.handle;
-                app.wait().expect("TLS client readiness");
-                let result = app.app.drive((),dope_fiber::fiber!('_ => async move {
-                    for path in MARKETS_PATHS {
-                        let response = client.get(path).await?;
-                        assert_eq!(response.status(), status::Code::OK);
-                        assert_eq!(response.len(), BODY_LEN);
-                        assert!(response.chunks().all(|segment| segment.iter().all(|byte| *byte == b'x')));
-                        assert_eq!(client.connections(), 1);
-                    }
-                    Ok::<_, sark_client::Failure<_>>(())
-                })).expect("multi-lane TLS response driver");
-                assert!(result.is_ok(), "multi-lane TLS responses");
-            },
-&mut Shutdown,
-).expect("run multi-lane TLS client topology");
+            let config = config::Config::try_new("test.local")
+                .expect("HTTP host allocation")
+                .timeout(Duration::from_secs(5))
+                .inflight(1);
+            Plan::new(addr, config, lanes, 8, 1)
+                .expect("multi-lane TLS client topology")
+                .enter(
+                    |mut app| {
+                        let client = app.handle;
+                        app.wait().expect("TLS client readiness");
+                        let task = dope_fiber::fiber!('_ => async move {
+                            for path in MARKETS_PATHS {
+                                let response = client.get(path).await?;
+                                assert_eq!(response.status(), status::Code::OK);
+                                assert_eq!(response.len(), BODY_LEN);
+                                for part in response.chunks() {
+                                    assert!(part.iter().all(|byte| *byte == b'x'));
+                                }
+                                assert_eq!(client.connections(), 1);
+                            }
+                            Ok::<_, sark_client::Failure<_>>(())
+                        });
+                        let result = app.app.drive((), task).expect("multi-lane TLS driver");
+                        assert!(result.is_ok(), "multi-lane TLS responses");
+                    },
+                    &mut Shutdown,
+                )
+                .expect("run multi-lane TLS client topology");
             join.finish()
-        }).expect("raw TLS server thread");
+        })
+        .expect("raw TLS server thread");
         served.expect("TLS server execution");
     }
 }
@@ -202,70 +203,69 @@ fn keeps_pipeline_order() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw TLS server");
     let addr = listener.local_addr().expect("raw TLS server address");
     let server = move || {
-        Server { listener }.try_run(
-            Keys::new(&SEED)
-                .try_server([], None)
-                .expect("TLS server config"),
-            [()],
-            |mut peer, ()| {
-                peer.try_ready()?;
-                peer.try_request("HEAD", "/head")?;
-                peer.try_request("GET", "/get")?;
-                peer.try_write(PIPELINED_RESPONSES)?;
-                peer.try_closed()
-            },
-        )
+        Server { listener }.try_run([()], |mut peer, ()| {
+            peer.try_ready()?;
+            peer.try_request("HEAD", "/head")?;
+            peer.try_request("GET", "/get")?;
+            peer.try_write(PIPELINED_RESPONSES)?;
+            peer.try_closed()
+        })
     };
-    let served = thread::Join::scope(server, process::STACK, |join| {
-    Plan::new(
-        addr,
-        config::Config::try_new("test.local").expect("HTTP host allocation").timeout(Duration::from_secs(5))
-            .request_pool(2, 4096).queue_bytes(4096).inflight(2),
-        endpoint::Config::from(Keys::new(&SEED).try_plan().expect("TLS client plan")),
-        1,
-        4,
-        1,
-    )
-    .expect("pipelined TLS client topology")
-    .enter(|mut app| {
-            let client = app.handle;
-            app.wait().expect("TLS client readiness");
-            let result = app.app.drive((),dope_fiber::fiber!('_ => async move {
-                let mut head = client.stream_with(Method::HEAD, "/head", &[], &[]).await?;
-                let mut get = client.stream_get("/get").await?;
-                let mut hints = 0;
-                let mut head_bad = 0;
-                let mut status = None;
-                while let Some(event) = (&mut head).await {
-                    match event? {
-                        Event::Informational(head) => hints += usize::from(head.status().as_u16() == 103),
-                        Event::Head(head) => status = Some(head.status().as_u16()),
-                        Event::Data(_) | Event::Trailers(_) => head_bad += 1,
+    let served =
+        thread::Join::scope(server, process::STACK, |join| {
+            Plan::new(
+            addr,
+            config::Config::try_new("test.local")
+                .expect("HTTP host allocation")
+                .timeout(Duration::from_secs(5))
+                .request_pool(2, 4096)
+                .queue_bytes(4096)
+                .inflight(2),
+            1,
+            4,
+            1,
+        )
+        .expect("pipelined TLS client topology")
+        .enter(
+            |mut app| {
+                let client = app.handle;
+                app.wait().expect("TLS client readiness");
+                let task = dope_fiber::fiber!('_ => async move {
+                    let mut head = client.stream_with(Method::HEAD, "/head", &[], &[]).await?;
+                    let mut get = client.stream_get("/get").await?;
+                    for (stream, code, notices, body) in [
+                        (&mut head, 200, 1, b"".as_slice()),
+                        (&mut get, 201, 0, b"ok".as_slice()),
+                    ] {
+                        let mut status = None;
+                        let mut hints = 0;
+                        let mut rest = body;
+                        while let Some(event) = (&mut *stream).await {
+                            match event? {
+                                Event::Head(head) => status = Some(head.status().as_u16()),
+                                Event::Informational(head) if notices != 0 => {
+                                    hints += usize::from(head.status().as_u16() == 103);
+                                }
+                                Event::Data(data) if !body.is_empty() => {
+                                    rest = rest.strip_prefix(data.as_slice()).expect("GET payload");
+                                }
+                                _ => unreachable!("event"),
+                            }
+                        }
+                        assert_eq!(hints, notices);
+                        assert_eq!(status, Some(code));
+                        assert!(rest.is_empty());
                     }
-                }
-                let mut get_code = None;
-                let mut get_bad = 0;
-                let mut body = Vec::new();
-                while let Some(event) = (&mut get).await {
-                    match event? {
-                        Event::Head(head) => get_code = Some(head.status().as_u16()),
-                        Event::Data(data) => body.extend_from_slice(data.as_slice()),
-                        Event::Informational(_) | Event::Trailers(_) => get_bad += 1,
-                    }
-                }
-                assert_eq!(head_bad, 0, "HEAD response published payload events");
-                assert_eq!(hints, 1);
-                assert_eq!(status, Some(200));
-                assert_eq!(get_bad, 0, "GET response published an unexpected event");
-                assert_eq!(get_code, Some(201));
-                assert_eq!(body, b"ok");
-                Ok::<_, sark_client::Failure<_>>(())
-            })).expect("pipelined TLS response driver");
-            assert!(result.is_ok(), "pipelined TLS responses");
-        },
-&mut Shutdown,
-).expect("run pipelined TLS client topology");
-        join.finish()
-    }).expect("raw TLS server thread");
+                    Ok::<_, sark_client::Failure<_>>(())
+                });
+                let result = app.app.drive((), task).expect("pipelined TLS response driver");
+                assert!(result.is_ok(), "pipelined TLS responses");
+            },
+            &mut Shutdown,
+        )
+        .expect("run pipelined TLS client topology");
+            join.finish()
+        })
+        .expect("raw TLS server thread");
     served.expect("TLS server execution");
 }

@@ -1,10 +1,12 @@
 use std::{mem, str};
 
-use o3::alloc;
-
-use sealed::{Append, text::Text};
-
-mod sealed;
+use o3::{
+    alloc,
+    buffer::{
+        storage::text::{Join, JoinError},
+        write::Suffix,
+    },
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -18,31 +20,27 @@ pub(crate) enum PrepareError {
     Allocation(alloc::Error),
 }
 
+impl From<JoinError> for PrepareError {
+    fn from(error: JoinError) -> Self {
+        match error {
+            JoinError::Text { valid, error } => Self::Text(Utf8 { valid, error }),
+            JoinError::Allocation(error) => Self::Allocation(error),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Utf8 {
     pub valid: usize,
     pub error: Option<usize>,
 }
 
-impl Utf8 {
-    fn at(base: usize, error: str::Utf8Error) -> Self {
-        Self {
-            valid: base + error.valid_up_to(),
-            error: error.error_len(),
-        }
-    }
-
-    fn check(bytes: &[u8], base: usize) -> Result<(), Self> {
-        match str::from_utf8(bytes) {
-            Ok(_) => Ok(()),
-            Err(error) => Err(Self::at(base, error)),
-        }
-    }
-}
-
 impl From<str::Utf8Error> for Utf8 {
     fn from(error: str::Utf8Error) -> Self {
-        Self::at(0, error)
+        Self {
+            valid: error.valid_up_to(),
+            error: error.error_len(),
+        }
     }
 }
 
@@ -139,21 +137,29 @@ impl Buffer {
     ) -> Result<Prepared<'state, 'payload>, PrepareError> {
         let (kind, len) = match proof {
             Admission::Whole(Kind::Text, len) => {
-                let text =
-                    str::from_utf8(data).map_err(|error| PrepareError::Text(error.into()))?;
+                let text = str::from_utf8(data)
+                    .map_err(Utf8::from)
+                    .map_err(PrepareError::Text)?;
                 (ReadyKind::WholeText(text), len)
             }
             Admission::Whole(Kind::Binary, len) => (ReadyKind::WholeBinary(data), len),
             Admission::Joined(Kind::Text, len) => {
-                (ReadyKind::JoinedText(Text::try_new(self, data)?), len)
+                let join = Join::try_new(&mut self.payload, data)?;
+                (ReadyKind::JoinedText(&mut self.opcode, join), len)
             }
             Admission::Joined(Kind::Binary, len) => {
-                let append = Append::try_new(self, data).map_err(PrepareError::Allocation)?;
-                (ReadyKind::JoinedBinary(append), len)
+                let suffix = Suffix::try_reserve(&mut self.payload, data)
+                    .map_err(PrepareError::Allocation)?;
+                (ReadyKind::JoinedBinary(&mut self.opcode, suffix), len)
             }
             Admission::Fragment(partial) => {
-                let append = Append::try_new(self, data).map_err(PrepareError::Allocation)?;
-                return Ok(Prepared::Fragment(Pending { append, partial }));
+                let suffix = Suffix::try_reserve(&mut self.payload, data)
+                    .map_err(PrepareError::Allocation)?;
+                return Ok(Prepared::Fragment(Pending {
+                    opcode: &mut self.opcode,
+                    suffix,
+                    partial,
+                }));
             }
         };
         Ok(Prepared::Message(Ready { kind, len }))
@@ -174,8 +180,8 @@ pub(crate) struct Ready<'state, 'payload> {
 enum ReadyKind<'state, 'payload> {
     WholeText(&'payload str),
     WholeBinary(&'payload [u8]),
-    JoinedText(Text<'state, 'payload>),
-    JoinedBinary(Append<'state, 'payload>),
+    JoinedText(&'state mut Option<Kind>, Join<'state, 'payload>),
+    JoinedBinary(&'state mut Option<Kind>, Suffix<'state, 'payload>),
 }
 
 impl<'payload> Ready<'_, 'payload> {
@@ -187,22 +193,29 @@ impl<'payload> Ready<'_, 'payload> {
         match self.kind {
             ReadyKind::WholeText(text) => Message::WholeText(text),
             ReadyKind::WholeBinary(data) => Message::WholeBinary(data),
-            ReadyKind::JoinedText(text) => Message::JoinedText(text.commit()),
-            ReadyKind::JoinedBinary(append) => Message::JoinedBinary(append.join()),
+            ReadyKind::JoinedText(opcode, join) => {
+                *opcode = None;
+                Message::JoinedText(join.commit())
+            }
+            ReadyKind::JoinedBinary(opcode, suffix) => {
+                *opcode = None;
+                Message::JoinedBinary(mem::take(suffix.commit()))
+            }
         }
     }
 }
 
 pub(crate) struct Pending<'state, 'payload> {
-    append: Append<'state, 'payload>,
+    opcode: &'state mut Option<Kind>,
+    suffix: Suffix<'state, 'payload>,
     partial: Partial,
 }
 
 impl Pending<'_, '_> {
     pub(crate) fn commit(self) {
-        let buffer = self.append.commit();
+        self.suffix.commit();
         if let Partial::Begin(kind) = self.partial {
-            buffer.opcode = Some(kind);
+            *self.opcode = Some(kind);
         }
     }
 }

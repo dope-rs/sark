@@ -1,6 +1,7 @@
 use std::{
-    mem::MaybeUninit,
+    cell::Cell,
     io,
+    mem::MaybeUninit,
     net::SocketAddr,
     num::{ParseFloatError, ParseIntError},
     str::Utf8Error,
@@ -21,7 +22,7 @@ use dope::core::{BranchError, client::provider, executor};
 use dope::manifold::service;
 use dope::runtime::process;
 use o3::mem::Rejected;
-use sark_fiber::{Throughput, server::Place};
+use sark_fiber::{Throughput, run::Log, server::Place};
 use sark_h1::server::listener;
 use sark_http::payload::response::status;
 use sark_json::{
@@ -31,7 +32,6 @@ use sark_json::{
 
 use crate::{
     DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, REDIS_CONNECTOR_ID, error::Error, input,
-    output::Output,
 };
 
 type Setup = BranchError<plan::Error, BranchError<Option<io::Error>, io::Error>>;
@@ -47,7 +47,7 @@ pub(super) fn start(label: &str) -> Result<(), Error<settings::Error, Setup>> {
         Duration::from_secs(10),
     );
 
-    Output::try_write(format_args!(
+    Log::try_write(format_args!(
         "sark {label}: listening on http://{bind}, upstream redis {upstream}"
     ))
     .map_err(Error::Output)?;
@@ -98,7 +98,8 @@ impl Server {
         let mut place = Default::default();
         let mut close = MaybeUninit::uninit();
         let mut failure = None;
-        let mut output = Output::default();
+        let errors = Cell::new(None);
+        let mut output = Log(&errors);
         let result = crate::provider::prepare(&plan, &assembly, context, &mut place).and_then(
             |(clock, native)| {
                 let result = native.run(
@@ -123,7 +124,7 @@ impl Server {
                 provider::Failure::resolve(result, &mut close)
             },
         );
-        output.finish(result).map_err(BranchError::Second)
+        output.resolve(result).map_err(BranchError::Second)
     }
 }
 

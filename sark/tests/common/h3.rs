@@ -20,6 +20,17 @@ use sark_http::{
     payload::{fixed, response::status::Code},
 };
 
+pub const REQUEST: [Entry<'static>; 5] = [
+    Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))),
+    Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))),
+    Entry::pseudo(Pseudo::Authority, literal!(Value::try_bytes(b"x"))),
+    Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/json"))),
+    Entry::new(
+        literal!(field::Lower::try_bytes(b"x-name")),
+        literal!(Value::try_bytes(b"alice")),
+    ),
+];
+
 pub trait Routing<'d>: Decode<'d> + Sized {
     fn try_conn(
         &self,
@@ -28,22 +39,7 @@ pub trait Routing<'d>: Decode<'d> + Sized {
     }
 
     fn try_retained(&self) -> Result<usize, Build> {
-        let mut qpack = Encoder::new();
-        let wire = qpack.try_frame(
-            Id::ZERO,
-            [
-                const { Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))) },
-                const { Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))) },
-                const { Entry::pseudo(Pseudo::Authority, literal!(Value::try_bytes(b"x"))) },
-                const { Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/json"))) },
-                const {
-                    Entry::new(
-                        literal!(field::Lower::try_bytes(b"x-name")),
-                        literal!(Value::try_bytes(b"alice")),
-                    )
-                },
-            ],
-        )?;
+        let wire = Encoder::new().try_frame(Id::ZERO, REQUEST)?;
         let (fields, _, _) = self.try_ingress(wire)?.into_parts();
         Ok(Block::into_bytes(fields).as_ref().len())
     }

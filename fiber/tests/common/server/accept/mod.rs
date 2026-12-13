@@ -1,18 +1,19 @@
+mod sealed;
+
 use std::{
     io,
     marker::PhantomData,
-    net::SocketAddr,
-    os::fd::{AsFd as _, FromRawFd as _, OwnedFd, RawFd},
+    os::fd::{AsFd as _, OwnedFd, RawFd},
 };
 
 use dope::core::{
-    Backend, BranchError, Errno,
+    Backend, Errno,
     dope_sys::io::{
-        file::Entries,
+        file::{Dir, OpenError},
         socket::{addr, option::Source as _},
     },
     driver,
-    io::socket::View,
+    io::socket::{Listener, View},
 };
 
 #[pin_project::pin_project]
@@ -39,17 +40,24 @@ impl<A, B> Listeners<'_, A, B> {
     }
 }
 
-unsafe extern "C" {
-    fn dup(fd: RawFd) -> RawFd;
+#[derive(Debug)]
+pub enum Error {
+    Open(OpenError<Errno>),
+    Read(Errno),
+    Duplicate(io::Error),
+    Missing,
 }
 
-pub trait Listener {
-    fn try_dup(&mut self, address: SocketAddr) -> Result<OwnedFd, BranchError<Errno, io::Error>>;
+pub trait Fault {
+    fn try_dup(&self) -> Result<OwnedFd, Error>;
 }
 
-impl Listener for Entries<'_, Backend> {
-    fn try_dup(&mut self, address: SocketAddr) -> Result<OwnedFd, BranchError<Errno, io::Error>> {
-        while let Some(entry) = self.try_next().map_err(BranchError::First)? {
+impl Fault for Listener {
+    fn try_dup(&self) -> Result<OwnedFd, Error> {
+        let address = self.local_addr();
+        let mut fds = Dir::<Backend>::open(c"/proc/self/fd").map_err(Error::Open)?;
+        let (_, mut entries) = fds.entries();
+        while let Some(entry) = entries.try_next().map_err(Error::Read)? {
             let Some(number) = entry
                 .name
                 .to_str()
@@ -58,18 +66,13 @@ impl Listener for Entries<'_, Backend> {
             else {
                 continue;
             };
-            // SAFETY: dup accepts a descriptor number and either returns a fresh owner
-            // or rejects it. No borrow of a concurrently closing candidate is forged.
-            let copied = unsafe { dup(number) };
-            if copied < 0 {
+            let Some(copied) = sealed::dup(number) else {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() == Some(Errno::BAD_DESCRIPTOR.code().get()) {
                     continue;
                 }
-                return Err(BranchError::Second(error));
-            }
-            // SAFETY: this is the unique owner returned by the successful dup above.
-            let copied = unsafe { OwnedFd::from_raw_fd(copied) };
+                return Err(Error::Duplicate(error));
+            };
             let local = View::local(copied.as_fd(), &mut addr::Storage::empty())
                 .ok()
                 .and_then(|local| local.into_std().ok());
@@ -77,9 +80,6 @@ impl Listener for Entries<'_, Backend> {
                 return Ok(copied);
             }
         }
-        Err(BranchError::Second(io::Error::new(
-            io::ErrorKind::NotFound,
-            "bound listener",
-        )))
+        Err(Error::Missing)
     }
 }

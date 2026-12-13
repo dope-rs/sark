@@ -18,16 +18,13 @@ use common::{
     server::{MAX_CONNECTIONS, Plan, peer::Endpoint as _},
 };
 use dope::{
-    core::{
-        driver::route::KeyTag,
-        executor::{session::OBSERVE},
-    },
+    core::{driver::route::KeyTag, executor::session::OBSERVE},
     manifold::network::wire,
     manifold::{network::listener, timing::interval::Interval},
     runtime::random::HashState,
 };
 use dope_test::harness::server::Pair;
-use o3::base::cell::region::Token;
+use o3::base::cell::region::Seed;
 use sark_core::{
     deadline::{self, config},
     life::{self, audit, mode},
@@ -35,24 +32,19 @@ use sark_core::{
 use sark_fiber::Config;
 use sark_h1::server::run;
 use sark_http::{
-    h1::{codec::decode::response::Decoder, framing::ResponseBody},
+    h1::{
+        CONTINUE_100,
+        framing::ResponseBody,
+        head::{Limit, response},
+    },
     payload::response::Method,
 };
 
 #[test]
-fn pending_chunks_complete() {
+fn stream_pipelines() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            Plan::try_serve::<StreamPendingDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| Plan::serve::<StreamPendingDispatch>(plan, context, listener),
         |bind| {
             const DEPTH: usize = 16;
             let mut requests = b"GET /pipeline HTTP/1.1\r\nHost: x\r\n\r\n".repeat(DEPTH);
@@ -61,45 +53,28 @@ fn pending_chunks_complete() {
             let wire = bind
                 .try_eof(&requests, Duration::from_secs(2))
                 .expect("pipeline followed by pending stream and EOF");
-            let decoder = Decoder::new(Method::Other);
             let mut reply = wire.as_slice();
             for index in 0..=DEPTH {
-                let head = decoder
-                    .scan(reply, reply.len())
+                let head = response::State::new(reply, Method::Other, Limit::RESPONSE)
+                    .scan()
                     .expect("valid response head")
-                    .expect("complete response head");
+                    .expect("complete response head")
+                    .admit()
+                    .expect("response framing");
                 assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
-                let body = &reply[head.header_len.get() as usize..];
+                let body = &reply[head.wire_len().get() as usize..];
                 if index < DEPTH {
-                    assert!(head.payload == ResponseBody::Fixed(2));
+                    assert!(head.body() == ResponseBody::Fixed(2));
                     reply = body.strip_prefix(b"ok").expect("pipeline body");
                 } else {
-                    assert!(head.payload == ResponseBody::Chunked);
+                    assert!(head.body() == ResponseBody::Chunked);
                     assert_eq!(
                         body,
                         b"5\r\nalpha\r\n5\r\n-beta\r\n6\r\n-gamma\r\n0\r\n\r\n"
                     );
                 }
             }
-        },
-    )
-    .expect("H1 test server");
-}
 
-#[test]
-fn fixed_stream_pipeline() {
-    let (pair, plan) = Plan::isolated().expect("isolated listener");
-    pair.run(
-        |context, listener| {
-            Plan::try_serve::<StreamPendingDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                (), Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            Ok::<(), Infallible>(())
-        },
-        |bind| {
             for (method, path, length, body, next) in [
                 ("GET", "count", 4, "abcd", true),
                 ("GET", "later-count", 4, "abcd", true),
@@ -115,9 +90,9 @@ fn fixed_stream_pipeline() {
                 let response = str::from_utf8(&response).expect("ASCII response");
                 let (headers, wire) = response.split_once("\r\n\r\n").expect("response headers");
                 assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
-                let headers = headers.to_ascii_lowercase();
-                assert!(headers.lines().any(|line| line == format!("content-length: {length}")), "{headers}");
-                assert!(!headers.contains("transfer-encoding"), "{headers}");
+                let declared = format!("content-length: {length}");
+                assert!(headers.lines().any(|line| line.eq_ignore_ascii_case(&declared)), "{headers}");
+                assert!(!headers.as_bytes().windows(b"transfer-encoding".len()).any(|name| name.eq_ignore_ascii_case(b"transfer-encoding")), "{headers}");
                 let rest = wire.strip_prefix(body).expect("raw body frames");
                 if next {
                     assert!(rest.starts_with("HTTP/1.1 200 ") && rest.ends_with("\r\n\r\nok"), "{rest}");
@@ -171,40 +146,17 @@ fn streams_response() {
                     b"POST /echo HTTP/1.1\r\nHost: x\r\nx-echo: borrowed\r\nContent-Length: 11\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
                 )
                 .expect("connected socket must accept the echo headers");
-                let mut interim = Vec::new();
-                let mut chunk = [0u8; 256];
-                while !interim.ends_with(b"\r\n\r\n") {
-                    let count = sock.read(&mut chunk).expect("read 100 Continue");
-                    assert!(count > 0, "connection closed before 100 Continue");
-                    interim.extend_from_slice(&chunk[..count]);
-                }
-                assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+                let mut interim = [0; CONTINUE_100.len()];
+                sock.read_exact(&mut interim).expect("read 100 Continue");
+                assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
 
                 sock.write_all(b"hello world")
                     .expect("connected socket must accept the echo body");
-                let mut response = Vec::new();
-                while !response.ends_with(b"0\r\n\r\n") {
-                    let count = sock.read(&mut chunk).expect("read streamed echo");
-                    assert!(count > 0, "connection closed before streamed echo");
-                    response.extend_from_slice(&chunk[..count]);
-                }
-                assert!(
-                    response.windows(6).any(|window| window == b"200 OK"),
-                    "missing streamed success: {}",
-                    String::from_utf8_lossy(&response),
-                );
-                assert!(
-                    response
-                        .windows(b"x-echo: borrowed".len())
-                        .any(|window| window.eq_ignore_ascii_case(b"x-echo: borrowed")),
-                    "missing borrowed response header: {}",
-                    String::from_utf8_lossy(&response),
-                );
-                assert!(
-                    response.ends_with(b"b\r\nhello world\r\n0\r\n\r\n"),
-                    "request body was not streamed unchanged: {}",
-                    String::from_utf8_lossy(&response),
-                );
+                let mut response = String::new();
+                sock.read_to_string(&mut response).expect("streamed echo through EOF");
+                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+                assert!(response.lines().any(|line| line.eq_ignore_ascii_case("x-echo: borrowed")));
+                assert!(response.ends_with("b\r\nhello world\r\n0\r\n\r\n"));
             },
         )
         .expect("harness");
@@ -264,13 +216,13 @@ fn late_failure_closes() {
                 let samples = Cell::new(Vec::new());
                 let mut reports = Plan::try_reports(&plan).expect("retirement plan");
                 let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
-                Executor(context, layout).try_run(&mut reports, |session, domains, root| Token::scope(|brand| {
+                Executor(context, layout).try_run(&mut reports, |session, domains, root| Seed::scope(&mut (), |seed, ()| {
                         let (install, deadline) = plan.into_install(wire::Identity);
                         let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                         let prepared = install.prepare(hash, session.driver(), root.split().1.split().1.rank::<0>()).expect("listener preparation");
                         let binding = prepared.binding(session.driver().driver_ref());
                         let app = StreamFailureDispatch::try_new(
-                            brand, &state, Config::new(MAX_CONNECTIONS),
+                            seed.token(), &state, Config::new(MAX_CONNECTIONS),
                             mode::Observed::new(Observer { events: &events, snapshots: &samples, diagnostics: &faults }),
                             binding, deadline, &clock,
                         ).expect("stream app");
@@ -314,18 +266,14 @@ fn late_failure_closes() {
                 Ok::<_, Infallible>(())
             },
             |address| {
-                let mut socket = TcpStream::connect(address).expect("connect");
-                socket.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
-                let request = if version == "HTTP/1.0" {
+                let request = if version == "HTTP/1.0" || method == "HEAD" {
                     format!("{method} {path} {version}\r\nHost: stream\r\nConnection: close\r\n\r\n")
-                } else if method == "HEAD" {
-                    format!("HEAD {path} HTTP/1.1\r\nHost: stream\r\nConnection: close\r\n\r\n")
                 } else {
                     format!("GET {path} HTTP/1.1\r\nHost: stream\r\n\r\nGET /later HTTP/1.1\r\nHost: stream\r\nConnection: close\r\n\r\n")
                 };
-                socket.write_all(request.as_bytes()).expect("request");
-                let mut response = String::new();
-                socket.read_to_string(&mut response).expect("real EOF after response");
+                let wire = address.try_eof(request.as_bytes(), Duration::from_secs(3))
+                    .expect("real EOF after response");
+                let response = str::from_utf8(&wire).expect("response text");
                 if version == "HTTP/1.0" && method != "HEAD" {
                     assert_eq!(
                         response.as_bytes(),

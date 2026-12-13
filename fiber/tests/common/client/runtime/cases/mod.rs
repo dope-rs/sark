@@ -1,3 +1,4 @@
+use dope_fiber::session::Drive as _;
 use std::{iter, net::SocketAddr, num::NonZero, time::Duration};
 
 use dope::core::{
@@ -59,18 +60,22 @@ impl Flavor {
         Ok(codes)
     }
 
-    fn fetch_pair<'app, 'd: 'app, D: executor::raw::App<'d>, C: sark_client::Request<'app, 'd>>(
+    fn fetch_reuse<'app, 'd: 'app, D: executor::raw::App<'d>, C: sark_client::Request<'app, 'd>>(
         app: &mut session::App<'_, '_, 'd, D, Shutdown>,
         client: &C,
         start: clock::Deadline<'d>,
         gap: Duration,
-    ) -> Result<[u16; 2], Exchange<'d>>
+    ) -> Result<[u16; 3], Exchange<'d>>
     where
         Exchange<'d>: From<C::Error>,
     {
         let next = start.try_add(gap).map_err(Exchange::Clock)?;
-        let mut codes = [0; 2];
-        for (code, (path, now)) in codes.iter_mut().zip([("/first", start), ("/second", next)]) {
+        let tick = next
+            .try_add(Duration::from_nanos(1))
+            .map_err(Exchange::Clock)?;
+        let mut codes = [0; 3];
+        let calls = [("/first", start), ("/second", next), ("/third", tick)];
+        for (code, (path, now)) in codes.iter_mut().zip(calls) {
             let reply = app
                 .drive(now, client.send_with(Method::GET, path, &[], &[]))
                 .map_err(Exchange::Drive)?
@@ -111,21 +116,27 @@ impl Flavor {
         }
     }
 
-    pub fn pair(self, addr: SocketAddr, config: Config, gap: Duration) -> Result<[u16; 2], String> {
+    pub fn reuse(
+        self,
+        addr: SocketAddr,
+        config: Config,
+        gap: Duration,
+    ) -> Result<[u16; 3], String> {
         let offset = Duration::from_millis(1);
         match self {
             Self::Fixed => pools::Plan::new(addr, config, 1, 1)
                 .map_err(|error| diagnostic(Failure::Config(error)))?
                 .enter_at(
+                    (),
                     offset,
-                    |app, start| {
+                    |app, (start, _)| {
                         app.app
                             .drive(start, app.handle.wait_active())
                             .map_err(Exchange::Drive)
                             .and_then(|ready| {
                                 ready.map_err(|error| Exchange::Wait(WaitError::Connector(error)))
                             })
-                            .and_then(|()| Self::fetch_pair(app.app, &app.handle, start, gap))
+                            .and_then(|()| Self::fetch_reuse(app.app, &app.handle, start, gap))
                             .map_err(diagnostic)
                     },
                     &mut Shutdown,
@@ -133,9 +144,10 @@ impl Flavor {
             Self::OnDemand => origins::Plan::new(config, 1, 1, 1)
                 .map_err(|error| diagnostic(Failure::DynamicPort(error)))?
                 .enter_at(
+                    (),
                     offset,
-                    |app, start| {
-                        Self::fetch_pair(app.app, &app.handle, start, gap).map_err(diagnostic)
+                    |app, (start, _)| {
+                        Self::fetch_reuse(app.app, &app.handle, start, gap).map_err(diagnostic)
                     },
                     &mut Shutdown,
                 )?,

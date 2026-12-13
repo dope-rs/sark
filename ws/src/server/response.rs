@@ -1,4 +1,4 @@
-use o3::buffer::write::{self, Sink as _, consume};
+use o3::buffer::write::{self, Pair, consume};
 
 use crate::{frame::Frame, inbound, server::Single};
 
@@ -31,17 +31,13 @@ impl<'a> Response<'a> {
         mut write: write::raw::Slice<'a, &'a mut usize>,
         accept: &[u8; 28],
     ) -> Result<(), consume::Error> {
-        const PREFIX: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ";
-        const SUFFIX: &[u8] = b"\r\n\r\n";
-        consume::Error::check(
-            PREFIX.len() + accept.len() + SUFFIX.len(),
-            write.remaining(),
-        )?;
-        write.write_slices([PREFIX, accept, SUFFIX])
+        let prefix = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ";
+        Pair::try_new(&mut write, prefix, accept, b"\r\n\r\n", &[])?.commit();
+        Ok(())
     }
 
     fn put(&mut self, opcode: u8, data: &[u8]) -> Result<(), consume::Error> {
-        write::Init::try_init(&mut self.write, &Frame::server(opcode, data))
+        Frame::server(opcode, data).try_write(&mut self.write)
     }
 
     pub(super) fn try_reply<'p>(

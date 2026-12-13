@@ -1,7 +1,9 @@
 use dope::core::dope_sys::io::reactor::event::Report;
+use dope_fiber::session::Drive as _;
 use std::{net::SocketAddr, time::Duration};
 
-use dope::core::executor::{self, session, task::Fiber};
+use dope::core::executor::{self, session};
+use dope_fiber::task::Fiber;
 use sark_client::Client;
 use sark_client::protocol::response::Event;
 use sark_http::method::Method;

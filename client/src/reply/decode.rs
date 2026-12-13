@@ -52,7 +52,8 @@ impl<'d> Decoder<'d> {
         for check in checks {
             check.check().map_err(Checked::Check)?;
         }
-        if response.coding != Some(Coding::Gzip) {
+        let coding = response.coding;
+        if coding != Some(Coding::Gzip) {
             return Ok(response);
         }
         let gunzip = token.borrow_mut(&self.gunzip);
@@ -63,21 +64,21 @@ impl<'d> Decoder<'d> {
             Err(Checked::Work(error)) => Err(Checked::Work(inflate::DecodeError::Stream(error))),
             Err(Checked::Check(error)) => return Err(Checked::Check(error)),
         };
-        match decoded {
+        response.coding = match decoded {
             Ok(output) => {
                 let owner = storage::NonEmpty::try_new(storage::Shared::from(output)).ok();
                 response
                     .body
                     .try_replace(owner)
                     .map_err(|rejected| Checked::Work(crate::reply::segment_error(rejected)))?;
-                response.coding = None;
+                None
             }
-            Err(Checked::Work(error)) if self.policy == Policy::Strict => {
+            Err(Checked::Work(_)) if self.policy == Policy::Lenient => coding,
+            Err(Checked::Work(error)) => {
                 return Err(Checked::Work(crate::Error::Decompression(error)));
             }
-            Err(Checked::Work(_)) => {}
             Err(Checked::Check(error)) => return Err(Checked::Check(error)),
-        }
+        };
         for check in checks {
             check.check().map_err(Checked::Check)?;
         }

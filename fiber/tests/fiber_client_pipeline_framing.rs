@@ -1,3 +1,4 @@
+use dope_fiber::session::Drive as _;
 pub mod common;
 
 use common::client::Shutdown;
@@ -22,15 +23,9 @@ fn pipelined_request() {
             |acceptor| {
                 let conn_io = acceptor.accept().map_err(Error::Io)?;
                 let mut conn = Conn::new(&conn_io);
-                {
-                    let request = conn.try_request()?.expect("HEAD request");
-                    assert_eq!(request.method(), "HEAD");
-                    assert_eq!(request.target(), "/head");
-                }
-                {
-                    let request = conn.try_request()?.expect("GET request");
-                    assert_eq!(request.method(), "GET");
-                    assert_eq!(request.target(), "/get");
+                for expected in [("HEAD", "/head"), ("GET", "/get")] {
+                    let request = conn.try_request()?.expect("pipelined request");
+                    assert_eq!((request.method(), request.target()), expected);
                 }
                 conn.write_all(PIPELINED_RESPONSES).map_err(Error::Io)?;
                 Ok::<_, Error>(())
@@ -38,20 +33,13 @@ fn pipelined_request() {
             |peer| {
                 let (head, get) = pipeline::Capture::run(flavor, peer.addr(), &mut Shutdown)
                     .expect("HTTP client execution");
+                assert_eq!((head.data, head.trailers), (0, 0));
+                assert_eq!((head.early_hints, head.status), (1, Some(200)));
+                assert_eq!((get.informational, get.trailers), (0, 0));
                 assert_eq!(
-                    head.data + head.trailers,
-                    0,
-                    "HEAD response published payload events"
+                    (get.status, get.body.as_slice()),
+                    (Some(201), b"ok".as_slice())
                 );
-                assert_eq!(head.early_hints, 1, "103 response count");
-                assert_eq!(head.status, Some(200), "HEAD final status");
-                assert_eq!(
-                    get.informational + get.trailers,
-                    0,
-                    "GET response published an unexpected event"
-                );
-                assert_eq!(get.status, Some(201), "GET final status");
-                assert_eq!(get.body.as_slice(), b"ok", "GET body");
                 peer.finish()
                     .expect("peer thread")
                     .expect("finish pipelined HEAD peer");
@@ -89,7 +77,7 @@ fn orders_informational() -> Result<(), peer::Run> {
                 |app| {
                     let response = app
                         .app
-                        .drive((),app.handle.get("/continue-buffered"))
+                        .drive((), app.handle.get("/continue-buffered"))
                         .expect("drive HTTP request")
                         .expect("HTTP response");
                     assert_eq!(response.status().as_u16(), 200);

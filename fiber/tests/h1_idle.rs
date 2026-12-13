@@ -1,3 +1,4 @@
+use dope_fiber::session::Drive as _;
 pub mod common;
 
 use dope_test::harness::Executor;
@@ -11,14 +12,10 @@ use std::{
 
 use common::{
     route::keep::{KeepAliveDispatch, events::Log},
-    server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, Plan},
+    server::{DATE_UPDATER_ID, MAX_CONNECTIONS, Plan},
 };
 use dope::{
-    core::{
-        driver::route::KeyTag,
-        executor::{session::PROPAGATE, task::PollFn},
-        io::socket::Listener,
-    },
+    core::{driver::route::KeyTag, executor::session::PROPAGATE, io::socket::Listener},
     manifold::{
         network::{
             listener::{Domain, Watch},
@@ -28,6 +25,7 @@ use dope::{
     },
     runtime::random::HashState,
 };
+use dope_fiber::task::PollFn;
 use sark_core::life::mode;
 use sark_fiber::Config;
 use sark_h1::server::{deadline::policies, run};
@@ -39,86 +37,27 @@ const WALL: Duration = Duration::from_secs(5);
 const SETTLE: usize = 256;
 const PING: &[u8] = b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n";
 
-struct Stage<'a> {
-    pump: &'a mut dyn FnMut(Duration, &mut dyn FnMut() -> bool),
-    events: &'a Cell<Vec<&'static str>>,
-    socket: TcpStream,
-}
-
-impl Stage<'_> {
-    fn count(&self, name: &str) -> usize {
-        let events = self.events.take();
-        let hits = events.iter().filter(|event| **event == name).count();
-        self.events.set(events);
-        hits
-    }
-
-    fn until(&mut self, at: Duration, name: &str, hits: usize) {
-        let events = self.events;
-        (self.pump)(at, &mut || {
-            let seen = events.take();
-            let done = seen.iter().filter(|event| **event == name).count() >= hits;
-            events.set(seen);
-            done
-        });
-    }
-
-    fn settle(&mut self, at: Duration) {
-        let mut turns = 0;
-        (self.pump)(at, &mut || {
-            turns += 1;
-            turns > SETTLE
-        });
-    }
-
-    fn open(&mut self, at: Duration) {
-        self.settle(at);
-        assert_eq!(self.count("session-closed"), 0, "open at {at:?}");
-    }
-
-    fn closed(&mut self, at: Duration) {
-        self.until(at, "session-closed", 1);
-        self.settle(at);
-    }
-
-    fn ping(&mut self, at: Duration, serial: usize) {
-        self.socket.write_all(PING).expect("request");
-        self.until(at, "exchange-retired", serial);
-        self.settle(at);
-        let mut response = [0; 512];
-        let read = self.socket.read(&mut response).expect("response");
-        assert!(response[..read].starts_with(b"HTTP/1.1 200 "), "{serial}");
-        assert!(response[..read].ends_with(b"pong"), "{serial}");
-    }
-
-    fn tail(&mut self) -> Vec<u8> {
-        let mut rest = Vec::new();
-        self.socket.read_to_end(&mut rest).expect("orderly close");
-        rest
-    }
-
-    fn pending(&mut self) {
-        self.socket.set_nonblocking(true).expect("nonblocking");
-        let mut byte = [0];
-        let outcome = self.socket.read(&mut byte);
-        assert!(
-            matches!(&outcome, Err(cause) if cause.kind() == ErrorKind::WouldBlock),
-            "{outcome:?}",
-        );
-        self.socket.set_nonblocking(false).expect("blocking");
+#[test]
+fn input_deadlines() {
+    let first = IDLE - TICK;
+    let second = first + IDLE - TICK;
+    for (pings, partial) in [
+        ([].as_slice(), None),
+        (&[Duration::from_secs(7)], None),
+        (&[first, second], None),
+        (&[], Some(Duration::from_secs(3))),
+    ] {
+        expire(pings, partial);
     }
 }
 
-fn serve<D>(policy: D, script: impl FnOnce(&mut Stage<'_>))
-where
-    D: for<'d> policies::Policy<'d, KeyTag<HTTP_LISTENER_ID>>,
-{
+fn expire(pings: &[Duration], partial: Option<Duration>) {
     let listener = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let address = listener.local_addr();
     let (plan, clock, layout) = Plan::new(address, HEAD)
         .build()
         .with_bound(listener)
-        .policy(policy)
+        .policy(policies::Input)
         .prepare()
         .expect("plan");
     let mut reports = Plan::reports(layout);
@@ -152,14 +91,26 @@ where
             let root = run::Root::new(listener, &clock, date);
             PROPAGATE
                 .run(session, root, (start, WALL), |app| {
-                    let socket = TcpStream::connect(address).expect("connect");
+                    let mut socket = TcpStream::connect(address).expect("connect");
                     socket.set_read_timeout(Some(WALL)).expect("read deadline");
-                    let mut pump = |offset: Duration, done: &mut dyn FnMut() -> bool| {
+                    let mut seen = 0;
+                    let mut pump = |offset: Duration, event: Option<&str>| {
                         let at = start.try_add(offset).expect("injected time");
+                        let mut turns = 0;
                         app.drive(
                             (at, WALL),
                             PollFn::new(|context| {
-                                if done() {
+                                let ready = if let Some(name) = event {
+                                    let log = events.take();
+                                    let found = log[seen..].contains(&name);
+                                    seen = log.len();
+                                    events.set(log);
+                                    found
+                                } else {
+                                    turns += 1;
+                                    turns > SETTLE
+                                };
+                                if ready {
                                     return Poll::Ready(());
                                 }
                                 context.wake();
@@ -168,63 +119,43 @@ where
                         )
                         .expect("server turn");
                     };
-                    let mut stage = Stage {
-                        pump: &mut pump,
-                        events: &events,
-                        socket,
+                    let open = || {
+                        let log = events.take();
+                        assert!(!log.contains(&"session-closed"));
+                        events.set(log);
                     };
-                    stage.until(Duration::ZERO, "session-opened", 1);
-                    script(&mut stage);
+                    pump(Duration::ZERO, Some("session-opened"));
+                    for &at in pings {
+                        socket.write_all(PING).expect("request");
+                        pump(at, Some("exchange-retired"));
+                        pump(at, None);
+                        let mut response = [0; 512];
+                        let read = socket.read(&mut response).expect("response");
+                        assert!(response[..read].starts_with(b"HTTP/1.1 200 "));
+                        assert!(response[..read].ends_with(b"pong"));
+                    }
+                    let deadline = if let Some(at) = partial {
+                        socket.write_all(&PING[..9]).expect("partial head");
+                        pump(at, None);
+                        open();
+                        at + HEAD
+                    } else {
+                        pings.last().copied().unwrap_or_default() + IDLE
+                    };
+                    pump(deadline - TICK, None);
+                    open();
+                    if partial.is_none() && pings.len() < 2 {
+                        socket.set_nonblocking(true).expect("nonblocking");
+                        let read = socket.read(&mut [0]);
+                        assert!(matches!(read, Err(e) if e.kind() == ErrorKind::WouldBlock));
+                        socket.set_nonblocking(false).expect("blocking");
+                    }
+                    pump(deadline, Some("session-closed"));
+                    pump(deadline, None);
+                    assert_eq!(socket.read(&mut [0]).expect("orderly close"), 0);
                 })
                 .expect("runtime");
         })
         .expect("topology");
     assert_eq!(audits.get(), None);
-}
-
-#[test]
-fn silent_connection_closes() {
-    serve(policies::Input, |stage| {
-        stage.open(IDLE - TICK);
-        stage.pending();
-        stage.closed(IDLE);
-        assert_eq!(stage.tail(), b"");
-    });
-}
-
-#[test]
-fn idle_keepalive_closes() {
-    let served = Duration::from_secs(7);
-    serve(policies::Input, |stage| {
-        stage.ping(served, 1);
-        stage.open(served + IDLE - TICK);
-        stage.pending();
-        stage.closed(served + IDLE);
-        assert_eq!(stage.tail(), b"");
-    });
-}
-
-#[test]
-fn activity_rearms_idle() {
-    let first = IDLE - TICK;
-    let second = first + IDLE - TICK;
-    serve(policies::Input, |stage| {
-        stage.ping(first, 1);
-        stage.ping(second, 2);
-        stage.open(second + IDLE - TICK);
-        stage.closed(second + IDLE);
-        assert_eq!(stage.tail(), b"");
-    });
-}
-
-#[test]
-fn partial_head() {
-    let began = Duration::from_secs(3);
-    serve(policies::Input, |stage| {
-        stage.socket.write_all(&PING[..9]).expect("partial head");
-        stage.open(began);
-        stage.open(began + HEAD - TICK);
-        stage.closed(began + HEAD);
-        assert_eq!(stage.tail(), b"");
-    });
 }

@@ -1,5 +1,5 @@
-use crate::output::Output;
 use core::fmt::NumBuffer;
+use sark_fiber::run::Log;
 use std::{
     num::{IntErrorKind, ParseIntError},
     str::{self, Utf8Error},
@@ -64,7 +64,7 @@ impl Error {
             op.kind(),
             rollback.kind()
         );
-        match Output::try_write(details) {
+        match Log::try_write(details) {
             Ok(()) => Self::Rollback,
             Err(_) => Self::Diagnostic,
         }
@@ -125,7 +125,7 @@ pub(super) fn one(prefix: &str, row: UserView<'_>) -> Result<String, Error> {
     Ok(text)
 }
 
-pub(super) fn list(rows: &Collection<'_, '_, User>) -> Result<String, Error> {
+pub(super) fn list(rows: &Collection<'_, '_, User, PG_CONNECTOR_ID>) -> Result<String, Error> {
     let mut text = String::new();
     let usage = rows.usage();
     let max = usage

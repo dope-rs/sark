@@ -1,10 +1,10 @@
 use std::convert::Infallible;
 
 use dope::core::driver::{self, route::Identity, schedule::app};
-use dope_fiber::reply::{self, order::Depth};
+use dope_fiber::reply::{order::Depth, store};
 use o3::{
     base::{cell::region, time::Positive},
-    depot::{self, arena::slab, queue::links},
+    depot::{arena::slab, queue::links},
 };
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
     exchange::net::reuse,
     exchange::net::{
         self, Lane,
-        pools::{Entry, Pool, State, sealed::row},
+        pools::{Entry, Pool, State},
     },
 };
 
@@ -23,14 +23,14 @@ pub(crate) struct Bound<
     ID: Identity,
     Tag: net::PoolTag<'d, ID>,
     E = Infallible,
-    F: report::raw::Policy<E> = report::Never,
+    F: report::Policy<E> = report::Never,
 > {
     pub(in crate::exchange::net::pools) owner: &'s Pool<'d, ID, Tag, E, F>,
-    pub(in crate::exchange::net::pools) index: reply::raw::LaneIndex,
+    pub(in crate::exchange::net::pools) index: links::raw::Key<'d, Tag::Path>,
     pub(in crate::exchange::net::pools) tag: Tag,
 }
 
-impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<E>>
+impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::Policy<E>>
     Bound<'s, 'd, ID, Tag, E, F>
 {
     pub(crate) fn maintain(
@@ -38,25 +38,19 @@ impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<
         work: app::Work<'_, 'd>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<Tag> {
-        let lane = owner.responses.maintain(work, token)?.index();
-        let (_, tag) = row(&owner.entries, lane).ready()?;
-        owner.bind(lane, tag).available()
+        let key = owner.responses.maintain(work, token)?;
+        let (_, tag) = owner.entries.get(key).ready()?;
+        owner.bind(key, tag).available()
     }
 
-    pub(in crate::exchange::net::pools) fn entry(
-        &self,
-    ) -> &'s depot::raw::Node<Entry<'d, ID, Tag, F::State<'d>>> {
-        row(&self.owner.entries, self.index)
+    pub(in crate::exchange::net::pools) fn entry(&self) -> &'s Entry<'d, ID, Tag, E, F> {
+        self.owner.entries.get(self.index)
     }
 
-    /// The lane borrows the arena that admitted this connection.
-    pub(crate) fn lane(&self) -> Lane<'s, 'd, F::Stored> {
-        reply::raw::Arena::lane(unsafe {
-            depot::raw::Proof::new((&self.owner.responses, self.index))
-        })
+    pub(crate) fn lane(&self) -> Lane<'s, 'd, F::Stored, Tag::Path> {
+        self.owner.responses.lane(self.index)
     }
 
-    /// The entry and reply arena retire all stored errors before their report pool drops.
     pub(in crate::exchange::net::pools) fn arm(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
@@ -64,7 +58,7 @@ impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<
     where
         E: 's,
     {
-        unsafe { F::arm(&self.owner.reports, &self.entry().report, token) }
+        F::arm(&self.owner.reports, &self.entry().report, token)
     }
 
     pub(in crate::exchange::net) fn submit(self, policy: reuse::Policy) -> Option<Tag> {
@@ -83,7 +77,7 @@ impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<
         let reply = self.lane();
         let depth = match cause {
             Some(cause) => reply.fail_one(driver.region_token(), cause),
-            None => reply::raw::Push::new(reply, driver.region_token()).complete(),
+            None => store::Push::new(reply, driver.region_token()).complete(),
         };
         let access = entry
             .admission
@@ -100,7 +94,7 @@ impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<
     ) {
         let depth = self.lane().depth(token);
         if let Some(tag) = self.finish(token, depth) {
-            net.waiters.wake(tag);
+            tag.wake(&net.waiters);
         }
     }
 
@@ -130,32 +124,12 @@ impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<
     }
 
     pub(in crate::exchange::net::pools) fn enqueue(&self) -> Tag {
-        let index = links::Index::from(self.index);
-        let hook = self.entry().hook();
-        if !index.is_linked(hook) {
-            unsafe {
-                self.tag.head(&self.owner.origins).link_back::<0, _>(
-                    &self.owner.entries[..],
-                    index,
-                    hook,
-                );
-            }
-        }
+        self.owner.entries.push_if_idle(self.tag.head(), self.index);
         self.tag
     }
 
     pub(in crate::exchange::net::pools) fn remove(&self) {
-        let index = links::Index::from(self.index);
-        let hook = self.entry().hook();
-        if index.is_linked(hook) {
-            unsafe {
-                self.tag
-                    .head(&self.owner.origins)
-                    .detach_hook::<false, 0, _>(&self.owner.entries[..], index, hook)
-            }
-            .0
-            .idle();
-        }
+        self.owner.entries.remove(self.index);
     }
 
     pub(in crate::exchange::net) fn seal(&self) {

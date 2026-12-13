@@ -1,7 +1,8 @@
+use dope_fiber::task::time::sleep::TimerExt as _;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-use dope::core::driver::schedule::clock::timer::Timer;
-use dope::core::executor::task::{Fiber, time::sleep};
+use dope::core::driver::schedule::clock::timer::{Timer, delay};
+use dope_fiber::task::Fiber;
 use o3::buffer::{
     storage,
     write::{self, SpareExt as _},
@@ -18,12 +19,13 @@ pub struct State {
     pub body: Cell<Option<storage::Shared>>,
     pub header: Cell<Option<[u8; 28]>>,
     pub invalid: Cell<bool>,
-    pub sleep: Cell<Option<sleep::Error>>,
+    pub sleep: Cell<Option<delay::Error>>,
     pub stream: Rc<Trace>,
+    pub duplex_drops: Cell<usize>,
 }
 
 impl State {
-    pub fn observed(&self) -> (bool, Option<sleep::Error>) {
+    pub fn observed(&self) -> (bool, Option<delay::Error>) {
         (self.invalid.get(), self.sleep.get())
     }
 

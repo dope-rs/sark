@@ -1,13 +1,26 @@
 use sark_http::{
-    h1::{
-        codec::decode::response,
-        head::{Limit, ParseError, response::State},
-    },
+    h1::head::{Limit, ParseError, response::State},
     payload::response::Method,
 };
-use sark_ws::upgrade::{self, response::Admission};
-pub const RESPONSE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+use sark_ws::{
+    client::Fault,
+    upgrade::{self, response::Admission},
+};
+
+pub const RESPONSE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
 pub const ACCEPT: &[u8; 28] = b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+#[derive(Clone, Copy, Debug)]
+pub enum Exchange {
+    OpenTail,
+    FrameTail,
+    Framing,
+    Interim,
+    BadAccept,
+    BadField,
+    TooMany,
+}
+
 pub const INVALID_FIELDS: [(&[u8], upgrade::FieldError); 5] = [
     (
         b" \th2c/1, \tbad name/v/v",
@@ -43,40 +56,28 @@ pub const RETAINED_FIELDS: [(Option<&[u8]>, upgrade::Error); 3] = [
     (Some(b"websocket"), upgrade::Error::Connection),
 ];
 
-pub enum Error {
-    Decode(response::Error<upgrade::Error>),
-    Incomplete { actual: usize },
-    Handshake(upgrade::Error),
-}
-
 pub trait Admit {
-    fn try_admit(&self) -> Result<[u8; 28], Error>;
+    fn try_admit(&self) -> Result<[u8; 28], Fault>;
 }
 
 impl Admit for [u8] {
-    fn try_admit(&self) -> Result<[u8; 28], Error> {
+    fn try_admit(&self) -> Result<[u8; 28], Fault> {
         let mut parser = State::new(self, Method::Other, Limit::RESPONSE.with_bytes(usize::MAX));
         let mut fields = Admission::default();
         let mut progress = parser.progress();
-        while let Some(field) = progress
-            .read()
-            .map_err(response::Error::Head)
-            .map_err(Error::Decode)?
-        {
+        while let Some(field) = progress.read().map_err(Fault::Head)? {
             fields
                 .push(field.name(), field.value())
                 .map_err(ParseError::Sink)
-                .map_err(response::Error::Head)
-                .map_err(Error::Decode)?;
+                .map_err(Fault::Head)?;
         }
         let head = progress
             .parts()
-            .ok_or(Error::Incomplete { actual: self.len() })?
+            .ok_or(Fault::OpenTail { actual: self.len() })?
             .admit()
-            .map_err(response::Error::Framing)
-            .map_err(Error::Decode)?;
+            .map_err(Fault::Framing)?;
         fields
             .finish(head.version(), head.status(), head.control().connection())
-            .map_err(Error::Handshake)
+            .map_err(Fault::Handshake)
     }
 }

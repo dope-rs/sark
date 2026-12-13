@@ -18,40 +18,26 @@ impl State {
 
     pub(super) fn push(&mut self, value: &[u8]) -> Result<(), Error> {
         let mut next = *self;
-        let mut cursor = 0;
         for raw in value.split(|byte| *byte == b',') {
-            let ows = raw
-                .iter()
-                .take_while(|byte| matches!(byte, b' ' | b'\t'))
-                .count();
             let item = field::Error::trim_ows(raw);
-            let base = cursor + ows;
-            cursor += raw.len();
-            if cursor < value.len() {
-                cursor += 1;
-            }
             if item.is_empty() {
                 continue;
             }
-            let split = item
-                .iter()
-                .position(|byte| *byte == b'/')
-                .map(|index| (&item[..index], &item[index + 1..]));
-            let (protocol, version) = match split {
-                Some((protocol, version)) => {
-                    let start = base + protocol.len() + 1;
+            let (protocol, version) = match item.iter().position(|byte| *byte == b'/') {
+                Some(index) => {
+                    let version = &item[index + 1..];
                     if let Some(offset) = version.iter().position(|byte| *byte == b'/') {
                         return Err(Error::Field(FieldError::Slash {
-                            offset: start + offset,
+                            offset: start(value, version) + offset,
                         }));
                     }
-                    (protocol, Some((version, start)))
+                    (&item[..index], Some(version))
                 }
                 None => (item, None),
             };
-            validate(protocol, base, Part::Protocol)?;
-            if let Some((version, start)) = version {
-                validate(version, start, Part::Version)?;
+            validate(value, protocol, Part::Protocol)?;
+            if let Some(version) = version {
+                validate(value, version, Part::Version)?;
             }
             next.0 |= Self::PRESENT;
             if item.eq_ignore_ascii_case(b"websocket") {
@@ -78,17 +64,22 @@ impl State {
     }
 }
 
-fn validate(value: &[u8], offset: usize, part: Part) -> Result<(), Error> {
+fn start(field: &[u8], part: &[u8]) -> usize {
+    part.as_ptr().addr() - field.as_ptr().addr()
+}
+
+fn validate(field: &[u8], value: &[u8], part: Part) -> Result<(), Error> {
     let bad = value
         .iter()
         .copied()
         .enumerate()
         .find(|item| !field::Error::is_name_byte(item.1));
-    let (offset, byte) = match bad {
-        Some((index, byte)) => (offset + index, Some(byte)),
-        None if value.is_empty() => (offset, None),
+    let (index, byte) = match bad {
+        Some((index, byte)) => (index, Some(byte)),
+        None if value.is_empty() => (0, None),
         None => return Ok(()),
     };
+    let offset = start(field, value) + index;
     Err(Error::Field(match part {
         Part::Protocol => FieldError::Protocol { offset, byte },
         Part::Version => FieldError::Version { offset, byte },

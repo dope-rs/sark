@@ -5,23 +5,51 @@ use common::h3::{
     proof::{CancelAction, Dispatch, Readiness, request::Spec},
     sessions::{self, Scenario},
 };
-use sark_core::{deadline::control, life::Event};
+use sark_core::deadline::control;
 use sark_h3::conn::options::{Config, Egress};
+
+#[test]
+fn failed_inline_body() {
+    use o3::buffer::{storage::BuildError, write::consume};
+    use sark_h3::{conn, frame};
+    use std::num::NonZero;
+
+    let cause = BuildError::Build(consume::Error::new(NonZero::new(3).expect("fragment"), 1));
+    let mut failed = Spec::new(b"/async/broken", b"");
+    failed.expect.error = Some(frame::ErrorCode::Internal);
+    let (proof, errors) = Scenario::new(
+        "inline body failure",
+        [failed, Spec::quick(Dispatch::AfterFailure)],
+    )
+    .diagnostics(Config::default())
+    .expect("inline body failure");
+    assert_eq!(errors, [format!("{:?}", conn::Error::Build(cause))]);
+    assert_eq!(proof.stream.heads.get(), 0);
+    assert_eq!(proof.facts.rows[0].reply.status_ok, None);
+    assert!(proof.replies.bodies[0].is_empty());
+    assert_eq!(proof.facts.commits(), 1);
+    assert!(proof.facts.rows[1].order.commit.is_some());
+    assert!(proof.cancel.followup);
+}
 
 #[test]
 fn resident_body() {
     let mut request = Spec::new(b"/resident", b"").serves(RESIDENT);
-    request.expect.field = Some((b"content-length", b"4097"));
-    for (writes, expected) in [(1024, RESIDENT.len()), (2, 0)] {
-        let mut config = Config::default();
-        config.egress.write_capacity = writes;
+    request.expect.field = Some((b"content-length", b"67294"));
+    let base = Config::default();
+    let mut slots = Config::default();
+    slots.egress.write_capacity = 2;
+    let mut wire = Config::default();
+    wire.egress.wire_bytes = 65_536;
+    wire.egress.resident_bytes = 262_144;
+    for (config, expected) in [(base, RESIDENT.len()), (slots, 0), (wire, 0)] {
         let (proof, errors) = Scenario::new("resident response", [request])
             .diagnostics(config)
             .expect("resident response");
         assert!(errors.is_empty());
-        assert!(proof.trace.events.iter().any(|event| {
-            matches!(event, Event::ResponseCommitted { body_bytes, .. } if *body_bytes == expected)
-        }));
+        assert_eq!(proof.stream.calls.get(), 1);
+        assert_eq!(proof.facts.commits(), 1);
+        assert_eq!(proof.facts.rows[0].response.body_bytes, expected);
     }
 }
 
@@ -64,47 +92,75 @@ fn stream_quota_isolation() {
     )
     .run()
     .expect("H3 scenario");
-    let admitted = proof
-        .trace
-        .events
+    let rows = &proof.facts.rows;
+    let first = rows
         .iter()
-        .take_while(|event| !matches!(event, Event::ExchangeRetired(_)))
-        .filter(|event| matches!(event, Event::TaskAdmitted(_)));
+        .filter_map(|row| row.order.retired)
+        .min()
+        .expect("retirement");
+    let admitted = rows
+        .iter()
+        .filter_map(|row| row.order.task)
+        .filter(|order| *order < first);
     assert_eq!(admitted.count(), 2);
 }
 
 #[test]
-fn terminal_chunk_pressure() {
-    fin_pressure(b"/async/stream/terminal", 2, (6, 0)).expect("terminal chunk");
+fn cancelled_qpack_group() {
+    let (proof, errors) = Scenario::pending_head(
+        Some(CancelAction::QpackLateInsert),
+        true,
+        3,
+        usize::MAX,
+        usize::MAX,
+    )
+    .expect("deferred QPACK group");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(proof.is_cancelled() && proof.cancel.followup);
+    assert_eq!(proof.cancel.feedback, Some(1));
+    assert_eq!(proof.stream.heads.get(), 2);
+    assert_eq!(proof.facts.rows[0].reply.status_ok, None);
+    assert!(proof.replies.bodies[0].is_empty());
+    let [stopped, blocker, reused] = proof.facts.rows.as_slice() else {
+        unreachable!("requests")
+    };
+    assert!(stopped.order.commit.is_none());
+    assert_eq!(stopped.response.ownership.copies, 0);
+    assert_eq!(blocker.response.linked.logical, 0);
+    assert_ne!(reused.response.linked.logical, 0);
+    assert!(blocker.order.task.is_some());
+    let retired = stopped.order.retired.expect("stopped retirement");
+    let admitted = reused.order.task.expect("reused admission");
+    assert!(retired < admitted, "retirement before fresh admission");
+    assert!(
+        admitted < blocker.order.retired.expect("blocker retirement"),
+        "blocker remains resident"
+    );
+    assert_eq!(proof.replies.bodies[2], b"q");
 }
 
 #[test]
-fn standalone_fin_pressure() {
-    fin_pressure(b"/async/stream/eof", 3, (7, 1)).expect("standalone FIN");
-}
-
-fn fin_pressure(path: &[u8], capacity: usize, read: (usize, usize)) -> Result<(), String> {
-    use sark_http::owner::{Change, cause::Acquire};
-
-    let mut request = Spec::new(path, &[b'x'; 697]).serves(&[b'x'; 2091]);
-    request.read_after_polls = Some(read);
-    let (proof, errors) = sessions::qpack(
-        Scenario::new("stream-fin-pressure", [request]),
-        Egress {
-            write_capacity: capacity,
-            ..Default::default()
-        },
-        "stream FIN",
-        control::Disabled,
-    )?;
-    assert!(errors.is_empty());
-    assert_eq!(proof.requests[0].read_after_polls, Some((0, 0)));
-    proof.stream_count(read.0, 1);
-    let admitted = proof.trace.events.iter().filter(|event| {
-        matches!(event, Event::ResponseOwnership(effect)
-            if effect.change() == Change::StagingAcquired(Acquire::StreamChunk))
-    });
-    assert_eq!(admitted.count(), 3);
+fn fin_pressure() -> Result<(), String> {
+    for (path, slots, read) in [
+        (b"/async/stream/terminal".as_slice(), 2, (6, 0)),
+        (b"/async/stream/eof", 3, (7, 1)),
+    ] {
+        let mut request = Spec::new(path, &[b'x'; 697]).serves(&[b'x'; 2091]);
+        request.read_after_polls = Some(read);
+        let (proof, errors) = sessions::qpack(
+            Scenario::new("stream-fin-pressure", [request]),
+            Egress {
+                write_capacity: slots,
+                ..Default::default()
+            },
+            "stream FIN",
+            control::Disabled,
+        )?;
+        assert!(errors.is_empty());
+        assert_eq!(proof.requests[0].read_after_polls, Some((0, 0)));
+        proof.stream_count(read.0, 1);
+        assert_eq!(proof.facts.rows[0].response.ownership.chunks, 3);
+    }
     Ok(())
 }
 

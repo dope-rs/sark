@@ -1,3 +1,5 @@
+dope_fiber::probe!(dope_fiber);
+
 mod echo;
 pub use echo::Echo;
 mod mask;

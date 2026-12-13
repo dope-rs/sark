@@ -6,15 +6,14 @@ use std::{
     task::Poll,
 };
 
-use dope::core::executor::task::{self, context::PollCall};
 use dope::core::{BranchError, platform::affinity::Cpu};
+use dope_fiber::task::{self, context::PollCall};
 
 mod error;
 use error::Error;
 pub mod input;
 mod listener;
-mod output;
-use output::Output;
+use sark_fiber::run::Log;
 
 use dope::runtime::process;
 use o3::buffer::{
@@ -56,6 +55,10 @@ fn line<'d>(index: usize) -> Result<chunk::Chunk<'d>, LineError<'d>> {
 impl<'d> task::Stream<'d> for Chunks {
     type Item = Result<chunk::Chunk<'d>, LineError<'d>>;
 
+    fn is_final(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
         Poll::Ready(call.into_fiber().get_mut().0.next().map(line))
     }
@@ -82,7 +85,7 @@ sark::define_route! {
 fn start() -> Result<(), Error<convert::Infallible, BranchError<Option<io::Error>, io::Error>>> {
     let input::Listener { bind } = input::Listener::try_parse().map_err(Error::Input)?;
 
-    Output::try_write(format_args!(
+    Log::try_write(format_args!(
         "sark download example: GET http://{bind}/download/<n>"
     ))
     .map_err(Error::Output)?;

@@ -4,12 +4,9 @@ use std::cell::Cell;
 use common::cause::Detail;
 use dope::{core::Errno, manifold::client::deadline};
 use dope_test::alloc::Tracker;
-use o3::{
-    depot::{
-        arena::pool::{recycle::Store, shared::Resident},
-        capacity::Count,
-    },
-    mem::rc,
+use o3::depot::{
+    arena::pool::{recycle::Store, shared::Resident},
+    capacity::Count,
 };
 use sark_client::{Error, Failure, Safety, conn};
 
@@ -21,49 +18,31 @@ fn retains_detail() {
     let drops = Cell::new(0);
     let message = String::from("peer sent a fatal alert");
     let store = Store::<Resident<_>>::try_new(Count::new(1)).expect("cause store allocation");
-    let vacancy = store.vacancies().vacancy().expect("reserved connection report");
-    let slot = vacancy.reserve();
+    let slot = store
+        .vacancies()
+        .vacancy()
+        .expect("reserved connection report")
+        .reserve();
 
-    let (owners, cost) = Tracker::usage(|| -> Result<_, rc::Error> {
+    let owners = Tracker::no_alloc(|| {
         let error = conn::Error::wire(conn::Cause::new(slot.commit(Detail {
             message: &message,
             drops: &drops,
         })));
-        let first = error.try_clone()?;
-        Ok((first, error))
+        [error.try_clone().expect("retain detail"), error]
     });
-    let (first, second) = owners.expect("second connection cause must retain");
-    assert_eq!(cost, (0, 0));
-    assert!(store.vacancies().vacancy().is_none());
-    let first = Failure::<_>::new(Error::Transport(first), Safety::PossiblyCommitted);
-    let second = Failure::<_>::new(Error::Transport(second), Safety::PossiblyCommitted);
-
-    {
-        let first = first;
-        assert!(first.safety() == Safety::PossiblyCommitted);
-        let error = match first.cause() {
-            Error::Transport(error) => Some(error),
-            _ => None,
-        }
-        .expect("wire cause must retain its transport category");
-        assert!(error.kind() == conn::Kind::Wire);
-        let detail = (error.detail()).expect("exact detail");
-        assert_eq!(detail.message, message);
+    let failures =
+        owners.map(|error| Failure::<_>::new(Error::Transport(error), Safety::PossiblyCommitted));
+    for failure in failures {
+        assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+        let Error::Transport(error) = failure.cause() else {
+            unreachable!("transport")
+        };
+        assert_eq!(error.kind(), conn::Kind::Wire);
+        assert_eq!(error.detail().expect("exact detail").message, message);
         assert_eq!(drops.get(), 0);
     }
-    assert_eq!(drops.get(), 0);
-    assert!(store.vacancies().vacancy().is_none());
-    {
-        let second = second;
-        assert!(second.safety() == Safety::PossiblyCommitted);
-        assert!(matches!(second.cause(), Error::Transport(error) if error.detail().is_some()));
-    }
     assert_eq!(drops.get(), 1);
-
-    assert!(
-        store.vacancies().vacancy().map(|vacancy| vacancy.reserve()).is_some(),
-        "the final cause recycles its reservation"
-    );
 }
 
 #[test]

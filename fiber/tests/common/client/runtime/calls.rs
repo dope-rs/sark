@@ -4,7 +4,8 @@ use std::{
     task::Poll,
 };
 
-use dope::core::executor::task::{Fiber, Task, context};
+use dope_fiber::task::{Fiber, Task, context};
+use o3::depot::array::IntoIter;
 use sark_client::protocol::codec::output;
 
 pub const CHUNKS: usize = 64;
@@ -170,3 +171,17 @@ impl<'d, F: Fiber<'d>, C: Fn() -> bool, S: FnOnce()> Fiber<'d> for Cancel<F, C, 
 
 pub const WAIT_PATHS: [&str; 2] = ["/first", "/waiting"];
 pub const WAIT_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+pub trait Results<T> {
+    fn survivor(self) -> Option<(usize, T)>;
+}
+
+impl<T> Results<T> for IntoIter<Option<T>, 2> {
+    fn survivor(mut self) -> Option<(usize, T)> {
+        match (self.next()?, self.next()?) {
+            (Some(one), None) => Some((0, one)),
+            (None, Some(one)) => Some((1, one)),
+            _ => None,
+        }
+    }
+}

@@ -41,9 +41,13 @@ impl<'a> Request<'a> {
     }
 
     pub fn fixed(self, body: &[u8]) -> Vec<u8> {
+        self.with_fields("Host: local\r\n", body)
+    }
+
+    pub fn with_fields(self, fields: &str, body: &[u8]) -> Vec<u8> {
         let path = self.path;
         let mut request = format!(
-            "POST {path} HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n",
+            "POST {path} HTTP/1.1\r\n{fields}Content-Length: {}\r\n\r\n",
             body.len()
         )
         .into_bytes();

@@ -18,103 +18,88 @@ fn length_credit() {
     let mut config = CONFIG;
     config.max_request_body_bytes = LARGE_JSON_LEN + 1;
     config.max_connection_body_bytes = LARGE_JSON_LEN;
-    Server::check(
-        config,
-        8,
-        |peer| {
-            for length in [LARGE_JSON_LEN + 1, LARGE_JSON_LEN - 1] {
-                let length = length.to_string();
-                let stream = peer
-                    .client
-                    .egress()
-                    .request(
-                        Request::new(b"/large")
-                            .try_length(length.as_bytes())
-                            .expect("valid request fields"),
-                        Boundary::More,
-                    )
-                    .expect("start mismatched streaming length");
-                peer.try_send(stream, LARGE_JSON, Boundary::End)
-                    .expect("H2 peer send");
-                peer.try_flush().expect("H2 peer flush");
+    Server::check(config, 8, |peer| {
+        for (length, payload, valid) in [
+            (LARGE_JSON_LEN + 1, LARGE_JSON.as_slice(), false),
+            (LARGE_JSON_LEN - 1, LARGE_JSON, false),
+            (1, b"x".as_slice(), false),
+            (LARGE_JSON_LEN, LARGE_JSON, true),
+        ] {
+            let length = length.to_string();
+            let fields = Request::new(b"/large")
+                .try_length(length.as_bytes())
+                .expect("length");
+            let stream = peer
+                .client
+                .egress()
+                .request(fields, Boundary::More)
+                .expect("stream");
+            peer.try_send(stream, payload, Boundary::End)
+                .expect("H2 peer send");
+            peer.try_flush().expect("H2 peer flush");
+            if valid {
+                assert_eq!(peer.try_response(stream).expect("replacement").1, b"large");
+            } else {
                 assert_eq!(
-                    peer.try_reset(stream).expect("H2 peer reset"),
-                    ErrorCode::ProtocolError,
+                    peer.try_reset(stream).expect("reset"),
+                    ErrorCode::ProtocolError
                 );
             }
-
-            let bad = peer
-                .client
-                .egress()
-                .request(
-                    Request::new(b"/large")
-                        .try_length(b"1")
-                        .expect("valid request fields"),
-                    Boundary::More,
-                )
-                .expect("start malformed streaming body");
-            peer.try_send(bad, b"x", Boundary::End)
-                .expect("H2 peer send");
-            peer.try_flush().expect("H2 peer flush");
-            assert_eq!(
-                peer.try_reset(bad).expect("H2 peer reset"),
-                ErrorCode::ProtocolError,
-            );
-
-            let exact = LARGE_JSON_LEN.to_string();
-            let next = peer
-                .client
-                .egress()
-                .request(
-                    Request::new(b"/large")
-                        .try_length(exact.as_bytes())
-                        .expect("valid request fields"),
-                    Boundary::More,
-                )
-                .expect("start replacement streaming request");
-            peer.try_send(next, LARGE_JSON, Boundary::End)
-                .expect("H2 peer send");
-            peer.try_flush().expect("H2 peer flush");
-            let (_, response) = peer.try_response(next).expect("H2 peer response");
-            assert_eq!(response, b"large");
-        },
-        |result| result.expect("H2 server"),
-    )
+        }
+    })
     .expect("H2 streaming length and credit E2E")
     .expect("H2 peer connection");
 }
 
 #[test]
-fn pre_fin_credit() {
-    let mut config = CONFIG;
-    config.max_request_body_chunks = 1;
-    config.max_connection_body_chunks = 1;
-    Server::check(
-        config,
-        8,
-        |peer| {
-            let streamed = Request::new(b"/large")
+fn body_credit() {
+    const BODY: &[u8] = br#"{"value":1}"#;
+    for reset in [false, true] {
+        let mut config = CONFIG;
+        config.max_request_body_chunks = 1;
+        config.max_connection_body_chunks = 1;
+        if reset {
+            config.max_connection_body_bytes = BODY.len();
+        }
+        Server::check(config, if reset { 1 } else { 8 }, |peer| {
+            let large = Request::new(b"/large");
+            let stream = large
                 .try_start(peer.client, Boundary::More)
-                .expect("start streaming JSON request");
-            peer.try_send(streamed, br#"{"value":"#, Boundary::More)
-                .expect("H2 peer send");
-            let progress = Request::new(b"/quick")
-                .try_start(peer.client, Boundary::End)
-                .expect("start progress probe");
-            peer.try_flush().expect("H2 peer flush");
-            let (_, response) = peer.try_response(progress).expect("H2 peer response");
-            assert_eq!(response, b"quick");
-
-            peer.try_send(streamed, b"1}", Boundary::End)
-                .expect("H2 peer send");
-            peer.try_flush().expect("H2 peer flush");
-            let (_, response) = peer.try_response(streamed).expect("H2 peer response");
-            assert_eq!(response, b"large");
-        },
-        |result| result.expect("H2 server"),
-    )
-    .expect("H2 pre-FIN chunk-credit E2E")
-    .expect("H2 peer connection");
+                .expect("JSON stream");
+            peer.try_send(stream, br#"{"value":"#, Boundary::More)
+                .expect("prefix");
+            let (next, tail) = if reset {
+                peer.try_flush().expect("submit prefix");
+                let (key, _) = peer
+                    .client
+                    .state()
+                    .streams()
+                    .get(stream)
+                    .expect("pending stream");
+                peer.client
+                    .egress()
+                    .try_cancel(key, ErrorCode::Cancel)
+                    .expect("reset builder");
+                let next = Request::new(b"/large")
+                    .try_start(peer.client, Boundary::More)
+                    .expect("replacement");
+                (next, BODY)
+            } else {
+                let quick = Request::new(b"/quick")
+                    .try_start(peer.client, Boundary::End)
+                    .expect("progress probe");
+                peer.try_flush().expect("submit probe");
+                assert_eq!(peer.try_response(quick).expect("sibling").1, b"quick");
+                (stream, b"1}".as_slice())
+            };
+            peer.try_send(next, tail, Boundary::End)
+                .expect("complete input");
+            peer.try_flush().expect("flush");
+            assert_eq!(peer.try_response(next).expect("response").1, b"large");
+        })
+        .expect("H2 body credit")
+        .expect("H2 peer connection");
+    }
 }
 
 #[test]
@@ -211,89 +196,39 @@ fn reset_reuses_slot() {
 
 #[test]
 fn route_rollback() {
-    Server::check(
-        CONFIG,
-        3,
-        |peer| {
-            let first = Request::new(b"/blocked")
+    Server::check(CONFIG, 3, |peer| {
+        let [first, second, rejected] = [(); 3].map(|()| {
+            Request::new(b"/blocked")
                 .try_start(peer.client, Boundary::End)
-                .expect("start first route task");
-            let second = Request::new(b"/blocked")
-                .try_start(peer.client, Boundary::End)
-                .expect("start second route task");
-            let rejected = Request::new(b"/blocked")
-                .try_start(peer.client, Boundary::End)
-                .expect("start route-capacity probe");
-            peer.try_flush().expect("H2 peer flush");
-            assert_eq!(
-                peer.try_reset(rejected).expect("H2 peer reset"),
-                ErrorCode::RefusedStream,
-            );
+                .expect("blocked task")
+        });
+        peer.try_flush().expect("H2 peer flush");
+        assert_eq!(
+            peer.try_reset(rejected).expect("H2 peer reset"),
+            ErrorCode::RefusedStream,
+        );
 
-            let next = Request::new(b"/quick")
-                .try_start(peer.client, Boundary::End)
-                .expect("reuse rolled-back H2 book slot");
-            peer.try_flush().expect("H2 peer flush");
-            let (_, response) = peer.try_response(next).expect("H2 peer response");
-            assert_eq!(response, b"quick");
+        let next = Request::new(b"/quick")
+            .try_start(peer.client, Boundary::End)
+            .expect("reuse rolled-back H2 book slot");
+        peer.try_flush().expect("H2 peer flush");
+        let (_, response) = peer.try_response(next).expect("H2 peer response");
+        assert_eq!(response, b"quick");
 
-            let streams = peer.client.state().streams();
-            let (first, _) = streams.get(first).expect("active first route stream");
-            let (second, _) = streams.get(second).expect("active second route stream");
-            peer.client
-                .egress()
-                .try_cancel(first, ErrorCode::Cancel)
-                .expect("cancel first route task");
-            peer.client
-                .egress()
-                .try_cancel(second, ErrorCode::Cancel)
-                .expect("cancel second route task");
-            peer.try_flush().expect("H2 peer flush");
-        },
-        |result| result.expect("H2 server"),
-    )
-    .expect("H2 transactional admission runtime")
-    .expect("H2 peer connection");
-}
-
-#[test]
-fn reset_body_credit() {
-    let mut config = CONFIG;
-    config.max_connection_body_bytes = br#"{"value":1}"#.len();
-    config.max_request_body_chunks = 1;
-    config.max_connection_body_chunks = 1;
-    Server::check(
-        config,
-        1,
-        |peer| {
-            let stale = Request::new(b"/large")
-                .try_start(peer.client, Boundary::More)
-                .expect("start abandoned streaming request");
-            peer.try_send(stale, br#"{"value":"#, Boundary::More)
-                .expect("H2 peer send");
-            peer.try_flush().expect("H2 peer flush");
-
-            let (stale, _) = peer
+        for id in [first, second] {
+            let (key, _) = peer
                 .client
                 .state()
                 .streams()
-                .get(stale)
-                .expect("active pending stream");
+                .get(id)
+                .expect("active stream");
             peer.client
                 .egress()
-                .try_cancel(stale, ErrorCode::Cancel)
-                .expect("reset pending builder");
-            let next = Request::new(b"/large")
-                .try_start(peer.client, Boundary::More)
-                .expect("start replacement streaming request");
-            peer.try_send(next, br#"{"value":1}"#, Boundary::End)
-                .expect("H2 peer send");
-            peer.try_flush().expect("H2 peer flush");
-            let (_, response) = peer.try_response(next).expect("H2 peer response");
-            assert_eq!(response, b"large");
-        },
-        |result| result.expect("H2 server"),
-    )
-    .expect("H2 pending reset runtime")
+                .try_cancel(key, ErrorCode::Cancel)
+                .expect("cancel route task");
+        }
+        peer.try_flush().expect("H2 peer flush");
+    })
+    .expect("H2 transactional admission runtime")
     .expect("H2 peer connection");
 }

@@ -59,8 +59,12 @@ pub(super) struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    pub(super) fn new(frames: frame::Frames<'a>) -> Result<Self, client::Error> {
-        let (count, wire, tail) = frames.lengths();
+    pub(super) fn new(
+        opcode: u8,
+        data: &'a [u8],
+        chunk: num::NonZero<usize>,
+    ) -> Result<Self, client::Error> {
+        let (frames, count, wire, tail) = frame::Frames::plan(opcode, data, chunk)?;
         let full = count.get() - 1;
         let bytes = wire
             .checked_mul(full)
@@ -85,11 +89,7 @@ impl<'a> Plan<'a> {
     }
 
     pub(super) fn one(opcode: u8, data: &'a [u8]) -> Result<Self, client::Error> {
-        Self::new(frame::Frames::new(
-            opcode,
-            data,
-            num::NonZero::<usize>::MAX,
-        )?)
+        Self::new(opcode, data, num::NonZero::<usize>::MAX)
     }
 
     pub(super) const fn batch(self) -> batch::Plan {

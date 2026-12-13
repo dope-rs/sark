@@ -1,7 +1,8 @@
+use dope_fiber::task::time::sleep::TimerExt as _;
 use std::{cell::Cell, time::Duration};
 
-use dope::core::driver::schedule::clock::timer::Timer;
-use dope::core::executor::task::{Fiber, time::sleep};
+use dope::core::driver::schedule::clock::timer::{Timer, delay};
+use dope_fiber::task::Fiber;
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::{segments, storage};
 use sark_http::{payload::response::status, request};
@@ -10,7 +11,7 @@ use crate::common::support::Reply;
 
 #[derive(Debug)]
 pub enum Failure {
-    Timer(sleep::Error),
+    Timer(delay::Error),
     Pointer(*const u8, *const u8),
     Pointers(Vec<*const u8>, Vec<*const u8>),
     Count {
@@ -208,45 +209,6 @@ impl<'a> Echo<'a> {
     pub fn expected(&self) -> String {
         let Self { id, marker, body } = self;
         format!("id={id} marker={marker} payload={body}")
-    }
-}
-
-pub struct Post<'a> {
-    path: &'a str,
-    headers: &'a str,
-    body: &'a [u8],
-}
-
-impl<'a> Post<'a> {
-    pub const fn retained(body: &'a [u8]) -> Self {
-        Self {
-            path: "/retained/id?q=query",
-            headers: "x-echo-marker: marker\r\n",
-            body,
-        }
-    }
-
-    pub const fn new(path: &'a str, body: &'a [u8]) -> Self {
-        Self {
-            path,
-            headers: "",
-            body,
-        }
-    }
-
-    pub fn wire(self) -> Vec<u8> {
-        let Self {
-            path,
-            headers,
-            body,
-        } = self;
-        let mut request = format!(
-            "POST {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\n\r\n",
-            body.len(),
-        )
-        .into_bytes();
-        request.extend_from_slice(body);
-        request
     }
 }
 

@@ -14,30 +14,25 @@ use dope::manifold::network::{
 };
 use dope_test::reclaim::Reports;
 use o3::alloc;
-use o3::base::cell::region::{self, Token};
+use o3::base::cell::region;
 use o3::buffer::hold::limits::Bound;
-use o3::depot::index::set;
 use sark_core::life::{
     mode,
     session::report::{Event, On, Scope, Sink},
 };
 use sark_fiber::Config;
-use sark_grpc::server::{
-    Bank, call,
-    config::{Call, Limits},
-    runtime::state,
-};
-use sark_grpc::{Code, protocol::request};
+use sark_grpc::server::{Bank, call, config::Limits, runtime::state};
+use sark_grpc::{Code, message, protocol::request};
 use sark_h1::server::{listener::bind, run::prepare};
 use sark_h2::conn::{self, config};
 use sark_h2::server::{
     self,
     app::link,
     runtime::{self, app::App},
+    task::run::Fallback,
 };
-use sark_h2::stream::Key;
 
-use crate::common::h2::server::CONFIG;
+use crate::common::h2::{Key, server::CONFIG};
 use crate::common::{
     route::body::tunnels::{ConnectDispatch, State},
     server::{MAX_CONNECTIONS, Plan},
@@ -105,8 +100,14 @@ impl<'d> link::Wire<'d, wire::Identity, KeyTag<0>, runtime::Build<state::Error>>
 
 pub struct OwnedRpc;
 
-// SAFETY: respond consumes the original Input and initializes Unary or Status in that row.
-unsafe impl<'d> call::raw::Application<'d> for OwnedRpc {
+impl Fallback for OwnedRpc {
+    fn is_route(_: &[u8]) -> bool {
+        true
+    }
+}
+
+impl<'d> call::Application<'d> for OwnedRpc {
+    type Unary = [u8; 24];
     type Producer = iter::Empty<[u8; 0]>;
     type Trailers = ();
 
@@ -114,27 +115,15 @@ unsafe impl<'d> call::raw::Application<'d> for OwnedRpc {
         Ok(Self)
     }
 
-    unsafe fn respond_call<'id>(
-        mut call: call::raw::Reply<'id, '_, 'd, Self>,
-        mut ready: region::Value<
-            region::Identity<'id>,
-            set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
-        >,
-        mut io: region::Value<region::Identity<'id>, &'_ mut state::raw::Io<'d>>,
-        limits: &Limits,
-    ) {
-        unsafe { call.route() };
-        let result = match unsafe { call.complete::<()>(&mut ready, &mut io) } {
-            Ok(()) => {
-                let reply = b"\x08\x01\x12\x14abcdefghijklmnopqrst";
-                unsafe { call.unary(&mut io, reply, limits) }
-            }
-            Err(code) => Err(code),
-        };
-        if let Err(code) = result {
-            // SAFETY: input is consumed; failed encoding owns no initialized output bytes.
-            unsafe { call.status(code) };
-        }
+    fn respond_call(
+        &self,
+        request: message::Frame<'d>,
+        (): &mut (),
+    ) -> Result<call::Response<Self::Unary, Self::Producer>, Code> {
+        request.decode::<()>()?;
+        Ok(call::Response::Unary(
+            *b"\x08\x01\x12\x14abcdefghijklmnopqrst",
+        ))
     }
 }
 
@@ -187,7 +176,7 @@ impl OwnedRpc {
             (),
             |(), _, session, domains, root| {
                 let seed = root.split().1.split().1.rank::<0>();
-                Token::scope(|brand| {
+                region::Seed::scope(&mut (), |brand, ()| {
                     let protocol =
                         server::Plan::new(CONFIG, settings::Receive::fixed::<64, { 32 << 10 }>())
                             .map_err(|cause| Build(Setup::Limits(cause)))?;
@@ -201,7 +190,7 @@ impl OwnedRpc {
                             .prepare_in(wire::Identity, &clock, session.driver(), seed)
                             .map_err(|cause| Build(Setup::Listener(cause)))?;
                         let h1 = ConnectDispatch::try_new(
-                            brand,
+                            brand.token(),
                             state,
                             Config::new(MAX_CONNECTIONS).with_budget(budget),
                             mode::Disabled(()),

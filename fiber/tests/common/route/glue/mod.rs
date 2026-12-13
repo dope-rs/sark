@@ -39,20 +39,17 @@ pub mod hygiene;
 
 /// Observes values retained by the generated schema without exposing its raw fields.
 pub trait Captured {
-    type Output;
-    fn captured(&self) -> Self::Output;
+    fn captured(&self) -> Option<Span>;
 }
 
 impl Captured for EncodingReqHeadersRaw {
-    type Output = Option<Span>;
-    fn captured(&self) -> Self::Output {
+    fn captured(&self) -> Option<Span> {
         self.accept_encoding
     }
 }
 
 impl Captured for ShortHdrReqHeadersRaw {
-    type Output = Option<Span>;
-    fn captured(&self) -> Self::Output {
+    fn captured(&self) -> Option<Span> {
         self.x
     }
 }

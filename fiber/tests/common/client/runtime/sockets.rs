@@ -11,7 +11,10 @@ use std::{
 use dope_tls::rustls;
 use o3::base::marker::ThreadBound;
 use sark_http::{
-    h1::{codec::decode::response, framing::ResponseBody},
+    h1::{
+        framing,
+        head::{Limit, ParseError, response::State},
+    },
     payload::response::Method,
 };
 
@@ -20,6 +23,7 @@ pub const UPLOAD_CHUNK: [u8; 8192] = [b'x'; 8192];
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
+    Keys(dope_tls::Error),
     Tls(rustls::Error),
     Truncated,
     Closed {
@@ -34,7 +38,8 @@ pub enum Error {
         found: Option<String>,
         expected: String,
     },
-    Protocol(response::Error<Infallible>),
+    Head(ParseError<Infallible>),
+    Framing(framing::Error),
     MissingLength,
     Overflow {
         head: usize,
@@ -87,18 +92,17 @@ pub trait Receive {
     }
 
     fn response(&mut self) -> Result<Response<'_>, Error> {
-        let decoder = response::Decoder::new(Method::Other);
         let parsed = loop {
-            let bytes = self.buffer();
-            if let Some(head) = decoder.scan(bytes, bytes.len()).map_err(Error::Protocol)? {
-                break head;
+            let mut cursor = State::new(self.buffer().as_slice(), Method::Other, Limit::RESPONSE);
+            if let Some(head) = cursor.scan().map_err(Error::Head)? {
+                break head.admit().map_err(Error::Framing)?;
             }
             self.fill()?;
         };
-        let ResponseBody::Fixed(body) = parsed.payload else {
+        let framing::ResponseBody::Fixed(body) = parsed.body() else {
             return Err(Error::MissingLength);
         };
-        let header = parsed.header_len.get() as usize;
+        let header = parsed.wire_len().get() as usize;
         let end = header
             .checked_add(body)
             .ok_or(Error::Overflow { head: header, body })?;
@@ -106,7 +110,7 @@ pub trait Receive {
             self.fill()?;
         }
         Ok(Response {
-            status: parsed.status.as_u16(),
+            status: parsed.status().as_u16(),
             header,
             frame: self.buffer().drain(..end),
         })

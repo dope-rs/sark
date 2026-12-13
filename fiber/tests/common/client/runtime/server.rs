@@ -3,6 +3,7 @@ use std::{net::TcpListener, str, sync::Arc, time::Duration};
 use dope_tls::rustls;
 
 use crate::common::client::runtime::sockets::{Error, Session};
+use crate::common::client::tls::KEYS;
 
 pub struct Server {
     pub listener: TcpListener,
@@ -15,10 +16,10 @@ pub const RETAINED_PATHS: [&str; 5] = ["/held", "/retained", "/second", "/third"
 impl Server {
     pub fn try_run<T>(
         self,
-        config: Arc<rustls::ServerConfig>,
         cases: impl IntoIterator<Item = T>,
         mut serve: impl FnMut(Peer, T) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let config = KEYS.try_server([], None).map_err(Error::Keys)?;
         for case in cases {
             serve(self.try_peer(&config)?, case)?;
         }
@@ -39,19 +40,16 @@ impl Server {
     }
 
     /// Omits close_notify so TCP FIN exposes the original truncated response.
-    pub fn try_truncate(
-        self,
-        config: Arc<rustls::ServerConfig>,
-        paths: &[&str],
-    ) -> Result<(), Error> {
-        self.try_run(config, paths, |mut peer, path| {
+    pub fn try_truncate(self, paths: &[&str]) -> Result<(), Error> {
+        self.try_run(paths, |mut peer, path| {
             peer.try_ready()?;
             peer.try_request("POST", path)
         })
     }
 
     /// Defers replacement readiness until the client observes retirement.
-    pub fn try_retained(self, config: Arc<rustls::ServerConfig>) -> Result<(), Error> {
+    pub fn try_retained(self) -> Result<(), Error> {
+        let config = KEYS.try_server([], None).map_err(Error::Keys)?;
         let [first, failed, second, third, finish] = RETAINED_PATHS;
         let mut previous = self.try_peer(&config)?;
         previous.try_ready()?;

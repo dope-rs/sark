@@ -150,7 +150,7 @@ impl Origin {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
         if http || https {
             let origin = target::Plan::parse(host).map_err(config::Error::HostUri)?;
-            if origin.path() != "/" {
+            if !origin.is_root() {
                 return Err(config::Error::HostPath);
             }
             return Ok(Self { origin });

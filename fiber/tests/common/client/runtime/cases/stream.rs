@@ -1,10 +1,13 @@
+use dope_fiber::session::Drive as _;
 use std::{convert::Infallible, net::SocketAddr, num::NonZero, time::Duration};
 
-use dope::core::{driver::schedule::clock, executor::task::time::sleep};
+use dope::core::driver::schedule::clock;
+use dope::core::driver::schedule::clock::timer::delay;
 use dope::{
-    core::executor::{self, drive, session, task::Fiber},
+    core::executor::{self, drive, session},
     manifold::client::attempt::queue::mailbox,
 };
+use dope_fiber::task::Fiber;
 use dope_test::alloc::Tracker;
 use sark_client::Client;
 use sark_client::config::Config;
@@ -20,7 +23,7 @@ use crate::common::client::{
 pub enum Exchange<'d> {
     Response(Failure<Infallible, mailbox::Error<'d>>),
     Drive(drive::Error),
-    Timer(sleep::Error),
+    Timer(delay::Error),
     Clock(clock::Range),
     Wait(WaitError),
     Head(Option<response::Event<'d>>),

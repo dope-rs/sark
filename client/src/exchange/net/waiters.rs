@@ -6,14 +6,14 @@ use dope::core::driver::{
     route::Identity,
     schedule::{app, ready::wake},
 };
-use dope::core::executor::task::context::Context;
+use dope_fiber::task::context::Context;
 use o3::depot::queue::resident::{self, Fixed};
 use wake::queue;
 
 use crate::exchange::net;
 
 pub(crate) struct Waiters<'d, ID: Identity, Tag: net::PoolTag<'d, ID>> {
-    active: queue::Queue<'d, Tag::Lanes>,
+    pub(crate) active: queue::Queue<'d, Tag::Lanes>,
     connection: Tag::Connections,
     tag: marker::PhantomData<fn(Tag) -> (Tag, ID)>,
 }
@@ -46,10 +46,6 @@ impl<'d, ID: Identity, Tag: net::PoolTag<'d, ID>> Waiters<'d, ID, Tag> {
         for conn in self.connection.as_ref() {
             conn.wake_one::<0>();
         }
-    }
-
-    pub(crate) fn wake(&self, tag: Tag) {
-        tag.wake(&self.active);
     }
 
     pub(crate) fn wake_next(&self) {
@@ -93,7 +89,7 @@ impl<'d, ID: Identity, Tag: net::PoolTag<'d, ID>> Waiters<'d, ID, Tag> {
     }
 }
 
-impl<'d, ID: Identity> Waiters<'d, ID, ()> {
+impl<'d, ID: Identity, P> Waiters<'d, ID, marker::PhantomData<P>> {
     pub(crate) fn register_io<'target>(
         &'target self,
         entry: &mut queue::Registration<'target, 'd, Fixed<1>>,

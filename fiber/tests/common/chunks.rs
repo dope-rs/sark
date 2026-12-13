@@ -1,6 +1,6 @@
-use std::{array::IntoIter, cell::Cell, collections::VecDeque, pin::Pin, rc::Rc, task::Poll};
+use std::{array::IntoIter, cell::Cell, pin::Pin, rc::Rc, task::Poll};
 
-use dope::core::executor::task::{Stream, context::PollCall};
+use dope_fiber::task::{Stream, context::PollCall};
 use sark_http::payload::response::dispatch::{self, Source, chunk::Chunk};
 
 pub struct Counted<'d> {
@@ -44,6 +44,7 @@ impl<'d> Stream<'d> for Counted<'d> {
 
 #[derive(Default)]
 pub struct Trace {
+    pub calls: Cell<usize>,
     pub heads: Cell<usize>,
     pub polls: Cell<usize>,
     pub drops: Cell<usize>,
@@ -53,7 +54,7 @@ pub struct Trace {
 
 #[pin_project::pin_project(PinnedDrop, !Unpin)]
 pub struct Chunks<T> {
-    chunks: VecDeque<T>,
+    chunks: IntoIter<Option<T>, 3>,
     pend_next: bool,
     trace: Option<Rc<Trace>>,
     address: Option<usize>,
@@ -63,14 +64,22 @@ pub struct Chunks<T> {
 
 impl<T> Chunks<T> {
     pub(crate) fn new<I: IntoIterator<Item = T>>(parts: I, trace: Option<Rc<Trace>>) -> Self {
+        let mut chunks = [const { None }; 3];
+        for (slot, item) in parts.into_iter().enumerate() {
+            chunks[slot] = Some(item);
+        }
         Self {
-            chunks: parts.into_iter().collect(),
+            chunks: chunks.into_iter(),
             pend_next: true,
             trace,
             address: None,
             park: false,
             final_item: false,
         }
+    }
+
+    fn is_drained(&self) -> bool {
+        !matches!(self.chunks.as_slice(), [Some(_), ..])
     }
 
     pub(crate) fn park(mut self, park: bool) -> Self {
@@ -97,12 +106,13 @@ impl<'d, T> Stream<'d> for Chunks<T> {
     type Item = T;
 
     fn is_final(&self) -> bool {
-        self.final_item && !self.park && self.chunks.is_empty()
+        self.final_item && !self.park && self.is_drained()
     }
 
     fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
         let (self_, cx) = call.into_parts();
         let address = self_.as_ref().get_ref() as *const Self as usize;
+        let drained = self_.is_drained();
         let this = self_.project();
         if let Some(trace) = &this.trace {
             trace.polls.set(trace.polls.get() + 1);
@@ -114,7 +124,7 @@ impl<'d, T> Stream<'d> for Chunks<T> {
                 trace.moved.set(true);
             }
         }
-        if this.chunks.is_empty() {
+        if drained {
             return if *this.park {
                 Poll::Pending
             } else {
@@ -127,6 +137,6 @@ impl<'d, T> Stream<'d> for Chunks<T> {
             return Poll::Pending;
         }
         *this.pend_next = true;
-        Poll::Ready(this.chunks.pop_front())
+        Poll::Ready(this.chunks.next().flatten())
     }
 }

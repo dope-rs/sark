@@ -1,11 +1,13 @@
 use crate::common::Grant;
-use o3::base::cell::region::Seed;
+use crate::common::Probe as _;
 use dope::core::{
-    dope_sys::{io::reactor::event::Report, table::token::host::Flight},
-    driver::{retained::flight::Complete, settings},
-    executor::{self, session, task},
+    dope_sys::io::reactor::event::Report,
+    driver::settings,
+    executor::{self, session},
 };
-use dope_test::fibers;
+use dope_fiber::task;
+use dope_test::turn;
+use o3::base::cell::region::Seed;
 use sark_fiber::files::{CHUNK_BYTES, Error};
 use sark_http::payload::response::dispatch::chunk::Chunk;
 use std::pin::pin;
@@ -32,30 +34,37 @@ impl Profile {
         (http.rank(), files.rank())
     }
 
-    pub fn collect<'d>(
+    pub fn check<'d>(
         app: &mut session::App<
             '_,
             '_,
             'd,
             impl executor::raw::App<'d>,
-            impl Report<Event = <Complete<'d> as Flight>::Reported>,
+            impl Report<Event = crate::common::Reported>,
             impl executor::Startup,
         >,
         body: Option<impl task::Stream<'d, Item = Result<Chunk<'d>, Error>>>,
-    ) -> Result<Result<Vec<u8>, Error>, fibers::Run> {
-        let mut bytes = Vec::new();
+        expected: Result<&[u8], Error>,
+    ) -> Result<(), turn::Run> {
+        let mut rest = expected.as_ref().ok().copied();
         if let Some(body) = body {
             let mut body = pin!(task::Task::new(body));
-            while let Some(result) = fibers::TEST.try_run(
+            while let Some(result) = turn::TEST.try_run(
                 app,
                 task::PollFn::admitted(|admit| admit.poll_next(body.as_mut()).0),
             )? {
                 match result {
-                    Ok(chunk) => bytes.extend_from_slice(chunk.owner().as_ref()),
-                    Err(cause) => return Ok(Err(cause)),
+                    Ok(chunk) => {
+                        rest = rest.and_then(|tail| tail.strip_prefix(chunk.owner().as_ref()))
+                    }
+                    Err(cause) => {
+                        assert_eq!(expected, Err(cause));
+                        return Ok(());
+                    }
                 }
             }
         }
-        Ok(Ok(bytes))
+        assert_eq!(rest, Some(b"".as_slice()));
+        Ok(())
     }
 }

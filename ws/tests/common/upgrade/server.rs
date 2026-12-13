@@ -1,7 +1,7 @@
 use sark_http::h1::head::{Admission as _, Limit, ParseError, request::scan};
 use sark_ws::upgrade::{self, request::Admission};
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Decode(ParseError<upgrade::Error>),
     Incomplete { actual: usize },
@@ -9,11 +9,11 @@ pub enum Error {
 }
 
 pub trait Admit {
-    fn try_admit(&self, path: &str) -> Result<[u8; 28], Error>;
+    fn try_admit(&self) -> Result<[u8; 28], Error>;
 }
 
 impl Admit for [u8] {
-    fn try_admit(&self, path: &str) -> Result<[u8; 28], Error> {
+    fn try_admit(&self) -> Result<[u8; 28], Error> {
         let mut fields: Admission = Admission::default();
         let mut parser = scan::State::new(self, Limit::DEFAULT.with_bytes(self.len()));
         while let Some(field) = parser.read().map_err(Error::Decode)? {
@@ -33,7 +33,7 @@ impl Admit for [u8] {
                 head.version(),
                 head.admission().body(),
                 head.connection(),
-                path.as_bytes(),
+                b"/socket",
             )
             .map_err(Error::Handshake)
     }

@@ -2,7 +2,7 @@ pub mod generics;
 
 use std::cell::Cell;
 
-use dope_test::fibers::Yield;
+use crate::common::Yield;
 use o3::buffer::write::{Sink, consume};
 use sark_http::payload::response::{Encode, Encoded, Output, exact, status};
 

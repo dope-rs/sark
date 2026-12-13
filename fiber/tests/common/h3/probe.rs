@@ -20,11 +20,8 @@ use sark_h3::{
     conn::{self, options},
     manifold::server::{self, failure},
 };
-use sark_http::owner::{Change, Effect, cause};
 
-use crate::common::h3::proof::{
-    ConnKey, Failure, LISTENER, Metric, Readiness, Shared, connection_key,
-};
+use crate::common::h3::proof::{Failure, LISTENER, Metric, Readiness, Shared, connection_key};
 
 #[derive(Clone)]
 pub struct Probe<'a, D>(pub(crate) rc::Rc<Shared<'a>>, pub(crate) D);
@@ -49,12 +46,8 @@ impl<C: Copy, S: Copy, D> life::Mode<C, S> for Stream<'_, D> {
         None
     }
 
-    fn observe(&mut self, event: life::Event<C, S>) {
-        if let life::Event::ResponseOwnership(effect) = event
-            && effect.change() == Change::StagingAcquired(cause::Acquire::StreamChunk)
-        {
-            assert_eq!(self.charge.replace(Some(effect.charge())), None);
-        }
+    fn staging(&mut self, _: exchange::Id<C, S>, charge: hold::Charge) {
+        assert_eq!(self.charge.replace(Some(charge)), None);
     }
 
     fn body<'a>(&'a mut self, _: exchange::Id<C, S>) -> Self::Body<'a>
@@ -246,94 +239,6 @@ impl<I: Copy, D: Fn(&dyn fmt::Debug), const ID: u8> Sink<id::Handle<I, ID>, Id, 
     }
 }
 
-pub(crate) fn project_exchange<I: Copy, const ID: u8>(
-    exchange: exchange::Id<id::Handle<I, ID>, Id>,
-) -> exchange::Id<ConnKey, Id> {
-    exchange::Id::new(connection_key(exchange.connection()), exchange.stream())
-}
-
-pub(crate) fn project_event<I: Copy, const ID: u8>(
-    event: life::Event<id::Handle<I, ID>, Id>,
-) -> life::Event<ConnKey, Id> {
-    use sark_core::life::Event;
-
-    match event {
-        Event::SessionOpened(conn) => Event::SessionOpened(connection_key(conn)),
-        Event::SessionEstablished(conn) => Event::SessionEstablished(connection_key(conn)),
-        Event::ExchangeOpened(exchange) => Event::ExchangeOpened(project_exchange(exchange)),
-        Event::HeadAdmitted(exchange) => Event::HeadAdmitted(project_exchange(exchange)),
-        Event::PreAdmissionReserved {
-            exchange,
-            bytes,
-            chunks,
-        } => Event::PreAdmissionReserved {
-            exchange: project_exchange(exchange),
-            bytes,
-            chunks,
-        },
-        Event::PreAdmissionReleased {
-            exchange,
-            bytes,
-            chunks,
-        } => Event::PreAdmissionReleased {
-            exchange: project_exchange(exchange),
-            bytes,
-            chunks,
-        },
-        Event::RequestOwnerAcquired { exchange, charge } => Event::RequestOwnerAcquired {
-            exchange: project_exchange(exchange),
-            charge,
-        },
-        Event::RequestOwnerScopeClosed(exchange) => {
-            Event::RequestOwnerScopeClosed(project_exchange(exchange))
-        }
-        Event::InputFinished(exchange) => Event::InputFinished(project_exchange(exchange)),
-        Event::BuildReady(exchange) => Event::BuildReady(project_exchange(exchange)),
-        Event::TaskAdmitted(exchange) => Event::TaskAdmitted(project_exchange(exchange)),
-        Event::TaskPollPending(exchange) => Event::TaskPollPending(project_exchange(exchange)),
-        Event::TaskPollReady(exchange) => Event::TaskPollReady(project_exchange(exchange)),
-        Event::TaskCancelled(exchange) => Event::TaskCancelled(project_exchange(exchange)),
-        Event::ResponseCommitted {
-            exchange,
-            body_bytes: bytes,
-            charge,
-            linked,
-        } => Event::ResponseCommitted {
-            exchange: project_exchange(exchange),
-            body_bytes: bytes,
-            charge,
-            linked,
-        },
-        Event::ResponseBodyCopied {
-            exchange,
-            read,
-            written,
-            cause,
-        } => Event::ResponseBodyCopied {
-            exchange: project_exchange(exchange),
-            read,
-            written,
-            cause,
-        },
-        Event::ResponseOwnership(effect) => Event::ResponseOwnership(Effect::new(
-            project_exchange(*effect.key()),
-            effect.charge(),
-            effect.change(),
-        )),
-        Event::Terminal { exchange, outcome } => Event::Terminal {
-            exchange: project_exchange(exchange),
-            outcome,
-        },
-        Event::ExchangeDeadlineExpired { exchange, phase } => Event::ExchangeDeadlineExpired {
-            exchange: project_exchange(exchange),
-            phase,
-        },
-        Event::ExchangeRetired(exchange) => Event::ExchangeRetired(project_exchange(exchange)),
-        Event::SessionClosing(conn) => Event::SessionClosing(connection_key(conn)),
-        Event::SessionClosed(conn) => Event::SessionClosed(connection_key(conn)),
-    }
-}
-
 impl<'d, D: Fn(&dyn fmt::Debug)> life::Observer<id::Handle<id::Driver<'d>, LISTENER>, Id>
     for Probe<'_, D>
 {
@@ -390,7 +295,40 @@ impl<'d, D: Fn(&dyn fmt::Debug)> life::Observer<id::Handle<id::Driver<'d>, LISTE
             }
             proof.stop_done();
         }
-        proof.trace.events.push(project_event(event));
+        use sark_core::life::Event;
+        proof.facts.sequence += 1;
+        let order = proof.facts.sequence;
+        let key = match event {
+            Event::ExchangeOpened(key)
+            | Event::HeadAdmitted(key)
+            | Event::RequestOwnerScopeClosed(key)
+            | Event::InputFinished(key)
+            | Event::BuildReady(key)
+            | Event::TaskAdmitted(key)
+            | Event::TaskPollPending(key)
+            | Event::TaskPollReady(key)
+            | Event::TaskCancelled(key)
+            | Event::ExchangeRetired(key) => key,
+            Event::PreAdmissionReserved { exchange, .. }
+            | Event::PreAdmissionReleased { exchange, .. }
+            | Event::RequestOwnerAcquired { exchange, .. }
+            | Event::ResponseCommitted { exchange, .. }
+            | Event::ResponseBodyCopied { exchange, .. }
+            | Event::ExchangeDeadlineExpired { exchange, .. }
+            | Event::InputFailed { exchange, .. }
+            | Event::Terminal { exchange, .. } => exchange,
+            Event::ResponseOwnership(effect) => *effect.key(),
+            Event::SessionOpened(_)
+            | Event::SessionEstablished(_)
+            | Event::SessionClosing(_)
+            | Event::SessionClosed(_) => return,
+        };
+        let Some(slot) = proof.slot(connection_key(key.connection()), key.stream()) else {
+            return proof.fail(Failure::UnknownStream(key.stream()));
+        };
+        if let Err(error) = proof.facts.rows[slot].apply(event, order) {
+            proof.fail(Failure::Ledger(error));
+        }
     }
 
     fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
@@ -402,7 +340,14 @@ impl<'d, D: Fn(&dyn fmt::Debug)> life::Observer<id::Handle<id::Driver<'d>, LISTE
             Ok(proof) => proof,
             Err(error) => return self.0.fail(error),
         };
-        proof.trace.audits.push((connection_key(conn), snapshot));
+        if proof
+            .facts
+            .close
+            .replace((connection_key(conn), snapshot))
+            .is_some()
+        {
+            proof.fail(Failure::RepeatedAudit);
+        }
     }
 }
 

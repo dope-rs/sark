@@ -1,10 +1,9 @@
 use std::{
-    io::{self, Read as _, Write as _},
+    io::{self, Write as _},
     iter,
     net::{SocketAddr, TcpStream},
     num::NonZero,
     ops::ControlFlow,
-    ptr,
     task::Poll,
     thread,
     time::Duration,
@@ -115,127 +114,6 @@ impl<'a, 'd, W: io::Write> Peer<'a, 'd, W> {
             }
         }
     }
-}
-
-impl<'d> Peer<'_, 'd> {
-    pub fn try_event(
-        client: &mut Connection<'d, Response>,
-    ) -> Result<Option<Event<'d, Response>>, Error> {
-        while !client.has_event() {
-            if client
-                .ingress()
-                .resume()
-                .map_err(Error::Connection)?
-                .is_pending()
-            {
-                return Ok(None);
-            }
-        }
-        let Some(mut incoming) = client.next_event() else {
-            unreachable!("event")
-        };
-        // SAFETY: move the event once, then clear its old cell before native access.
-        let event = unsafe { ptr::read(incoming.get_mut()) };
-        unsafe { incoming.finish::<false>(None) };
-        Ok(Some(event))
-    }
-
-    pub fn try_rpc(&mut self, path: &[u8], payload: &[u8]) -> Result<(Vec<Owned>, Vec<u8>), Error> {
-        let metadata = Metadata::new();
-        let fields =
-            request::Fields::new(path, Some(b"localhost"), &metadata).map_err(Error::Rpc)?;
-        let stream = self
-            .client
-            .egress()
-            .request(fields, Boundary::More)
-            .map_err(Error::Connection)?;
-        self.try_send(stream, payload, Boundary::End)?;
-        self.try_flush()?;
-        let response = self.try_response(stream)?;
-        self.try_flush()?;
-        Ok(response)
-    }
-
-    pub fn try_connect(
-        addr: SocketAddr,
-        timeout: Duration,
-    ) -> Result<(TcpStream, Connection<'d, Response>), Error> {
-        let socket = Self::try_open(addr, timeout).map_err(Error::Io)?;
-        let client = Connection::<Response>::try_new().map_err(Error::Config)?;
-        Ok((socket, client))
-    }
-    pub fn try_open(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-        let socket = TcpStream::connect(addr)?;
-        socket.set_read_timeout(Some(timeout))?;
-        Ok(socket)
-    }
-
-    pub fn try_faults(&mut self, stream: Id) -> Result<(), Error> {
-        self.try_flush()?;
-        let mut output = Vec::new();
-        Headers::new(stream, Boundary::End, frame::Block::End, None, &[0x82])
-            .map_err(Error::Parse)?
-            .encode(&mut output)
-            .map_err(Error::Alloc)?;
-        output.extend_from_slice(
-            &Header {
-                length: numbers::Length::ZERO,
-                kind: numbers::Type::Headers,
-                flags: numbers::Flags(numbers::Flags::END_HEADERS),
-                stream_id: Id::CONNECTION,
-            }
-            .wire_bytes(),
-        );
-        self.socket.write_all(&output).map_err(Error::Io)?;
-        Ok(())
-    }
-
-    pub fn try_settings(&mut self) -> Result<(), Error> {
-        self.try_flush()?;
-        let mut input = [0; 4096];
-        loop {
-            let read = self.socket.read(&mut input).map_err(Error::Io)?;
-            if read == 0 {
-                return Err(Error::Closed);
-            }
-            let _ = self
-                .client
-                .ingress()
-                .ingest(&input[..read])
-                .map_err(Error::Connection)?;
-            let mut applied = false;
-            while let Some(event) = Self::try_event(&mut *self.client)? {
-                applied |= matches!(event, Event::SettingsApplied);
-            }
-            self.try_flush()?;
-            if applied {
-                return Ok(());
-            }
-        }
-    }
-
-    pub fn try_pause(&mut self) -> Result<(), Error> {
-        let mut output = Vec::new();
-        controls::Settings::new(frame::Ack::Required, &[0, 4, 0, 0, 0, 0])
-            .ok_or(Error::Frame {
-                kind: numbers::Type::Settings,
-                stream: Id::CONNECTION,
-            })?
-            .encode(&mut output)
-            .map_err(Error::Alloc)?;
-        self.socket.write_all(&output).map_err(Error::Io)
-    }
-
-    pub fn try_credit(&mut self, stream: Id, delta: numbers::Increment) -> Result<(), Error> {
-        let mut output = Vec::new();
-        payload::Payload::WindowUpdate(payload::WindowUpdate {
-            stream_id: stream,
-            increment: delta,
-        })
-        .encode(&mut output)
-        .map_err(Error::Alloc)?;
-        self.socket.write_all(&output).map_err(Error::Io)
-    }
 
     pub fn try_fragment(&mut self, fragment: NonZero<usize>) -> Result<(), Error> {
         let (stream, client) = (&mut *self.socket, &mut *self.client);
@@ -244,7 +122,11 @@ impl<'d> Peer<'_, 'd> {
 
         let fragment = fragment.get();
         let output = client.protocol().output().0;
-        let mut offset = CLIENT.len();
+        let mut offset = if output.starts_with(CLIENT) {
+            CLIENT.len()
+        } else {
+            0
+        };
         let mut frame = None;
         while offset < output.len() {
             let header = layout::Header::parse(&output[offset..]).map_err(Error::Parse)?;
@@ -268,7 +150,7 @@ impl<'d> Peer<'_, 'd> {
                 required: end,
             }))?;
         let len = fragment.min(block.len());
-        let write = |mut stream: &TcpStream, bytes: &[u8]| -> io::Result<()> {
+        let write = |stream: &mut W, bytes: &[u8]| -> io::Result<()> {
             if bytes.is_empty() {
                 return Ok(());
             }
@@ -318,10 +200,141 @@ impl<'d> Peer<'_, 'd> {
 
         Ok(())
     }
+}
+
+impl<'d> Peer<'_, 'd> {
+    pub fn try_event(
+        client: &mut Connection<'d, Response>,
+    ) -> Result<Option<Event<'d, Response>>, Error> {
+        loop {
+            if let Some(incoming) = client.next_event() {
+                return Ok(Some(incoming.take()));
+            }
+            if client
+                .ingress()
+                .resume()
+                .map_err(Error::Connection)?
+                .is_pending()
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    pub fn try_rpc(&mut self) -> Result<(), Error> {
+        use crate::common::h2::tls::UNARY;
+        let metadata = Metadata::new();
+        let fields =
+            request::Fields::new(UNARY, Some(b"localhost"), &metadata).map_err(Error::Rpc)?;
+        let stream = self
+            .client
+            .egress()
+            .request(fields, Boundary::More)
+            .map_err(Error::Connection)?;
+        self.try_send(stream, &[0; 5], Boundary::End)?;
+        self.try_flush()?;
+        let (fields, body) = self.try_response(stream)?;
+        self.try_flush()?;
+        for (name, value) in [
+            (b":status".as_slice(), b"200".as_slice()),
+            (b"grpc-status", b"0"),
+        ] {
+            assert!(
+                fields
+                    .iter()
+                    .any(|field| field.name == name && field.value == value)
+            );
+        }
+        assert_eq!(body, b"\0\0\0\0\x18\x08\x01\x12\x14abcdefghijklmnopqrst");
+        Ok(())
+    }
+
+    pub fn try_connect(
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<(TcpStream, Connection<'d, Response>), Error> {
+        let socket = Self::try_open(addr, timeout).map_err(Error::Io)?;
+        let client = Connection::<Response>::try_new().map_err(Error::Config)?;
+        Ok((socket, client))
+    }
+    pub fn try_open(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+        let socket = TcpStream::connect(addr)?;
+        socket.set_read_timeout(Some(timeout))?;
+        Ok(socket)
+    }
+
+    pub fn try_faults(&mut self, stream: Id) -> Result<(), Error> {
+        self.try_flush()?;
+        let mut output = Vec::new();
+        Headers::new(stream, Boundary::End, frame::Block::End, None, &[0x82])
+            .map_err(Error::Parse)?
+            .encode(&mut output)
+            .map_err(Error::Alloc)?;
+        output.extend_from_slice(
+            &Header {
+                length: numbers::Length::ZERO,
+                kind: numbers::Type::Headers,
+                flags: numbers::Flags(numbers::Flags::END_HEADERS),
+                stream_id: Id::CONNECTION,
+            }
+            .wire_bytes(),
+        );
+        self.socket.write_all(&output).map_err(Error::Io)?;
+        Ok(())
+    }
+}
+
+impl<'d, W: io::Read + io::Write> Peer<'_, 'd, W> {
+    pub fn try_settings(&mut self) -> Result<(), Error> {
+        self.try_flush()?;
+        let mut input = [0; 4096];
+        loop {
+            let read = self.socket.read(&mut input).map_err(Error::Io)?;
+            if read == 0 {
+                return Err(Error::Closed);
+            }
+            let _ = self
+                .client
+                .ingress()
+                .ingest(&input[..read])
+                .map_err(Error::Connection)?;
+            let mut applied = false;
+            while let Some(event) = Peer::try_event(&mut *self.client)? {
+                applied |= matches!(event, Event::SettingsApplied);
+            }
+            self.try_flush()?;
+            if applied {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn try_pause(&mut self) -> Result<(), Error> {
+        let mut output = Vec::new();
+        controls::Settings::new(frame::Ack::Required, &[0, 4, 0, 0, 0, 0])
+            .ok_or(Error::Frame {
+                kind: numbers::Type::Settings,
+                stream: Id::CONNECTION,
+            })?
+            .encode(&mut output)
+            .map_err(Error::Alloc)?;
+        self.socket.write_all(&output).map_err(Error::Io)
+    }
+
+    pub fn try_credit(&mut self, stream: Id, delta: numbers::Increment) -> Result<(), Error> {
+        let mut output = Vec::new();
+        payload::Payload::WindowUpdate(payload::WindowUpdate {
+            stream_id: stream,
+            increment: delta,
+        })
+        .encode(&mut output)
+        .map_err(Error::Alloc)?;
+        self.socket.write_all(&output).map_err(Error::Io)
+    }
 
     pub fn try_next(&mut self, input: &mut [u8]) -> Result<Event<'d, Response>, Error> {
         loop {
-            if let Some(event) = Self::try_event(self.client)? {
+            if let Some(event) = Peer::try_event(self.client)? {
                 return Ok(event);
             }
             self.try_flush()?;

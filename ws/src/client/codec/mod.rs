@@ -51,7 +51,7 @@ impl Codec {
     pub(super) fn try_new(config: Config) -> Result<Self, staging::Error> {
         let limit = config.max_frame_payload;
         let Ok(payload) = num::NonZero::<u32>::try_from(limit) else {
-            return Err(staging::Error::LimitTooLarge { limit });
+            return Err(staging::Error::LimitTooWide { limit });
         };
         let limit = Plan::capacity(payload).get().max(headers::MAX_BYTES);
         let staging = staging::Plan::new(headers::MAX_BYTES, limit)?;

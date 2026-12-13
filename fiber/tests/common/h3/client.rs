@@ -15,6 +15,7 @@ use dope_quic::{
     },
     rustls,
     stream::{Retain, release},
+    wire::stream::Id,
 };
 use o3::buffer::hold::evidence;
 use sark_core::manifold::stream::Boundary;
@@ -25,6 +26,7 @@ use sark_h3::{
         options::plan,
     },
     frame::ErrorCode,
+    link::Flush,
     manifold::{Notification, Session},
     stream::Owned,
 };
@@ -36,7 +38,10 @@ use sark_http::{
 
 use crate::common::h3::{
     apps::{cancel_stream, stop_stream},
-    proof::{CancelAction, DIALER, Dispatch, Failure, Readiness, Shared, connection_key},
+    proof::{
+        CancelAction, DIALER, Dispatch, Failure, Metric, Readiness, Shared, connection_key,
+        request::Data,
+    },
 };
 
 pub(crate) struct Link<'d> {
@@ -58,14 +63,37 @@ impl<'a> Client<'a> {
 }
 
 impl<'d> Link<'d> {
+    fn send_tail(&mut self, (stream, data): (Id, Data<'_>)) -> Result<(), Failure> {
+        self.h3
+            .send()
+            .data(stream, data.bytes, data.end())
+            .map_err(Failure::Send)?;
+        if let Some(trailers) = data.trailers {
+            self.h3
+                .send()
+                .headers(stream, trailers, data.boundary)
+                .map_err(Failure::Send)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_send<B: Retain<'d>>(
         &mut self,
         proof: &Shared<'_>,
         quic: &mut scope::Access<'_, 'd, DIALER, B>,
         dispatch: Dispatch,
     ) -> Result<(), Failure> {
+        let proof = &mut *proof.write()?;
+        if let Dispatch::Tail(slot) = dispatch {
+            self.send_tail(proof.tail(slot)?.ok_or(Failure::MissingTail(slot))?)?;
+            self.h3
+                .egress()
+                .settle_scope(quic)
+                .map_err(Failure::Flush)?;
+            return Ok(());
+        }
         let index = usize::try_from(self.handle.index()).map_err(Failure::Index)?;
-        let requests = proof.read()?.requests.clone();
+        let requests = &proof.requests;
         for (slot, request) in requests.iter().enumerate() {
             if request.connection != index || request.dispatch != dispatch {
                 continue;
@@ -83,8 +111,26 @@ impl<'d> Link<'d> {
                 self.h3.egress().open_scope(quic).map_err(Failure::Flush)?
             };
             let stream = target.stream_id();
-            proof.write()?.replies.streams[slot] = Some((connection_key(self.handle), stream));
+            proof
+                .replies
+                .register(slot, connection_key(self.handle), stream)?;
             if let Some(wire) = request.head.wire {
+                if let Some(fields) = request.head.fields {
+                    self.h3
+                        .send()
+                        .bind(target)
+                        .map_err(Failure::Send)?
+                        .headers(fields, Boundary::More)
+                        .map_err(Failure::Send)?;
+                    let flushed = self
+                        .h3
+                        .egress()
+                        .settle_scope(quic)
+                        .map_err(Failure::Flush)?;
+                    if flushed != Flush::Drained {
+                        return Err(Failure::Scenario("pending request headers".to_owned()));
+                    }
+                }
                 let send = quic
                     .registry()
                     .resolve_send(stream)
@@ -200,7 +246,6 @@ impl<'d> Link<'d> {
         if dispatch == Dispatch::Initial {
             self.sent = true;
         }
-        let mut proof = proof.write()?;
         if let Some(cancel) = proof.cancel.request
             && cancel.readiness == Readiness::Sent
             && requests[0].dispatch == dispatch
@@ -290,6 +335,12 @@ impl Client<'_> {
                                             proof.replies.completion_order.push(slot);
                                         }
                                         proof.stop_done();
+                                        if proof.cancel.request.is_some_and(|cancel| {
+                                            cancel.readiness == Readiness::Refused
+                                        }) && proof.has_failed()
+                                        {
+                                            proof.cancel.ready = true;
+                                        }
                                         if proof.requests[slot].dispatch == Dispatch::AfterGoAway
                                             && let Some(pending) =
                                                 proof.requests.iter().position(|request| {
@@ -356,9 +407,9 @@ impl Client<'_> {
                                 stream.get()
                             )));
                         }
-                        proof.replies.status_ok[slot] = fields.iter().any(|field| {
+                        proof.facts.rows[slot].reply.status_ok = Some(fields.iter().any(|field| {
                             field.name == b":status" && field.value == request.expect.status
-                        });
+                        }));
                         tail = proof.tail(slot)?;
                     }
                     if let Completion::End(stream) = done {
@@ -382,17 +433,8 @@ impl Client<'_> {
                 .map_err(Failure::Receive)?;
             match result {
                 Step::Item(result) => {
-                    if let Some((stream, data)) = result? {
-                        link.h3
-                            .send()
-                            .data(stream, data.bytes, data.end())
-                            .map_err(Failure::Send)?;
-                        if let Some(trailers) = data.trailers {
-                            link.h3
-                                .send()
-                                .headers(stream, trailers, data.boundary)
-                                .map_err(Failure::Send)?;
-                        }
+                    if let Some(tail) = result? {
+                        link.send_tail(tail)?;
                     }
                 }
                 Step::More => {}
@@ -405,11 +447,34 @@ impl Client<'_> {
         &self,
         link: &mut Link<'d>,
         conn: &mut scope::Access<'scope, 'd, DIALER, B>,
-        event: Notification<'scope>,
-    ) -> Result<(), Failure> {
+        event: BoundEvent<'scope>,
+    ) -> Result<Disposition, Failure> {
+        let mut decoder = None;
+        if let stream::Event::Readable { id } = event.event() {
+            let mut proof = self.proof.write()?;
+            let late = proof.cancel.feedback == Some(0);
+            if late && link.sent && id.get() == 7 {
+                if !proof.is_cancelled() {
+                    return Ok(Disposition::Defer);
+                }
+                let out = Id::new(6).ok_or(Failure::Stream(stream::Error::InvalidStream))?;
+                decoder = Some((out, conn.view().try_buffered(out).map_err(Failure::Stream)?));
+            }
+            if let Some(slot) = proof.slot(connection_key(link.handle), id) {
+                match proof.requests[slot].read_after_polls {
+                    None if proof.cancel.feedback.is_some() && proof.is_cancelled() => {}
+                    Some((0, _)) => {}
+                    Some((polls, drops)) if proof.stream.polls.get() >= polls => {
+                        assert_eq!(proof.stream.drops.get(), drops);
+                        proof.requests[slot].read_after_polls = Some((0, 0));
+                    }
+                    _ => return Ok(Disposition::Defer),
+                }
+            }
+        }
         link.h3
             .ingress()
-            .ingest(conn, event)
+            .ingest(conn, Notification::resident(event))
             .map_err(Failure::Receive)?;
         self.try_collect(link, conn)?;
         let draining = {
@@ -450,7 +515,16 @@ impl Client<'_> {
                 .settle_scope(conn)
                 .map_err(Failure::Flush)?;
         }
-        Ok(())
+        if let Some((id, before)) = decoder {
+            let after = conn.view().try_buffered(id).map_err(Failure::Stream)?;
+            self.proof.write()?.cancel.feedback =
+                Some(after.checked_sub(before).ok_or(Failure::Counter(
+                    Metric::OutgoingBytes,
+                    after,
+                    before,
+                ))?);
+        }
+        Ok(Disposition::Accept)
     }
 }
 
@@ -498,6 +572,14 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
     ) -> Disposition {
         if let Change::Established(_) = change {
             let this = self.get_mut();
+            if let Some(params) = &conn.view().peer().transport_params
+                && params.identity().retry().is_some()
+            {
+                match this.proof.write() {
+                    Ok(mut proof) => proof.network.retried = true,
+                    Err(error) => this.proof.fail(error),
+                }
+            }
             if let Err(error) = link
                 .h3
                 .egress()
@@ -520,30 +602,13 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
         _: clock::Moment<'d>,
     ) -> mux::Disposition {
         let this = self.get_mut();
-        if let stream::Event::Readable { id } = event.event() {
-            match this.proof.write() {
-                Ok(mut proof) => {
-                    if let Some(slot) = proof.slot(connection_key(link.handle), id) {
-                        match proof.requests[slot].read_after_polls {
-                            Some((0, _)) => {}
-                            Some((polls, drops)) if proof.stream.polls.get() >= polls => {
-                                assert_eq!(proof.stream.drops.get(), drops);
-                                proof.requests[slot].read_after_polls = Some((0, 0));
-                            }
-                            _ => return mux::Disposition::Defer,
-                        }
-                    }
-                }
-                Err(error) => {
-                    this.proof.fail(error);
-                    return mux::Disposition::Accept;
-                }
+        match this.try_stream(link, &mut conn, event) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                this.proof.fail(error);
+                Disposition::Accept
             }
         }
-        if let Err(error) = this.try_stream(link, &mut conn, Notification::resident(event)) {
-            this.proof.fail(error);
-        }
-        mux::Disposition::Accept
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, _: errors::Receive, _: usize) {

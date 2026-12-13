@@ -29,7 +29,7 @@ impl<'d, B: ?Sized, ID: Identity> Driver<'_, '_, 'd, B, ID> {
     /// An active connection preserves any outstanding capacity registration.
     pub fn poll_active(
         &mut self,
-        wake: wake::Waker<'d>,
+        wake: wake::Address<'d>,
     ) -> task::Poll<Result<(), open::Exhaustion>> {
         match self.handle.port.active() {
             Ok(true) => task::Poll::Ready(Ok(())),
@@ -51,7 +51,7 @@ impl<'d, B: ?Sized, ID: Identity> Driver<'_, '_, 'd, B, ID> {
         &mut self,
         local: &mut region::Token<region::Identity<'d>>,
         data: &str,
-        wake: wake::Waker<'d>,
+        wake: wake::Address<'d>,
     ) -> task::Poll<Result<(), client::Error>> {
         let port = self.handle.port;
         let plan = match port.try_plan(0x1, data.as_bytes()) {

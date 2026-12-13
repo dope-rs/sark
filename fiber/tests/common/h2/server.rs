@@ -1,14 +1,14 @@
+use dope::core::dope_sys::io::reactor::event::Report;
 use dope_test::harness::Executor;
 use o3::{base::cell::region::Seed, buffer::resident};
-use dope::core::dope_sys::io::reactor::event::Report;
-use std::{convert::Infallible, fmt::Debug, time::Duration};
+use std::{cell::Cell, convert::Infallible, fmt::Debug, time::Duration};
 
 use dope::core::BranchError;
 use dope::core::driver::life::Core;
 use dope::core::driver::route::KeyTag;
+use dope::core::driver::schedule::clock::timer::delay;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::{self, errors};
-use dope::core::executor::task::time::sleep;
 use dope::core::executor::{
     self,
     session::{self, OBSERVE},
@@ -21,12 +21,12 @@ use dope::core::topology::lending::{
     Error::{Build, Run},
 };
 use dope::manifold::BuildError;
-use dope::manifold::app::env::quota::PerIp;
+use dope::manifold::app::env::quota::{Family, PerIp};
 use dope::manifold::network::listener::config::Prepared;
 use dope::manifold::network::listener::{Domain, ExecutionError, Watch, conn::Id, handler};
 use dope::manifold::network::wire;
 use dope::manifold::timing;
-use dope::net::tcp;
+use dope::net::{Listen, tcp};
 use dope::runtime::random::HashState;
 use dope_test::{
     harness::{
@@ -35,11 +35,10 @@ use dope_test::{
     },
     reclaim,
 };
-use o3::base::cell::region::Token;
 use sark_core::{
     deadline::{config::Config, control},
     life,
-    life::mode,
+    life::mode::{self, Observed},
     manifold::stream::Boundary,
 };
 use sark_h2::{
@@ -78,7 +77,6 @@ impl Server {
         config: server::Config,
         task_cap: usize,
         client: impl FnOnce(&mut Peer<'_, '_>),
-        checked: impl FnOnce(Result<(), Failure>) + Send,
     ) -> Result<Result<(), peer::Error>, BranchError<Error, run::Error<Infallible>>> {
         Pair::bind()
             .map_err(BranchError::First)?
@@ -96,7 +94,7 @@ impl Server {
                     client(&mut Peer::new(&mut socket, &mut conn));
                     Ok(())
                 },
-                checked,
+                |outcome| std::assert_matches!(outcome, Ok(())),
             )
             .map_err(BranchError::Second)
     }
@@ -157,25 +155,25 @@ pub trait RunMode: Sized {
     type Mode: for<'d> Transport<'d, KeyTag<ROUTE>>;
     type Deadlines: for<'d> timers::Policy<'d>;
 
-    fn into_parts(
-        self,
-        plan: Plan<KeyTag<ROUTE>>,
-        limit: usize,
-    ) -> (Tasks<Plan<KeyTag<ROUTE>>, Self::Mode>, Self::Deadlines);
+    fn into_parts<P>(self, tasks: Tasks<P>) -> (Tasks<P, Self::Mode>, Self::Deadlines);
 
-    fn run<'env: 'd, 'd, Q: executor::Startup, R: Report<Event = crate::common::Reported>>(
+    fn run<'env: 'd, 'd, Q, R, T>(
         self,
-        plan: Plan<KeyTag<ROUTE>>,
+        plan: Plan<KeyTag<ROUTE>, T>,
         session: &mut Core<'env, 'd, Q, R>,
         state: &State,
         task_cap: usize,
-        grant: (
-            &'d mut resident::Domain,
-            Seed<'d, ((), ())>,
-        ),
-    ) -> Result<ListenerEnd, lending::Error<Install, Infallible, Q::Error>> {
-        let (plan, timers) = self.into_parts(plan, task_cap);
-        Token::scope(|brand| {
+        grant: (&'d mut resident::Domain, Seed<'d, ((), ())>),
+    ) -> Result<ListenerEnd, lending::Error<Install, Infallible, Q::Error>>
+    where
+        Q: executor::Startup,
+        R: Report<Event = crate::common::Reported>,
+        T: Listen<Prepared: Family>,
+        (): handler::For<T::Prepared>,
+    {
+        let (plan, timers) = self.into_parts(plan.tasks(task_cap));
+        Seed::scope(&mut (), |seed, ()| {
+            let brand = seed.token();
             let fiber = sark_fiber::Config::new(task_cap);
             let mut watch = Watch::new();
             let driver = session.driver();
@@ -216,12 +214,8 @@ impl RunMode for mode::Disabled {
     type Mode = Self;
     type Deadlines = control::Disabled;
 
-    fn into_parts(
-        self,
-        plan: Plan<KeyTag<ROUTE>>,
-        limit: usize,
-    ) -> (Tasks<Plan<KeyTag<ROUTE>>>, Self::Deadlines) {
-        (plan.tasks(limit), control::Disabled)
+    fn into_parts<P>(self, tasks: Tasks<P>) -> (Tasks<P>, Self::Deadlines) {
+        (tasks, control::Disabled)
     }
 }
 
@@ -229,35 +223,42 @@ impl RunMode for Config {
     type Mode = mode::Disabled;
     type Deadlines = Self;
 
-    fn into_parts(
-        self,
-        plan: Plan<KeyTag<ROUTE>>,
-        limit: usize,
-    ) -> (Tasks<Plan<KeyTag<ROUTE>>>, Self::Deadlines) {
-        (plan.tasks(limit), self)
+    fn into_parts<P>(self, tasks: Tasks<P>) -> (Tasks<P>, Self::Deadlines) {
+        (tasks, self)
     }
 }
 
 impl<O> RunMode for mode::Observed<O>
 where
-    O: for<'d> life::Observer<Id<'d, KeyTag<ROUTE>>, stream::Key>,
+    O: for<'d> life::Observer<Id<'d, KeyTag<ROUTE>>, Key>,
 {
     type Mode = Self;
     type Deadlines = control::Disabled;
 
-    fn into_parts(
-        self,
-        plan: Plan<KeyTag<ROUTE>>,
-        limit: usize,
-    ) -> (Tasks<Plan<KeyTag<ROUTE>>, Self>, Self::Deadlines) {
-        (
-            plan.tasks(limit).observe(self.into_inner()),
-            control::Disabled,
-        )
+    fn into_parts<P>(self, tasks: Tasks<P>) -> (Tasks<P, Self>, Self::Deadlines) {
+        (tasks.observe(self.into_inner()), control::Disabled)
     }
 }
 
 impl Server {
+    pub fn try_log<C: executor::Build>(
+        &self,
+        context: C,
+        listener: Listener,
+        facts: &mut Vec<(&str, u64)>,
+    ) -> Result<(), (Failure, Vec<String>)>
+    where
+        <C::Shutdown as executor::Startup>::Error: Debug,
+    {
+        let log = Cell::default();
+        let mut causes = Vec::new();
+        let mode = Observed::new(events::Log(&log, &mut causes));
+        self.try_run(context, listener, mode)
+            .map_err(|error| (error, causes))?;
+        *facts = log.into_inner();
+        Ok(())
+    }
+
     pub fn try_run<C: executor::Build>(
         &self,
         context: C,
@@ -267,23 +268,33 @@ impl Server {
     where
         <C::Shutdown as executor::Startup>::Error: Debug,
     {
-        use crate::common::server::Plan;
-
         let plan = self
             .try_plan(listener.local_addr())
             .map_err(Failure::Config)?
             .with_bound(listener);
+        Self::try_planned(context, plan, &self.state, self.task_cap, mode)
+    }
+
+    pub fn try_planned<C: executor::Build, T: Listen<Prepared: Family>>(
+        context: C,
+        plan: Plan<KeyTag<ROUTE>, T>,
+        state: &State,
+        task_cap: usize,
+        mode: impl RunMode,
+    ) -> Result<(), Failure>
+    where
+        <C::Shutdown as executor::Startup>::Error: Debug,
+        (): handler::For<T::Prepared>,
+    {
+        use crate::common::server::Plan;
+
         let layout = Needs::from_tree(&plan)
             .and_then(|needs| needs.exact::<timing::Throughput>())
             .map_err(Failure::Layout)?;
-        let Self {
-            state, task_cap, ..
-        } = self;
         let mut reports = Plan::reports(layout);
-        let native = Executor(context, layout)
-            .try_run(&mut reports, |session, domains, seed| {
-                mode.run(plan, session, state, *task_cap, (domains, seed))
-            });
+        let native = Executor(context, layout).try_run(&mut reports, |session, domains, seed| {
+            mode.run(plan, session, state, task_cap, (domains, seed))
+        });
         match native {
             Ok(Ok((Ok(()), None))) => Ok(()),
             failure => Err(Failure::Native(format!("{failure:?}"))),
@@ -386,7 +397,7 @@ pub const EXTENDED: [Entry<'static>; 6] = [
     ),
 ];
 
-use dope::core::executor::task::storage::fixed::schedule::queue::PrepareError;
+use dope_fiber::task::storage::fixed::schedule::queue::PrepareError;
 use sark_h2::server::runtime::startup;
 
 #[derive(Debug)]
@@ -396,7 +407,7 @@ pub enum Failure {
     Native(String),
     Handler {
         invalid: bool,
-        timer: Option<sleep::Error>,
+        timer: Option<delay::Error>,
     },
     Reclaim(reclaim::Error),
     Retired(Vec<crate::common::Reported>),

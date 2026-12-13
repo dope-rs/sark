@@ -30,7 +30,7 @@ use crate::{
     conn::connect,
     exchange::{
         Handle,
-        net::{pools, reuse::Reuse},
+        net::{PoolTag, pools, reuse::Reuse},
     },
     protocol::{
         self,
@@ -165,7 +165,7 @@ where
                 &current,
                 [Some(Err(error))],
                 Completion::Complete,
-                conn.as_mut(),
+                conn.parts().2,
                 close,
                 driver,
             );
@@ -201,7 +201,7 @@ impl<'s, 'd: 's, ID: Identity + 'd, P: Route<'s, 'd, ID>, O> Maintain<'d>
         let region = &mut regions.0;
         let net = &self.root.protocol().transport;
         if let Some(tag) = pools::Bound::maintain(&net.pool, work, region) {
-            net.waiters.wake(tag);
+            tag.wake(&net.waiters);
         }
         if net.pool.responses().is_exhausted() {
             net.waiters.begin_drain();
@@ -392,12 +392,12 @@ where
         }
     }
 }
-impl<'s, 'w: 's, 'd: 'w, ID, W, F, O> app::Failed<'w, 'd, W, ID>
-    for Connector<'s, ID, channel::Port<'w, 'd, ID, W, F>, O>
+impl<'s, 'w: 's, 'd: 'w, ID, W, F, O, P: 'd> app::Failed<'w, 'd, W, ID>
+    for Connector<'s, ID, channel::Port<'w, 'd, ID, W, F, P>, O>
 where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
-    F: 'w + report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
     fn failed(
         &mut self,
@@ -409,12 +409,12 @@ where
     }
 }
 
-impl<'s, 'w: 's, 'd: 'w, ID, W, F, O> app::Exhausted<'w, 'd, W, ID>
-    for Connector<'s, ID, channel::Port<'w, 'd, ID, W, F>, O>
+impl<'s, 'w: 's, 'd: 'w, ID, W, F, O, P: 'd> app::Exhausted<'w, 'd, W, ID>
+    for Connector<'s, ID, channel::Port<'w, 'd, ID, W, F, P>, O>
 where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
-    F: 'w + report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
     fn exhaust(
         &mut self,

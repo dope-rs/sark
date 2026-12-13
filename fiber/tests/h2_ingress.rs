@@ -1,5 +1,5 @@
+use dope::core::executor::session::PROPAGATE;
 use dope_test::harness::Executor;
-use dope::core::executor::{session::PROPAGATE};
 pub mod common;
 
 use std::{cell::Cell, net::SocketAddr, time::Duration};
@@ -17,8 +17,8 @@ use dope::core::io::socket::Listener;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::timing;
 use dope::runtime::random::HashState;
-use dope_test::fibers;
-use o3::base::cell::region::Token;
+use dope_test::turn;
+use o3::base::cell::region::Seed;
 use sark_core::manifold::stream::Boundary;
 
 #[test]
@@ -47,7 +47,8 @@ fn ingress_yields() {
     let mut causes = Vec::new();
     Executor((), layout)
         .try_run(&mut reports, |session, domains, root| {
-            Token::scope(|brand| {
+            Seed::scope(&mut (), |seed, ()| {
+                let brand = seed.token();
                 let wire = wire::Identity;
                 {
                     let watch = listener::Watch::new();
@@ -100,7 +101,7 @@ fn ingress_yields() {
                             Peer::new(&mut probe_io, &mut probe)
                                 .try_flush()
                                 .expect("H2 peer flush");
-                            fibers::TEST
+                            turn::TEST
                                 .try_wait(
                                     app,
                                     &Count {
@@ -111,7 +112,7 @@ fn ingress_yields() {
                                 )
                                 .expect("H2 ingress progress");
                             drop((flood_io, probe_io));
-                            fibers::TEST
+                            turn::TEST
                                 .try_wait(
                                     app,
                                     &Count {

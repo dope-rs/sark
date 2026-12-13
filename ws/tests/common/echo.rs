@@ -1,19 +1,19 @@
 use std::{cell::Cell, ops};
 
-use dope_test::alloc::{Activity, Tracker};
 use sark_ws::{
     frame,
     server::{Error, Message, Single, app::Sink},
 };
 
+#[derive(Default)]
 pub struct Echo<'a> {
-    pub calls: &'a Cell<usize>,
+    pub calls: Cell<usize>,
     pub repeat: Option<&'a [u8]>,
-    pub activity: &'a dyn Fn(Activity),
-    pub failed: &'a dyn Fn(Error),
+    pub faults: Cell<usize>,
+    pub failure: Cell<Option<Error>>,
 }
 
-impl Sink for Echo<'_> {
+impl Sink for &Echo<'_> {
     type Capacity = frame::Plan;
 
     fn capacity(&self, payload: usize) -> Result<frame::Plan, Error> {
@@ -23,14 +23,12 @@ impl Sink for Echo<'_> {
 
     fn message(&self, msg: Message<'_>, resp: Single<'_>) -> Result<ops::ControlFlow<()>, Error> {
         self.calls.set(self.calls.get() + 1);
-        let (result, activity) =
-            Tracker::activity(|| resp.try_send(self.repeat.map_or(msg, Message::Binary)));
-        (self.activity)(activity);
-        result?;
+        resp.try_send(self.repeat.map_or(msg, Message::Binary))?;
         Ok(ops::ControlFlow::Continue(()))
     }
 
     fn failed(&self, error: Error) {
-        (self.failed)(error);
+        self.faults.set(self.faults.get() + 1);
+        self.failure.set(Some(error));
     }
 }

@@ -1,6 +1,6 @@
 use sark_ws::frame;
 
-use crate::ws::peer::OPENING;
+use crate::common::h1::ws::{Failure, peer::OPENING};
 
 pub trait Opening {
     fn with_headers(&self) -> Vec<u8>;
@@ -28,22 +28,16 @@ impl Opening for [u8] {
 }
 
 pub trait Payload {
-    fn masked(&self, opcode: u8, fin: bool) -> Vec<u8>;
-    fn close_code(&self) -> Option<u16>;
+    fn try_masked(&self, opcode: u8, fin: bool) -> Result<Vec<u8>, Failure>;
 }
 
 impl Payload for [u8] {
-    fn masked(&self, opcode: u8, fin: bool) -> Vec<u8> {
-        let plan = frame::Plan::new(opcode, fin, self.len(), true).expect("frame plan");
+    fn try_masked(&self, opcode: u8, fin: bool) -> Result<Vec<u8>, Failure> {
+        let plan = frame::Plan::new(opcode, fin, self.len(), true).map_err(Failure::Plan)?;
         let mut wire = vec![0; plan.wire_len()];
         plan.bind(self, Some([0x11, 0x22, 0x33, 0x44]))
-            .expect("frame payload")
-            .encode(&mut wire)
-            .expect("frame wire");
-        wire
-    }
-
-    fn close_code(&self) -> Option<u16> {
-        self.first_chunk().copied().map(u16::from_be_bytes)
+            .and_then(|frame| frame.encode(&mut wire))
+            .map_err(Failure::Wire)?;
+        Ok(wire)
     }
 }

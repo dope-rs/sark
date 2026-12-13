@@ -1,46 +1,47 @@
-use std::{cell::Cell, convert::Infallible, fmt, mem::MaybeUninit, ops::ControlFlow, time::Duration};
+use dope_fiber::task::time::sleep::TimerExt as _;
+use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, time::Duration};
 
+use dope::core::driver::schedule::clock::timer::delay;
 use dope::{
     core::{
         client::provider,
         driver::route::KeyTag,
-        executor::{self, session, task::time::sleep},
+        executor::{Build as _, session},
         io::socket::Listener,
         topology::lending,
     },
     manifold::{
         self,
-        network::{
-            listener::{self, conn},
-            wire,
-        },
+        network::{listener, wire},
         timing::interval::Interval,
     },
-    runtime::random::HashState,
+    runtime::{process, random::HashState},
 };
 use dope_test::harness::signals::Progress;
-use o3::base::cell::region::Token;
+use o3::base::cell::region::Seed;
 use sark_core::{
     deadline,
     life::{self, audit, mode::Observed},
 };
-use sark_fiber::{Config, Throughput, server::Build};
+use sark_fiber::{Config, server::Build};
 use sark_h1::server::run;
 use sark_http::payload::response::status;
 
 use crate::common::{
+    Topology,
     client::Shutdown,
     h1::retained::NestedReq,
-    route::keep::events::Recorded,
-    server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, Plan},
+    route::keep::events::{Log, Recorded},
+    server::{DATE_UPDATER_ID, MAX_CONNECTIONS, Plan},
     support::Reply,
 };
 
+#[derive(Default)]
 pub struct State {
     pub challenge: Vec<u8>,
     pub admitted: Cell<bool>,
     pub invalid: Cell<bool>,
-    pub sleep: Cell<Option<sleep::Error>>,
+    pub sleep: Cell<Option<delay::Error>>,
 }
 
 #[sark_fiber::request]
@@ -76,6 +77,7 @@ sark_fiber::define_route! {
         GET "/complete" => request(header) complete,
         GET "/cancel" => request(header) async(capacity = 1, body = discarded) cancel,
         POST "/invalid-json" => async(capacity = 1, body = json) invalid_json,
+        GET "/resident" => request(query) stream(capacity = 1) crate::common::route::keep::resident::reply,
     }
 }
 
@@ -87,18 +89,16 @@ impl State {
         self.admitted.set(true);
     }
 
-    pub fn run<C, O>(
+    pub fn run<T: Recorded>(
         &self,
-        plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
-        context: C,
+        plan: Topology,
+        context: process::Shutdown<'_>,
         listener: Listener,
-        probe: O,
-    ) -> Result<(), String>
-    where
-        C: executor::Build,
-        <C::Shutdown as executor::Startup>::Error: fmt::Debug,
-        for<'d> O: life::Observer<conn::Id<'d, KeyTag<HTTP_LISTENER_ID>>, u64>,
-    {
+        events: &mut Vec<T>,
+    ) -> Result<Vec<String>, String> {
+        let audits = Cell::new(None);
+        let faults = Cell::default();
+        let probe = Log(Cell::from_mut(events), &audits, &faults);
         let (plan, clock, layout) = plan
             .with_bound(listener)
             .prepare()
@@ -112,7 +112,8 @@ impl State {
             (),
             (probe, plan, clock),
             |(probe, plan, clock), _, session, domains, seed| {
-                let outcome = Token::scope(|brand| {
+                let outcome = Seed::scope(&mut (), |scope, ()| {
+                    let brand = scope.token();
                     let (install, deadline) = plan.into_install(wire::Identity);
                     let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                     let prepared = install
@@ -152,7 +153,11 @@ impl State {
             .map_err(|error| format!("server execution: {:?}", error.diagnostic().cause))?;
         Shutdown
             .try_observe(reports)
-            .map_err(|cause| format!("native reclamation: {cause:?}"))
+            .map_err(|cause| format!("native reclamation: {cause:?}"))?;
+        assert!(!self.invalid.get());
+        assert_eq!(self.sleep.get(), None);
+        assert_eq!(audits.get(), None);
+        Ok(faults.into_inner())
     }
 }
 

@@ -1,4 +1,3 @@
-use common::server::MAX_CONNECTIONS;
 use std::convert::Infallible;
 pub mod common;
 
@@ -14,10 +13,7 @@ fn declared_room() {
     use common::route::{baseline::Full, skip::Lean};
     use o3::buffer::write::{Sink as _, raw::Slice};
     use sark_h1::wire::response::Context;
-    use sark_http::{
-        h1::head::line::Version,
-        payload::response::declared::Spec as _,
-    };
+    use sark_http::{h1::head::line::Version, payload::response::declared::Spec as _};
 
     const DATE: &[u8; 29] = b"Mon, 07 Dec 2026 00:00:00 GMT";
     const WIRE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nContent-Length: 2\r\nDate: Mon, 07 Dec 2026 00:00:00 GMT\r\n\r\nok";
@@ -50,22 +46,17 @@ fn resumes_partial_pipeline() {
     const LEAN_COUNT: usize = 2;
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            let reports = Plan::try_plain::<SkipDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server execution");
-            reports.events().expect("retirement");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| Plan::serve::<SkipDispatch>(plan, context, listener),
         |addr| {
             let mut peer = Plain::connect(addr).expect("connect");
             let split = CLOSE.len() - 1;
-            let mut input = REQUEST.repeat(FULL_COUNT);
-            input.extend_from_slice(&LEAN.repeat(LEAN_COUNT));
+            let mut input =
+                Vec::with_capacity(REQUEST.len() * FULL_COUNT + LEAN.len() * LEAN_COUNT + split);
+            for (request, count) in [(REQUEST, FULL_COUNT), (LEAN, LEAN_COUNT)] {
+                for _ in 0..count {
+                    input.extend_from_slice(request);
+                }
+            }
             input.extend_from_slice(&CLOSE[..split]);
             peer.write(&input)
                 .expect("write pipeline and partial request");
@@ -81,9 +72,10 @@ fn resumes_partial_pipeline() {
                 assert_eq!(head.contains("\r\nDate: "), full);
                 assert_eq!(head.contains("\r\nConnection: keep-alive\r\n"), !full);
             }
-            let mut tail = CLOSE[split..].to_vec();
-            tail.extend_from_slice(REQUEST);
-            peer.write(&tail).expect("finish close request");
+            input.clear();
+            input.extend_from_slice(&CLOSE[split..]);
+            input.extend_from_slice(REQUEST);
+            peer.write(&input).expect("finish close request");
             {
                 let last = peer.response().expect("close response");
                 let head = str::from_utf8(last.head()).expect("ASCII response head");
@@ -103,17 +95,7 @@ fn resumes_partial_pipeline() {
 fn selects_requested_fields() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            let reports = Plan::try_plain::<SelectiveDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server execution");
-            reports.events().expect("retirement");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| Plan::serve::<SelectiveDispatch>(plan, context, listener),
         |addr| {
             TcpStream::connect(addr)
                 .expect("connect early-close peer")
@@ -125,14 +107,9 @@ fn selects_requested_fields() {
                     .get(9..12),
                 Some(b"200".as_slice()),
             );
-            assert!(
-                addr.try_exchange(b"/items/new?tag=rust")
-                    .expect("literal response")
-                    .ends_with(b"minimal"),
-                "the strict literal route must win over its parameter fallback",
-            );
             for (path, body) in [
-                (b"/items/4".as_slice(), b"routed".as_slice()),
+                (b"/items/new?tag=rust".as_slice(), b"minimal".as_slice()),
+                (b"/items/4", b"routed"),
                 (b"/items/4?tag=rust", b"routed"),
                 (b"/items/42suffix", b"minimal"),
                 (b"/items/42suffix?tag=rust", b"minimal"),
@@ -154,29 +131,15 @@ fn selects_requested_fields() {
                 (b"/public/items/42?tag=rust", b"418"),
                 (b"/number/1", b"200"),
                 (b"/number/x", b"400"),
+                (b"/minimal?ignored=\x01", b"400"),
+                (b"/full?ignored=\x01", b"400"),
             ] {
                 assert_eq!(
                     addr.try_exchange(path).expect("route response").get(9..12),
                     Some(status.as_slice()),
+                    "{path:?}"
                 );
             }
-
-            let unused = b"/minimal?ignored=\x01";
-            assert_eq!(
-                addr.try_exchange(unused)
-                    .expect("invalid selective response")
-                    .get(9..12),
-                Some(b"400".as_slice()),
-                "selective extraction must not bypass protocol-level target validation",
-            );
-
-            let full_bad = b"/full?ignored=\x01";
-            assert_eq!(
-                addr.try_exchange(full_bad)
-                    .expect("invalid full response")
-                    .get(9..12),
-                Some(b"400".as_slice()),
-            );
         },
     )
     .expect("H1 test server");
@@ -187,8 +150,8 @@ fn skip_shapes_headers() {
     use sark_http::{
         field::date::Stamp,
         h1::{
-            codec::decode::response::Decoder,
             framing::ResponseBody,
+            head::{Limit, response::State},
         },
         payload::response::Method,
     };
@@ -196,69 +159,58 @@ fn skip_shapes_headers() {
 
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            let reports = Plan::try_plain::<SkipDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            ).expect("server execution");
-            reports.events().expect("retirement");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| Plan::serve::<SkipDispatch>(plan, context, listener),
         |bind| {
-        let lean = String::from_utf8(bind.try_get("/lean").expect("lean response")).expect("utf8");
-        assert!(lean.starts_with("HTTP/1.1 200 "), "lean status: {lean:?}");
-        assert!(
-            lean.contains("Content-Length: 2\r\n"),
-            "lean content-length: {lean:?}"
-        );
-        assert!(
-            lean.ends_with("\r\n\r\nok"),
-            "lean body must arrive: {lean:?}"
-        );
-        assert!(!lean.contains("Server:"), "lean must omit Server: {lean:?}");
-        assert!(!lean.contains("Date:"), "lean must omit Date: {lean:?}");
-        assert!(
-            lean.contains("content-type: text/plain\r\n"),
-            "lean keeps content-type: {lean:?}"
-        );
+        for path in ["/lean","/no-date"] {
+            let wire = bind.try_get(path).expect("response");
+            let reply = str::from_utf8(&wire).expect("ASCII");
+            assert!(!reply.contains("Date:"));
+            assert!(reply.ends_with("\r\n\r\nok"));
+            if path == "/lean" {
+                assert!(reply.starts_with("HTTP/1.1 200 "));
+                assert!(reply.contains("Content-Length: 2\r\n"));
+                assert!(!reply.contains("Server:"));
+                assert!(reply.contains("content-type: text/plain\r\n"));
+            }
+        }
 
         let pipeline = b"GET /full HTTP/1.1\r\nHost: x\r\n\r\n\
             GET /full HTTP/1.1\r\nHost: x\r\nAccept-Encoding: identity;q=0, gzip\r\nConnection: close\r\n\r\n";
         let wire = bind.try_eof(pipeline, Duration::from_secs(2))
             .expect("both responses and EOF");
-        let full = Decoder::new(Method::Other).collect(&wire)
-            .expect("valid identity head").expect("complete identity head");
-        assert_eq!(full.status.as_u16(), 200);
-        assert!(full.payload == ResponseBody::Fixed(2));
-        assert_eq!(
-            full.fields.get("content-type").expect("content-type").as_bytes(),
-            b"text/plain"
-        );
-        assert!(full.fields.get("vary").is_none(), "tiny body never varies");
-        assert!(full.fields.get("server").is_none(), "no built-in Server");
-        let date = full.fields.get("date").expect("identity Date").as_bytes();
-        assert_eq!(date.len(), Stamp::LEN);
-        assert!(!date.starts_with(b"Mon, 01 Jan 2000"), "live Date");
-        let rest = wire[full.header_len.get() as usize..]
-            .strip_prefix(b"ok").expect("first identity body");
-        let plain = Decoder::new(Method::Other).collect(rest)
-            .expect("valid second head").expect("complete second head");
-        assert!(plain.payload == ResponseBody::Fixed(2));
-        assert!(plain.fields.get("content-encoding").is_none(), "below the gzip minimum");
-        assert_eq!(&rest[plain.header_len.get() as usize..], b"ok");
-
-        let no_date =
-            String::from_utf8(bind.try_get("/no-date").expect("no-date response")).expect("utf8");
-        assert!(
-            !no_date.contains("Date:"),
-            "no-date must omit Date: {no_date:?}"
-        );
-        assert!(
-            no_date.ends_with("\r\n\r\nok"),
-            "no-date body must arrive: {no_date:?}"
-        );
+        let mut rest = wire.as_slice();
+        for first in [true, false] {
+            let mut head = State::new(rest, Method::Other, Limit::RESPONSE);
+            let mut fields = head.progress();
+            let mut date = None;
+            let mut kind = None;
+            while let Some(field) = fields.read::<Infallible>().expect("valid response field") {
+                let name = field.name();
+                if first {
+                    assert!(!name.eq_ignore_ascii_case(b"vary"), "tiny body never varies");
+                    assert!(!name.eq_ignore_ascii_case(b"server"), "no built-in Server");
+                    if name.eq_ignore_ascii_case(b"content-type") {
+                        kind = Some(field.value());
+                    } else if name.eq_ignore_ascii_case(b"date") {
+                        date = Some(field.value());
+                    }
+                } else {
+                    assert!(!name.eq_ignore_ascii_case(b"content-encoding"), "below the gzip minimum");
+                }
+            }
+            let admitted = fields.parts().expect("complete head").admit().expect("response framing");
+            assert_eq!(admitted.status().as_u16(), 200);
+            assert!(admitted.body() == ResponseBody::Fixed(2));
+            if first {
+                assert_eq!(kind, Some(b"text/plain".as_slice()));
+                let date = date.expect("identity Date");
+                assert_eq!(date.len(), Stamp::LEN);
+                assert!(!date.starts_with(b"Mon, 01 Jan 2000"), "live Date");
+            }
+            rest = rest[admitted.wire_len().get() as usize..]
+                .strip_prefix(b"ok").expect("identity body");
+        }
+        assert!(rest.is_empty());
     }
     ).expect("H1 test server");
 }

@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, num::NonZero};
+use std::marker::PhantomData;
 
 use dope::{
     core::driver::route::Identity,
@@ -7,8 +7,8 @@ use dope::{
         port::{self, error::Open},
     },
 };
-use dope_fiber::reply;
-use o3::{alloc::array, base::cell::region, buffer::pool};
+use dope_fiber::reply::store;
+use o3::{base::cell::region, buffer::pool, depot::queue::links};
 
 use crate::{
     config::report,
@@ -23,12 +23,6 @@ use crate::{
 pub(super) mod bound;
 pub(super) mod claim;
 
-/// The lane comes from this pool's response arena or its admitted connection.
-/// Both arrays retain their original common extent.
-fn row<T>(rows: &array::raw::Block<T, NonZero<u32>>, lane: reply::raw::LaneIndex) -> &T {
-    unsafe { rows.get_unchecked(lane.get()) }
-}
-
 pub(crate) struct Connection<
     's,
     'turn,
@@ -36,14 +30,15 @@ pub(crate) struct Connection<
     ID: Identity,
     Tag: net::PoolTag<'d, ID>,
     E,
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
 > {
     owner: &'s Pool<'d, ID, Tag, E, F>,
     id: Id<'d, ID>,
+    index: links::raw::Key<'d, Tag::Path>,
     turn: PhantomData<&'turn mut region::Token<region::Identity<'d>>>,
 }
 
-impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<E>>
+impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::Policy<E>>
     Connection<'s, 'turn, 'd, ID, Tag, E, F>
 {
     pub(crate) fn try_activate<R>(
@@ -51,17 +46,19 @@ impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::
         io: &port::Port<'d, pool::Cursor, ID>,
         active: &Activation<'_, 'd, ID, R>,
     ) -> Result<(), connect::Open> {
-        let lane = owner
-            .responses
-            .try_lane(reply::raw::LaneIndex::from_conn(active.lane()))
-            .map_err(connect::Open::Reply)?;
-        let entry = row(&owner.entries, lane.index());
+        let index = store::LaneIndex::from_conn(active.lane());
+        let Some((key, entry)) = owner.entries.select(index.get()) else {
+            return Err(connect::Open::Reply(store::Error::Lane {
+                index,
+                capacity: owner.responses.capacity(),
+            }));
+        };
         if !matches!(entry.state.get(), State::Vacant) {
             return Err(connect::Open::Transport(Open::Occupied));
         }
         io.try_activate(active).map_err(connect::Open::Transport)?;
         entry.state.set(State::Admitted(active.connection()));
-        lane.bind_retire(active.ready());
+        owner.responses.lane(key).bind_retire(active.ready());
         Ok(())
     }
 
@@ -70,14 +67,15 @@ impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::
         id: Id<'d, ID>,
         _token: &'turn mut region::Token<region::Identity<'d>>,
     ) -> Result<Self, connect::Open> {
-        let entry = owner
+        let (index, entry) = owner
             .entries
-            .get(id.index().into_usize())
+            .select(id.index().into_usize())
             .ok_or(connect::Open::Transport(Open::Unknown))?;
         match entry.state.get() {
             State::Admitted(position) if position == id => Ok(Self {
                 owner,
                 id,
+                index,
                 turn: PhantomData,
             }),
             State::Vacant | State::Admitted(_) => Err(connect::Open::Transport(Open::Unknown)),
@@ -86,7 +84,7 @@ impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::
     }
 
     pub(crate) fn connect(self, tag: Tag, access: reuse::Admission<'d>) {
-        let bound = self.owner.bind(reply::raw::LaneIndex::from_conn(self.id.lane()), tag);
+        let bound = self.owner.bind(self.index, tag);
         let entry = bound.entry();
         entry.state.set(State::Ready(self.id, tag));
         self.owner.live.set(self.owner.live.get() + 1);

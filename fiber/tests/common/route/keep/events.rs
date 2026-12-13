@@ -1,6 +1,9 @@
 use std::{cell::Cell, fmt};
 
-use dope_test::harness::{observe::VecCellExt as _, signals::LocalGateRef};
+use dope_test::{
+    alloc::{Activity, Measurement, Tracker},
+    harness::{observe::VecCellExt as _, signals::LocalGateRef},
+};
 use o3::buffer::hold;
 use sark_core::life::{self, audit};
 
@@ -37,15 +40,12 @@ impl<C: Copy, T: Recorded> life::Observer<C, u64> for Log<'_, T> {
     }
 }
 
-type Counts = (usize, u32);
-
 pub struct Reservation<'a, O> {
     observer: O,
     ready: LocalGateRef<'a>,
     closed: LocalGateRef<'a>,
-    reserved: Counts,
-    released: Counts,
-    failed: &'a Cell<Option<(Counts, Counts)>>,
+    pending: Option<Measurement>,
+    released: &'a Cell<Option<Activity>>,
 }
 
 impl<'a, O> Reservation<'a, O> {
@@ -53,46 +53,36 @@ impl<'a, O> Reservation<'a, O> {
         observer: O,
         ready: LocalGateRef<'a>,
         closed: LocalGateRef<'a>,
-        failed: &'a Cell<Option<(Counts, Counts)>>,
+        released: &'a Cell<Option<Activity>>,
     ) -> Self {
         Self {
             observer,
             ready,
             closed,
-            reserved: (0, 0),
-            released: (0, 0),
-            failed,
+            pending: None,
+            released,
         }
     }
 }
 
 impl<C: Copy, S: Copy, O: life::Observer<C, S>> life::Observer<C, S> for Reservation<'_, O> {
     fn observe(&mut self, event: life::Event<C, S>) {
-        let reserved = matches!(&event, life::Event::PreAdmissionReserved { .. });
         match &event {
             life::Event::PreAdmissionReserved { bytes, chunks, .. } => {
-                self.reserved.0 += bytes;
-                self.reserved.1 += chunks.into_raw();
+                assert_eq!((*bytes, chunks.into_raw()), (PENDING[1].len(), 1));
+                assert!(self.pending.replace(Tracker::begin()).is_none());
+                self.ready.hit();
             }
             life::Event::PreAdmissionReleased { bytes, chunks, .. } => {
-                self.released.0 += bytes;
-                self.released.1 += chunks.into_raw();
+                let activity = self.pending.take().map(Measurement::finish);
+                assert_eq!((*bytes, chunks.into_raw()), (PENDING[1].len(), 1));
+                assert!(activity.is_some() && self.released.replace(activity).is_none());
             }
-            life::Event::ExchangeRetired(_) => {
-                if self.reserved != self.released && self.failed.get().is_none() {
-                    self.failed.set(Some((self.reserved, self.released)));
-                }
-            }
+            life::Event::ExchangeRetired(_) => assert!(self.pending.is_none()),
             life::Event::SessionClosed(_) => self.closed.hit(),
             _ => {}
         }
         self.observer.observe(event);
-        if reserved {
-            if (self.reserved.0 == 0 || self.released != (0, 0)) && self.failed.get().is_none() {
-                self.failed.set(Some((self.reserved, self.released)));
-            }
-            self.ready.hit();
-        }
     }
 
     fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
@@ -172,6 +162,7 @@ impl Recorded for Identity {
 
 impl Recorded for &str {
     fn select<C: Copy>(event: life::Event<C, u64>) -> Option<Self> {
+        use sark_core::route::Reject;
         use sark_http::owner::Change;
 
         Some(match event {
@@ -184,6 +175,10 @@ impl Recorded for &str {
             life::Event::RequestOwnerAcquired { .. } => "request-owner-acquired",
             life::Event::RequestOwnerScopeClosed(_) => "request-owner-scope-closed",
             life::Event::InputFinished(_) => "input-finished",
+            life::Event::InputFailed { cause, .. } => {
+                assert_eq!(cause, Reject::BadRequest);
+                "input-failed"
+            }
             life::Event::ResponseCommitted { .. } => "response-committed",
             life::Event::ResponseOwnership(effect) => match effect.change() {
                 Change::StagingAcquired(_) => return None,

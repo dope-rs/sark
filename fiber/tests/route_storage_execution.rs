@@ -3,7 +3,7 @@ use dope_test::harness::peer::Error;
 pub mod common;
 
 use std::{
-    io::{Read, Write},
+    io::Write,
     net::TcpStream,
     thread,
     time::{Duration, Instant},
@@ -11,10 +11,10 @@ use std::{
 
 use crate::common::{
     route::{
-        chunked::{peer, wire::Request},
+        chunked::{peer::Peer, wire::Request},
         glue::storage::{self, GlobalBudgetApp, MixedStorageApp},
     },
-    server::{MAX_CONNECTIONS, Plan, Retained},
+    server::{MAX_CONNECTIONS, Plan, Retained, peer::Endpoint as _},
 };
 
 #[test]
@@ -30,17 +30,47 @@ fn heterogeneous_routes() {
                 ("/wide", "wide"),
                 ("/stream", "stream"),
             ] {
-                let mut stream = TcpStream::connect(bind).expect("connect");
-                stream
-                    .write_all(&Request::new(path).get())
-                    .expect("write route request");
-                let mut response = String::new();
-                stream
-                    .read_to_string(&mut response)
-                    .expect("read route response");
+                let wire = bind
+                    .try_eof(&Request::new(path).get(), Duration::from_secs(2))
+                    .expect("route response");
+                let response = str::from_utf8(&wire).expect("route text");
                 assert!(response.contains("200 OK"), "{path}: {response}");
                 assert!(response.contains(expected), "{path}: {response}");
             }
+        },
+    )
+    .expect("retained server");
+}
+
+#[test]
+fn quota_isolated() {
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            Retained::default().serve::<MixedStorageApp>(plan, context, listener, 3)
+        },
+        |bind| {
+            let (status, held) = Peer::try_quota(bind, storage::HELD).expect("origin");
+            assert_eq!(status, 200);
+            let (status, sibling) = Peer::try_quota(bind, storage::SIBLING).expect("sibling");
+            assert_eq!(status, 200);
+            assert_eq!(Peer::try_quota(bind, storage::HELD).expect("busy").0, 503);
+            Backend::reset::<Error>(held.socket).expect("cancel held stream");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let next = loop {
+                let (status, peer) = Peer::try_quota(bind, storage::HELD).expect("retry");
+                if status == 200 {
+                    break peer;
+                }
+                assert_eq!(status, 503);
+                assert!(Instant::now() < deadline, "missing route refund");
+                thread::sleep(Duration::from_millis(10));
+            };
+            for path in [storage::SIBLING, storage::HELD] {
+                assert_eq!(Peer::try_quota(bind, path).expect("route limit").0, 503);
+            }
+            drop((next, sibling));
         },
     )
     .expect("retained server");
@@ -60,40 +90,18 @@ fn quota_is_reusable() {
                 held.write_all(storage::HELD)
                     .expect("write held task request");
 
-                let mut quick = TcpStream::connect(bind).expect("connect blocked quick request");
-                quick
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("set blocked quick deadline");
-                quick
-                    .write_all(storage::QUICK)
-                    .expect("write blocked quick request");
-                let mut response = String::new();
-                quick
-                    .read_to_string(&mut response)
-                    .expect("read blocked quick response");
-                assert!(response.contains("503"), "response: {response}");
-
-                let mut stream = TcpStream::connect(bind).expect("connect blocked stream request");
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("set blocked stream deadline");
-                stream
-                    .write_all(storage::STREAM)
-                    .expect("write blocked stream request");
-                let mut response = String::new();
-                stream
-                    .read_to_string(&mut response)
-                    .expect("read blocked stream response");
-                assert!(response.contains("503"), "response: {response}");
+                for request in [storage::QUICK, storage::STREAM] {
+                    let wire = bind
+                        .try_eof(request, Duration::from_secs(2))
+                        .expect("global limit");
+                    assert!(wire.starts_with(b"HTTP/1.1 503 "));
+                }
 
                 for (json, status) in [("{}", 400), (r#"{"value":"ok"}"#, 503)] {
-                    let mut request = peer::Peer::try_connect(bind).expect("JSON peer");
+                    let wire = Request::new("/json").fixed(json.as_bytes());
                     assert_eq!(
-                        request
-                            .try_exchange(&Request::new("/json").fixed(json.as_bytes()))
-                            .expect("JSON rejection")
-                            .0,
-                        status,
+                        Peer::try_quota(bind, &wire).expect("JSON rejection").0,
+                        status
                     );
                 }
 
@@ -102,22 +110,18 @@ fn quota_is_reusable() {
 
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let mut retry = TcpStream::connect(bind).expect("connect retry request");
-                retry
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("set retry deadline");
-                retry
-                    .write_all(storage::STREAM)
-                    .expect("write retry request");
-                let mut response = String::new();
-                retry
-                    .read_to_string(&mut response)
-                    .expect("read retry response");
-                if response.contains("200 OK") {
+                let wire = bind
+                    .try_eof(storage::STREAM, Duration::from_secs(2))
+                    .expect("retry response");
+                let response = str::from_utf8(&wire).expect("ASCII response");
+                if response.starts_with("HTTP/1.1 200 OK") {
                     assert!(response.contains("stream"), "response: {response}");
                     break;
                 }
-                assert!(response.contains("503"), "response: {response}");
+                assert!(
+                    response.starts_with("HTTP/1.1 503 "),
+                    "response: {response}"
+                );
                 assert!(
                     Instant::now() < deadline,
                     "closed task did not return its global admission slot",

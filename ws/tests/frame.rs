@@ -1,4 +1,4 @@
-use o3::buffer::Residency as _;
+use o3::buffer::{Residency as _, storage};
 use sark_ws::frame;
 
 #[test]
@@ -87,42 +87,26 @@ fn parses_boundaries() {
 
 #[test]
 fn rejects_noncanonical() {
-    assert_eq!(
-        frame::Head::parse(&[0x82, 126, 0, 125], 0, usize::MAX).err().expect("short extended length must be rejected"),
-        frame::Error::NonCanonical {
-            marker: 126,
-            length: 125,
-        }
-    );
-
-    let mut wire = vec![0x82, 127];
-    wire.extend_from_slice(&65_535u64.to_be_bytes());
-    assert_eq!(
-        frame::Head::parse(&wire, 0, usize::MAX).err().expect("noncanonical wide length must be rejected"),
-        frame::Error::NonCanonical {
-            marker: 127,
-            length: 65_535,
-        }
-    );
+    for (marker, length, bytes) in [(126, 125u64, 2), (127, 65_535, 8)] {
+        let mut wire = vec![0x82, marker];
+        wire.extend_from_slice(&length.to_be_bytes()[8 - bytes..]);
+        assert_eq!(
+            frame::Head::parse(&wire, 0, usize::MAX).err(),
+            Some(frame::Error::NonCanonical { marker, length })
+        );
+    }
 }
 
 #[test]
 fn outputs_match() {
-    let data = b"causal-control-causal-control-causal-control!";
-    let mask = [0x11, 0x22, 0x33, 0x44];
-    let plan = frame::Plan::new(0x9, true, data.len(), true).expect("wire length");
-    let frame = plan
-        .bind(data, Some(mask))
-        .expect("matching payload and mask");
-    let mut direct = vec![0xa5; plan.wire_len() + 3];
-    let written = frame.encode(&mut direct).expect("roomy destination");
-    assert_eq!(written, plan.wire_len());
-
-    let owned = frame.try_owned().expect("exact owned frame");
-    assert_eq!(owned.as_ref(), &direct[..plan.wire_len()]);
-    assert_eq!(&direct[plan.wire_len()..], &[0xa5; 3]);
+    let ping = masked(
+        0x9,
+        b"causal-control-causal-control-causal-control!",
+        [0x11, 0x22, 0x33, 0x44],
+        0,
+    );
     assert_eq!(
-        owned.as_ref(),
+        ping.as_ref(),
         &[
             0x89, 0xad, 0x11, 0x22, 0x33, 0x44, 0x72, 0x43, 0x46, 0x37, 0x70, 0x4e, 0x1e, 0x27,
             0x7e, 0x4c, 0x47, 0x36, 0x7e, 0x4e, 0x1e, 0x27, 0x70, 0x57, 0x40, 0x25, 0x7d, 0x0f,
@@ -130,8 +114,29 @@ fn outputs_match() {
             0x3c, 0x41, 0x5c, 0x2a, 0x65, 0x50, 0x5c, 0x28, 0x30,
         ]
     );
-    assert_eq!(owned.len(), plan.wire_len());
-    assert_eq!(owned.resident(), plan.wire_len());
+    let cases: &[(usize, &[u8])] = &[
+        (0, &[0x82, 0x80, 1, 2, 3, 4]),
+        (126, &[0x82, 0xfe, 0, 126, 1, 2, 3, 4]),
+        (65_537, &[0x82, 0xff, 0, 0, 0, 0, 0, 1, 0, 1, 1, 2, 3, 4]),
+    ];
+    for &(len, header) in cases {
+        let data = masked(0x2, &vec![0x5a; len], [1, 2, 3, 4], 1);
+        assert!(data.as_ref().starts_with(header));
+    }
+}
+
+fn masked(opcode: u8, data: &[u8], mask: [u8; 4], offset: usize) -> storage::Shared {
+    let plan = frame::Plan::new(opcode, true, data.len(), true).expect("plan");
+    let frame = plan.bind(data, Some(mask)).expect("bind");
+    let len = plan.wire_len();
+    let mut direct = vec![0xa5; offset + len + 3];
+    assert_eq!(frame.encode(&mut direct[offset..]), Ok(len));
+    let owned = frame.try_owned().expect("owned frame");
+    assert_eq!(owned.as_ref(), &direct[offset..offset + len]);
+    assert_eq!(owned.resident(), len);
+    assert!(direct[..offset].iter().all(|&byte| byte == 0xa5));
+    assert_eq!(&direct[offset + len..], &[0xa5; 3]);
+    owned
 }
 
 #[test]
@@ -161,26 +166,4 @@ fn bind_rejects_drift() {
         })
     ));
     assert_eq!(short, [0xa5; 3]);
-}
-
-#[test]
-fn owned_masked_extended() {
-    let cases: &[(usize, &[u8])] = &[
-        (0, &[0x82, 0x80, 1, 2, 3, 4]),
-        (126, &[0x82, 0xfe, 0, 126, 1, 2, 3, 4]),
-        (65_537, &[0x82, 0xff, 0, 0, 0, 0, 0, 1, 0, 1, 1, 2, 3, 4]),
-    ];
-    for &(len, header) in cases {
-        let data = vec![0x5a; len];
-        let plan = frame::Plan::new(0x2, true, data.len(), true).expect("admitted");
-        let frame = plan.bind(&data, Some([1, 2, 3, 4])).expect("admitted");
-        let mut direct = vec![0xa5; plan.wire_len() + 4];
-        frame.encode(&mut direct[1..]).expect("admitted");
-        let owned = frame.try_owned().expect("admitted");
-        assert_eq!(direct[0], 0xa5);
-        assert_eq!(&direct[1..1 + header.len()], header);
-        assert_eq!(&direct[1 + plan.wire_len()..], &[0xa5; 3]);
-        assert_eq!(owned.as_ref(), &direct[1..1 + plan.wire_len()]);
-        assert_eq!(owned.resident(), plan.wire_len());
-    }
 }

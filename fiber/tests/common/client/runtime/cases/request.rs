@@ -1,3 +1,4 @@
+use dope_fiber::session::Drive as _;
 use std::{convert::Infallible, net::SocketAddr};
 
 use dope::manifold::client::attempt::queue::mailbox;

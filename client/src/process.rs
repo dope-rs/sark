@@ -5,7 +5,7 @@ use std::num::NonZero;
 
 use crate::{Request, reply};
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::executor::task::{Fiber, time::budget};
+use dope_fiber::task::{Fiber, time::budget};
 use sark_http::method::Method;
 
 /// Exact application failure or cooperative deadline expiration.

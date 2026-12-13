@@ -1,12 +1,17 @@
+pub mod common;
+
+use common::{
+    h2::{peer::Peer, server::Request},
+    server::Plan,
+};
+use dope::core::executor::session::OBSERVE;
 use dope_test::harness::Executor;
-use dope::core::executor::{session::OBSERVE};
 use std::convert::Infallible;
-use std::net::TcpStream;
 
 use dope::{
     core::{
         driver::{
-            route::{FrameworkTag, KeyTag, Tag, kind},
+            route::KeyTag,
             settings::{self, claim::Needs},
         },
         io::{socket, socket::option::Switch},
@@ -22,11 +27,10 @@ use dope::{
     net::tcp,
     runtime::random::HashState,
 };
-use dope_test::{harness::server::Pair, reclaim};
+use dope_test::harness::server::Pair;
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{conn::machine::Connection, server};
+use sark_h2::server;
 use sark_http::field;
-use sark_http::field::metadata::block::Response;
 use sark_http::literal;
 use sark_http::payload::{fixed, response::status::Code};
 
@@ -52,7 +56,7 @@ sark::define_task_route! {
 
 #[test]
 fn static_uses_zero_flights() {
-    use std::{io, num::NonZero, time::Duration};
+    use std::{num::NonZero, time::Duration};
 
     use dope::{core::driver::route::table::conn, manifold::app::env::quota};
     use sark_h2::server::runtime;
@@ -82,34 +86,6 @@ fn static_uses_zero_flights() {
         },
     )
     .expect("static router plan");
-    let mut client = Connection::<Response>::try_new().expect("client fixture");
-    client
-        .egress()
-        .request(
-            [
-                field::Entry::pseudo(
-                    field::Pseudo::Method,
-                    literal!(field::Value::try_bytes(b"GET")),
-                ),
-                field::Entry::pseudo(
-                    field::Pseudo::Scheme,
-                    literal!(field::Value::try_bytes(b"http")),
-                ),
-                field::Entry::pseudo(
-                    field::Pseudo::Path,
-                    literal!(field::Value::try_bytes(b"/static")),
-                ),
-                field::Entry::pseudo(
-                    field::Pseudo::Authority,
-                    literal!(field::Value::try_bytes(b"localhost")),
-                ),
-            ],
-            Boundary::End,
-        )
-        .expect("static request");
-    let (first, second) = client.protocol().output();
-    let request = [first, second].concat();
-    client.consume(request.len());
     harness
         .run(
             move |context, listener| {
@@ -119,8 +95,7 @@ fn static_uses_zero_flights() {
                         needs.apply_to(settings::Config::for_profile::<timing::Throughput>())
                     })
                     .expect("H2 layout");
-                let mut reports =
-                    reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                let mut reports = Plan::reports(layout);
                 let outcome = Executor(context, layout)
                     .try_run(&mut reports, |core, domains, root| {
                         let driver = core.driver();
@@ -164,21 +139,23 @@ fn static_uses_zero_flights() {
                 Ok::<_, Infallible>(())
             },
             |address| {
-                let mut stream = TcpStream::connect(address).expect("H2 router peer");
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .expect("peer read timeout");
-                io::Write::write_all(&mut stream, &request).expect("H2 request");
-                let mut received = Vec::new();
-                let mut chunk = [0_u8; 4096];
-                while !received
-                    .windows(b"static-only".len())
-                    .any(|window| window == b"static-only")
-                {
-                    let read = io::Read::read(&mut stream, &mut chunk).expect("H2 response");
-                    assert_ne!(read, 0, "server closed before the static response");
-                    received.extend_from_slice(&chunk[..read]);
-                }
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(5)).expect("H2 router peer");
+                let mut fields = Request::new(b"/static")
+                    .try_headers()
+                    .expect("static fields");
+                fields[0] = field::Entry::pseudo(
+                    field::Pseudo::Method,
+                    literal!(field::Value::try_bytes(b"GET")),
+                );
+                let stream = client
+                    .egress()
+                    .request(fields, Boundary::End)
+                    .expect("static request");
+                let mut peer = Peer::new(&mut socket, &mut client);
+                peer.try_flush().expect("H2 request");
+                let (_, bodies) = peer.try_statuses(&[stream], b"200").expect("H2 response");
+                assert_eq!(bodies[0], b"static-only");
             },
         )
         .expect("zero-flight static router E2E");

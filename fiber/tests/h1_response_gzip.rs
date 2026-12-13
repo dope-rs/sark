@@ -69,7 +69,8 @@ fn frames_compressed() {
                 if zipped {
                     assert!(body.starts_with(&[0x1f, 0x8b]));
                 } else {
-                    assert_eq!(body, vec![b'x'; len]);
+                    assert_eq!(body.len(), len);
+                    assert!(body.iter().all(|byte| *byte == b'x'));
                 }
             }
         }

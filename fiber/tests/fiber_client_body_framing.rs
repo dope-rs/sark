@@ -12,20 +12,22 @@ use sark_client::{config::Config, protocol::codec::output::DATA_LIMIT};
 
 #[test]
 fn decodes_body() -> Result<(), peer::Run> {
-    peer::Reply::Wire(&["/chunked"], framing::CHUNKED).run(|addr| {
-        Request::get(
-            Flavor::Fixed,
-            addr,
-            Config::try_new("127.0.0.1").expect("HTTP host allocation"),
-            "/chunked",
-        )
-        .run(|result| {
-            let response = result.expect("chunked response");
-            assert_eq!(response.status().as_u16(), 200);
-            assert!(response.chunks().flatten().eq(b"hello, world"));
-        })
-        .expect("drive request fixture");
-    })
+    for (path, wire, body) in [
+        ("/chunked", framing::CHUNKED, b"hello, world".as_slice()),
+        ("/eof", framing::BUFFERED_EOF, b"body until EOF"),
+    ] {
+        peer::Reply::Wire(&[path], wire).run(|addr| {
+            let config = Config::try_new("127.0.0.1").expect("HTTP host allocation");
+            Request::get(Flavor::Fixed, addr, config, path)
+                .run(|result| {
+                    let response = result.expect("buffered response");
+                    assert_eq!(response.status().as_u16(), 200);
+                    assert!(response.chunks().flatten().eq(body));
+                })
+                .expect("drive request fixture");
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -142,24 +144,6 @@ fn decodes_trailers() -> Result<(), peer::Run> {
 }
 
 #[test]
-fn buffered_body_until_eof() -> Result<(), peer::Run> {
-    peer::Reply::Wire(&["/eof"], framing::BUFFERED_EOF).run(|addr| {
-        Request::get(
-            Flavor::Fixed,
-            addr,
-            Config::try_new("127.0.0.1").expect("HTTP host allocation"),
-            "/eof",
-        )
-        .run(|result| {
-            let response = result.expect("EOF response");
-            assert_eq!(response.status().as_u16(), 200);
-            assert!(response.chunks().flatten().eq(b"body until EOF"));
-        })
-        .expect("drive request fixture");
-    })
-}
-
-#[test]
 fn streaming_body_until_eof() -> Result<(), peer::Run> {
     peer::Reply::Wire(&["/stream"], framing::STREAM_EOF).run(|addr| {
         let observed = events::Capture::read(addr, "/stream").expect("HTTP client execution");
@@ -172,54 +156,46 @@ fn streaming_body_until_eof() -> Result<(), peer::Run> {
 
 #[test]
 fn exact_framing_failures() -> Result<(), peer::Run> {
-    use sark_client::{Error, protocol};
+    use sark_client::{Error::Protocol, protocol::Error};
     use sark_http::h1::{chunk, codec::decode::chunks, head::Boundary};
 
-    let wires = [
-        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".as_slice(),
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
-        b"HTTP/1.1 200".as_slice(),
-        b"HTTP/1.1 200 OK\r\nContent-Length: invalid\r\n\r\n".as_slice(),
-        b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"
-            .as_slice(),
-        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Padding: padding\r\n\r\n".as_slice(),
+    let wires: [&[u8]; 6] = [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"HTTP/1.1 200",
+        b"HTTP/1.1 200 OK\r\nContent-Length: invalid\r\n\r\n",
+        b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Padding: padding\r\n\r\n",
     ];
     for (index, wire) in wires.into_iter().enumerate() {
         peer::Reply::Wire(&[], wire).run(|addr| {
-            let config = Config::new(addr.to_string());
-            let config = if index == 5 {
-                config.head_limit(32)
-            } else {
-                config
-            };
+            let mut config = Config::new(addr.to_string());
+            if index == 5 {
+                config = config.head_limit(32);
+            }
             Request::get(Flavor::Fixed, addr, config, "/")
                 .run(|result| {
                     let failure = result.err().expect("invalid response");
-                    assert!(
-                        matches!(
-                            (index, failure.cause()),
-                            (0, Error::Protocol(protocol::Error::IncompleteBody))
-                                | (1, Error::Protocol(protocol::Error::IncompleteChunked))
-                                | (2, Error::Protocol(protocol::Error::IncompleteHead))
-                                | (3, Error::Protocol(protocol::Error::Head(_)))
-                                | (
-                                    4,
-                                    Error::Protocol(protocol::Error::Chunk(
-                                        chunks::Error::Framing(chunk::Error::Limit {
-                                            axis: chunk::Axis::Body,
-                                            actual: 1,
-                                            maximum: 0,
-                                        })
-                                    ))
-                                )
-                                | (
-                                    5,
-                                    Error::Protocol(protocol::Error::HeadLimit(
-                                        Boundary::TooLarge { limit: 32, .. }
-                                    ))
-                                )
-                        ),
-                        "{failure:?}"
+                    std::assert_matches!(
+                        (index, failure.cause()),
+                        (0, Protocol(Error::IncompleteBody))
+                            | (1, Protocol(Error::IncompleteChunked))
+                            | (2, Protocol(Error::IncompleteHead))
+                            | (3, Protocol(Error::Head(_)))
+                            | (
+                                4,
+                                Protocol(Error::Chunk(chunks::Error::Framing(
+                                    chunk::Error::Limit {
+                                        axis: chunk::Axis::Body,
+                                        actual: 1,
+                                        maximum: 0,
+                                    }
+                                )))
+                            )
+                            | (
+                                5,
+                                Protocol(Error::HeadLimit(Boundary::TooLarge { limit: 32, .. }))
+                            )
                     );
                 })
                 .expect("drive request fixture");
@@ -230,7 +206,8 @@ fn exact_framing_failures() -> Result<(), peer::Run> {
         b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
     )
     .run(|addr| {
-        Request::get(Flavor::Fixed, addr, Config::new(addr.to_string()), "/")
+        Flavor::Fixed
+            .get(addr, "/")
             .run(|result| {
                 let response = result.expect("empty response");
                 assert_eq!(response.status().as_u16(), 205);
@@ -246,7 +223,8 @@ fn sized_body_keeps_tail() -> Result<(), peer::Run> {
     let end = body.len();
     body[end - 4..].copy_from_slice(b"tail");
     peer::Reply::body("", &body, |addr| {
-        Request::get(Flavor::Fixed, addr, Config::new(addr.to_string()), "/")
+        Flavor::Fixed
+            .get(addr, "/")
             .run(|result| {
                 let response = result.expect("sized response");
                 assert_eq!(response.chunks().last(), Some(b"l".as_slice()));

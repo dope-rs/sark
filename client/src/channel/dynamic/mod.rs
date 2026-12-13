@@ -1,11 +1,12 @@
 //! Bounded, driver-owned HTTP origins discovered at request time.
 
-use std::{mem, num};
 use dope::manifold::network::client::topology::plan::Layout;
+use std::{mem, num};
 
 use crate::conn::connect;
 use dope::core::client::provider::Bind;
 use dope::core::driver;
+use dope::core::driver::result::SubmitError;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{Identity, KeyTag, lease};
 use dope::core::driver::schedule::ready::wake::queue;
@@ -22,12 +23,12 @@ use dope::manifold::network::wire;
 use dope::manifold::service::bindings::failures;
 use dope::manifold::timing;
 use dope::net::tcp;
-use dope_fiber::reply;
+use dope_fiber::reply::recv::groups;
 use o3::{
     alloc,
     base::cell::region,
     buffer::{resident, segments},
-    depot::queue::{links, tagged},
+    depot::{self, queue::tagged},
     mem::slot,
 };
 
@@ -35,7 +36,7 @@ use crate::{
     channel::{Exchange, Protocol},
     config::{self, report},
     exchange::{
-        net::{self, pools, reuse},
+        net::{self, PoolTag, pools, reuse},
         request,
     },
     session::{Connector, open, route},
@@ -48,8 +49,14 @@ pub enum Outcome<'d, ID: Identity> {
     Failed(Failure),
 }
 
-const _: () =
-    assert!(mem::size_of::<Outcome<'static, KeyTag<0>>>() == mem::size_of::<[usize; 3]>());
+const _: () = {
+    let size = mem::size_of::<Outcome<'_, KeyTag<0>>>();
+    if mem::size_of::<SubmitError>() == 1 {
+        assert!(size == mem::size_of::<[usize; 3]>());
+    } else {
+        assert!(size == mem::size_of::<attempt::ConnectFault>());
+    }
+};
 
 pub enum Failure {
     Exhausted(Exhaustion),
@@ -79,7 +86,7 @@ pub struct Plan<ID: Identity = KeyTag<0>> {
 pub enum CreateError {
     Config(config::Error),
     OriginCapacity { actual: usize },
-    Origins(origin::BuildError),
+    Origins(depot::raw::BuildError),
     Queue(tagged::Error<num::NonZero<u32>, num::NonZero<u32>>),
     Requests(alloc::Exhausted),
     Claim(errors::Claim),
@@ -116,13 +123,14 @@ impl From<alloc::Error> for CreateError {
     }
 }
 
-type Mailbox<'d, ID> = mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, Outcome<'d, ID>, ID>;
+type Mailbox<'d, ID, P, N> =
+    mailbox::Domain<'d, tcp::Tcp, depot::raw::Published<'d, (P, N)>, Outcome<'d, ID>, ID>;
 type Domains = (resident::Domain, resident::Domain);
 
-pub struct Port<'d, ID: Identity = KeyTag<0>> {
+pub struct Port<'d, ID: Identity = KeyTag<0>, P: 'd = ((), ()), N: 'd = ((),)> {
     limit: Capacity,
-    pub(crate) protocol: Protocol<'d, ID, origin::Index<ID>>,
-    pub(crate) pending: Mailbox<'d, ID>,
+    pub(crate) protocol: Protocol<'d, ID, depot::raw::Published<'d, (P, N)>>,
+    pub(crate) pending: Mailbox<'d, ID, P, N>,
 }
 
 impl<ID: Identity> settings::Resource for Plan<ID> {
@@ -155,7 +163,7 @@ impl<ID: Identity> Plan<ID> {
     }
 }
 
-impl<'d, ID: Identity> Port<'d, ID> {
+impl<'d, ID: Identity, P: 'd, N: 'd> Port<'d, ID, P, N> {
     pub(crate) fn reclaim(&self, outcome: Outcome<'d, ID>) {
         if let Outcome::Connected(conn) = outcome {
             self.protocol.io.close(
@@ -165,12 +173,16 @@ impl<'d, ID: Identity> Port<'d, ID> {
         }
     }
 
-    fn fail(&self, attempt: &attempt::Completion<'_, 'd, ID, &Mailbox<'d, ID>>, error: Failure) {
+    fn fail(
+        &self,
+        attempt: &attempt::Completion<'_, 'd, ID, &Mailbox<'d, ID, P, N>>,
+        error: Failure,
+    ) {
         if let Ok((origin, waiter)) = attempt.try_settle(Outcome::Failed(error)) {
             if let Some(waiter) = waiter {
                 waiter.wake();
             }
-            self.protocol.transport.waiters.wake(origin);
+            origin.wake(&self.protocol.transport.waiters);
         }
     }
     pub fn capacity(&self) -> usize {
@@ -178,7 +190,9 @@ impl<'d, ID: Identity> Port<'d, ID> {
     }
 }
 
-impl<'d, ID: Identity + 'd> Bind<'d, ()> for Port<'d, ID> {
+impl<'d, ID: Identity + 'd, P: 'd, N: 'd> Bind<'d, region::Seed<'d, ID::Path>>
+    for Port<'d, ID, P, N>
+{
     type Key = ID;
     type Domains = Domains;
     type Error = creation::Error;
@@ -186,10 +200,12 @@ impl<'d, ID: Identity + 'd> Bind<'d, ()> for Port<'d, ID> {
         = engine::Machine<
         'd,
         'd,
-        ID,
-        Connector<'s, ID, Self>,
-        &'s Mailbox<'d, ID>,
-        env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
+        engine::Bundle<
+            ID,
+            Connector<'s, ID, Self>,
+            &'s Mailbox<'d, ID, P, N>,
+            env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
+        >,
     >
     where
         Self: 's,
@@ -197,7 +213,7 @@ impl<'d, ID: Identity + 'd> Bind<'d, ()> for Port<'d, ID> {
 
     fn bind<'s>(
         &'s self,
-        ((), domains, seed): ((), &'d mut Self::Domains, region::Seed<'d, ID::Path>),
+        (seed, domains): (region::Seed<'d, ID::Path>, &'d mut Self::Domains),
         driver: &mut driver::Local<'d>,
     ) -> Result<Self::Root<'s>, Self::Error>
     where
@@ -231,8 +247,8 @@ impl<'d, ID: Identity + 'd> Bind<'d, ()> for Port<'d, ID> {
     }
 }
 
-impl<'s, 'd: 's, ID: Identity + 's> route::Route<'s, 'd, ID> for Port<'d, ID> {
-    type Receipt = &'s Mailbox<'d, ID>;
+impl<'s, 'd: 's, ID: Identity + 's, P: 'd, N: 'd> route::Route<'s, 'd, ID> for Port<'d, ID, P, N> {
+    type Receipt = &'s Mailbox<'d, ID, P, N>;
 
     fn can_wake(&self) -> bool {
         let source = &self.pending;
@@ -270,7 +286,7 @@ impl<'s, 'd: 's, ID: Identity + 's> route::Route<'s, 'd, ID> for Port<'d, ID> {
             .try_settle(Outcome::Connected(conn))
             .map_err(|(cause, outcome)| route::Connect::Mailbox(cause, outcome))?;
         reserve.connect(origin, reuse::Admission::Reserved);
-        net.waiters.wake(origin);
+        origin.wake(&net.waiters);
         net.waiters.wake_io();
         if let Some(waiter) = waiter {
             waiter.wake();
@@ -279,14 +295,15 @@ impl<'s, 'd: 's, ID: Identity + 's> route::Route<'s, 'd, ID> for Port<'d, ID> {
     }
 }
 
-impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, O, W> app::Failed<'w, 'd, W, ID, &'s Mailbox<'d, ID>>
-    for Connector<'s, ID, Port<'d, ID>, O>
+impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, O, W, P: 'd, N: 'd>
+    app::Failed<'w, 'd, W, ID, &'s Mailbox<'d, ID, P, N>>
+    for Connector<'s, ID, Port<'d, ID, P, N>, O>
 where
     W: wire::Spec + 'd,
 {
     fn failed(
         &mut self,
-        attempt: attempt::Completion<'_, 'd, ID, &'s Mailbox<'d, ID>>,
+        attempt: attempt::Completion<'_, 'd, ID, &'s Mailbox<'d, ID, P, N>>,
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
@@ -294,14 +311,15 @@ where
     }
 }
 
-impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, O, W>
-    app::Exhausted<'w, 'd, W, ID, &'s Mailbox<'d, ID>> for Connector<'s, ID, Port<'d, ID>, O>
+impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, O, W, P: 'd, N: 'd>
+    app::Exhausted<'w, 'd, W, ID, &'s Mailbox<'d, ID, P, N>>
+    for Connector<'s, ID, Port<'d, ID, P, N>, O>
 where
     W: wire::Spec + 'd,
 {
     fn exhaust(
         &mut self,
-        attempt: attempt::Completion<'_, 'd, ID, &'s Mailbox<'d, ID>>,
+        attempt: attempt::Completion<'_, 'd, ID, &'s Mailbox<'d, ID, P, N>>,
         cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
@@ -310,13 +328,13 @@ where
 }
 
 impl<ID: Identity> Plan<ID> {
-    pub fn try_build<'p, 'd, P, N>(
+    pub fn try_build<'p, 'd, P: 'd, N: 'd>(
         self,
         driver: &mut driver::Local<'d>,
-        place: &'p mut mem::MaybeUninit<Port<'d, ID>>,
+        place: &'p mut mem::MaybeUninit<Port<'d, ID, P, N>>,
         seed: region::Seed<'d, P, N>,
         domain: &'d mut resident::Domain,
-    ) -> Result<slot::Occupied<'p, Port<'d, ID>>, CreateError> {
+    ) -> Result<slot::Occupied<'p, Port<'d, ID, P, N>>, CreateError> {
         let config::Plan {
             codec,
             decode,
@@ -326,23 +344,23 @@ impl<ID: Identity> Plan<ID> {
             transport: net,
         } = self.plan;
         let egress = arena::Store::try_lanes(staging.retained(), staging.capacity())?;
-        tagged::Domain::<[links::raw::Chain], _, _>::try_from(
-            net.arena().lane_count(),
-            self.origins,
-        )
-        .map_err(|cause| CreateError::Queue(cause.into()))?;
-        let lanes = num::NonZero::<usize>::MIN.saturating_add(self.origins.get() as usize - 1);
-        let active = queue::Queue::try_new(driver.driver_ref(), self.timers, lanes)
+        let (lanes, branch) = seed.split();
+        let (install, seed) = branch.split();
+        let (wakes, plan) = depot::raw::Domain::new(self.origins, install);
+        let (layout, rows) = groups::Scoped::plan(net.arena(), lanes);
+        let rows = rows
+            .try_heads(wakes.heads())
+            .map_err(|cause| CreateError::Queue(cause.into()))?;
+        let active = queue::Queue::try_new(driver.driver_ref(), self.timers, wakes)
             .map_err(creation::Error::Wake)?;
-        let origins = origin::Registry::try_new(self.origins).map_err(CreateError::Origins)?;
-        let replies = reply::raw::Storage::try_new(net.arena(), driver.regions().0.proof())
-            .and_then(reply::raw::Storage::try_arena)?;
+        let origins = origin::Registry::try_new(plan).map_err(CreateError::Origins)?;
+        let replies = layout.try_arena(&driver.regions().1)?;
         let builder = &mut driver.storage();
         let segments = segments::raw::Header::try_new(config::Plan::SEGMENTS)?;
         let slots = staging.capacity().count();
         let decode = decode.try_build(builder, seed, domain)?;
         let io = port::Port::try_new(egress, builder.region())?;
-        let pool = pools::Pool::try_new(origins, report::Never, builder.region(), replies)?;
+        let pool = pools::Pool::try_new(origins, report::Never, builder.region(), replies, rows)?;
         let net = net::Transport::new(pool, active, [], net);
         let requests = request::Request::try_new(requests).map_err(CreateError::Requests)?;
         let pending = mailbox::Domain::try_new(slots)?;

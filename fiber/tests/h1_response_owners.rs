@@ -2,59 +2,65 @@ use dope_test::harness::peer;
 
 pub mod common;
 
-use std::{
-    cell::Cell,
-    convert::Infallible,
-    io::{Read, Write},
-    net::TcpStream,
-    str, thread,
-    time::Duration,
-};
+use std::{str, time::Duration};
 
 use common::{
     route::{
         chunked::peer::Peer,
-        keep::{
-            LARGE_STATIC_BODY,
-            events::Identity,
-        },
+        keep::{LARGE_STATIC_BODY, events::Identity},
     },
-    server,
+    server::{self, peer::Endpoint as _},
 };
+
+#[test]
+fn rejects_resident_once() {
+    use common::h1::stacks;
+    use sark_h1::wire::{Failure, output::Error};
+    use sark_http::{h1::codec::canned, payload::response::status::Code};
+
+    let (pair, plan) = server::Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            let faults =
+                stacks::State::default().run::<&str>(plan, context, listener, &mut Vec::new())?;
+            let cause = Failure::Output(Error::Informational(Code::EARLY_HINTS));
+            assert_eq!(faults, [format!("{cause:?}")]);
+            Ok::<_, String>(())
+        },
+        |bind| {
+            let rejected = bind.try_get("/resident?status=103").expect("rejection");
+            assert_eq!(rejected, canned::INTERNAL_SERVER_ERROR.as_slice());
+            for (status, body) in [(304, ""), (200, "body")] {
+                let path = format!("/resident?status={status}");
+                let reply = bind.try_get(&path).expect("resident response");
+                let text = str::from_utf8(&reply).expect("response text");
+                let (head, payload) = text.split_once("\r\n\r\n").expect("response head");
+                assert!(head.starts_with(&format!("HTTP/1.1 {status} ")));
+                assert!(head.lines().any(|line| line == "Content-Length: 4"));
+                assert_eq!(payload, body);
+            }
+        },
+    )
+    .expect("observed resident responses");
+}
 
 #[test]
 fn rejects_one_exchange() {
     let (pair, plan) = server::Plan::isolated().expect("isolated listener");
     let mut events = Vec::new();
     pair.run(
-        |context, listener| {
-            let faults = server::Plan::try_observe::<&str>(
-                plan,
-                context,
-                listener,
-                Cell::from_mut(&mut events),
-            )
-            .expect("prepare listener");
-            assert!(faults.is_empty(), "{faults:?}");
-            Ok::<_, Infallible>(())
-        },
+        |context, listener| server::Plan::record::<&str>(plan, context, listener, &mut events),
         |bind| {
-            let mut socket = TcpStream::connect(bind).expect("connect observed H1 rejection");
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set rejection deadline");
-            socket
-                .write_all(b"GET /miss")
-                .expect("write partial request line");
-            thread::sleep(Duration::from_millis(20));
-            socket
-                .write_all(b"ing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-                .expect("finish rejected head");
-
-            let mut response = String::new();
-            socket
-                .read_to_string(&mut response)
-                .expect("read rejection response");
+            let wire = bind
+                .try_delayed(
+                    &[
+                        b"GET /miss",
+                        b"ing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                    ],
+                    Duration::from_secs(2),
+                )
+                .expect("rejection");
+            let response = str::from_utf8(&wire).expect("rejection text");
             assert!(response.contains("404 Not Found"), "response: {response}");
         },
     )
@@ -72,14 +78,7 @@ fn rejects_one_exchange() {
             "slow rejection must commit one {expected}: {events:?}",
         );
     }
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| **event == "head-admitted")
-            .count(),
-        0,
-        "an unmatched request never crosses application head admission: {events:?}",
-    );
+    assert!(!events.contains(&"head-admitted"), "{events:?}");
 }
 
 #[test]
@@ -87,17 +86,7 @@ fn keeps_connection_open() {
     let (pair, plan) = server::Plan::isolated().expect("isolated listener");
     let mut events = Vec::new();
     pair.run(
-        |context, listener| {
-            let faults = server::Plan::try_observe::<&str>(
-                plan,
-                context,
-                listener,
-                Cell::from_mut(&mut events),
-            )
-            .expect("prepare listener");
-            assert!(faults.is_empty(), "{faults:?}");
-            Ok::<_, Infallible>(())
-        },
+        |context, listener| server::Plan::record::<&str>(plan, context, listener, &mut events),
         |bind| {
             let socket = peer::Peer::at(bind)
                 .try_read(Duration::from_secs(2))
@@ -148,7 +137,6 @@ fn keeps_connection_open() {
                     Some("Connection: close"),
                 ),
             ] {
-                use server::peer::Endpoint as _;
                 let wire = bind.try_request(&[request]).expect("versioned response");
                 let wire = str::from_utf8(&wire).expect("versioned response bytes");
                 let (head, body) = wire.split_once("\r\n\r\n").expect("response head");
@@ -187,13 +175,12 @@ fn keeps_connection_open() {
             "unexpected {expected} sequence: {events:?}",
         );
     }
-    for name in ["response-handoff", "response-transport-released"] {
-        assert_eq!(
-            events.iter().filter(|event| **event == name).count(),
-            0,
-            "inline H1 bodies must not manufacture {name}: {events:?}",
-        );
-    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(*event, "response-handoff" | "response-transport-released")),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -203,37 +190,14 @@ fn orders_owner_release() {
 
     harness
         .run(
-            |context, listener| {
-                let faults = server::Plan::try_observe::<Identity>(
-                    server,
-                    context,
-                    listener,
-                    Cell::from_mut(&mut events),
-                )
-                .expect("prepare listener");
-                assert!(faults.is_empty(), "{faults:?}");
-                Ok::<_, Infallible>(())
-            },
+            |context, listener| server::Plan::record::<Identity>(server, context, listener, &mut events),
             |bind| {
-                let mut socket = TcpStream::connect(bind).expect("connect pipelined H1 client");
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("set pipeline deadline");
-                for part in [b"GET /lar".as_slice(), b"ge HTTP/1.1\r\nHo"] {
-                    socket.write_all(part).expect("write incomplete first head");
-                    thread::sleep(Duration::from_millis(20));
-                }
-                socket
-                    .write_all(
-                        b"st: x\r\n\r\n\
-                          GET /large-exact HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
-                    )
-                    .expect("write pipelined requests");
-
-                let mut response = String::new();
-                socket
-                    .read_to_string(&mut response)
-                    .expect("read pipelined responses");
+                let wire = bind.try_delayed(&[
+                    b"GET /lar",
+                    b"ge HTTP/1.1\r\nHo",
+                    b"st: x\r\n\r\nGET /large-exact HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                ], Duration::from_secs(2)).expect("pipelined responses");
+                let response = str::from_utf8(&wire).expect("pipeline text");
                 assert_eq!(
                     response.matches("200 OK").count(),
                     2,
@@ -268,59 +232,27 @@ fn static_stays_borrowed() {
     let (pair, plan) = server::Plan::isolated().expect("isolated listener");
     let mut events = Vec::new();
     pair.run(
-        |context, listener| {
-            let faults = server::Plan::try_observe::<&str>(
-                plan,
-                context,
-                listener,
-                Cell::from_mut(&mut events),
-            )
-            .expect("prepare listener");
-            assert!(faults.is_empty(), "{faults:?}");
-            Ok::<_, Infallible>(())
-        },
+        |context, listener| server::Plan::record::<&str>(plan, context, listener, &mut events),
         |bind| {
-            let mut socket = TcpStream::connect(bind).expect("connect static H1 client");
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set static response deadline");
-            socket
-            .write_all(b"GET /large-static HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
-            .expect("write static request");
-            let mut response = Vec::new();
-            socket
-                .read_to_end(&mut response)
-                .expect("read static response");
-            assert!(
-                response.windows(6).any(|window| window == b"200 OK"),
-                "missing success response",
-            );
-            let body = response
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|head_end| &response[head_end + 4..])
-                .expect("complete response head");
-            assert_eq!(body, LARGE_STATIC_BODY);
-            let head = &response[..response.len() - body.len()];
-            assert!(
-                head.windows(b"content-encoding: identity\r\n".len())
-                    .any(|field| field == b"content-encoding: identity\r\n")
-            );
-            assert!(
-                !head
-                    .windows(b"content-encoding: gzip\r\n".len())
-                    .any(|field| field == b"content-encoding: gzip\r\n")
-            );
+            let wire = bind.try_eof(
+                b"GET /large-static HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+                Duration::from_secs(2)
+            ).expect("static response");
+            let text = str::from_utf8(&wire).expect("static text");
+            let (head, body) = text.split_once("\r\n\r\n").expect("response head");
+            assert!(head.contains("200 OK"));
+            assert_eq!(body.as_bytes(), LARGE_STATIC_BODY);
+            assert!(head.lines().any(|field| field == "content-encoding: identity"));
+            assert!(!head.lines().any(|field| field == "content-encoding: gzip"));
         },
     ).expect("observed H1 pair");
 
-    for name in ["response-handoff", "response-transport-released"] {
-        assert_eq!(
-            events.iter().filter(|event| **event == name).count(),
-            0,
-            "borrowed static backing must not manufacture {name}: {events:?}",
-        );
-    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(*event, "response-handoff" | "response-transport-released")),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -328,68 +260,35 @@ fn suspended_body_owns() {
     let (pair, plan) = server::Plan::isolated().expect("isolated listener");
     let mut events = Vec::new();
     pair.run(
-        |context, listener| {
-            let faults = server::Plan::try_observe::<&str>(
-                plan,
-                context,
-                listener,
-                Cell::from_mut(&mut events),
-            )
-            .expect("prepare listener");
-            assert!(faults.is_empty(), "{faults:?}");
-            Ok::<_, Infallible>(())
-        },
+        |context, listener| server::Plan::record::<&str>(plan, context, listener, &mut events),
         |bind| {
-            let mut socket = TcpStream::connect(bind).expect("connect observed H1 body");
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set body response deadline");
-            socket
-                .write_all(b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Len")
-                .expect("write partial body head");
-            thread::sleep(Duration::from_millis(20));
-            socket
-                .write_all(b"gth: 12\r\nConnection: close\r\n\r\n")
-                .expect("finish body head");
-            thread::sleep(Duration::from_millis(20));
-            socket.write_all(b"first-").expect("write first body part");
-            thread::sleep(Duration::from_millis(20));
-            socket.write_all(b"second").expect("write second body part");
-
-            let mut response = String::new();
-            socket
-                .read_to_string(&mut response)
-                .expect("read body response");
+            let wire = bind
+                .try_delayed(
+                    &[
+                        b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Len",
+                        b"gth: 12\r\nConnection: close\r\n\r\n",
+                        b"first-",
+                        b"second",
+                    ],
+                    Duration::from_secs(2),
+                )
+                .expect("delayed body");
+            let response = str::from_utf8(&wire).expect("body text");
             assert!(response.contains("200 OK"), "response: {response}");
             assert!(response.ends_with("body:12"), "response: {response}");
         },
     )
     .expect("observed H1 pair");
 
-    let reserved = events
-        .iter()
-        .filter(|event| **event == "pre-admission-reserved")
-        .count();
-    assert!(
-        reserved >= 1,
-        "body never crossed pre-admission: {events:?}"
-    );
-    for expected in ["exchange-opened", "head-admitted"] {
+    for expected in ["exchange-opened", "head-admitted", "pre-admission-released"] {
         assert_eq!(
             events.iter().filter(|event| **event == expected).count(),
             1,
             "slow head must admit one logical exchange: {events:?}",
         );
     }
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| **event == "pre-admission-released")
-            .count(),
-        1,
-        "the exact aggregate must leave pre-admission once: {events:?}",
-    );
     for expected in [
+        "pre-admission-reserved",
         "request-owner-acquired",
         "request-owner-scope-closed",
         "terminal",

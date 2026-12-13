@@ -29,10 +29,9 @@ fn ws_storage_layout() {
     use dope::manifold::network::client::topology::plan;
     let mut retired = reclaim::Events(Vec::new());
     {
-        let config = Config::new("127.0.0.1", "/");
-        let config = config.expect("WebSocket configuration");
-        let plan = Factory::<KeyTag<0>>::new(config.message(1).outbound(1), 1, 1);
-        let plan = plan.expect("WebSocket factory");
+        let config = Config::new("127.0.0.1", "/").expect("WebSocket configuration");
+        let plan = Factory::<KeyTag<0>>::new(config.message(1).outbound(1), 1, 1)
+            .expect("WebSocket factory");
         let mut place = Default::default();
         ().try_build(settings::Config::for_profile::<Balanced>(), &mut place)
             .map_err(|error| format!("{:?}", error.kind()))
@@ -41,16 +40,14 @@ fn ws_storage_layout() {
                 plan,
                 (),
                 |(), storage, _, _: &mut (), _| {
+                    let storage = storage.pinned().get_ref();
                     assert!(matches!(
-                        storage
-                            .pinned()
-                            .get_ref()
-                            .plan(time::Duration::ZERO, time::Duration::ZERO),
+                        storage.plan(time::Duration::ZERO, time::Duration::ZERO),
                         Err(PlanError::Backoff(health::Error::Base))
                     ));
                     let base = time::Duration::from_millis(1);
                     let max = time::Duration::from_millis(2);
-                    let actual = storage.pinned().get_ref().plan(base, max);
+                    let actual = storage.plan(base, max).expect("installed WebSocket plan");
                     let expected = plan::Plan::<KeyTag<0>, { u32::MAX as usize }>::new(
                         1,
                         plan::Spec::new(base, max)
@@ -59,9 +56,8 @@ fn ws_storage_layout() {
                                 egress::Entries::new(2),
                                 egress::Resident::new(16_523),
                             ))),
-                    );
-                    let actual = actual.expect("installed WebSocket plan");
-                    let expected = expected.expect("expected WebSocket plan");
+                    )
+                    .expect("expected WebSocket plan");
                     assert!(
                         actual == expected,
                         "the installed WebSocket port retains its exact egress plan"
@@ -82,19 +78,14 @@ fn ws_storage_layout() {
 
 #[test]
 fn ws_storage_bounds() {
-    let config = Config::new("127.0.0.1", "/");
-    let config = config.expect("WebSocket configuration");
+    let config = || Config::new("127.0.0.1", "/").expect("WebSocket configuration");
     assert!(matches!(
-        Factory::<KeyTag<0>>::new(config, 0, 1),
+        Factory::<KeyTag<0>>::new(config(), 0, 1),
         Err(Error::Layout(Layout::EntryZero { lanes: 0, each: 1 }))
     ));
-    let config = Config::new("127.0.0.1", "/");
-    let config = config.expect("WebSocket configuration");
-    assert!(Factory::<KeyTag<0>>::new(config.outbound(usize::MAX), 1, 1).is_ok());
-    let config = Config::new("127.0.0.1", "/");
-    let config = config.expect("WebSocket configuration");
+    assert!(Factory::<KeyTag<0>>::new(config().outbound(usize::MAX), 1, 1).is_ok());
     assert!(matches!(
-        Factory::<KeyTag<0>>::new(config.message(usize::MAX).outbound(usize::MAX), 1, 1),
+        Factory::<KeyTag<0>>::new(config().message(usize::MAX).outbound(usize::MAX), 1, 1),
         Err(Error::Layout(Layout::Resident {
             base: usize::MAX,
             added: 14,

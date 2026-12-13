@@ -37,7 +37,7 @@ pub struct Codec {
 
 pub struct Storage<S> {
     pub(crate) source: S,
-    pub(crate) head: Option<response::raw::State>,
+    pub(crate) head: Option<response::Cursor>,
 }
 
 impl<S> Access<S> for Storage<S> {

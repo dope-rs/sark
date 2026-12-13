@@ -1,4 +1,4 @@
-use dope::core::executor::task::time::budget;
+use dope_fiber::task::time::budget;
 
 /// Exact call phase and budget bound that expired.
 #[derive(Clone, Copy, Eq, PartialEq)]

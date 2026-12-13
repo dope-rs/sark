@@ -1,9 +1,27 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use clap::{
-    Arg, ArgAction, ArgGroup, ArgMatches, Command, Error, ValueEnum, builder::PossibleValue,
+    Arg, ArgAction, ArgGroup, ArgMatches, Command, Error, Id, ValueEnum,
+    builder::{OsStr, PossibleValue, Str},
     value_parser,
 };
+
+fn option(
+    id: impl Into<Id>,
+    long: impl Into<Str>,
+    name: impl Into<Str>,
+    source: impl Into<OsStr>,
+) -> Arg {
+    Arg::new(id)
+        .long(long)
+        .value_name(name)
+        .action(ArgAction::Set)
+        .env(source)
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
 
 pub struct Listener {
     pub bind: SocketAddr,
@@ -19,21 +37,15 @@ impl Listener {
         command
             .group(ArgGroup::new("Listener").multiple(true).arg("bind"))
             .arg(
-                Arg::new("bind")
-                    .long("bind")
-                    .value_name("BIND")
-                    .action(ArgAction::Set)
-                    .env("BIND")
-                    .default_value("127.0.0.1:8080")
+                option("bind", "bind", "BIND", "BIND")
+                    .help("[default: 127.0.0.1:8080]")
                     .value_parser(value_parser!(SocketAddr)),
             )
     }
 
     fn take(args: &mut ArgMatches) -> Self {
         Self {
-            bind: args
-                .remove_one("bind")
-                .unwrap_or_else(|| unreachable!("bind")),
+            bind: args.remove_one("bind").unwrap_or_else(|| loopback(8080)),
         }
     }
 }
@@ -48,12 +60,8 @@ impl Redis {
         let command = Command::new("redis").group(ArgGroup::new("Redis").multiple(true));
         let mut args = Listener::args(command)
             .arg(
-                Arg::new("upstream")
-                    .long("redis-addr")
-                    .value_name("UPSTREAM")
-                    .action(ArgAction::Set)
-                    .env("REDIS_ADDR")
-                    .default_value("127.0.0.1:6379")
+                option("upstream", "redis-addr", "UPSTREAM", "REDIS_ADDR")
+                    .help("[default: 127.0.0.1:6379]")
                     .value_parser(value_parser!(SocketAddr)),
             )
             .try_get_matches()?;
@@ -61,7 +69,7 @@ impl Redis {
             listener: Listener::take(&mut args),
             upstream: args
                 .remove_one("upstream")
-                .unwrap_or_else(|| unreachable!("upstream")),
+                .unwrap_or_else(|| loopback(6379)),
         })
     }
 }
@@ -97,58 +105,34 @@ pub struct Postgres {
 
 impl Postgres {
     pub fn try_parse() -> Result<Self, Error> {
-        let arg = |id, long, name, source, fallback| {
-            Arg::new(id)
-                .long(long)
-                .value_name(name)
-                .action(ArgAction::Set)
-                .env(source)
-                .default_value(fallback)
-        };
         let command = Command::new("pg").group(ArgGroup::new("Postgres").multiple(true));
         let mut args = Listener::args(command)
             .args([
-                arg("addr", "pg-addr", "ADDR", "PG_ADDR", "127.0.0.1:5432")
+                option("addr", "pg-addr", "ADDR", "PG_ADDR")
+                    .help("[default: 127.0.0.1:5432]")
                     .value_parser(value_parser!(SocketAddr)),
-                arg("user", "pg-user", "USER", "PG_USER", "postgres"),
-                arg("secret", "pg-password", "SECRET", "PG_PASSWORD", "postgres")
+                option("user", "pg-user", "USER", "PG_USER").help("[default: postgres]"),
+                option("secret", "pg-password", "SECRET", "PG_PASSWORD")
                     .hide_env_values(true)
                     .hide_default_value(true)
                     .allow_hyphen_values(true),
-                arg(
-                    "database",
-                    "pg-database",
-                    "DATABASE",
-                    "PG_DATABASE",
-                    "postgres",
-                ),
-                arg(
-                    "policy",
-                    "pg-pick-policy",
-                    "POLICY",
-                    "PG_PICK_POLICY",
-                    "round-robin",
-                )
-                .value_parser(value_parser!(PickPolicy))
-                .ignore_case(true),
+                option("database", "pg-database", "DATABASE", "PG_DATABASE")
+                    .help("[default: postgres]"),
+                option("policy", "pg-pick-policy", "POLICY", "PG_PICK_POLICY")
+                    .help("[default: round-robin]")
+                    .value_parser(value_parser!(PickPolicy))
+                    .ignore_case(true),
             ])
             .try_get_matches()?;
-        let listener = Listener::take(&mut args);
-        let addr = args
-            .remove_one("addr")
-            .unwrap_or_else(|| unreachable!("addr"));
         let [user, secret, database] = ["user", "secret", "database"]
-            .map(|id| args.remove_one(id).unwrap_or_else(|| unreachable!("field")));
-        let policy = args
-            .remove_one("policy")
-            .unwrap_or_else(|| unreachable!("policy"));
+            .map(|id| args.remove_one(id).unwrap_or_else(|| "postgres".to_owned()));
         Ok(Self {
-            listener,
-            addr,
+            listener: Listener::take(&mut args),
+            addr: args.remove_one("addr").unwrap_or_else(|| loopback(5432)),
             user,
             secret,
             database,
-            policy,
+            policy: args.remove_one("policy").unwrap_or(PickPolicy::RoundRobin),
         })
     }
 }

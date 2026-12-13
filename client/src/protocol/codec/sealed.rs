@@ -21,9 +21,7 @@ pub(super) fn scan<R: buffer::raw::Source>(
             Err(Error::UnsolicitedResponse)
         };
     };
-    // SAFETY: the ingress owner only appends while this scanner is live.
-    // Destructive edits reset the scanner before the source changes.
-    match unsafe { head.scan_from(storage.source.as_ref()) } {
+    match head.scan_from(storage.source.as_ref()) {
         Ok((_, Some(parts))) => Ok(Some(parts)),
         Ok((head, None)) => {
             storage.head = Some(head);

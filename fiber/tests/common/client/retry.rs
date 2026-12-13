@@ -7,6 +7,7 @@ use std::num::NonZero;
 
 use crate::common::client::runtime::peer;
 
+#[derive(Clone, Copy)]
 pub enum Post<'a> {
     Disconnect,
     Timeout,

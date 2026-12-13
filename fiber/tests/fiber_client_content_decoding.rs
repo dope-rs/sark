@@ -3,6 +3,7 @@ use dope_test::harness::peer::{AcceptScript, Stream};
 pub mod common;
 
 use o3::buffer::raw::Chunks as _;
+use o3::buffer::storage::{AllocError, alloc::Error::Budget};
 
 use common::client::{
     config::FLAVORS,
@@ -98,30 +99,61 @@ fn decodes_fragmented_gzip() {
 }
 
 #[test]
-fn strict_rejects_bad_gzip() -> Result<(), peer::Run> {
-    peer::Reply::body(GZIP, b"not actually gzip", |addr| {
-        for flavor in FLAVORS {
-            Request::get(
-                flavor,
-                addr,
-                Config::new(addr.to_string()).decode(Policy::Strict),
-                "/",
-            )
-            .run(|outcome| {
-                let failure = outcome.err().expect("strict must reject invalid gzip");
-                assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                assert!(matches!(
-                    failure.cause(),
-                    Error::Decompression(inflate::DecodeError::Stream(cause))
-                        if matches!(cause.error(), inflate::Error::Header {
-                            cause: inflate::HeaderFault::Magic { actual: [b'n', b'o'] },
-                            ..
+fn decode_policy() -> Result<(), peer::Run> {
+    use inflate::DecodeError;
+
+    for (member, limited) in [
+        (b"not actually gzip".as_slice(), false),
+        (gzip::REPEATED, true),
+    ] {
+        peer::Reply::body(GZIP, member, |addr| {
+            for flavor in FLAVORS {
+                for policy in [Policy::Strict, Policy::Lenient] {
+                    let mut config = Config::new(addr.to_string()).decode(policy);
+                    if limited {
+                        config = config.plain_limit(4096).plain_memory(1024);
+                    }
+                    Request::get(flavor, addr, config, "/")
+                        .run(|result| {
+                            if policy == Policy::Lenient {
+                                let response = result.expect("retained gzip response");
+                                assert_eq!(response.status().as_u16(), 200);
+                                assert!(response.chunks().flatten().eq(member));
+                                assert_eq!(
+                                    response.headers().get("content-encoding"),
+                                    Some(b"gzip".as_slice())
+                                );
+                                return;
+                            }
+                            let failure = result.err().expect("strict decode failure");
+                            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                            if limited {
+                                std::assert_matches!(failure.cause(),
+                                    Error::Decompression(DecodeError::Allocation {
+                                        requested: 4096,
+                                        available: 1024,
+                                        cause: AllocError::Alloc(Budget(cause)),
+                                    }) if {
+                                        let (need, spare) = cause.into_parts();
+                                        (need.get(), spare) == (4096, 1024)
+                                    }
+                                );
+                            } else {
+                                std::assert_matches!(failure.cause(),
+                                    Error::Decompression(DecodeError::Stream(cause))
+                                        if matches!(cause.error(), inflate::Error::Header {
+                                            cause: inflate::HeaderFault::Magic { actual: [b'n', b'o'] },
+                                            ..
+                                        })
+                                );
+                            }
                         })
-                ));
-            })
-            .expect("drive request fixture");
-        }
-    })
+                        .expect("drive request fixture");
+                }
+            }
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -131,15 +163,15 @@ fn rejects_false_zero_size() -> Result<(), peer::Run> {
     encoded[footer..].fill(0);
     peer::Reply::body(GZIP, &encoded, |addr| {
         for flavor in FLAVORS {
-            Request::get(flavor, addr, Config::new(addr.to_string()), "/")
+            flavor.get(addr, "/")
                 .run(|result| {
-                        let failure = result.err().expect("false zero gzip size");
-                        assert!(matches!(failure.cause(),
-                            Error::Decompression(inflate::DecodeError::Stream(cause))
-                                if matches!(cause.error(), inflate::Error::Length { expected: 0, actual: 1 })
-                        ));
-                    },
-).expect("drive request fixture");
+                    let failure = result.err().expect("false zero gzip size");
+                    std::assert_matches!(failure.cause(),
+                        Error::Decompression(inflate::DecodeError::Stream(cause))
+                            if matches!(cause.error(), inflate::Error::Length { expected: 0, actual: 1 })
+                    );
+                })
+                .expect("drive request fixture");
         }
     })
 }
@@ -162,71 +194,6 @@ fn rejects_decode_bomb() -> Result<(), peer::Run> {
                     ));
                 })
                 .expect("drive request fixture");
-        }
-    })
-}
-
-#[test]
-fn honors_decode_memory() -> Result<(), peer::Run> {
-    let limit = 4096;
-    let encoded = gzip::REPEATED;
-    peer::Reply::body(GZIP, encoded, |addr| {
-        for flavor in FLAVORS {
-            let strict = Config::new(addr.to_string())
-                .decode(Policy::Strict)
-                .plain_limit(limit)
-                .plain_memory(1024);
-            Request::get(flavor, addr, strict, "/")
-                .run(|outcome| {
-                    let failure = outcome.err().expect("strict decoded capacity must fail");
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Decompression(inflate::DecodeError::Allocation {
-                            requested,
-                            available,
-                            cause: o3::buffer::storage::AllocError::Budget(cause),
-                        }) if *requested == limit && *available == 1024
-                            && cause.into_parts().0.get() == *requested
-                            && cause.into_parts().1 == *available
-                    ));
-                })
-                .expect("drive request fixture");
-
-            let lenient = Config::new(addr.to_string())
-                .decode(Policy::Lenient)
-                .plain_limit(limit)
-                .plain_memory(1024);
-            Request::get(flavor, addr, lenient, "/")
-                .run(|result| {
-                    let response = result.expect("retained gzip response");
-                    assert!(response.chunks().flatten().eq(encoded));
-                    assert_eq!(
-                        response.headers().get("content-encoding"),
-                        Some(b"gzip".as_slice())
-                    );
-                })
-                .expect("drive request fixture");
-        }
-    })
-}
-
-#[test]
-fn lenient_keeps_bad_gzip() -> Result<(), peer::Run> {
-    let raw = b"not actually gzip";
-    peer::Reply::body(GZIP, raw, |addr| {
-        for flavor in FLAVORS {
-            Request::get(
-                flavor,
-                addr,
-                Config::new(addr.to_string()).decode(Policy::Lenient),
-                "/",
-            )
-            .run(|result| {
-                let response = result.expect("lenient response");
-                assert_eq!(response.status().as_u16(), 200);
-                assert!(response.chunks().flatten().eq(raw));
-            })
-            .expect("drive request fixture");
         }
     })
 }

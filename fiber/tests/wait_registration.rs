@@ -1,13 +1,15 @@
+use crate::common::Yield;
 use common::client::Shutdown;
+use dope_fiber::session::Drive as _;
 pub mod common;
 
 use std::{cell::Cell, net::TcpListener, task::Poll, time::Duration};
 
 use common::client::runtime::{
-    calls::{Cancel, Reconnect, WAIT_PATHS, WAIT_RESPONSE},
+    calls::{Cancel, Reconnect, Results as _, WAIT_PATHS, WAIT_RESPONSE},
     origins, peer, pools,
 };
-use dope::core::executor::task::{Join, PollFn, Race, batch, context::wake::Waker};
+use dope_fiber::task::{Join, PollFn, Race, batch, context::wake::Waker};
 use dope_test::harness::peer::{AcceptScript, TcpAcceptor};
 use o3::base::Either;
 use sark_client::Client as _;
@@ -16,24 +18,15 @@ use sark_client::{Ready as _, config::Config};
 
 #[test]
 fn rearms_after_failure() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve peer address");
-    let address = listener.local_addr().expect("peer address");
-    drop(listener);
-    pools::Plan::new(
-        address,
-        Config::try_new("127.0.0.1").expect("HTTP host allocation"),
-        1,
-        1,
-    )
-    .expect("client plan")
-    .enter(
+    let (plan, address) = pools::Plan::try_wait(1, None).expect("client plan");
+    plan.enter(
         (),
         |scope| {
             let client = scope.handle;
             let deadline = client.sleep(Duration::from_secs(3)).expect("wait deadline");
             let wait = Reconnect::new(client.wait_active(), address);
             assert!(matches!(
-                scope.app.drive((),Race::new(deadline, wait)),
+                scope.app.drive((), Race::new(deadline, wait)),
                 Ok(Either::Right(Ok(Ok(()))))
             ));
         },
@@ -69,13 +62,11 @@ fn rearms_reserved() {
                             let mut pool = batch::Pool::<2>::acquire()
                                 .await
                                 .expect("request task pool");
-                            batch::Join::from_fn(&mut pool, |index| {
-                                client.get(WAIT_PATHS[index.get()])
-                            }).await
+                            batch::Join::from_map(&mut pool, WAIT_PATHS, |path| client.get(path)).await
                         });
                         let result = scope
                             .app
-                            .drive((),Race::new(deadline, requests))
+                            .drive((), Race::new(deadline, requests))
                             .expect("drive request tasks");
                         let Either::Right(replies) = result else {
                             panic!("admission wake lost");
@@ -98,25 +89,14 @@ fn rearms_reserved() {
 
 #[test]
 fn ready_survives_cancel() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve peer address");
-    let address = listener.local_addr().expect("peer address");
-    drop(listener);
-    pools::Plan::new(
-        address,
-        Config::try_new("127.0.0.1")
-            .expect("HTTP host allocation")
-            .idle_timeout(Duration::ZERO),
-        1,
-        4,
-    )
-    .expect("client plan")
-    .enter(
+    let (plan, address) = pools::Plan::try_wait(4, Some(Duration::ZERO)).expect("client plan");
+    plan.enter(
         (),
         |scope| {
             let client = scope.handle;
             let deadline = client.sleep(Duration::from_secs(3)).expect("wait deadline");
             let waits = dope_fiber::fiber!('_ => async move {
-                let waiting = Cell::new(0);
+                let waiting = Cell::new(false);
                 let canceled = Cell::new(false);
                 let listener = Cell::new(None);
                 let mut pool = batch::Pool::<2>::acquire().await.expect("wait task pool");
@@ -125,9 +105,7 @@ fn ready_survives_cancel() {
                         client.wait_active(),
                         || client.connections() != 0 && !canceled.replace(true),
                         || {
-                            let count = waiting.get() + 1;
-                            waiting.set(count);
-                            if count == 2 {
+                            if waiting.replace(true) {
                                 listener.set(Some(TcpListener::bind(address).expect("start peer")));
                             }
                         },
@@ -136,17 +114,16 @@ fn ready_survives_cancel() {
             });
             let result = scope
                 .app
-                .drive((),Race::new(deadline, waits))
+                .drive((), Race::new(deadline, waits))
                 .expect("drive wait tasks");
             let Either::Right(replies) = result else {
                 panic!("readiness wake lost");
             };
-            let mut ready = replies.expect("join wait tasks").flatten();
-            ready
-                .next()
-                .expect("surviving waiter")
-                .expect("connection ready");
-            assert!(ready.next().is_none(), "one notified waiter canceled");
+            let (_, ready) = replies
+                .expect("join wait tasks")
+                .survivor()
+                .expect("one waiter");
+            ready.expect("connection ready");
         },
         &mut Shutdown,
     )
@@ -155,35 +132,26 @@ fn ready_survives_cancel() {
 
 #[test]
 fn dispatch_survives_cancel() {
-    use dope_test::{fibers::Yield, harness::peer::Error};
+    use dope_test::harness::peer::Error;
 
-    let reserved = TcpListener::bind("127.0.0.1:0").expect("reserve peer address");
-    let address = reserved.local_addr().expect("peer address");
-    drop(reserved);
-    pools::Plan::new(
-        address,
-        Config::try_new("127.0.0.1").expect("HTTP host allocation").idle_timeout(Duration::ZERO),
-        1,
-        4,
-    )
-    .expect("client plan")
-    .enter((),
-|scope| {
+    let (plan, address) = pools::Plan::try_wait(4, Some(Duration::ZERO)).expect("client plan");
+    plan.enter(
+        (),
+        |scope| {
             let client = scope.handle;
             let deadline = client.sleep(Duration::from_secs(3)).expect("request deadline");
             let listener = Cell::new(None);
             let listener = &listener;
             let requests = dope_fiber::fiber!('_ => async move {
-                let waiting = Cell::new(0);
+                let waiting = Cell::new(false);
                 let canceled = Cell::new(false);
                 let mut pool = batch::Pool::<2>::acquire().await.expect("request task pool");
-                batch::Join::from_fn(&mut pool, |index| {
+                batch::Join::from_map(&mut pool, WAIT_PATHS, |path| {
                     Cancel::new(
-                        client.get(WAIT_PATHS[index.get()]),
+                        client.get(path),
                         || client.connections() != 0 && !canceled.replace(true),
                         || {
-                            waiting.set(waiting.get() + 1);
-                            if waiting.get() == 2 {
+                            if waiting.replace(true) {
                                 listener.set(Some(TcpAcceptor::bind(address).expect("start peer")));
                             }
                         },
@@ -203,9 +171,9 @@ fn dispatch_survives_cancel() {
                 };
                 stream.nonblock(true);
                 let mut conn = peer::Conn::new(&stream);
-                let path = loop {
+                let index = loop {
                     match conn.try_request() {
-                        Ok(Some(request)) => break request.target().to_owned(),
+                        Ok(Some(request)) => break request.wait_index().expect("queued path"),
                         Ok(None) => panic!("missing request"),
                         Err(peer::Error::Io(Error::Syscall(error))) if error.is_block() => {
                             Yield::new().await;
@@ -222,29 +190,20 @@ fn dispatch_survives_cancel() {
                         Err(error) => panic!("response: {error:?}"),
                     }
                 }
-                loop {
-                    match conn.try_request() {
-                        Ok(None) => break,
-                        Ok(Some(_)) => panic!("duplicate request"),
-                        Err(peer::Error::Io(Error::Syscall(error))) if error.is_block() => {
-                            Yield::new().await;
-                        }
-                        Err(error) => panic!("request end: {error:?}"),
-                    }
+                while let Err(error) = conn.closed() {
+                    assert!(matches!(error, peer::Error::Io(Error::Syscall(e)) if e.is_block()), "{error:?}");
+                    Yield::new().await;
                 }
-                path
+                index
             });
             let result = scope.app.drive((),Race::new(deadline, Join::new(peer, requests)))
                 .expect("drive request tasks");
             let Either::Right((wire, replies)) = result else {
                 panic!("dispatch wake lost");
             };
-            let mut ready = replies.expect("join request tasks").enumerate()
-                .filter_map(|(index, reply)| reply.map(|reply| (index, reply)));
-            let (index, reply) = ready.next().expect("surviving request");
+            let (index, reply) = replies.expect("join request tasks").survivor().expect("one request");
             assert_eq!(reply.expect("queued response").status().as_u16(), 200);
-            assert!(ready.next().is_none(), "one notified request canceled");
-            assert_eq!(wire, WAIT_PATHS[index]);
+            assert_eq!(wire, index);
         },
         &mut Shutdown,
     )
@@ -254,23 +213,23 @@ fn dispatch_survives_cancel() {
 #[test]
 fn dynamic_survives_cancel() {
     AcceptScript::with(
-        |acceptor| -> Result<String, peer::Error> {
+        |acceptor| -> Result<usize, peer::Error> {
             let stream = acceptor.accept()?;
             let mut conn = peer::Conn::new(&stream);
             let held = conn.try_request()?.expect("held request");
             assert_eq!(held.target(), "/held");
             conn.write_all(WAIT_RESPONSE)?;
-            let path = conn
+            let index = conn
                 .try_request()?
                 .expect("surviving request")
-                .target()
-                .to_owned();
+                .wait_index()
+                .expect("queued path");
             conn.write_all(WAIT_RESPONSE)?;
-            assert!(conn.try_request()?.is_none(), "duplicate request");
-            Ok(path)
+            conn.closed()?;
+            Ok(index)
         },
         |server| {
-            let path =
+            let index =
                 origins::Plan::new(Config::new(server.addr().to_string()).inflight(1), 1, 8, 1)
                     .expect("client plan")
                     .enter(
@@ -279,12 +238,12 @@ fn dynamic_survives_cancel() {
                             let client = scope.handle;
                             let mut held = scope
                                 .app
-                                .drive((),client.stream_get("/held"))
+                                .drive((), client.stream_get("/held"))
                                 .expect("drive held request")
                                 .expect("held stream");
                             let head = scope
                                 .app
-                                .drive((),&mut held)
+                                .drive((), &mut held)
                                 .expect("drive held response")
                                 .expect("response head")
                                 .expect("held response");
@@ -296,12 +255,12 @@ fn dynamic_survives_cancel() {
                             let gate = Cell::<Option<Waker<'_>>>::new(None);
                             let mut pool = scope
                                 .app
-                                .drive((),batch::Pool::<2>::acquire())
+                                .drive((), batch::Pool::<2>::acquire())
                                 .expect("drive task pool")
                                 .expect("request task pool");
-                            let waits = batch::Join::from_fn(&mut pool, |index| {
+                            let waits = batch::Join::from_map(&mut pool, WAIT_PATHS, |path| {
                                 Cancel::new(
-                                    client.get(WAIT_PATHS[index.get()]),
+                                    client.get(path),
                                     || released.get() && !canceled.replace(true),
                                     || {
                                         waiting.set(waiting.get() + 1);
@@ -337,20 +296,18 @@ fn dynamic_survives_cancel() {
                             let requests = Join::new(release, waits);
                             let result = scope
                                 .app
-                                .drive((),Race::new(deadline, requests))
+                                .drive((), Race::new(deadline, requests))
                                 .expect("drive request tasks");
                             let Either::Right(((), replies)) = result else {
                                 panic!("dynamic dispatch wake lost");
                             };
                             assert!(canceled.get(), "notified request cancellation reached");
-                            let mut ready = replies
+                            let (index, reply) = replies
                                 .expect("join request tasks")
-                                .enumerate()
-                                .filter_map(|(index, reply)| reply.map(|reply| (index, reply)));
-                            let (index, reply) = ready.next().expect("surviving request");
+                                .survivor()
+                                .expect("one request");
                             assert_eq!(reply.expect("queued response").status().as_u16(), 200);
-                            assert!(ready.next().is_none(), "one notified request canceled");
-                            WAIT_PATHS[index]
+                            index
                         },
                         &mut Shutdown,
                     )
@@ -360,7 +317,7 @@ fn dynamic_survives_cancel() {
                     .finish()
                     .expect("peer thread")
                     .expect("peer requests"),
-                path
+                index
             );
         },
     )

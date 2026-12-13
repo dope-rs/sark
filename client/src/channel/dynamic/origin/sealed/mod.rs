@@ -1,44 +1,27 @@
-use std::{cell, marker, net, num::NonZero};
+use std::{cell::Cell, net};
 
-use dope::core::driver::route::Identity;
-use o3::{
-    alloc::{VecExt as _, array},
-    depot::queue::links,
-};
+use o3::{base::cell::region, depot};
 use sark_http::uri;
 
 use crate::{
     Error, OriginError,
-    channel::dynamic::origin::{
-        BuildError, hash, port,
-        sealed::entries::{Authority, Index, Key, Registered},
-    },
+    channel::dynamic::origin::sealed::entries::{Key, Lookup, Registered},
     conn::connect,
     exchange::request::{Admitted, Encoded, Headers, Request},
 };
 
 pub(super) mod entries;
 
-pub(crate) struct Registry<ID: Identity> {
-    entries: cell::UnsafeCell<Vec<Registered<ID>>>,
-    buckets: array::raw::Block<cell::Cell<Option<Index<ID>>>, NonZero<usize>>,
-    base: cell::Cell<Option<Index<ID>>>,
+pub(crate) struct Registry<'d, P> {
+    entries: depot::raw::Table<'d, P, Registered<'d, P>>,
+    base: Cell<Option<depot::raw::Published<'d, P>>>,
 }
 
-impl<ID: Identity> Registry<ID> {
-    pub(crate) fn try_new(capacity: NonZero<u32>) -> Result<Self, BuildError> {
-        let len = NonZero::<usize>::MIN.saturating_add(capacity.get() as usize - 1);
-        let entries = Vec::try_new(len.get()).map_err(BuildError::Allocation)?;
-        let count = len
-            .checked_next_power_of_two()
-            .ok_or(BuildError::BucketCapacity { capacity })?;
-        let buckets =
-            array::raw::Block::try_new(count, ()).map_err(BuildError::Allocation)?;
-        let buckets = array::raw::Fill::new(buckets).blank();
+impl<'d, P> Registry<'d, P> {
+    pub(crate) fn try_new(plan: depot::raw::Plan<'d, P>) -> Result<Self, depot::raw::BuildError> {
         Ok(Self {
-            entries: cell::UnsafeCell::new(entries),
-            buckets,
-            base: cell::Cell::new(None),
+            entries: depot::raw::Table::try_new(plan)?,
+            base: Cell::new(None),
         })
     }
 
@@ -47,59 +30,50 @@ impl<ID: Identity> Registry<ID> {
         requests: &Request,
         request: &Admitted<'_>,
         headers: Headers<'_>,
-    ) -> Result<(Key<'_, ID>, Encoded), Error> {
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Result<(Key<'_, 'd, P>, Encoded), Error> {
         let is_base = request.is_base();
         if is_base && let Some(index) = self.base.get() {
-            let key = self.key(index);
+            let entry = self.entries.get(index);
             let encoded =
-                requests.encode_for(key.entry.origin.authority(), request, headers, true)?;
-            return Ok((key, encoded));
+                requests.encode_for(entry.value.origin.authority(), request, headers, true)?;
+            return Ok((Key { entry }, encoded));
         }
         let uri = if is_base {
             requests.origin()
         } else {
             request.origin()
         };
-        let port = port(uri).map_err(Error::Origin)?;
-        let host = uri.host_raw();
-        let hash = hash(host, port);
-        let mask = self.buckets.extent().get() - 1;
-        // SAFETY: hash & mask is in the nonempty, initialized bucket array.
-        let bucket = unsafe { self.buckets.get_unchecked(hash as usize & mask) };
-        let (key, encoded) = if let Some(key) = self.find(bucket.get(), hash, host, port) {
-            let encoded =
-                requests.encode_for(key.entry.origin.authority(), request, headers, is_base)?;
+        let lookup = Lookup::try_new(uri).map_err(Error::Origin)?;
+        let hash = lookup.hash();
+        let bucket = self.entries.bucket(hash);
+        let next = bucket.get();
+        let (key, encoded) = if let Some(key) = self.find(next, hash, &lookup) {
+            let encoded = requests.encode_for(
+                key.entry.value.origin.authority(),
+                request,
+                headers,
+                is_base,
+            )?;
             (key, encoded)
         } else {
-            // SAFETY: this thread-bound registry has one synchronous append path.
-            // Existing keys borrow individual published elements. This loan of the
-            // Vec header never borrows those elements, grows, or removes storage.
-            let entries = unsafe { &mut *self.entries.get() };
-            let len = entries.len();
-            let Some(vacant) = entries.vacant() else {
-                return Err(Error::Origin(OriginError::Capacity));
-            };
-            let origin = Authority::try_copy(uri, port)
-                .map_err(OriginError::Allocation)
-                .map_err(Error::Origin)?;
+            let vacant = self
+                .entries
+                .vacant(token)
+                .ok_or(Error::Origin(OriginError::Capacity))?;
+            let origin = lookup.try_copy().map_err(Error::Origin)?;
             let encoded = requests.encode_for(origin.authority(), request, headers, is_base)?;
             let ip = uri::Authority::parse_ip(origin.host().as_bytes())
                 .map_err(connect::Error::Resolve)
                 .map_err(Error::Connect)?;
-            let index = Index {
-                value: NonZero::<u32>::MIN.saturating_add(len as u32),
-                driver: marker::PhantomData,
-            };
-            vacant.insert(Registered {
-                ready: links::raw::Chain::new(),
+            let entry = vacant.insert(Registered {
                 hash,
-                index,
-                next: bucket.get(),
+                next,
+                address: net::SocketAddr::new(ip, origin.port()),
                 origin,
-                address: net::SocketAddr::new(ip, port),
             });
-            bucket.set(Some(index));
-            (self.key(index), encoded)
+            bucket.set(Some(entry.index));
+            (Key { entry }, encoded)
         };
         if is_base {
             self.base.set(Some(key.index()));
@@ -107,29 +81,18 @@ impl<ID: Identity> Registry<ID> {
         Ok((key, encoded))
     }
 
-    fn key(&self, index: Index<ID>) -> Key<'_, ID> {
-        // SAFETY: only published indices enter this Port's buckets, cache and
-        // queues. Appends never move, borrow mutably, or drop a published entry.
-        let entry = unsafe { &*(*self.entries.get()).as_ptr().add(index.get()) };
-        Key { entry }
-    }
-
     fn find(
         &self,
-        mut next: Option<Index<ID>>,
+        mut next: Option<depot::raw::Published<'d, P>>,
         hash: u32,
-        host: &str,
-        port: u16,
-    ) -> Option<Key<'_, ID>> {
+        lookup: &Lookup<'_>,
+    ) -> Option<Key<'_, 'd, P>> {
         while let Some(index) = next {
-            let key = self.key(index);
-            if key.entry.hash == hash
-                && key.entry.origin.host().eq_ignore_ascii_case(host)
-                && key.entry.origin.port == port
-            {
-                return Some(key);
+            let entry = self.entries.get(index);
+            if entry.value.hash == hash && lookup.matches(&entry.value.origin) {
+                return Some(Key { entry });
             }
-            next = key.entry.next;
+            next = entry.value.next;
         }
         None
     }

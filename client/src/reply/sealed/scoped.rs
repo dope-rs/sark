@@ -1,0 +1,124 @@
+use std::convert::Infallible;
+
+use o3::buffer::{self, resident, segments, storage};
+use sark_http::{h1::head::response::Coding, payload::response::status};
+
+use crate::{
+    protocol::{self, response, sequence},
+    reply::{Headers, segment_error},
+};
+
+/// Incoming response retaining its metadata-pool borrow and driver-bound bytes.
+pub struct Scoped<'a, 'd> {
+    pub(in crate::reply) body: segments::raw::Lane<
+        'd,
+        &'a segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+    >,
+    status: status::Code,
+    pub(in crate::reply) coding: Option<Coding>,
+    pub(crate) headers: response::Fields<'d>,
+    trailers: Option<response::Fields<'d>>,
+}
+
+impl<'a, 'd> Scoped<'a, 'd> {
+    pub const fn status(&self) -> status::Code {
+        self.status
+    }
+
+    pub fn headers(&self) -> Headers<'_, 'd> {
+        Headers {
+            fields: &self.headers,
+            omitted: self.coding.is_none(),
+        }
+    }
+
+    pub const fn trailers(&self) -> Option<&response::Fields<'d>> {
+        self.trailers.as_ref()
+    }
+
+    pub fn count(&self) -> segments::Count {
+        self.body.count()
+    }
+
+    pub fn contiguous(&self) -> Option<&[u8]> {
+        self.body.contiguous()
+    }
+
+    pub(crate) fn try_head(
+        pool: &'a segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+        event: response::Event<'d>,
+    ) -> Result<Option<Self>, crate::Error> {
+        use response::Event;
+
+        match event {
+            Event::Informational(_) => Ok(None),
+            Event::Head(head) => {
+                let (status, coding, headers) = head.into_parts();
+                Ok(Some(Self {
+                    status,
+                    coding: Some(coding),
+                    headers,
+                    trailers: None,
+                    body: segments::raw::Lane::new(pool),
+                }))
+            }
+            Event::Data(_) => Err(sequence(sequence::Phase::Head, sequence::Event::Data)),
+            Event::Trailers(_) => Err(sequence(sequence::Phase::Head, sequence::Event::Trailers)),
+        }
+    }
+
+    pub(crate) fn missing_head() -> crate::Error {
+        sequence(sequence::Phase::Head, sequence::Event::End)
+    }
+
+    pub(crate) fn accept(&mut self, event: response::Event<'d>) -> Result<(), crate::Error> {
+        use response::Event;
+
+        match event {
+            Event::Informational(_) => Err(self.sequence(sequence::Event::Informational)),
+            Event::Head(_) => Err(self.sequence(sequence::Event::Head)),
+            Event::Data(data) if self.trailers.is_none() => {
+                match storage::NonEmpty::try_new(data.into_owner()) {
+                    Ok(owner) => self.body.try_push(owner).map_err(segment_error),
+                    Err(_) => Ok(()),
+                }
+            }
+            Event::Data(_) => Err(self.sequence(sequence::Event::Data)),
+            Event::Trailers(trailers) if self.trailers.is_none() => {
+                self.trailers = Some(trailers);
+                Ok(())
+            }
+            Event::Trailers(_) => Err(self.sequence(sequence::Event::Trailers)),
+        }
+    }
+
+    fn sequence(&self, event: sequence::Event) -> crate::Error {
+        let phase = if self.trailers.is_none() {
+            sequence::Phase::Body
+        } else {
+            sequence::Phase::Trailers
+        };
+        sequence(phase, event)
+    }
+}
+
+fn sequence(phase: sequence::Phase, event: sequence::Event) -> crate::Error {
+    crate::Error::Protocol(protocol::Error::Sequence(sequence::Error::new(
+        phase, event,
+    )))
+}
+
+impl<'d> buffer::raw::Chunks for Scoped<'_, 'd> {
+    type Cursor<'data>
+        = segments::raw::Cursor<'data, 'd, Infallible>
+    where
+        Self: 'data;
+
+    fn len(&self) -> usize {
+        self.body.len()
+    }
+
+    fn chunks(&self) -> Self::Cursor<'_> {
+        self.body.chunks()
+    }
+}

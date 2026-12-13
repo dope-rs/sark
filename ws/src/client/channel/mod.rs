@@ -9,7 +9,6 @@ use dope::core::driver;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready::wake;
 use dope::core::driver::settings::errors;
-use dope::core::executor::task::{Fiber, PollFn, context::Context, wait};
 use dope::manifold::client::port::{self, batch::Error};
 use dope::manifold::client::{conn, conn::open};
 use dope::manifold::network::client::topology::plan;
@@ -17,6 +16,7 @@ use dope::manifold::network::conn::egress::metadata::batch;
 use dope::manifold::network::conn::identity;
 use dope::manifold::service::health;
 use dope::net::link::egress::{self, lane::Capacity};
+use dope_fiber::task::{Fiber, PollFn, context::Context, wait};
 use o3::{base::cell::region, buffer::storage};
 use wake::store;
 
@@ -25,7 +25,7 @@ use crate::{
         self, codec,
         plan::{Plan, Sequence},
     },
-    frame, inbound,
+    inbound,
 };
 
 mod demand;
@@ -204,9 +204,7 @@ impl<'d, ID: Identity> Port<'d, ID> {
                 maximum: self.codec.config.max_message_size.get(),
             });
         }
-        let frames =
-            frame::Frames::new(opcode, data, self.codec.config.max_outbound_frame_payload)?;
-        Plan::new(frames)
+        Plan::new(opcode, data, self.codec.config.max_outbound_frame_payload)
     }
 
     pub(super) fn try_commit(
@@ -266,7 +264,7 @@ impl<'d, ID: Identity> Port<'d, ID> {
 
 impl<'d, ID: Identity> Maintain<'d> for &SharedState<'d, ID> {
     fn park(self, Park { work, .. }: Park<'_, '_, 'd>) {
-        use dope::core::executor::task::wait::WakeStatus;
+        use dope_fiber::task::wait::WakeStatus;
         if self.wake_pending.get() && self.active_waiters.wake(work) == WakeStatus::Complete {
             self.wake_pending.set(false);
         }

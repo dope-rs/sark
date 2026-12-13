@@ -4,4 +4,6 @@ pub trait Guard {}
 
 impl Guard for Retain {}
 
+impl Guard for &Retain {}
+
 impl Guard for Never {}

@@ -1,21 +1,66 @@
-use dope::core::{BranchError, client::Provider};
 use dope::core::driver::{
-    life::domain, route::KeyTag, schedule::clock, settings, settings::claim::Needs,
+    self, life::domain, route::KeyTag, schedule::clock, settings, settings::claim::Needs,
 };
-use dope::core::executor::Build;
+use dope::core::executor::{Build, drive::clock::Origin};
+use dope::core::{BranchError, client::Provider};
 use dope::manifold::app::creation;
+use dope::manifold::client::conn::engine;
 use dope::manifold::network::{client::topology::plan, wire};
+use dope::manifold::service::{self, discover, sync};
 use dope::manifold::timing::Balanced;
-use dope_test::fibers;
+use dope::net::tcp;
+use dope_test::{harness::GUARD, turn};
 use o3::{alloc, base::cell::region::Seed, buffer::resident, mem::credit};
 use sark_client::{
     channel::{self, dynamic},
     config::{self, report::Class},
 };
-use std::{convert::Infallible, fmt::Debug, mem, time::Duration};
+use std::{convert::Infallible, fmt::Debug, mem, net::SocketAddr, time::Duration};
 
 type Handle<'app, 'd, C> = <C as Provider<'d>>::Client<'app>;
 const MAX_CONNECTIONS: usize = u32::MAX as usize;
+
+pub trait Start {
+    type Source<'d>: Origin<'d>;
+
+    fn origin(self, driver: driver::Reference<'_>) -> Result<Self::Source<'_>, Failure>;
+}
+
+impl Start for () {
+    type Source<'d> = Duration;
+
+    fn origin(self, _: driver::Reference<'_>) -> Result<Duration, Failure> {
+        Ok(GUARD)
+    }
+}
+
+impl Start for Duration {
+    type Source<'d> = (clock::Deadline<'d>, Duration);
+
+    fn origin(self, driver: driver::Reference<'_>) -> Result<Self::Source<'_>, Failure> {
+        let start = driver.clock().now().try_add(self).map_err(Failure::Clock)?;
+        Ok((start, GUARD))
+    }
+}
+
+type Fixed<'w, 'd, A, E> = engine::Machine<
+    'w,
+    'd,
+    engine::Bundle<
+        KeyTag<0>,
+        A,
+        service::Pool<
+            'd,
+            KeyTag<0>,
+            tcp::Tcp,
+            sync::Preserve,
+            SocketAddr,
+            16,
+            discover::Silent<MAX_CONNECTIONS>,
+        >,
+        E,
+    >,
+>;
 
 fn topology<W: wire::Spec, F: Class>(
     http: &channel::Plan<KeyTag<0>, W, F>,
@@ -85,7 +130,7 @@ pub mod tls;
 /// Failure while waiting for an HTTP endpoint.
 #[derive(Debug)]
 pub enum WaitError {
-    Drive(fibers::Run),
+    Drive(turn::Run),
     Connector(sark_client::Error),
 }
 

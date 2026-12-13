@@ -1,6 +1,7 @@
-use dope::core::platform::thread;
-use dope::runtime::process;
-use dope_test::{fibers, reclaim::Events};
+use crate::common::Probe as _;
+use dope::{core::dope_sys::thread, runtime::process};
+use dope_fiber::session::Drive as _;
+use dope_test::{reclaim::Events, turn};
 pub mod common;
 
 use std::{
@@ -14,7 +15,7 @@ use common::{
     client::topology,
     peer::Peer as _,
 };
-use dope::core::executor::task::PollFn;
+use dope_fiber::task::PollFn;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use sark_ws::client::{self, mode};
 
@@ -59,18 +60,17 @@ fn selected_stops_redial() {
                 Borrowed {
                     events: &events,
                     closed: &closed,
-                    message: &|_| {},
                 },
                 |app| {
                     let handle = app.root_client();
                     let mut send = handle.try_driver().expect("exclusive sender");
-                    fibers::TEST
+                    turn::TEST
                         .try_run(app, PollFn::new(|cx| send.poll_active(cx.completion())))
                         .expect("opening driver")
                         .expect("selected connection");
                     let mut sent = 0;
                     let mut parked = false;
-                    fibers::TEST
+                    turn::TEST
                         .try_run(
                             app,
                             PollFn::new(|cx| {
@@ -92,13 +92,13 @@ fn selected_stops_redial() {
                         )
                         .expect("capacity wake");
                     assert!(parked);
-                    fibers::TEST
+                    turn::TEST
                         .try_wait(app, &closed, 1)
                         .expect("second retirement");
                     app.drive((), handle.send_text("retained"))
                         .expect("send driver")
                         .expect("selected send");
-                    fibers::TEST
+                    turn::TEST
                         .try_wait(app, &closed, 2)
                         .expect("peer completed send");
                 },

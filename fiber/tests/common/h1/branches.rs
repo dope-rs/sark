@@ -1,9 +1,8 @@
-use o3::buffer::{segments, write};
-use std::{cell::Cell, convert::Infallible, marker::PhantomData};
+use std::{cell::Cell, marker::PhantomData};
 
 use sark_core::duplex;
 
-use crate::common::h1::Connect;
+use crate::common::h1::{Connect, Session};
 
 pub enum Kind {
     Single,
@@ -26,54 +25,18 @@ pub trait Source {
 }
 
 impl Source for Cell<usize> {
-    type Session<'a> = Session<'a>;
+    type Session<'a> = Session<'a, (), 1>;
 
     fn session<'a>(&'a self, bytes: &'a [u8]) -> Self::Session<'a> {
-        Session { bytes, seen: self }
-    }
-}
-
-pub struct Session<'a> {
-    bytes: &'a [u8],
-    seen: &'a Cell<usize>,
-}
-
-impl<'d> duplex::Session<'d> for Session<'_> {
-    fn receive(
-        &mut self,
-        _: segments::raw::Data<'d, (), Infallible>,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        duplex::Directive::FinishSession
-    }
-
-    fn finish(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        duplex::Directive::FinishOutput
-    }
-
-    fn activate(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        self.seen.set(self.bytes.len());
-        duplex::Directive::Wait
+        Session([(self, bytes)], PhantomData)
     }
 }
 
 #[sark_fiber::duplex]
-pub(crate) fn open<'state, 'a, 'driver, C>(
+pub(crate) fn open<'env, 'a, 'driver, C>(
     _: Connect,
-    state: &'state State<'a, 'driver, C>,
-) -> C::Session<'state>
+    state: &'env State<'a, 'driver, C>,
+) -> C::Session<'env>
 where
     C: Source,
 {

@@ -28,11 +28,11 @@ use dope::manifold::{
     network::{conn::egress, wire},
 };
 use o3::{
-    alloc::StrExt as _,
+    alloc::Global,
     base::cell::region,
     buffer::{self, resident, storage::Shared},
 };
-use std::{convert::Infallible, ops::ControlFlow};
+use std::{convert::Infallible, num::NonZero, ops::ControlFlow};
 
 impl<'w, 'd: 'w, ID: Identity + 'd, H, M, W> session::Parser<'w, 'd, W, ID>
     for Logic<'_, 'd, H, M, ID>
@@ -100,16 +100,14 @@ where
                             Ok(None) => break 'step ControlFlow::Break(None),
                             Err(cause) => break 'read cause,
                         };
-                        storage.progress = Progress::Active;
-                        // SAFETY: the parser admitted this exact source's unchanged opening
-                        // prefix within the cumulative limit, and its borrow has ended.
-                        let consumed = unsafe {
-                            buffer::raw::Input::from(&mut storage.source).prefix::<{
-                                headers::MAX_BYTES as u32
-                            }>(
-                                0, wire
-                            )
+                        let count = NonZero::<usize>::MIN.saturating_add(wire.get() as usize - 1);
+                        let consumed = match buffer::raw::Input::from(&mut storage.source)
+                            .try_prefix::<{ headers::MAX_BYTES as u32 }>(0, count)
+                        {
+                            Ok(input) => input,
+                            Err(error) => break 'read Fault::Input(error),
                         };
+                        storage.progress = Progress::Active;
                         state.open(accept, self, id, close, sink, region);
                         consumed.commit();
                         parser.phase = Phase::Active(inbound::Inbound::new(
@@ -173,7 +171,7 @@ where
                             inbound::Prepared::Required(need) => {
                                 let sent = Sender::new(id, sink, port, region).reply(need.reply());
                                 if matches!(&sent, Err(client::Error::Admission(_))) {
-                                    *pending = response::raw::Pending::InputBlocked;
+                                    *pending = response::Pending::InputBlocked;
                                     break 'step ControlFlow::Continue(false);
                                 }
                                 let event = need.commit();
@@ -190,7 +188,7 @@ where
                                         parser.phase = Phase::Closed;
                                         port.shared.conn_id.clear(id);
                                         port.shared.wake();
-                                        let reason = match frame.reason().try_to_owned() {
+                                        let reason = match Global.try_string(frame.reason()) {
                                             Ok(reason) => CloseReason::RemoteClose {
                                                 code: frame.code(),
                                                 reason,

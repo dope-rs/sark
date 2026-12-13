@@ -23,7 +23,7 @@ pub(crate) trait Route<'s, 'd, ID: Identity>:
         'd,
         ID,
         Tag: PoolTag<'d, ID>,
-        Failure: report::raw::Policy<
+        Failure: report::Policy<
             <Self as Kind<'d, ID>>::Error,
             State<'d> = <Self as Kind<'d, ID>>::State,
         >,
@@ -49,19 +49,19 @@ pub(crate) trait Route<'s, 'd, ID: Identity>:
     ) -> Result<(), Connect<'d, ID>>;
 }
 
-impl<'s, 'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Route<'s, 'd, ID>
-    for Port<'w, 'd, ID, W, F>
+impl<'s, 'w, 'd, ID: Identity, W: wire::Spec + 'w, F, P: 'd> Route<'s, 'd, ID>
+    for Port<'w, 'd, ID, W, F, P>
 where
-    F: report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
     type Receipt = ();
 
     fn can_wake(&self) -> bool {
         let net = &self.protocol.transport;
-        !net.pool.origins.is_empty() && net.waiters.has_active()
+        net.pool.has_ready() && net.waiters.has_active()
     }
 
-    fn protocol(&self) -> &Protocol<'d, ID, (), terminal::Error<'w, W>, F> {
+    fn protocol(&self) -> &Protocol<'d, ID, Self::Tag, terminal::Error<'w, W>, F> {
         &self.protocol
     }
 

@@ -8,7 +8,7 @@ use dope::manifold::app::receive;
 use dope::manifold::client::{close, conn, deadline};
 use dope::manifold::network::conn::egress::reserve::exact;
 use dope::manifold::network::conn::event;
-use dope_fiber::reply::{self, usage::Footprint};
+use dope_fiber::reply::{self, store, usage::Footprint};
 use o3::base::cell::region;
 use o3::{depot::arena::pool, mem::rc};
 
@@ -46,6 +46,13 @@ impl<'owner, E> Cause<'owner, E> {
     #[doc(hidden)]
     pub const fn new(lease: pool::raw::Shared<'owner, E>) -> Self {
         Self(lease)
+    }
+
+    pub(crate) fn shorten<'a>(self) -> Cause<'a, E>
+    where
+        'owner: 'a,
+    {
+        Cause(self.0.shorten())
     }
 }
 
@@ -86,9 +93,9 @@ pub enum Error<D = Infallible> {
 }
 
 impl<D> Error<D> {
-    pub(crate) fn retire<'d, T: Footprint, C, K>(
+    pub(crate) fn retire<'d, T: Footprint, C, K, P>(
         cause: Option<&Self>,
-        lane: reply::raw::Lane<'_, 'd, T, T::Amount, C, K>,
+        lane: store::Lane<'_, 'd, T, T::Amount, C, K, false, 1, P>,
         work: app::Work<'_, 'd>,
         token: &mut region::Token<region::Identity<'d>>,
         reason: close::Reason,

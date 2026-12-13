@@ -7,7 +7,7 @@ use o3::buffer::{
     write::{Sink, consume},
 };
 use sark_http::{
-    field::{self, storage::Lower},
+    field::{self, Lower},
     literal,
     payload::{
         Kind, fixed,
@@ -112,7 +112,7 @@ impl exact::Body for Counted<'_> {
 }
 
 impl bounded::Body for Counted<'_> {
-    fn prepare(self) -> impl encoded::raw::Prepared {
+    fn prepare(self) -> impl encoded::Prepared {
         (self.bytes.len().saturating_mul(2).max(1), self)
     }
 }
@@ -127,7 +127,7 @@ impl Encode for Overflow<'_> {
 }
 
 impl exact::TryBody for Overflow<'_> {
-    fn try_prepare(self) -> Result<impl encoded::raw::Prepared, Rejected<Self, exact::Overflow>> {
+    fn try_prepare(self) -> Result<impl encoded::Prepared, Rejected<Self, exact::Overflow>> {
         self.0.set(self.0.get() + 1);
         match exact::Overflow::try_add(usize::MAX, self.1) {
             Ok(len) => Ok((len, self)),
@@ -137,7 +137,7 @@ impl exact::TryBody for Overflow<'_> {
 }
 
 impl bounded::Body for Overflow<'_> {
-    fn prepare(self) -> impl encoded::raw::Prepared {
+    fn prepare(self) -> impl encoded::Prepared {
         self.0.set(self.0.get() + 1);
         (usize::MAX, self)
     }

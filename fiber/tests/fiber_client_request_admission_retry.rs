@@ -1,5 +1,6 @@
 use common::client::runtime::peer;
-use dope::{core::platform::thread, runtime::process::STACK};
+use dope::{core::dope_sys::thread, runtime::process::STACK};
+use dope_fiber::session::Drive as _;
 use dope_test::harness::{
     GUARD,
     peer::{AcceptScript, TcpAcceptor},
@@ -20,9 +21,9 @@ use common::client::{
     },
 };
 use sark::client::protocol::retry::Policy;
-use sark_client::config::Config;
 use sark_client::{
     Error, RequestError, Safety,
+    config::Config,
     conn::connect,
     exchange::capacity,
     protocol::{self, redirect},
@@ -33,49 +34,21 @@ use sark_http::{field, h1::switch, method::Method};
 fn rejects_invalid_headers() {
     let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("validation listener");
     let addr = acceptor.local_addr().expect("listener address");
+    let bad = |byte| RequestError::HeaderValue(field::Error::InvalidByte { index: 3, byte });
+    let space = field::Error::InvalidByte {
+        index: 3,
+        byte: b' ',
+    };
     for flavor in FLAVORS {
-        for (headers, expected) in [
-            (
-                &[("Host", "other.example")][..],
-                RequestError::ReservedHeader,
-            ),
-            (
-                &[("Transfer-Encoding", "chunked")][..],
-                RequestError::ReservedHeader,
-            ),
-            (
-                &[("bad name", "value")][..],
-                RequestError::HeaderName(field::Error::InvalidByte {
-                    index: 3,
-                    byte: b' ',
-                }),
-            ),
-            (
-                &[("x-test", "bad\r\nvalue")][..],
-                RequestError::HeaderValue(field::Error::InvalidByte {
-                    index: 3,
-                    byte: b'\r',
-                }),
-            ),
-            (
-                &[("x-test", "bad\0value")][..],
-                RequestError::HeaderValue(field::Error::InvalidByte { index: 3, byte: 0 }),
-            ),
-            (
-                &[("x-test", "bad\u{b}value")][..],
-                RequestError::HeaderValue(field::Error::InvalidByte { index: 3, byte: 11 }),
-            ),
-            (
-                &[("x-test", "bad\u{c}value")][..],
-                RequestError::HeaderValue(field::Error::InvalidByte { index: 3, byte: 12 }),
-            ),
-            (
-                &[("x-test", "bad\u{7f}value")][..],
-                RequestError::HeaderValue(field::Error::InvalidByte {
-                    index: 3,
-                    byte: 127,
-                }),
-            ),
+        for (name, value, expected) in [
+            ("Host", "other.example", RequestError::ReservedHeader),
+            ("Transfer-Encoding", "chunked", RequestError::ReservedHeader),
+            ("bad name", "value", RequestError::HeaderName(space)),
+            ("x-test", "bad\r\nvalue", bad(b'\r')),
+            ("x-test", "bad\0value", bad(0)),
+            ("x-test", "bad\u{b}value", bad(11)),
+            ("x-test", "bad\u{c}value", bad(12)),
+            ("x-test", "bad\u{7f}value", bad(127)),
         ] {
             Request::new(
                 flavor,
@@ -83,16 +56,13 @@ fn rejects_invalid_headers() {
                 Config::new(addr.to_string()),
                 Method::GET,
                 "/",
-                headers,
+                &[(name, value)],
                 &[],
             )
             .run(|outcome| {
-                let failure = (outcome).err().expect("invalid headers must fail before submission");
-                assert!((failure.safety()) == (Safety::BeforeSubmit));
-                assert!(matches!(
-                    failure.cause(),
-                    Error::Request(actual) if *actual == expected
-                ));
+                let failure = outcome.err().expect("invalid headers");
+                assert_eq!(failure.safety(), Safety::BeforeSubmit);
+                assert!(matches!(failure.cause(), Error::Request(actual) if *actual == expected));
             })
             .expect("drive request fixture");
             peer::Conn::empty(&mut acceptor).expect("validation never submits any bytes");
@@ -112,7 +82,7 @@ fn failed_origin_keeps_slot() -> Result<(), peer::Run> {
                     let client = app.handle;
                     let failed = app
                         .app
-                        .drive((),client.send(Method::POST, "/", &calls::OVERSIZED))
+                        .drive((), client.send(Method::POST, "/", &calls::OVERSIZED))
                         .expect("request encoding");
                     let failed = failed.err().expect("bounded request bytes");
                     assert_eq!(failed.attempt(), 1);
@@ -123,7 +93,7 @@ fn failed_origin_keeps_slot() -> Result<(), peer::Run> {
                     ));
                     let failed = app
                         .app
-                        .drive((),client.get(calls::INVALID))
+                        .drive((), client.get(calls::INVALID))
                         .expect("resolve request");
                     let failed = failed.err().expect("invalid host");
                     assert_eq!(failed.attempt(), 1);
@@ -131,26 +101,22 @@ fn failed_origin_keeps_slot() -> Result<(), peer::Run> {
                         failed.cause(),
                         Error::Connect(connect::Error::Resolve(_))
                     ));
-                    let failed = app
-                        .app
-                        .drive((),client.send(Method::CONNECT, calls::INVALID, &[]))
-                        .expect("combined failure request");
-                    assert!(matches!(
-                        failed.err().expect("request error precedes resolve")
-                            .cause(),
-                        Error::Request(RequestError::UnsupportedTransition)
-                    ));
-                    let failed = app
-                        .app
-                        .drive((),client.send(Method::CONNECT, calls::REJECTED, &[]))
-                        .expect("encoding request");
-                    assert!(matches!(
-                        failed.err().expect("unsupported method").cause(),
-                        Error::Request(RequestError::UnsupportedTransition)
-                    ));
+                    for path in [calls::INVALID, calls::REJECTED] {
+                        let failed = app
+                            .app
+                            .drive((), client.send(Method::CONNECT, path, &[]))
+                            .expect("drive CONNECT");
+                        assert!(matches!(
+                            failed
+                                .err()
+                                .expect("request error precedes resolve")
+                                .cause(),
+                            Error::Request(RequestError::UnsupportedTransition)
+                        ));
+                    }
                     let reply = app
                         .app
-                        .drive((),client.get("/"))
+                        .drive((), client.get("/"))
                         .expect("valid request")
                         .expect("origin capacity retained");
                     assert_eq!(reply.status().as_u16(), 204);
@@ -176,8 +142,8 @@ fn rejects_connect() {
             &[],
         )
         .run(|outcome| {
-            let failure = (outcome).err().expect("CONNECT must not reach HTTP message mode");
-            assert!((failure.safety()) == (Safety::BeforeSubmit));
+            let failure = outcome.err().expect("unsupported CONNECT");
+            assert_eq!(failure.safety(), Safety::BeforeSubmit);
             assert!(
                 matches!(
                     failure.cause(),
@@ -212,8 +178,8 @@ fn rejects_switch() {
                     "/switch",
                 )
                 .run(|outcome| {
-                    let failure = (outcome).err().expect("unsolicited 101 must be rejected");
-                    assert!((failure.safety()) == (Safety::PossiblyCommitted));
+                    let failure = outcome.err().expect("unsolicited 101 must be rejected");
+                    assert_eq!(failure.safety(), Safety::PossiblyCommitted);
                     assert!(matches!(
                         failure.cause(),
                         Error::Protocol(protocol::Error::Transition(

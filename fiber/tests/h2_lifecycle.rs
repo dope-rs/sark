@@ -3,10 +3,10 @@ pub mod common;
 use std::{cell::Cell, time::Duration};
 
 use common::h2::{
-    events::{Credit, CreditLog, Log},
+    events::{Closing, Credit, CreditLog, Log, Probe, Release},
     facts::{GuardProbe, State},
     peer::Peer,
-    server::{CONFIG, Request, Server},
+    server::{CONFIG, Failure, Request, Server},
 };
 
 use dope_test::harness::server::Pair;
@@ -33,12 +33,7 @@ fn records_exchange_life() {
     harness
         .check(
             |context, listener| {
-                let log = Cell::new(Vec::new());
-                let mut causes = Vec::new();
-                Server::new(config, 8, State::default())
-                    .try_run(context, listener, Observed::new(Log(&log, &mut causes)))
-                    .map_err(|error| (error, causes))
-                    .map(|()| facts = log.into_inner())
+                Server::new(config, 8, State::default()).try_log(context, listener, &mut facts)
             },
             |address| {
                 let (mut socket, mut client) =
@@ -71,54 +66,23 @@ fn records_exchange_life() {
         "terminal",
         "exchange-retired",
     ];
-    let actual = facts
-        .iter()
-        .filter_map(|&(kind, source)| (source == stream).then_some(kind))
-        .collect::<Vec<_>>();
-    let mut cursor = 0;
-    for kind in actual {
-        if expected.get(cursor) == Some(&kind) {
-            cursor += 1;
-        }
-    }
-    assert_eq!(
-        cursor,
-        expected.len(),
-        "missing ordered H2 facts: {facts:?}"
-    );
-    assert_eq!(
-        facts
-            .iter()
-            .filter(|&&(kind, source)| kind == "terminal" && source == stream)
-            .count(),
-        1,
-        "one exchange must have exactly one terminal fact",
-    );
-    assert_eq!(
-        facts
-            .iter()
-            .filter(|&&(kind, source)| {
-                matches!(
+    let actual = facts.iter().filter_map(|&(kind, source)| {
+        (source == stream && expected.contains(&kind)).then_some(kind)
+    });
+    assert!(actual.eq(expected), "ordered H2 lifecycle: {facts:?}");
+    assert!(
+        !facts.iter().any(|&(kind, source)| {
+            source == stream
+                && matches!(
                     kind,
                     "response-staging-acquired"
                         | "response-staging-buffered"
                         | "response-staging-released"
-                ) && source == stream
-            })
-            .count(),
-        0,
-        "a static response must not invent a retained staging lifetime",
-    );
-    assert_eq!(
-        facts
-            .iter()
-            .filter(|&&(kind, source)| {
-                (kind == "response-handoff" || kind == "response-transport-released")
-                    && source == stream
-            })
-            .count(),
-        0,
-        "a buffered small response must not invent a transport owner",
+                        | "response-handoff"
+                        | "response-transport-released"
+                )
+        }),
+        "{facts:?}"
     );
     assert!(facts.iter().any(|event| event.0 == "session-opened"));
     assert!(facts.iter().any(|event| event.0 == "session-established"));
@@ -142,26 +106,52 @@ fn records_exchange_life() {
 
 #[test]
 fn close_pending_in_order() {
-    let mut facts = Vec::new();
-    let mut credit = Credit::default();
     Pair::bind()
         .expect("H2 harness")
         .check(
-            |context, listener| {
-                let log = Cell::new(Vec::new());
-                let mut causes = Vec::new();
+            |context, listener| -> Result<(), Failure> {
+                let mut close = Closing::default();
                 let observed = Cell::new(Credit::default());
-                Server::new(CONFIG, 8, State::default())
-                    .try_run(
-                        context,
-                        listener,
-                        Observed::new(CreditLog {
-                            log: Log(&log, &mut causes),
-                            state: &observed,
-                        }),
+                Server::new(CONFIG, 8, State::default()).try_run(
+                    context,
+                    listener,
+                    Observed::new(CreditLog {
+                        log: Probe::Close(&mut close),
+                        state: &observed,
+                    }),
+                )?;
+                assert_eq!(close.opened.len(), 5);
+                assert!(
+                    close.committed_before_fence,
+                    "streams awaiting DATA must allow a ready response in the same ingress turn",
+                );
+                let released = close.released.expect("session closing");
+                let expected = close.opened[..3].iter().flat_map(|&stream| {
+                    [
+                        (Release::Credit, stream),
+                        (Release::Owner, stream),
+                        (Release::Terminal, stream),
+                        (Release::Retired, stream),
+                    ]
+                });
+                assert!(
+                    released.iter().copied().eq(expected),
+                    "{:?}",
+                    released.as_slice()
+                );
+                let credit = observed.into_inner();
+                assert!(!credit.invalid, "exact H2 body credit arithmetic");
+                assert_eq!(credit.reserved.0, 18);
+                assert_eq!(credit.closing, Some(credit.reserved));
+                assert!(credit.reserved.1 > 0);
+                assert_eq!(credit.reserved, credit.released);
+                assert!(
+                    credit.audit.expect("final H2 audit").is_zero(
+                        audit::Capability::PRE_ADMISSION_BYTES
+                            .union(audit::Capability::PRE_ADMISSION_CHUNKS)
                     )
-                    .map_err(|error| (error, causes))
-                    .map(|()| (facts, credit) = (log.into_inner(), observed.into_inner()))
+                );
+                Ok(())
             },
             |address| {
                 let (mut socket, mut client) =
@@ -196,52 +186,6 @@ fn close_pending_in_order() {
             |result| result.expect("H2 server"),
         )
         .expect("observed H2 runtime");
-
-    let mut opened = facts
-        .iter()
-        .enumerate()
-        .filter_map(|(at, &(kind, stream))| (kind == "exchange-opened").then_some((at, stream)));
-    let expected = opened
-        .by_ref()
-        .take(3)
-        .flat_map(|(_, stream)| {
-            [
-                ("pre-admission-released", stream),
-                ("request-owner-scope-closed", stream),
-                ("terminal", stream),
-                ("exchange-retired", stream),
-            ]
-        })
-        .collect::<Vec<_>>();
-    let (_, direct) = opened.next().expect("synchronous request opened");
-    let (fence, _) = opened.next().expect("fence opened");
-    assert!(
-        facts[..fence].contains(&("response-committed", direct)),
-        "streams awaiting DATA must allow a ready response in the same ingress turn",
-    );
-    let actual = facts
-        .iter()
-        .skip_while(|event| event.0 != "session-closing")
-        .filter(|event| {
-            matches!(
-                event.0,
-                "pre-admission-released"
-                    | "request-owner-scope-closed"
-                    | "terminal"
-                    | "exchange-retired"
-            )
-        })
-        .copied()
-        .collect::<Vec<_>>();
-    assert_eq!(actual, expected);
-    assert!(!credit.invalid, "exact H2 body credit arithmetic");
-    assert_eq!(credit.reserved.0, 18);
-    assert_eq!(credit.closing, Some(credit.reserved));
-    assert!(credit.reserved.1 > 0);
-    assert_eq!(credit.reserved, credit.released);
-    assert!(credit.audit.expect("final H2 audit").is_zero(
-        audit::Capability::PRE_ADMISSION_BYTES.union(audit::Capability::PRE_ADMISSION_CHUNKS)
-    ));
 }
 
 #[test]
@@ -338,9 +282,8 @@ fn reset_pending_owner() {
     ];
     let actual = facts
         .iter()
-        .filter_map(|&(kind, id)| (id == stream && expected.contains(&kind)).then_some(kind))
-        .collect::<Vec<_>>();
-    assert_eq!(actual, expected);
+        .filter_map(|&(kind, id)| (id == stream && expected.contains(&kind)).then_some(kind));
+    assert!(actual.eq(expected), "{facts:?}");
     assert!(
         credit.audit.expect("final H2 audit").is_zero(
             audit::Capability::RESPONSE_STAGING_OWNER_BYTES
@@ -350,85 +293,43 @@ fn reset_pending_owner() {
 }
 
 #[test]
-fn rejects_oversized_body() {
-    let harness = Pair::bind().expect("H2 harness");
-    let mut config = CONFIG;
-    config.max_request_body_bytes = 1;
-    config.max_connection_body_bytes = 1;
-
-    harness
-        .check(
-            move |context, listener| {
-                {
+fn guarded_lengths() {
+    let mut limited = CONFIG;
+    limited.max_request_body_bytes = 1;
+    limited.max_connection_body_bytes = 1;
+    for (config, len, boundary, error) in [
+        (limited, b"2", Boundary::More, ErrorCode::EnhanceYourCalm),
+        (CONFIG, b"1", Boundary::End, ErrorCode::ProtocolError),
+    ] {
+        Pair::bind()
+            .expect("H2 harness")
+            .check(
+                move |context, listener| {
                     let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                    let result = server.try_run(context, listener, mode::Disabled(()));
-                    result.map(|()| server.state.guard_counts())
-                }
-                .map(|actual| assert_eq!(actual, Some((0, 0))))
-            },
-            |address| {
-                let (mut socket, mut client) =
-                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
-                let mut peer = Peer::new(&mut socket, &mut client);
-                let stream = peer
-                    .client
-                    .egress()
-                    .request(
-                        Request::new(b"/guarded/body")
-                            .try_length(b"2")
-                            .expect("valid request fields"),
-                        Boundary::More,
-                    )
-                    .expect("start oversized guarded request");
-                peer.try_flush().expect("H2 peer flush");
-
-                assert_eq!(
-                    peer.try_reset(stream).expect("H2 peer reset"),
-                    ErrorCode::EnhanceYourCalm,
-                );
-            },
-            |result| result.expect("H2 server"),
-        )
-        .expect("oversized guarded H2 runtime");
-}
-
-#[test]
-fn rejects_finished_body() {
-    let harness = Pair::bind().expect("H2 harness");
-    let config = CONFIG;
-
-    harness
-        .check(
-            move |context, listener| {
-                {
-                    let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                    let result = server.try_run(context, listener, mode::Disabled(()));
-                    result.map(|()| server.state.guard_counts())
-                }
-                .map(|actual| assert_eq!(actual, Some((0, 0))))
-            },
-            |address| {
-                let (mut socket, mut client) =
-                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
-                let mut peer = Peer::new(&mut socket, &mut client);
-                let stream = peer
-                    .client
-                    .egress()
-                    .request(
-                        Request::new(b"/guarded/body")
-                            .try_length(b"1")
-                            .expect("valid request fields"),
-                        Boundary::End,
-                    )
-                    .expect("start finished guarded request");
-                peer.try_flush().expect("H2 peer flush");
-
-                assert_eq!(
-                    peer.try_reset(stream).expect("H2 peer reset"),
-                    ErrorCode::ProtocolError,
-                );
-            },
-            |result| result.expect("H2 server"),
-        )
-        .expect("finished guarded H2 runtime");
+                    server
+                        .try_run(context, listener, mode::Disabled(()))
+                        .map(|()| {
+                            assert_eq!(server.state.guard_counts(), Some((0, 0)));
+                        })
+                },
+                |address| {
+                    let (mut socket, mut client) =
+                        Peer::try_connect(address, Duration::from_secs(3))
+                            .expect("H2 peer connection");
+                    let mut peer = Peer::new(&mut socket, &mut client);
+                    let fields = Request::new(b"/guarded/body")
+                        .try_length(len)
+                        .expect("guard fields");
+                    let stream = peer
+                        .client
+                        .egress()
+                        .request(fields, boundary)
+                        .expect("guarded request");
+                    peer.try_flush().expect("H2 peer flush");
+                    assert_eq!(peer.try_reset(stream).expect("H2 peer reset"), error);
+                },
+                |result| result.expect("H2 server"),
+            )
+            .expect("guarded H2 runtime");
+    }
 }

@@ -1,5 +1,6 @@
 use std::process::{ExitCode, Termination};
 
+use cartel_redis::client::ops::{Counters as _, Keys as _};
 use cartel_redis::{Bytes, value::reply};
 use o3::buffer::write::{Init, Sink, consume};
 use sark_http::payload::response::{Encode, exact, status::Code};
@@ -7,7 +8,6 @@ use sark_json::writing::{Size, Write as _};
 
 mod error;
 pub mod input;
-mod output;
 mod provider;
 pub mod store;
 

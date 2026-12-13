@@ -4,8 +4,9 @@ pub mod fields;
 pub mod retained;
 pub mod stacks;
 pub mod terminal;
+pub mod ws;
 
-use core::{convert::Infallible, marker::PhantomData};
+use core::{cell::Cell, convert::Infallible, marker::PhantomData};
 
 use sark_fiber::{
     driver::route::{Identity, KeyTag},
@@ -43,19 +44,19 @@ pub const DUPLEX_STATE: DuplexState<KeyTag<0>, 1> = DuplexState(PhantomData);
 pub(crate) fn first_duplex<C: Identity, const N: usize>(
     _: Connect,
     _: &DuplexState<C, N>,
-) -> Session<C> {
-    Session(PhantomData)
+) -> Session<'_, C> {
+    Session([], PhantomData)
 }
 
 #[sark_fiber::duplex]
 pub(crate) fn second_duplex<C, const N: usize>(
     _: Connect,
     _: &DuplexState<C, N>,
-) -> Session<KeyTag<1>>
+) -> Session<'_, KeyTag<1>>
 where
     C: Identity,
 {
-    Session(PhantomData)
+    Session([], PhantomData)
 }
 
 sark_fiber::define_route! {
@@ -76,9 +77,12 @@ sark_fiber::define_route! {
 
 use sark_fiber::sark_core::duplex;
 
-pub struct Session<ID: Identity>(PhantomData<fn() -> ID>);
+pub struct Session<'a, ID, const N: usize = 0>(
+    [(&'a Cell<usize>, &'a [u8]); N],
+    PhantomData<fn() -> ID>,
+);
 
-impl<'d, ID: Identity> duplex::Session<'d> for Session<ID> {
+impl<'d, ID, const N: usize> duplex::Session<'d> for Session<'_, ID, N> {
     fn receive(
         &mut self,
         _: segments::raw::Data<'d, (), Infallible>,
@@ -86,7 +90,7 @@ impl<'d, ID: Identity> duplex::Session<'d> for Session<ID> {
         _: &mut Vec<u8>,
         _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
     ) -> duplex::Directive {
-        duplex::Directive::FinishSession
+        unreachable!("receive")
     }
 
     fn finish(
@@ -104,6 +108,9 @@ impl<'d, ID: Identity> duplex::Session<'d> for Session<ID> {
         _: &mut Vec<u8>,
         _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
     ) -> duplex::Directive {
+        for (seen, bytes) in &self.0 {
+            seen.set(bytes.len());
+        }
         duplex::Directive::Wait
     }
 }

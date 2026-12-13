@@ -1,10 +1,12 @@
-use common::client::Goal;
-use dope::core::platform::thread;
-use dope::runtime::process;
+use dope::{core::dope_sys::thread, runtime::process};
 use dope_test::reclaim;
 use std::{io::Read, net::TcpListener, str};
 
-use common::{app, client::Probe, upgrade::OWNED_HEADERS};
+use common::{
+    app,
+    client::{Goal, Probe},
+    upgrade::OWNED_HEADERS,
+};
 use sark_http::field;
 use sark_ws::{client, client::headers};
 
@@ -17,8 +19,7 @@ fn owned_names_are_reserved() {
         .chain(["content-length", "transfer-encoding"])
         .enumerate()
     {
-        let config = client::Config::new("127.0.0.1", "/ws");
-        let config = config.expect("endpoint");
+        let config = client::Config::new("127.0.0.1", "/ws").expect("endpoint");
         let result = config.with_header(owned.to_ascii_uppercase(), "shadow");
         assert!(matches!(
             result,
@@ -29,53 +30,41 @@ fn owned_names_are_reserved() {
 }
 
 #[test]
-fn field_rejects_http_ctl() {
-    let config = client::Config::new("127.0.0.1", "/ws");
-    let config = config.expect("endpoint");
-    let agent = config.user_agent("a\0b");
-    assert!(matches!(
-        agent,
-        Err(client::Error::Agent(field::Error::InvalidByte {
-            index: 1,
-            byte: 0,
-        }))
-    ));
-
-    let config = client::Config::new("127.0.0.1", "/ws");
-    let config = config.expect("endpoint");
-    let custom = config.with_header("X-Probe", "a\0b");
-    assert!(matches!(
-        custom,
-        Err(client::Error::Header(headers::Error::Value(
-            field::Error::InvalidByte { index: 1, byte: 0 },
-        )))
-    ));
-}
-
-#[test]
 fn config_rejects_injection() {
-    for (host, path) in [
-        ("safe.example\r\nX-Injected: yes", "/ws"),
-        ("safe.example", "/ws HTTP/1.1\r\nHost: injected.example"),
-        ("safe.example", "/ws\r\n\r\nGET /second"),
-        ("safe.example", "https://other.example/ws"),
-        ("safe.example", "*"),
+    use client::{Config, Error};
+    let endpoint = |host| Config::new(host, "/ws").expect("endpoint");
+    let invalid = field::Error::InvalidByte { index: 1, byte: 0 };
+    assert!(matches!(
+        endpoint("127.0.0.1").user_agent("a\0b"),
+        Err(Error::Agent(error)) if error == invalid
+    ));
+    assert!(matches!(
+        endpoint("127.0.0.1").with_header("X-Probe", "a\0b"),
+        Err(Error::Header(headers::Error::Value(error))) if error == invalid
+    ));
+
+    let host = "safe.example\r\nX-Injected: yes";
+    let second = "/ws\r\n\r\nGET /second";
+    assert!(matches!(Config::new(host, "/ws"), Err(Error::Target(_))));
+    assert!(matches!(
+        endpoint("safe.example").with_host(host),
+        Err(Error::Target(_))
+    ));
+    for path in [
+        "/ws HTTP/1.1\r\nHost: injected.example",
+        second,
+        "https://other.example/ws",
+        "*",
     ] {
         assert!(matches!(
-            client::Config::new(host, path),
-            Err(client::Error::Origin(_) | client::Error::Target(_))
+            Config::new("safe.example", path),
+            Err(Error::Origin(_))
         ));
     }
-
-    let config = client::Config::new("safe.example", "/ws");
-    let config = config.expect("endpoint");
-    let host = config.with_host("safe.example\r\nX-Injected: yes");
-    assert!(matches!(host, Err(client::Error::Target(_))));
-
-    let config = client::Config::new("safe.example", "/ws");
-    let config = config.expect("endpoint");
-    let path = config.with_path("/ws\r\n\r\nGET /second");
-    assert!(matches!(path, Err(client::Error::Origin(_))));
+    assert!(matches!(
+        endpoint("safe.example").with_path(second),
+        Err(Error::Origin(_))
+    ));
 }
 
 #[test]
@@ -97,19 +86,18 @@ fn owned_headers_are_unique() {
                     let agent = String::from("sark\tcafé");
                     let name = String::from("X-Configured");
                     let value = String::from("config");
-                    let config = client::Config::new("[::1]:443", "/ws/%2F?q=%0D%0A");
-                    let config = config.expect("endpoint");
-                    let config = config.user_agent(agent.as_str());
-                    let config = config.expect("agent");
-                    let config = config.with_header(name.as_str(), value.as_str());
-                    let config = config.expect("header");
-                    let config = config.with_header("X-Removed", "gone");
-                    config.expect("header")
+                    client::Config::new("[::1]:443", "/ws/%2F?q=%0D%0A")
+                        .expect("endpoint")
+                        .user_agent(agent.as_str())
+                        .expect("agent")
+                        .with_header(name.as_str(), value.as_str())
+                        .expect("header")
+                        .with_header("X-Removed", "gone")
+                        .expect("header")
                 };
-                let probe = Probe::new(addr, config)
-                    .with_headers(vec![("X-Dynamic".into(), "handler".into())]);
-                let probe = probe.expect("headers");
-                probe
+                Probe::new(addr, config)
+                    .with_headers(vec![("X-Dynamic".into(), "handler".into())])
+                    .expect("headers")
                     .omit(vec!["x-removed".into()])
                     .run(Goal::Open, &mut retired)
                     .expect("opening handshake");
@@ -121,35 +109,24 @@ fn owned_headers_are_unique() {
         assert!(req.starts_with("GET /ws/%2F?q=%0D%0A HTTP/1.1\r\nHost: [::1]:443\r\n"));
         assert!(req.contains("\r\nUser-Agent: sark\tcafé\r\n"));
         assert!(!req.contains("\r\nX-Removed:"));
-        let fields: Vec<_> = req
-            .split("\r\n")
-            .filter_map(|line| line.split_once(':'))
-            .collect();
-
-        for owned in OWNED_HEADERS {
-            assert_eq!(
-                fields
-                    .iter()
-                    .filter(|field| field.0.eq_ignore_ascii_case(owned))
-                    .count(),
-                1,
-                "{owned} must have one wire authority"
-            );
+        let mut seen = [0; OWNED_HEADERS.len() + 2];
+        for (name, value) in req.lines().filter_map(|line| line.split_once(':')) {
+            let pos = match name {
+                "X-Configured" if value.trim() == "config" => OWNED_HEADERS.len(),
+                "X-Dynamic" if value.trim() == "handler" => OWNED_HEADERS.len() + 1,
+                _ => {
+                    let Some(index) = OWNED_HEADERS
+                        .iter()
+                        .position(|k| name.eq_ignore_ascii_case(k))
+                    else {
+                        continue;
+                    };
+                    index
+                }
+            };
+            seen[pos] += 1;
         }
-        assert_eq!(
-            fields
-                .iter()
-                .filter(|(name, value)| *name == "X-Configured" && value.trim() == "config")
-                .count(),
-            1
-        );
-        assert_eq!(
-            fields
-                .iter()
-                .filter(|(name, value)| *name == "X-Dynamic" && value.trim() == "handler")
-                .count(),
-            1
-        );
+        assert_eq!(seen, [1; OWNED_HEADERS.len() + 2]);
     };
     retired.assert_stops();
 }

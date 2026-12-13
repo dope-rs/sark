@@ -1,10 +1,12 @@
+use crate::common::Probe as _;
+use dope_fiber::session::Drive as _;
 pub mod topology;
 use std::{cell, net, task::Poll};
 
 use dope::core::executor::drive;
-use dope::core::executor::task::{PollFn, wait};
+use dope_fiber::task::{PollFn, wait};
 
-use dope_test::{fibers, reclaim::Events};
+use dope_test::{reclaim::Events, turn};
 use sark_ws::{
     client,
     client::{headers, mode},
@@ -14,7 +16,7 @@ use sark_ws::{
 pub enum Failure {
     Topology(topology::Error),
     Runtime(drive::Error),
-    Guard(fibers::Run),
+    Guard(turn::Run),
     Client(client::Error),
     Active(client::Active<wait::Cause>),
 }
@@ -97,7 +99,7 @@ impl Probe {
                     let closing = matches!(goal, Goal::Close);
                     if !closing {
                         let handle = app.root_client();
-                        fibers::TEST
+                        turn::TEST
                             .try_run(app, handle.wait_active())
                             .map_err(Failure::Guard)?
                             .map_err(|cause| Failure::Active(cause.cause()))?;
@@ -112,7 +114,7 @@ impl Probe {
                         }
                         Goal::Message | Goal::Close => {}
                     }
-                    fibers::TEST
+                    turn::TEST
                         .try_run(
                             app,
                             PollFn::new(|cx| {

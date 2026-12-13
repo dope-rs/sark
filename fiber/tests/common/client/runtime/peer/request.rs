@@ -1,6 +1,9 @@
 use std::str;
 
-use crate::common::client::{pool, runtime::peer::Error};
+use crate::common::client::{
+    pool,
+    runtime::{calls::WAIT_PATHS, peer::Error},
+};
 
 /// Borrowed view of one fully framed HTTP/1 request.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -41,6 +44,11 @@ impl<'a> Request<'a> {
     #[must_use]
     pub fn target(self) -> &'a str {
         &self.head[self.method_end as usize + 1..self.target_end as usize]
+    }
+
+    pub fn wait_index(self) -> Option<usize> {
+        let path = self.target();
+        WAIT_PATHS.iter().position(|&target| path == target)
     }
 
     /// Fully framed request body.

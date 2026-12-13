@@ -1,6 +1,7 @@
-use dope::core::platform::thread;
-use dope::runtime::process;
-use dope_test::{fibers, reclaim::Events};
+use crate::common::Probe as _;
+use dope::{core::dope_sys::thread, runtime::process};
+use dope_fiber::session::Drive as _;
+use dope_test::{reclaim::Events, turn};
 pub mod common;
 
 use std::{
@@ -11,12 +12,15 @@ use std::{
 };
 
 use common::{
-    app::{self, Closing},
+    app::{
+        self,
+        closing::{Closing, Open},
+    },
     client::topology,
     peer::Peer as _,
 };
-use dope::core::executor::task::{PollFn, Task, context::Context};
-use dope_test::harness::signals::{Gate, Progress as _};
+use dope_fiber::task::{PollFn, Task, context::Context};
+use dope_test::harness::signals::Progress as _;
 use sark_ws::{
     client::{self, mode},
     inbound::Close,
@@ -48,7 +52,9 @@ fn close_seals_generation() {
             );
             if !direct {
                 let (mut stream, _) = listener.accept().expect("accept next generation");
-                app::Upgrade::new(&stream).try_open().expect("second upgrade");
+                app::Upgrade::new(&stream)
+                    .try_open()
+                    .expect("second upgrade");
                 let (opcode, payload) = stream.try_next(&mut frames).expect("next generation data");
                 assert_eq!((opcode, payload.len()), (1, 4));
                 stream
@@ -60,64 +66,48 @@ fn close_seals_generation() {
             }
         };
         thread::Join::scope(peer, process::STACK, |_| {
-            let opened = Gate::new();
-            let closed = Gate::new();
-            let messages = Gate::new();
-            let config = client::Config::new("localhost", "/");
-            let config = config.expect("WebSocket configuration");
+            let close = Close::parse(&[]).expect("empty close");
+            let sink = Closing {
+                open: if direct {
+                    Open::Close(close)
+                } else {
+                    Open::Wait
+                },
+                ..Closing::default()
+            };
+            let config = client::Config::new("localhost", "/").expect("config");
             topology::Plan::new(address, config, 1, 1)
                 .enter::<_, mode::Egress, _>(
-                    Closing {
-                        open: &|send| {
-                            if direct {
-                                send.close(Close::parse(&[]).expect("empty close"))
-                                    .expect("WebSocket operation");
-                                assert!(matches!(
-                                    send.binary(b"late"),
-                                    Err(client::Error::Closing)
-                                ));
-                            }
-                        },
-                        close: &|closed| {
-                            assert!(matches!(
-                                closed,
-                                client::Closed {
-                                    reason: client::CloseReason::RemoteClose { code: None, .. },
-                                    transmit: None,
-                                }
-                            ))
-                        },
-                        opened: &opened,
-                        closed: &closed,
-                        messages: &messages,
-                    },
+                    &sink,
                     |app| {
-                        fibers::TEST.try_wait(app, &opened, 1).expect("open driver");
+                        turn::TEST
+                            .try_wait(app, &sink.opened.handle(), 1)
+                            .expect("open driver");
                         let handle = app.root_client();
                         if !direct {
-                            let mut close = pin!(Task::new(
-                                handle.close(Close::parse(&[]).expect("empty close"))
-                            ));
+                            let mut close = pin!(Task::new(handle.close(close)));
                             let mut send = handle.try_driver().expect("exclusive sender");
-                            app.drive((), PollFn::new(|cx: &mut Context<'_, '_>| {
-                                match cx.poll(close.as_mut()) {
-                                    Poll::Pending => return Poll::Pending,
-                                    Poll::Ready(result) => result.expect("WebSocket operation"),
-                                }
-                                let wake = cx.completion();
-                                assert!(matches!(
-                                    send.poll_text(cx.region_token(), "late", wake),
-                                    Poll::Ready(Err(client::Error::Closing))
-                                ));
-                                Poll::Ready(())
-                            }))
+                            app.drive(
+                                (),
+                                PollFn::new(|cx: &mut Context<'_, '_>| {
+                                    match cx.poll(close.as_mut()) {
+                                        Poll::Pending => return Poll::Pending,
+                                        Poll::Ready(result) => result.expect("WebSocket operation"),
+                                    }
+                                    let wake = cx.completion();
+                                    assert!(matches!(
+                                        send.poll_text(cx.region_token(), "late", wake),
+                                        Poll::Ready(Err(client::Error::Closing))
+                                    ));
+                                    Poll::Ready(())
+                                }),
+                            )
                             .expect("close driver");
                         }
-                        fibers::TEST
-                            .try_wait(app, &closed, 1)
-                            .expect("close driver");
+                        let closed = sink.closed.handle();
+                        turn::TEST.try_wait(app, &closed, 1).expect("close driver");
                         if !direct {
-                            fibers::TEST
+                            turn::TEST
                                 .try_run(app, handle.wait_active())
                                 .expect("WebSocket operation")
                                 .as_ref()
@@ -126,7 +116,7 @@ fn close_seals_generation() {
                             app.drive((), handle.send_text("next"))
                                 .expect("next generation driver")
                                 .expect("WebSocket operation");
-                            fibers::TEST
+                            turn::TEST
                                 .try_wait(app, &closed, 2)
                                 .expect("next close driver");
                         }
@@ -134,7 +124,7 @@ fn close_seals_generation() {
                     &mut Events::default(),
                 )
                 .expect("WebSocket operation");
-            assert_eq!(messages.hits(), 1);
+            assert_eq!(sink.messages.handle().hits(), 1);
         })
         .expect("peer");
     }
@@ -153,34 +143,16 @@ fn close_rejection_open() {
         let config = client::Config::new("localhost", "/");
         let config = config.expect("WebSocket configuration");
         let config = config.message(1).outbound(1);
-        let closed = Gate::new();
-        let opened = Gate::new();
-        let messages = Gate::new();
+        let sink = Closing {
+            open: Open::Fill(Close::parse(&[]).expect("empty close")),
+            ..Closing::default()
+        };
         topology::Plan::new(address, config, 1, 1)
             .enter::<_, mode::Egress, _>(
-                Closing {
-                    open: &|send| {
-                        loop {
-                            match send.binary(b"x") {
-                                Err(client::Error::Admission(_)) => break,
-                                result => {
-                                    result.expect("send until admission rejection");
-                                }
-                            }
-                        }
-                        assert!(matches!(
-                            send.close(Close::parse(&[]).expect("empty close")),
-                            Err(client::Error::Admission(_))
-                        ));
-                    },
-                    close: &|_| {},
-                    opened: &opened,
-                    closed: &closed,
-                    messages: &messages,
-                },
+                &sink,
                 |app| {
                     let handle = app.root_client();
-                    fibers::TEST
+                    turn::TEST
                         .try_run(app, handle.wait_active())
                         .expect("WebSocket operation")
                         .as_ref()
@@ -190,9 +162,9 @@ fn close_rejection_open() {
                 &mut Events::default(),
             )
             .expect("WebSocket operation");
-        assert_eq!(closed.hits(), 1);
-        assert_eq!(opened.hits(), 1);
-        assert_eq!(messages.hits(), 0);
+        assert_eq!(sink.closed.handle().hits(), 1);
+        assert_eq!(sink.opened.handle().hits(), 1);
+        assert_eq!(sink.messages.handle().hits(), 0);
     })
     .expect("peer");
 }

@@ -13,7 +13,7 @@ use dope::{
         },
         executor::{
             drive,
-            session::{PROPAGATE, Session},
+            session::{Install, PROPAGATE},
         },
         topology::lending,
     },
@@ -53,10 +53,7 @@ pub struct Tick<'d> {
     pub target: route::Target<'d, ID>,
 }
 
-// SAFETY: Tick forwards shutdown and quiescence to its sole pinned interval.
-// Its Target is an identity-only Copy value; clients own no native work.
-// The interval's Resume proof covers timer retirement and subsequent release.
-unsafe impl<'d> lending::raw::Resume<'d> for Tick<'d> {}
+impl<'d> lending::Resume<'d> for Tick<'d> {}
 
 impl<'d> Provider<'d> for Tick<'d> {
     type Client<'app>
@@ -130,7 +127,7 @@ impl<'d> Tick<'d> {
         let target = self.target;
         let (result, matched) = PROPAGATE.lend(core, self, |core, head| {
             let matched = *head.root_client() == target;
-            let done = match Session::admit(core, head, Duration::from_secs(2)) {
+            let done = match Install::admit(core, head, Duration::from_secs(2)) {
                 Ok(session) => session
                     .with_app::<_, Infallible, _, drive::Error>(app, |app| app.run(()).map(|_| ())),
                 Err(failed) => failed,

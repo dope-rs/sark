@@ -4,16 +4,10 @@ pub mod common;
 
 use std::{cell::Cell, mem::MaybeUninit, num::NonZero, pin::pin, ptr, task::Poll};
 
-use dope::core::{
-    driver::route::indices::SlotIndex,
-    executor::task::{
-        Task,
-        context::{self, Context},
-        storage::{
-            Scope,
-            fixed::schedule::{Pool, result},
-        },
-    },
+use dope::core::driver::route::indices::SlotIndex;
+use dope_fiber::task::{
+    Task, context::Context, storage::Scope, storage::fixed::schedule::Pool,
+    storage::fixed::schedule::result,
 };
 use dope_test::alloc::Tracker;
 use o3::base::{cell::region, num::Epoch};
@@ -21,20 +15,16 @@ use o3::buffer::{resident, segments, storage};
 use o3::mem::{Rejected, slot};
 use sark_core::{
     body::{self, admit, flow},
-    decode::raw::Buffered,
+    decode::State,
     life::{exchange, mode},
     route::Own,
 };
 use sark_fiber::{
-    driver::{Binding, route::KeyTag, schedule::ready::task::owner, settings},
+    driver::{Binding, route::KeyTag, schedule::ready::node::owner, settings},
     manifold::runtime::TaskRoute,
 };
-use sark_h1::{session::raw::Input, wire::response};
-use sark_http::{
-    h1::head::line::Version,
-    payload::response::status::Code,
-    request::{Id, Seq},
-};
+use sark_h1::{session::serve::Input, wire::response};
+use sark_http::{h1::head::line::Version, payload::response::status::Code, request::Seq};
 
 use crate::common::route::glue::{
     empty::{self, DROPS},
@@ -120,7 +110,7 @@ fn discard_keeps_pipeline() -> Result<(), Error> {
                     let next = b"POST /inspect HTTP/1.1\r\nHost: empty\r\nX-Proof: kept\r\n\r\n";
                     peer.socket.write_all(&[tail, next, PING].concat())?;
                     for expected in [first, b"empty", b"pong"] {
-                        assert_eq!(peer.try_response()?, (200, expected.to_vec()));
+                        peer.try_ok(expected)?;
                     }
                 }
             }
@@ -133,19 +123,8 @@ fn discard_keeps_pipeline() -> Result<(), Error> {
 #[test]
 fn first_poll_drops_request() {
     type Tasks<'d, F> = Pool<'d, F, Domain, (), Domain>;
-    type Request<'d> = Buffered<
-        (),
-        <JsonReq<'static> as Own<'d>>::Fields,
-        flow::raw::Receiver<
-            'd,
-            <JsonReq<'static> as Own<'d>>::Codec,
-            (),
-            (),
-            admit::Finished,
-            <<<JsonReq<'static> as Own<'d>>::Codec as flow::raw::Codec<'d>>::Buffer as flow::raw::Buffer<'d>>::Parts,
-        >,
-        Id<'d>,
-    >;
+    type Codec<'d> = <JsonReq<'static> as Own<'d>>::Codec;
+    type Pending<R> = slot::Product<response::Context, exchange::Id<u8, u64>, R, ()>;
     Executor((), settings::Config::default())
         .try_run(&mut Shutdown, |scope, _: &mut (), _| {
             let (_, driver, control) = scope.split();
@@ -171,8 +150,8 @@ fn first_poll_drops_request() {
             );
             let holder = owner::Owner::<Domain>::from(Domain);
             assert!(tasks.as_ref().owners().register(holder).is_ok());
-            let done = region::Token::scope_pinned(tasks.as_mut(), |token, tasks| {
-                let mut tasks = Scope::new(tasks, token);
+            let done = region::Seed::scope(&mut tasks, |seed, tasks| {
+                let mut tasks = Scope::new(tasks.as_mut(), seed.token());
                 [0, 1].map(|len| {
                     [false, true].map(|polled| {
                         calls.0.set(0);
@@ -189,20 +168,15 @@ fn first_poll_drops_request() {
                         .map_err(Rejected::discard)
                         .expect("admitted body");
                         let mut place = MaybeUninit::uninit();
-                        let mut input = Buffered::try_buffered(
-                            slot::Vacant::new(&mut place),
-                            ((), ()),
-                            id,
-                            body,
-                            (),
-                        )
-                        .expect("tracked input");
+                        let mut input =
+                            State::try_buffered(slot::Vacant::new(&mut place), ((), ()), id, body)
+                                .expect("tracked input");
                         let Poll::Ready(Ok(part)) =
                             input.get_mut().body.poll(body::DEFAULT_BUILD_STEP_BUDGET)
                         else {
                             panic!("tracked ready");
                         };
-                        let request = Buffered::finish::<empty::Tracked>(input, part);
+                        let request = State::finish::<empty::Tracked, _, _>(input, part);
                         let future = <Tracked as TaskRoute<'_, (Cell<usize>,)>>::invoke_ready((
                             request, &calls, timer,
                         ));
@@ -225,21 +199,7 @@ fn first_poll_drops_request() {
                         else {
                             panic!("fixed task ready");
                         };
-                        let (mut state, mut context, permit) =
-                            selected.into_parts(driver.context());
-                        let admit = context.admitted(permit);
-                        // SAFETY: Ready discards this same selected slot before output use.
-                        let (output, _) = unsafe { admit.invoke(state.parts_mut().0.value()) };
-                        let requeue = context.into_requeue();
-                        let state = state.into_parts().0;
-                        match &output {
-                            Poll::Ready(_) => state.discard(),
-                            Poll::Pending if requeue == context::Requeue::Requested => {
-                                drop(state.enqueue())
-                            }
-                            Poll::Pending => drop(state.idle()),
-                        }
-                        let Poll::Ready(output) = output else {
+                        let ((), Poll::Ready(output)) = selected.poll(driver.context()) else {
                             panic!("fixed task complete");
                         };
                         assert_eq!(calls.0.get(), 1);
@@ -275,43 +235,43 @@ fn first_poll_drops_request() {
                 .try_body::<body::Segmented, _, _>(source)
                 .map_err(Rejected::discard)
                 .expect("admitted body");
-                let mut place = MaybeUninit::<
-                    Input<u8, response::Context, exchange::Id<u8, u64>, (), Request<'_>, (), ()>,
-                >::uninit();
-                let root = place.as_mut_ptr();
-                // SAFETY: the request field is vacant in this complete native product.
-                let output =
-                    unsafe { slot::raw::Adopt::vacant(ptr::addr_of_mut!((*root).request)) };
-                let mut input =
-                    Buffered::try_buffered(output, ((), ()), id, body, ()).expect("buffered input");
-                // SAFETY: these fields are disjoint from the initialized request.
-                unsafe {
-                    ptr::addr_of_mut!((*root).response)
-                        .write(response::Context::new(Version::Eleven));
-                    ptr::addr_of_mut!((*root).exchange).write(exchange::Id::new(0, 0));
-                    ptr::addr_of_mut!((*root).account).write(());
-                    ptr::addr_of_mut!((*root).ingress).write(());
-                    ptr::addr_of_mut!((*root).frame).write(());
-                    ptr::addr_of_mut!((*root).tag).write(1);
-                }
+                let mut state = slot::Sum::<slot::Leaf<Pending<_>>>::default();
+                let address = region::Seed::scope(&mut state, |seed, state| {
+                    let Err(empty) = state.edit() else {
+                        panic!("empty input");
+                    };
+                    let (outer, inner) = seed.split();
+                    let (mut space, reserve) = empty.reserve(outer);
+                    let (output, tail, join) = space.place::<()>(&reserve).fields(inner);
+                    let request =
+                        State::try_buffered::<_, Codec<'_>, _, _, _, _>(output, ((), ()), id, body)
+                            .expect("buffered input");
+                    let address = ptr::from_ref(&*request);
+                    let input = join.insert(
+                        response::Context::new(Version::Eleven),
+                        exchange::Id::new(0, 0),
+                        request,
+                        tail.insert(()),
+                    );
+                    reserve.insert::<()>(input);
+                    address
+                });
                 calls.0.set(0);
+                let Ok(mut arm) = state.edit() else {
+                    panic!("pending input");
+                };
                 assert!(
-                    input
-                        .get_mut()
+                    arm.get_mut()
+                        .head
                         .body
                         .poll(body::DEFAULT_BUILD_STEP_BUDGET)
                         .is_pending()
                 );
+                let input = arm.withdraw();
                 if cancel {
-                    let address = ptr::from_ref(&*input);
-                    input.into_uninit();
-                    // SAFETY: every field is initialized; cancellation consumes this same product.
-                    let input =
-                        unsafe { slot::raw::Init::assume_init(slot::Vacant::new(&mut place)) };
-                    assert_eq!(address, ptr::from_ref(&input.request));
-                    unsafe { Input::cancel_buf(input, 0, &mut mode::Disabled(())) };
-                    // SAFETY: cancellation leaves this Copy tag initialized as Empty.
-                    assert_eq!(unsafe { place.as_ptr().cast::<u8>().read() }, 0);
+                    assert_eq!(address, ptr::from_ref(&input.head));
+                    Input::cancel_buf(input, &mut mode::Disabled(()));
+                    assert_eq!(state.tag(), 0);
                     assert_eq!(calls.0.get(), 0);
                     let activity = measured.finish();
                     assert!(activity.allocations > 0);
@@ -319,6 +279,7 @@ fn first_poll_drops_request() {
                     assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
                     continue;
                 }
+                let mut input = input.split().1;
                 let result = loop {
                     assert_eq!(calls.0.get(), 0);
                     if let Poll::Ready(result) =
@@ -334,12 +295,12 @@ fn first_poll_drops_request() {
                     }
                     Err(error) => {
                         assert!(!success);
-                        let reject = flow::raw::Failure::reject(&error);
+                        let reject = flow::Failure::reject(&error);
                         assert_eq!(reject.status(), Code::BAD_REQUEST);
                         continue;
                     }
                 };
-                let request = Buffered::finish::<JsonReq>(input, part);
+                let request = State::finish::<JsonReq, _, _>(input, part);
                 let mut task = pin!(Task::new(
                     <Built as TaskRoute<'_, (Cell<usize>,)>>::invoke_ready((
                         request, &calls, timer

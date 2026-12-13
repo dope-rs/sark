@@ -79,3 +79,4 @@ sark_fiber::define_route! {
 
 pub mod encoding;
 pub mod events;
+pub mod resident;

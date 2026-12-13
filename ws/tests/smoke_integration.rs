@@ -1,11 +1,10 @@
-use dope::core::platform::thread;
-use dope::runtime::process;
-use dope_test::fibers;
+use crate::common::Probe as _;
+use dope::{core::dope_sys::thread, runtime::process};
+use dope_test::turn;
 use std::{
     cell,
     io::{Read, Write},
     net::TcpListener,
-    rc,
 };
 
 use common::{
@@ -40,23 +39,25 @@ fn opening_has_one_owner() {
             process::STACK,
             |join| {
                 let usage = {
-                    let proof = rc::Rc::new(cell::Cell::new(None));
-                    let sink = rc::Rc::clone(&proof);
+                    let proof = cell::Cell::new(None);
                     let auth = headers::Field::new("Authorization", String::from("Bearer token"))
                         .expect("valid borrowed authorization field");
                     let config =
                         client::Config::new("127.0.0.1", "/ws").expect("WebSocket configuration");
                     let opened = topology::Plan::new(addr, config, 1, 16)
                         .enter::<_, mode::Observe, _>(
-                            Meter { proof: sink, auth },
+                            Meter {
+                                proof: &proof,
+                                auth,
+                            },
                             |app| {
                                 let handle = app.root_client();
-                                fibers::TEST
+                                turn::TEST
                                     .try_run(app, handle.wait_active())?
                                     .as_ref()
                                     .map_err(|cause| cause.cause())
                                     .expect("WebSocket wait");
-                                Ok::<_, fibers::Run>(())
+                                Ok::<_, turn::Run>(())
                             },
                             &mut retired,
                         );

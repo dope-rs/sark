@@ -1,13 +1,13 @@
-use std::{marker, mem, net, num::NonZero};
+use std::{mem, net};
 
 use dope::core::driver::{
-    route::{Identity, KeyTag},
+    route::Identity,
     schedule::ready::wake::{self, queue},
 };
 use o3::{
-    alloc::{self, StrExt as _},
+    buffer::storage::text::Fold,
     depot::{
-        self, capacity,
+        self,
         queue::{links, resident::Fixed},
     },
 };
@@ -15,119 +15,136 @@ use sark_http::uri::target;
 
 use crate::{
     OriginError,
-    channel::dynamic::origin::{port, sealed::Registry},
-    exchange::net::PoolTag,
+    channel::dynamic::origin::sealed::Registry,
+    exchange::net::{PoolTag, waiters::Waiters},
 };
 
-pub(super) struct Registered<ID: Identity> {
-    pub(super) ready: links::raw::Chain,
+pub(super) struct Registered<'d, P> {
     pub(super) hash: u32,
-    pub(super) index: Index<ID>,
-    pub(super) next: Option<Index<ID>>,
+    pub(super) next: Option<Index<'d, P>>,
     pub(super) origin: Authority,
     pub(super) address: net::SocketAddr,
 }
 
-#[derive(Clone, Copy)]
+type Index<'d, P> = depot::raw::Published<'d, P>;
+
 #[repr(transparent)]
 #[doc(hidden)]
-pub struct Index<ID: Identity> {
-    pub(super) value: NonZero<u32>,
-    pub(super) driver: marker::PhantomData<fn(ID) -> ID>,
+pub struct Key<'r, 'd, P> {
+    pub(super) entry: &'r depot::raw::Row<'d, P, Registered<'d, P>>,
 }
 
-impl<ID: Identity> Index<ID> {
-    pub(super) fn get(self) -> usize {
-        self.value.get() as usize - 1
-    }
-
-    fn lane<'a, 'd>(
-        self,
-        queue: &'a queue::Queue<'d, NonZero<usize>>,
-    ) -> depot::raw::Proof<(&'a queue::Queue<'d, NonZero<usize>>, usize), capacity::Physical> {
-        // SAFETY: only this Port's published indices reach its waiter queue.
-        // The registry and that queue were installed with the same lane count.
-        unsafe { depot::raw::Proof::new((queue, self.get())) }
-    }
-}
-
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-#[doc(hidden)]
-pub struct Key<'r, ID: Identity> {
-    pub(super) entry: &'r Registered<ID>,
-}
-
-impl<ID: Identity> Key<'_, ID> {
-    pub(crate) fn index(self) -> Index<ID> {
+impl<'d, P> Key<'_, 'd, P> {
+    pub(crate) fn index(&self) -> Index<'d, P> {
         self.entry.index
     }
-    pub(crate) fn address(self) -> net::SocketAddr {
-        self.entry.address
+
+    pub(crate) fn address(&self) -> net::SocketAddr {
+        self.entry.value.address
     }
 }
 
-impl<'d, ID: Identity> PoolTag<'d, ID> for Index<ID> {
-    type Origins = Registry<ID>;
-    type Lanes = NonZero<usize>;
+impl<'d, ID: Identity, P: 'd, N: 'd> PoolTag<'d, ID> for Index<'d, (P, N)> {
+    type Origins = Registry<'d, (P, N)>;
+    type Lanes = depot::raw::Domain<'d, (P, N)>;
     type Connections = [queue::Queue<'d, Fixed<1>>; 0];
+    type Path = P;
+    type Head = Self;
 
-    fn head(self, origins: &Self::Origins) -> &links::raw::Chain {
-        &origins.key(self).entry.ready
+    fn head(self) -> links::raw::Head<Self> {
+        links::raw::Head::from(self)
     }
 
-    fn wake(self, queue: &queue::Queue<'d, Self::Lanes>) {
-        queue::Queue::<NonZero<usize>>::wake_one(self.lane(queue));
+    fn wake(self, waiters: &Waiters<'d, ID, Self>) {
+        waiters.active.wake_one(self);
     }
 
     fn register<'target>(
         self,
         queue: &'target queue::Queue<'d, Self::Lanes>,
         entry: &mut queue::Registration<'target, 'd, Self::Lanes>,
-        wake: &wake::Waker<'d>,
+        wake: &wake::Address<'d>,
     ) -> Result<(), queue::Error> {
-        entry.try_keep(self.lane(queue), wake).map_err(Into::into)
+        entry.try_register(queue, self, wake).map_err(Into::into)
     }
 }
 
 const _: () = {
-    assert!(usize::BITS >= u32::BITS);
-    assert!(mem::size_of::<Key<'static, KeyTag<0>>>() == mem::size_of::<&Registered<KeyTag<0>>>());
-    assert!(
-        mem::size_of::<Option<Key<'static, KeyTag<0>>>>()
-            == mem::size_of::<Key<'static, KeyTag<0>>>()
-    );
+    assert!(mem::size_of::<Key<'static, 'static, ()>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<Key<'static, 'static, ()>>>() == mem::size_of::<usize>());
 };
 
-/// Owned authority retaining its admitted host boundary through ASCII normalization.
-pub struct Authority {
-    authority: Box<str>,
-    host_len: u16,
-    pub(super) port: u16,
+const MAX_AUTHORITY: usize = 1024;
+
+pub struct Lookup<'a> {
+    text: Fold<&'a str>,
+    port: u16,
 }
 
-impl Authority {
-    pub fn from_uri(uri: &target::Target) -> Result<Self, OriginError> {
-        Self::try_copy(uri, port(uri)?).map_err(OriginError::Allocation)
-    }
-
-    pub(super) fn try_copy(uri: &target::Target, port: u16) -> Result<Self, alloc::Exhausted> {
-        let mut text = uri.authority().try_to_owned()?;
-        text.make_ascii_lowercase();
+impl<'a> Lookup<'a> {
+    pub fn try_new(uri: &'a target::Target) -> Result<Self, OriginError> {
+        let scheme = uri.scheme_str().ok_or(OriginError::MissingScheme)?;
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Err(if scheme.eq_ignore_ascii_case("https") {
+                OriginError::HttpsRequiresTls
+            } else {
+                OriginError::UnsupportedScheme
+            });
+        }
+        let (point, parsed) = uri.host_parts();
+        let text = Fold::try_bound::<MAX_AUTHORITY>(point).ok_or(OriginError::AuthorityTooLong)?;
         Ok(Self {
-            authority: text.into_boxed_str(),
-            host_len: uri.host_raw().len() as u16,
-            port,
+            text,
+            port: parsed
+                .try_port_u16()
+                .map_err(OriginError::Port)?
+                .unwrap_or(80),
         })
     }
 
+    pub(super) fn hash(&self) -> u32 {
+        let mut hash = 0x811c_9dc5_u32;
+        let bytes = self
+            .text
+            .prefix()
+            .as_bytes()
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .chain([0])
+            .chain(self.port.to_be_bytes());
+        for byte in bytes {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash
+    }
+
+    pub(super) fn matches(&self, origin: &Authority) -> bool {
+        self.port == origin.port() && self.text.prefix().eq_ignore_ascii_case(origin.host())
+    }
+
+    pub fn try_copy(self) -> Result<Authority, OriginError> {
+        Ok(Authority(
+            self.text
+                .try_lower(self.port)
+                .map_err(OriginError::Allocation)?,
+        ))
+    }
+}
+
+/// Owned authority retaining its admitted host boundary through ASCII normalization.
+pub struct Authority(Fold<Box<str>, u16>);
+
+impl Authority {
     pub fn authority(&self) -> &str {
-        &self.authority
+        self.0.as_str()
     }
 
     pub fn host(&self) -> &str {
-        // SAFETY: port admission bounded the entire authority. Target::host_raw
-        // is its UTF-8 prefix, and the owned ASCII fold preserves every boundary.
-        unsafe { self.authority.get_unchecked(..usize::from(self.host_len)) }
+        self.0.prefix()
+    }
+
+    pub(super) fn port(&self) -> u16 {
+        *self.0.data()
     }
 }

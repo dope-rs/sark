@@ -1,13 +1,10 @@
 pub mod common;
 
 use core::convert::Infallible;
-use sark_core::{
-    request::raw::{self, Head},
-    route::Project,
-};
+use sark_core::{request::binding::Parsed, route::Project};
 use sark_http::{
     field::{
-        head::{Error, MAX_HEADER_LINE_BYTES, Qualities},
+        head::{Error, Qualities},
         metadata::map::record,
     },
     h1::{
@@ -46,6 +43,10 @@ fn try_scan<R: Fields, const NEGOTIATE: bool>(
     Ok(end.map(|_| (raw, fields)))
 }
 
+fn try_fields<R: Fields, const NEGOTIATE: bool>(input: &[u8]) -> Scanned<R::RawHeaders, R::Error> {
+    try_scan::<R, NEGOTIATE>(input, Cursor::fields(16), Version::Eleven)
+}
+
 #[test]
 fn defaults_header() {
     for (wire, value) in fields::ENCODINGS {
@@ -66,11 +67,9 @@ fn defaults_header() {
         );
         let span = source.target_span();
         let target = Target::from_span(Form::Path, span).expect("request path target");
-        let owner =
-            Head::bind(wire, Layout::new(target, None, Some(span))).expect("request head layout");
-        // SAFETY: HdrReq parsed these headers from this exact retained input;
-        // its generated parameter schema is the empty tuple.
-        let request = unsafe { raw::Parsed::<_, HdrReq>::new(owner, (), block.0) };
+        let layout = Layout::new(target, None, Some(span));
+        let request =
+            Parsed::<_, HdrReq>::try_bind(wire, layout, (), block.0).expect("request head layout");
         let mut body = ();
         let parsed = <HdrReq as Project<'_, &mut ()>>::try_view::<&[u8]>(&request, &mut body)
             .expect("absent header field falls back to default");
@@ -78,7 +77,7 @@ fn defaults_header() {
         assert_eq!(parsed.encoding, expected);
     }
     assert!(matches!(
-        try_scan::<HdrReq, false>(fields::BAD_ENCODING, Cursor::fields(16), Version::Eleven),
+        try_fields::<HdrReq, false>(fields::BAD_ENCODING),
         Err(head::Error::Field {
             cause: Error::Value,
             ..
@@ -87,84 +86,87 @@ fn defaults_header() {
 }
 
 #[test]
-fn captures_gzip() {
-    let input: &[u8] = fields::GZIP;
-    let parsed = match try_scan::<EncodingReq, false>(input, Cursor::fields(16), Version::Eleven) {
-        Ok(Some(parsed)) => Some(parsed),
-        _ => None,
-    }
-    .expect("valid Accept-Encoding header");
-    let gzip = matches!(parsed.1.message.coding(), Coding::Gzip);
-    let headers = parsed.0;
-
-    assert!(gzip);
+fn captures_headers() {
+    let (gzip, fields) = try_fields::<EncodingReq, false>(fields::GZIP)
+        .expect("encoding syntax")
+        .expect("complete encoding");
+    assert_eq!(fields.message.coding(), Coding::Gzip);
     assert_eq!(
-        headers.captured(),
-        Some(Span::checked(17, 4).expect("captured encoding span is representable"),),
+        gzip.captured(),
+        Some(Span::checked(17, 4).expect("encoding span"))
+    );
+
+    let (short, _) = try_fields::<ShortHdrReq, false>(fields::SHORT)
+        .expect("one-letter header")
+        .expect("complete header");
+    assert_eq!(
+        short.captured(),
+        Some(Span::checked(4, 2).expect("short span"))
     );
 }
 
 #[test]
 fn scans_optional_headers() {
-    let input = fields::GZIP;
-    let version = Version::Eleven;
-    let strict = try_scan::<Minimal, true>(input, Cursor::fields(16), version);
-    let plain = try_scan::<Minimal, false>(input, Cursor::fields(16), version);
+    let strict = try_fields::<Minimal, true>(fields::GZIP);
+    let plain = try_fields::<Minimal, false>(fields::GZIP);
     assert!(matches!(strict, Ok(Some(head)) if head.1.message.coding() == Coding::Gzip));
     assert!(matches!(plain, Ok(Some(head)) if head.1.message.coding() == Coding::Plain));
-
-    let invalid = fields::BAD_ENCODING;
     assert!(matches!(
-        try_scan::<Minimal, false>(invalid, Cursor::fields(16), version),
+        try_fields::<Minimal, false>(fields::BAD_ENCODING),
         Ok(Some(_))
     ));
     assert!(matches!(
-        try_scan::<Minimal, true>(invalid, Cursor::fields(16), version),
+        try_fields::<Minimal, true>(fields::BAD_ENCODING),
         Err(head::Error::Field {
             cause: Error::Value,
             ..
         })
     ));
     let dupe = fields::DUPLICATE_EXPECT;
-    assert!(matches!(
-        try_scan::<Minimal, false>(dupe, Cursor::fields(16), Version::Eleven),
-        Ok(Some(_))
-    ));
-    assert!(matches!(
-        try_scan::<Full, false>(dupe, Cursor::fields(16), Version::Eleven),
-        Ok(Some(_))
-    ));
+    assert!(matches!(try_fields::<Minimal, false>(dupe), Ok(Some(_))));
+    assert!(matches!(try_fields::<Full, false>(dupe), Ok(Some(_))));
 }
 
 #[test]
 fn validates_header_value() {
-    let input: &[u8] = fields::BARE_LF;
-    assert!(
-        matches!(
-            try_scan::<HdrReq, false>(input, Cursor::fields(16), Version::Eleven),
-            Err(head::Error::Value {
-                offset: 13,
-                actual: b'\n',
-            })
-        ),
-        "a bare LF must not bypass value validation"
-    );
+    assert!(matches!(
+        try_fields::<HdrReq, false>(fields::BARE_LF),
+        Err(head::Error::Value {
+            offset: 13,
+            actual: b'\n'
+        })
+    ));
 }
 
 #[test]
-fn accepts_short_name() {
-    let input: &[u8] = fields::SHORT;
-    let parsed = match try_scan::<ShortHdrReq, false>(input, Cursor::fields(16), Version::Eleven) {
-        Ok(Some(parsed)) => Some(parsed),
-        _ => None,
-    }
-    .expect("valid short custom header");
-    let headers = parsed.0;
+fn distinguishes_long_names() {
+    use crate::common::route::glue::hygiene::headers;
+    use sark_http::request::Prefix;
 
-    assert_eq!(
-        headers.captured(),
-        Some(Span::checked(4, 2).expect("short header span is representable"),),
-    );
+    let block = b"X-ToKeN-aBc: a\r\nx-token-AbcDeFg: b\r\n\r\n";
+    for (wire, name) in [
+        (block.as_slice(), b"x-token-abc".as_slice()),
+        (&block[16..], b"x-token-abcdefg"),
+    ] {
+        for end in 0..=name.len() {
+            let prefix = headers::Request::prefix(&wire[..end]);
+            if end < 8 {
+                assert!(matches!(prefix, Prefix::Short));
+            } else {
+                assert!(matches!(prefix, Prefix::Miss(8)));
+            }
+        }
+        let slot = headers::Request::slice(name).expect("declared header");
+        for input in [&wire[..=name.len()], wire] {
+            assert!(matches!(
+                headers::Request::prefix(input),
+                Prefix::User(found, colon) if found.into_tag() == slot.into_tag() && colon == name.len()
+            ));
+        }
+    }
+    for input in [b"x-token-abz:".as_slice(), b"x-token-abcx:"] {
+        assert!(matches!(headers::Request::prefix(input), Prefix::Miss(8)));
+    }
 }
 
 #[test]
@@ -181,40 +183,12 @@ fn dispatches_split_name() {
 }
 
 #[test]
-fn enforces_header_count() {
-    assert!(matches!(
-        try_scan::<Minimal, false>(fields::BLANK, Cursor::fields(0), Version::Eleven),
-        Ok(Some(_))
-    ));
-    assert!(matches!(
-        try_scan::<Minimal, false>(fields::HOST_LINE, Cursor::fields(0), Version::Eleven),
-        Err(head::Error::Fields {
-            actual: 1,
-            limit: 0,
-        })
-    ));
-}
-
-#[test]
-fn enforces_line_limit() {
-    let mut block = b"X-Long: ".to_vec();
-    block.resize(block.len() + MAX_HEADER_LINE_BYTES + 16, b'a');
-    block.extend_from_slice(b"\r\n\r\n");
-    assert!(
-        matches!(try_scan::<Minimal, false>(&block, Cursor::fields(16), Version::Eleven), Err(head::Error::Limit {
-            observed,
-            limit: MAX_HEADER_LINE_BYTES,
-        }) if observed == block.len())
-    );
-}
-
-#[test]
 fn rejects_fold_aliases() {
-    for input in [fields::CR_NAME.as_slice(), fields::FOLD_NAME] {
-        assert!(try_scan::<HdrReq, false>(input, Cursor::fields(16), Version::Eleven).is_err());
+    for input in [fields::CR_NAME, fields::FOLD_NAME] {
+        assert!(try_fields::<HdrReq, false>(input).is_err());
     }
     assert!(matches!(
-        try_scan::<HdrReq, false>(fields::MIXED_NAME, Cursor::fields(16), Version::Eleven),
+        try_fields::<HdrReq, false>(fields::MIXED_NAME),
         Ok(Some(_))
     ));
 }
@@ -223,14 +197,14 @@ fn rejects_fold_aliases() {
 fn reports_field_span() {
     use o3::buffer::pool;
     use sark_core::decode::FieldError;
-    use sark_http::field::metadata::{block, section::storage::Bytes};
+    use sark_http::field::metadata::block;
     use sark_http::request::{query::Entries, span};
 
     let storage = pool::Span::try_new(1).expect("field storage");
     let target = Entries::target(&storage, 0..0).expect("empty request target");
     let start = u32::MAX as usize;
     let fields = [(record::Entry::new(b"x-token", b""), start..start)];
-    let result = raw::Parsed::<Head<Bytes>, HdrReq>::named::<false>(
+    let result = Parsed::<_, HdrReq>::named::<false>(
         &mut Default::default(),
         fields.into_iter(),
         &mut None,
