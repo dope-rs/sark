@@ -2,8 +2,8 @@ use crate::common::body::FRAMING;
 use dope::net::link::egress::data::{Offset, Payload};
 use dope_test::alloc::Tracker;
 use o3::buffer::{Residency, hold::Charge, raw::Scatter as _, resident, storage};
+use sark_core::http::payload::response::dispatch::chunk::Chunk;
 use sark_h1::session::output::Encode;
-use sark_http::payload::response::dispatch::chunk::Chunk;
 
 #[test]
 fn scatter_matches_wire() {

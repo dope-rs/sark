@@ -8,8 +8,8 @@ use dope::core::{
 use dope_fiber::task;
 use dope_test::turn;
 use o3::base::cell::region::Seed;
+use sark_core::http::payload::response::dispatch::chunk::Chunk;
 use sark_fiber::files::{CHUNK_BYTES, Error};
-use sark_http::payload::response::dispatch::chunk::Chunk;
 use std::pin::pin;
 
 pub const ORIGINAL: &[u8] = &[b'a'; CHUNK_BYTES + 3];

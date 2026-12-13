@@ -4,14 +4,14 @@ use o3::{
     base::Either,
     buffer::{self, hold::Charge, storage::Shared},
 };
-use sark_core::{
-    life::{self, owners},
-    manifold::stream::Boundary,
-};
-use sark_http::{
+use sark_core::http::{
     field,
     owner::{self, cause, evidence},
     payload::response::Method,
+};
+use sark_core::{
+    life::{self, owners},
+    manifold::stream::Boundary,
 };
 
 use crate::{

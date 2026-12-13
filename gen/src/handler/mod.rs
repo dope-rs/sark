@@ -291,8 +291,7 @@ impl Handler {
                 .iter()
                 .find(|lifetime| matches!(mode, Mode::Task) && lifetime.ident.unraw() == "d")
                 .unwrap_or(&out_d);
-            let http = &paths.http;
-            let dispatch = quote::quote!(#http::payload::response::dispatch);
+            let dispatch = quote::quote!(#ns_core::http::payload::response::dispatch);
             let drive = life.response(&out_d, Some(driver), &regions);
             let (kind, stream, bound) = if let Some(body) = retained {
                 (
@@ -331,7 +330,6 @@ impl Handler {
                 .as_ref()
                 .map_or_else(|| generics.ident("__SarkBody"), |body| body.ident.clone());
             let task_lts = user_lifetimes(&generics);
-            let http = &paths.http;
             let env = if matches!(mode, Mode::Native) {
                 syn::parse_quote!('req)
             } else {
@@ -371,7 +369,7 @@ impl Handler {
                 let raw_args = (request || body.is_some())
                     .then(|| quote::quote!(#body_ty, #ranges: Copy + 'd,));
                 let src_arg =
-                    request.then(|| quote::quote!(#source: #http::request::Source + 'req,));
+                    request.then(|| quote::quote!(#source: #ns_core::request::Source + 'req,));
                 let project = request
                     .then(|| quote::quote!(#req: #ns_core::route::Project<'d, #body_ty, #ranges>,));
                 fun.sig.generics = syn::parse_quote!(
@@ -400,7 +398,7 @@ impl Handler {
                     {
                         type Response<#out_req> = #req_out
                         where 'd: #out_req, #state: #out_req;
-                        fn invoke<'req, #borrow, #source: #http::request::Source + 'req>(
+                        fn invoke<'req, #borrow, #source: #ns_core::request::Source + 'req>(
                             #binding: <Self::Request as #ns_core::route::Schema>::View<
                                 'req, 'd, #source, #body_ty,
                             >,
@@ -417,7 +415,7 @@ impl Handler {
                 let session = life.session(state_lt, &env.ident);
                 fun.sig.generics = syn::parse_quote!(
                     <#env, 'req, 'd, #(#task_lts: #env,)* #(#params,)*
-                        #source: #http::request::Source + 'req,
+                        #source: #ns_core::request::Source + 'req,
                         #body_ty, #ranges: Copy + 'd>
                 );
                 fun.sig.generics.where_clause = Some(syn::parse_quote!(
@@ -427,18 +425,18 @@ impl Handler {
                         #state: #env,
                         #session: #env,
                         #req: #ns_core::route::Project<'d, #body_ty, #ranges>,
-                        #session: #ns_core::duplex::Session<'d>
+                        #session: #ns_core::manifold::duplex::Session<'d>
                 ));
                 fun.sig.output = syn::parse_quote!(-> #session);
                 let call = function(&fun);
                 quote::quote! {
                     impl<#env, #(#lts: #env,)* #(#params,)*>
-                        #ns_core::duplex::Route<#env, #state> for #name
+                        #ns_core::manifold::duplex::Route<#env, #state> for #name
                     where #(#bounds,)* #state: #env, #session: #env
                     {
                         type Request = #req;
                         type Session = #session;
-                        fn open<'req, 'd, #source: #http::request::Source + 'req,
+                        fn open<'req, 'd, #source: #ns_core::request::Source + 'req,
                             #body_ty, #ranges: Copy + 'd>(
                             #v_rqst: <Self::Request as #ns_core::route::Schema>::View<
                                 'req, 'd, #source, #body_ty,
@@ -448,7 +446,7 @@ impl Handler {
                         where
                             'd: 'req + #env,
                             Self::Request: #ns_core::route::Project<'d, #body_ty, #ranges>,
-                            Self::Session: #ns_core::duplex::Session<'d>
+                            Self::Session: #ns_core::manifold::duplex::Session<'d>
                         {
                             #call(#v_rqst, #v_state)
                         }

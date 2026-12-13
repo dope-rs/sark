@@ -1,4 +1,5 @@
 use dope_quic::wire::stream::Id;
+use sark_core::http::field::metadata::block;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -9,7 +10,6 @@ use sark_h3::{
     },
     frame::{ParseError, Settings},
 };
-use sark_http::field::metadata::block;
 
 #[test]
 fn settings_identifiers() {

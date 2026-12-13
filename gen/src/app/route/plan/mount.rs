@@ -46,7 +46,6 @@ pub(super) fn emit(
         }
     }
     let core = &paths.core;
-    let http = &paths.http;
     let arms = states.into_iter().map(|(mounts, ids)| {
         let choices = mounts.into_iter().flatten().map(|index| {
             let route = plan.route(index);
@@ -60,7 +59,7 @@ pub(super) fn emit(
                 let #end = if #only {
                     #target.len()
                 } else {
-                    match #http::field::scan::Match::find(b'?', #tail) {
+                    match #core::http::field::scan::Match::find(b'?', #tail) {
                         ::core::option::Option::Some(found) => #target.len() - found.tail().len(),
                         ::core::option::Option::None => #target.len(),
                     }

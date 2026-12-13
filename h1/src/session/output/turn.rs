@@ -10,18 +10,17 @@ use dope::{
         listener::conn::{self, write::body},
     },
 };
-use dope_fiber::task::{Stream, context};
 use o3::{
-    base::num,
     buffer::{resident::bound::Bound, segments},
     depot::arena::slab,
     mem::slot,
 };
-use sark_core::life::{self, exchange, sequence};
-use sark_http::{
+use sark_core::http::{
     field::date,
     payload::response::dispatch::{self, chunk::Chunk},
 };
+use sark_core::life::{self, exchange, sequence};
+use sark_core::manifold::task::exec::Advance;
 
 use crate::{
     Content,
@@ -163,16 +162,16 @@ where
         ControlFlow::Continue(())
     }
 
-    pub fn poll_stream<'a, const ACTIVATE: bool, S, Kind, Key, Index>(
+    pub fn poll_stream<'a, const ACTIVATE: bool, S, Kind, Key, A>(
         response: &'a mut Response<'d, Key, B, Tag, L::Session>,
-        mut child: super::Selected<'_, S, S::Count, Index>,
+        mut child: A,
         exchange: Exchange<'d, X>,
         turn: &mut Self,
     ) -> Progress<'a, Key, L::Session, Vacant<'a, 'd, B, Tag>>
     where
-        S: Stream<'d> + dispatch::Extent<Kind>,
-        S::Item: TryInto<Chunk<'d>, Error: Debug>,
-        Index: num::raw::Word,
+        S: dispatch::Extent<Kind>,
+        A: Advance<'d, S::Count>,
+        A::Item: TryInto<Chunk<'d>, Error: Debug>,
     {
         let action = 'drive: {
             if ACTIVATE && turn.ctx.pending() == egress::Pending::Present {
@@ -194,22 +193,13 @@ where
                     ControlFlow::Break(Poll::Ready(())) => break 'drive Action::Rejected,
                     ControlFlow::Continue(slot) => slot,
                 };
-                if L::ENABLED && turn.ctx.work().remaining() == 0 {
-                    turn.ctx.control().wake_target().wake();
+                let work = turn.ctx.work();
+                let target = turn.ctx.control().wake_target();
+                let Some(permit) = work.permit() else {
+                    output::exhausted(target, turn.life, exchange);
                     break 'drive Action::Pending;
-                }
-                let polled = {
-                    let mut cx = context::Context::new(
-                        turn.ctx.control().wake_target(),
-                        turn.ctx.work(),
-                        turn.driver,
-                    );
-                    match cx.try_continue() {
-                        context::Continue::Exhausted => Poll::Pending,
-                        context::Continue::Permit(permit) => cx.admitted(permit).advance(child),
-                    }
                 };
-                match polled {
+                match child.advance(target, work, permit, turn.driver) {
                     Poll::Pending => {
                         turn.life.observe(life::Event::TaskPollPending(exchange));
                         break 'drive Action::Pending;
@@ -229,7 +219,7 @@ where
                             }
                         };
                         child = selected;
-                        let counter = child.value().metadata_mut();
+                        let counter = child.metadata_mut();
                         let frame = if let Some(left) = S::remaining(counter) {
                             let size = item.owner().len();
                             let Some(rest) = left.checked_sub(size as u64) else {

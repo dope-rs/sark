@@ -7,13 +7,7 @@ use crate::common::{
 };
 use dope_quic::wire::stream::Id;
 use o3::buffer::write::Sink as _;
-use sark_core::manifold::stream::Boundary;
-use sark_h3::{
-    conn::{event::Event, io::Receive, options::plan},
-    frame,
-    qpack::encoder,
-};
-use sark_http::field::{
+use sark_core::http::field::{
     head::Name,
     metadata::{
         block,
@@ -27,6 +21,12 @@ use sark_http::field::{
         },
         strings::Encoding,
     },
+};
+use sark_core::manifold::stream::Boundary;
+use sark_h3::{
+    conn::{event::Event, io::Receive, options::plan},
+    frame,
+    qpack::encoder,
 };
 
 fn string<const N: u8>(

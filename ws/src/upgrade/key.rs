@@ -1,4 +1,4 @@
-use sark_http::field::base64::{self, Encoded};
+use sark_core::http::field::base64::{self, Encoded};
 
 use crate::upgrade::KeyError;
 

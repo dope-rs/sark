@@ -25,13 +25,13 @@ use dope::{
     },
     runtime::{process::Shutdown, random::HashState},
 };
+use sark_core::http::field::date;
 use sark_core::life::mode::Disabled;
 use sark_fiber::{Config, Throughput};
 use sark_h1::server::{
     listener::{bind, failure},
     run,
 };
-use sark_http::field::date;
 
 use crate::common::{
     Reported,

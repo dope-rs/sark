@@ -1,4 +1,4 @@
-use sark_http::{
+use sark_core::http::{
     h1::head::{Limit, ParseError, response::State},
     payload::response::Method,
 };
@@ -9,17 +9,6 @@ use sark_ws::{
 
 pub const RESPONSE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
 pub const ACCEPT: &[u8; 28] = b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
-
-#[derive(Clone, Copy, Debug)]
-pub enum Exchange {
-    OpenTail,
-    FrameTail,
-    Framing,
-    Interim,
-    BadAccept,
-    BadField,
-    TooMany,
-}
 
 pub const INVALID_FIELDS: [(&[u8], upgrade::FieldError); 5] = [
     (

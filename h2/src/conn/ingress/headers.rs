@@ -1,17 +1,16 @@
 use o3::buffer::pool;
-use sark_core::{
-    life::session,
-    manifold::stream::{Boundary, Section},
-    route::fault::Full,
-};
-use sark_http::{
-    self,
+use sark_core::http::{
     field::metadata::{
         block,
         hpack::decode,
         section::{rules, state::decode::Final, storage::Writer},
     },
     payload::compress::dynamic::{mode, plan},
+};
+use sark_core::{
+    life::session,
+    manifold::stream::{Boundary, Section},
+    route::fault::Full,
 };
 
 use crate::{

@@ -1,11 +1,10 @@
 use crate::common::headers::{self, Fields};
+use sark_core::http::field::{base64, metadata::map::record::Entry};
 use sark_grpc::{
     Code, Status,
     details::{Binary, Diagnostic, RichStatus},
 };
 use sark_h2::conn;
-use sark_http::field::base64;
-use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn rejects_invalid_details() {

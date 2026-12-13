@@ -7,7 +7,7 @@ use dope::manifold::client::conn::Transmit;
 use dope::manifold::client::port::error::Open;
 use dope::manifold::network::conn::event;
 use dope_fiber::task::time::budget;
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 use crate::{Error, Failure, Safety, conn::connect, exchange::timeout};
 

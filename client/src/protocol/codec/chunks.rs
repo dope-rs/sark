@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 
 use dope::core::io::transfer;
 use o3::buffer::{self, hold, resident, storage::Owned};
-use sark_http::h1::{chunk::trailer, codec::decode::chunks};
+use sark_h1::http::{chunk::trailer, codec::decode::chunks};
 
 use crate::protocol::{
     Error,

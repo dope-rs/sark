@@ -9,8 +9,7 @@ pub(crate) fn build(
     mode: Mode,
     mut st: syn::ItemStruct,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    let ns_http = &paths.http;
-    let ns_json = &paths.json;
+    let ns_core = &paths.core;
     use syn::{Fields, Type, ext::IdentExt};
     let name = st.ident.clone();
     let declared = headers::status(&st.attrs)?;
@@ -65,10 +64,9 @@ pub(crate) fn build(
         }
         if let Some(header) = headers::name(&field.attrs)? {
             let ty = &field.ty;
-            shape
-                .make_where_clause()
-                .predicates
-                .push(syn::parse2(quote::quote!(#ty: #ns_http::field::AsValue))?);
+            shape.make_where_clause().predicates.push(syn::parse2(
+                quote::quote!(#ty: #ns_core::http::field::AsValue),
+            )?);
             vars.push((ident.clone(), header));
         }
     }
@@ -114,18 +112,18 @@ pub(crate) fn build(
     }
     let (src_impl, ty_args, bounds) = st.generics.split_for_impl();
     let view = types::View::new(&body_ty);
-    let bound = quote::quote!(#ns_http::o3::buffer::resident::bound);
+    let bound = quote::quote!(#ns_core::o3::buffer::resident::bound);
     let code = if declared.is_some() {
         quote::quote!(Self)
     } else {
-        quote::quote!(#ns_http::payload::response::status::Code)
+        quote::quote!(#ns_core::http::payload::response::status::Code)
     };
     let constant = declared.map(|value| {
         quote::quote! {
-            impl #src_impl #ns_http::payload::response::status::Constant
+            impl #src_impl #ns_core::http::payload::response::status::Constant
                 for #name #ty_args #bounds
             {
-                const CODE: #ns_http::payload::response::status::Code = #value;
+                const CODE: #ns_core::http::payload::response::status::Code = #value;
             }
         }
     });
@@ -143,7 +141,7 @@ pub(crate) fn build(
         }
         Mode::Raw => {
             shape.make_where_clause().predicates.push(syn::parse2(
-                quote::quote!(#body_ty: #ns_http::payload::response::Body<'d, #ranges>),
+                quote::quote!(#body_ty: #ns_core::http::payload::response::Body<'d, #ranges>),
             )?);
             (
                 quote::quote!(fixed::<#code, _, _>),
@@ -159,7 +157,7 @@ pub(crate) fn build(
     };
     let value = quote::quote!(#response.#body);
     let init = match (mode, &body_ty) {
-        (Mode::Json, _) => quote::quote!(#ns_json::writing::Body::new(#value)),
+        (Mode::Json, _) => quote::quote!(#ns_core::json::writing::Body::new(#value)),
         (Mode::Raw, Type::Reference(referent))
             if view.is_slice()
                 && referent
@@ -167,16 +165,16 @@ pub(crate) fn build(
                     .as_ref()
                     .is_some_and(|lt| lt.ident == "d" || lt.ident == "static") =>
         {
-            quote::quote!(#ns_http::payload::fixed::Body::new(#value))
+            quote::quote!(#ns_core::http::payload::fixed::Body::new(#value))
         }
         _ => value,
     };
-    let dispatch = quote::quote!(#ns_http::payload::response::dispatch);
+    let dispatch = quote::quote!(#ns_core::http::payload::response::dispatch);
     let target = quote::quote!(#name #ty_args);
     let mut limit = proc_macro2::TokenStream::new();
     if matches!(mode, Mode::Json | Mode::Exact) {
         let encoded = if matches!(mode, Mode::Json) {
-            quote::quote!(#ns_json::writing::Body<#body_ty>)
+            quote::quote!(#ns_core::json::writing::Body<#body_ty>)
         } else {
             quote::quote!(#body_ty)
         };
@@ -184,11 +182,11 @@ pub(crate) fn build(
             .make_where_clause()
             .predicates
             .push(syn::parse2(quote::quote!(
-                #encoded: #ns_http::payload::response::encoded::Source<true>
+                #encoded: #ns_core::http::payload::response::encoded::Source<true>
             ))?);
         limit = quote::quote! {
             const MAX_LEN: ::core::primitive::usize =
-                <#encoded as #ns_http::payload::response::encoded::Source<true>>::MAX_LEN;
+                <#encoded as #ns_core::http::payload::response::encoded::Source<true>>::MAX_LEN;
         };
     }
     let (sh_impl, _, sh_where) = shape.split_for_impl();
@@ -200,7 +198,7 @@ pub(crate) fn build(
             type Kind = #dispatch::Sync;
             type Stream = #dispatch::Never;
             type Bound = #bound;
-            const BODY: #ns_http::payload::Kind = #ns_http::payload::Kind::#kind;
+            const BODY: #ns_core::http::payload::Kind = #ns_core::http::payload::Kind::#kind;
             #limit
 
             fn consume<#g_sink>(self, #v_sink: #g_sink) -> #g_sink::Done

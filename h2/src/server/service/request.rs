@@ -3,8 +3,8 @@ use sark_core::{
     request::{binding::Head, frame::proof},
     route::{self, field::query},
 };
-use sark_http::{
-    field::metadata::packed,
+use sark_core::{
+    http::field::metadata::packed,
     request::{Form, Source, Unselected},
 };
 use std::convert::Infallible;

@@ -9,7 +9,7 @@ use sark_client::{
         report::{self, Class, Never},
     },
 };
-use sark_http::uri::{self, target::Target};
+use sark_core::http::uri::{self, target::Target};
 
 #[test]
 fn host_allocation_fails() {

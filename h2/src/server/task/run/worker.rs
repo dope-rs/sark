@@ -19,29 +19,23 @@ use dope::{
     },
     manifold::network::listener::conn,
 };
-use dope_fiber::task::{
-    Fiber,
-    storage::fixed::schedule::{entry, queue},
-};
 use o3::{buffer::resident::bound, depot::array::Index};
 use sark_core::{
     body::{self, admit, credit, flow},
-    deadline::control::Transitions,
+    http::{
+        field::metadata::section::{rules, state::decode::Head},
+        method::Method,
+    },
     life::{self, exchange, session::report::Close},
     manifold::{
+        deadline::control::Transitions,
         schedule::ControlTurn,
         server::drain::Progress,
-        task::{Charge, Handler, app::Owners},
+        task::{Charge, Handler, Storage, app::Owners, entry},
     },
-    request,
+    request::{self, Id, Seq},
     route::{self, guard::Guard},
 };
-use sark_http::{
-    field::metadata::section::{rules, state::decode::Head},
-    method::Method,
-    request::{Id, Seq},
-};
-use sark_task::Storage;
 use std::{convert::Infallible, ops::ControlFlow, pin::Pin};
 
 pub trait Worker<'d, ID: Identity + 'd>:
@@ -72,7 +66,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         close: Option<&mut Close>,
     );
 
-    fn wake(self: Pin<&mut Self>, scope: owner::Scope<server::Target<'d, ID>>) -> queue::Wake;
+    fn wake(self: Pin<&mut Self>, scope: owner::Scope<server::Target<'d, ID>>);
 
     fn cancel<M: life::Mode<conn::Id<'d, ID>, crate::Key>>(
         self: Pin<&mut Self>,
@@ -158,18 +152,18 @@ pub trait Worker<'d, ID: Identity + 'd>:
                 Evidence = event::Retirement,
             >;
 
-    fn open<'row, 'slot, 'brand, Flat, Q, O, F, M, Case: Copy>(
+    fn open<'row, 'slot, P, Q, O, F, M, Case>(
         mut row: Selected<'row, Self::Incoming<O>, WORK_LANES>,
         view: impl FnOnce(&mut Self::Incoming<O>) -> &mut credit::Loan<Product<'d, Q, admit::Open>, O>,
         ledger: &mut credit::Ledger<'_, O>,
         carrier: &mut Connection<'d, F>,
-        storage: super::Streams<'slot, 'brand, 'd, Flat, ID, Case, &'slot mut Flat::Quotas>,
+        storage: super::Streams<'slot, 'd, P, ID, Case, &'slot mut <P::Value as Storage>::Quotas>,
         mode: &mut M,
     ) where
         O: credit::Origin,
         Q: route::Own<'d, Infallible, Infallible>,
         F: rules::Policy,
-        Flat: Storage<'d>,
+        P: entry::Scope<'d, Target = server::Target<'d, ID>, Value: Storage>,
         M: life::Mode<conn::Id<'d, ID>, crate::Key, Observer: Transitions<crate::Key>>,
     {
         let call = identify(storage.connection, row.key());
@@ -179,7 +173,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
             &mut mode.body(call),
             body::DEFAULT_BUILD_STEP_BUDGET,
         );
-        opened::<ID, Self::Incoming<O>, Flat, Case, Q::Codec, _, _, _>(
+        opened::<ID, Self::Incoming<O>, P, Case, Q::Codec, _, _, _>(
             row, progress, ledger, carrier, storage, mode,
         );
     }
@@ -217,12 +211,11 @@ pub trait Worker<'d, ID: Identity + 'd>:
     fn guard_end<
         'row,
         'task,
-        'brand,
         'env,
         Q,
         G,
         O,
-        Flat,
+        P,
         Case,
         Future,
         S,
@@ -235,7 +228,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         method: &Method,
         ids: &Seq<'d>,
         recv: impl FnOnce(credit::Loan<Product<'d, Q, admit::Finished>, O>) -> Self::Incoming<O>,
-        storage: Tasks<'task, 'brand, 'd, Flat, ID, Case, TOTAL>,
+        storage: Tasks<'task, 'd, P, ID, Case, TOTAL>,
         handler: Handler<'_, 'env, 'd, K, S>,
         (ledger, carrier, turn): Resources<'_, '_, '_, 'd, &mut credit::Ledger<'_, O>, X>,
     ) -> (
@@ -248,11 +241,9 @@ pub trait Worker<'d, ID: Identity + 'd>:
         Q: route::Own<'d, Infallible, Infallible>,
         Q::Head: request::Read<Q>,
         G: Guard<S>,
-        Flat: Storage<'d, Quotas = [u32; TOTAL]>,
-        Case: Copy
-            + entry::Variant<Flat, Value = entry::Future<Case, Future, Id<'d>>>
-            + Charge<[u32; TOTAL], QUOTA>,
-        Future: Fiber<'d>,
+        P: entry::Scope<'d, Target = server::Target<'d, ID>>,
+        P::Value: Storage<Quotas = [u32; TOTAL]> + From<entry::Future<Case, Future, Id<'d>>>,
+        Case: Charge<[u32; TOTAL], QUOTA>,
         K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
         X: lane::Plan<'d, Conn = conn::Id<'d, ID>, Evidence = event::Retirement>,
     {

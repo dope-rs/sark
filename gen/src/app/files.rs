@@ -114,8 +114,7 @@ pub(super) fn definitions(paths: &Paths, spec: &spec::Spec) -> syn::Result<Token
     };
     let core = &paths.core;
     let fiber = &paths.fiber;
-    let http = &paths.http;
-    let dispatch = quote!(#http::payload::response::dispatch);
+    let dispatch = quote!(#core::http::payload::response::dispatch);
     let request = quote!(#fiber::files::Request<'static>);
     let [head, inline, ranges] = family.idents(["__FILES_HEAD", "__FilesInline", "__FilesRanges"]);
     let output = quote!(#fiber::files::Response<#port, 'd, #head>);

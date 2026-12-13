@@ -8,6 +8,7 @@ use crate::common::{
     },
     protocol::{Session, rules::Stable, session::Frame},
 };
+use sark_core::http::field::metadata::{block, map::record::Entry, section::storage::Tag};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{
@@ -19,7 +20,6 @@ use sark_h2::{
     hpack::encode::Encoder,
     stream::Id,
 };
-use sark_http::field::metadata::{block, map::record::Entry, section::storage::Tag};
 
 #[test]
 fn retained_headers() {

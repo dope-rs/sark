@@ -1,7 +1,11 @@
 use o3::buffer::segments;
-use sark_http::field::date::Omit;
-use sark_http::payload::response::dispatch;
-use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
+use sark_core::http::{
+    field::date::Omit,
+    payload::response::dispatch::{
+        self,
+        route::{Policy, PolicyOf},
+    },
+};
 use std::convert::Infallible;
 
 use std::{
@@ -15,6 +19,14 @@ use dope::core::driver::route::KeyTag;
 use o3::alloc;
 use sark_core::manifold::{Invoke, Route, stream::Boundary};
 use sark_core::route::Schema;
+use sark_core::{
+    http::{
+        field::{self, metadata::map::record::Entry},
+        payload::response::{Output, headers, status::Code},
+    },
+    o3::buffer::resident::bound,
+    request::Source,
+};
 use sark_h2::{
     frame,
     frame::{
@@ -26,12 +38,6 @@ use sark_h2::{
     hpack::encode::{self, Encoder},
     server::{self, runtime, service::Request},
     stream::Id,
-};
-use sark_http::{
-    field::{self, metadata::map::record::Entry},
-    o3::buffer::resident::bound,
-    payload::response::{Output, headers, status::Code},
-    request::Source,
 };
 
 use crate::common::{

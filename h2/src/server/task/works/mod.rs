@@ -19,19 +19,16 @@ use dope::{
     },
     manifold::network::{listener::conn, wire},
 };
-use dope_fiber::task::{
-    context,
-    storage::fixed::schedule::{queue, ready::owned},
-};
 use o3::depot::{array::Index, map::keyed::exact};
 use sark_core::{
+    http::field::metadata::section::rules,
     life,
     manifold::{
         schedule::{ControlTurn, LANES},
         server::drain::{Events, Progress},
+        task::entry::{Detached, Ready, Record as _},
     },
 };
-use sark_http::field::metadata::section::rules;
 use std::task::Poll;
 
 #[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
@@ -325,25 +322,16 @@ impl<'d, ID: Identity + 'd, R: run::Worker<'d, ID>> Schedule<'d, ID, R> for Guar
 }
 
 pub(in crate::server::task) fn queued_flow<'d, ID: Identity + 'd>(
-    queue: owned::Queue<'_, 'd, server::Target<'d, ID>>,
+    queue: impl Ready<server::Target<'d, ID>>,
     owner: conn::Id<'d, ID>,
     requeue: bool,
 ) -> Flow {
-    if requeue
-        || !matches!(
-            queue.readiness(owner::Scope::Exact(owner::Owner::from(owner))),
-            queue::Wake::Idle,
-        )
-    {
-        Flow::Batch
-    } else {
-        Flow::Yield
-    }
+    queue.flow(owner::Scope::Exact(owner::Owner::from(owner)), requeue)
 }
 
-pub(in crate::server::task) fn pending<'d, ID, M, Flat, T>(
-    selected: task::Dequeued<'_, 'd, Flat, server::Target<'d, ID>>,
-    requeue: context::Requeue,
+pub(in crate::server::task) fn pending<'d, ID, M, T>(
+    selected: impl Detached<Target = server::Target<'d, ID>>,
+    requeue: bool,
     index: &exact::Table<crate::Key, T>,
     owner: conn::Id<'d, ID>,
     mode: &mut M,
@@ -352,13 +340,7 @@ where
     ID: Identity + 'd,
     M: life::Mode<conn::Id<'d, ID>, crate::Key>,
 {
-    let selected = selected.into_parts().0;
-    let requeue = requeue == context::Requeue::Requested;
-    let mut entry = if requeue {
-        selected.enqueue()
-    } else {
-        selected.idle()
-    };
+    let mut entry = selected.resume(requeue);
     let queue = entry.owners();
     if M::ENABLED {
         let stream = entry.target().stream();

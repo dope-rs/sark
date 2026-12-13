@@ -1,9 +1,12 @@
 use core::{convert::Infallible, ops::ControlFlow};
 use o3::buffer;
 use sark_core::route::guard;
-use sark_http::{
-    h1::{head::line, target},
-    method, request,
+use sark_core::{
+    http::{
+        h1::{head::line, target},
+        method,
+    },
+    request,
 };
 
 pub trait Check<'d, State, G: guard::Guard<State>, Method> {

@@ -1,6 +1,5 @@
+use sark_core::{http::field::metadata::block, literal};
 use sark_h3::conn::Error;
-use sark_http::field::metadata::block;
-use sark_http::literal;
 
 use crate::common::{conn::bridge::Pair, field::entry};
 

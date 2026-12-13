@@ -1,7 +1,7 @@
 //! One-pass gRPC field-section admission and retained ownership.
 
 use o3::buffer::pool;
-use sark_http::field::metadata::{
+use sark_core::http::field::metadata::{
     self, block,
     map::record,
     packed::prefix::Prefix,

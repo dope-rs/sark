@@ -1,25 +1,13 @@
 use std::{convert::Infallible, fmt::Debug, pin::Pin, task::Poll};
 
 use dope::{
-    core::driver::{
-        Local,
-        route::Identity,
-        schedule::{app::step::Flow, ready::node::owner},
-    },
+    core::driver::{Local, route::Identity, schedule::app::step::Flow},
     manifold::network::listener::conn,
 };
-use dope_fiber::task::{
-    context::Requeue,
-    storage::Scope,
-    storage::fixed,
-    storage::fixed::schedule::{entry, result},
-};
-use o3::{
-    base::num::Epoch,
-    depot::{arena::slab::external, map::keyed::exact},
-};
+use o3::{depot::map::keyed::exact, mem::quota::Admission};
 use sark_core::{
     body::credit,
+    http::payload::response::dispatch::{self, route::PolicyOf},
     life::{
         self, Mode as _,
         session::report::{self, Report as _},
@@ -27,14 +15,10 @@ use sark_core::{
     manifold::{
         schedule::{ControlTurn, DataTurn, WorkClass},
         server::drain::Progress,
-        task::{Head, response::State},
+        task::{Head, Quota, Storage, entry, exec::Chunked, response::State},
     },
-};
-use sark_http::{
-    payload::response::dispatch::{self, route::PolicyOf},
     request::Id,
 };
-use sark_task::{Chunked, Quota, Storage};
 
 use crate::{
     conn::DataBlock,
@@ -44,7 +28,7 @@ use crate::{
         lane::Plan,
         response::{Pending, retire},
         task::{
-            Connection, Dequeued, WORK_LANES, identify,
+            Connection, WORK_LANES, identify,
             input::reject,
             registry, response,
             run::{Incoming as _, Marker},
@@ -53,20 +37,20 @@ use crate::{
     },
 };
 
-pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
-    fn poll<'plane, 'call, 'turn, O: credit::Origin, X>(
-        item: entry::Item<'plane, 'turn, 'd, Self, Target<'d, ID>>,
-        driver: &'call mut Local<'d>,
+pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage {
+    type Tasks;
+
+    fn poll<O: credit::Origin, X>(
+        tasks: Pin<&mut Self::Tasks>,
+        driver: &mut Local<'d>,
         quotas: &mut Self::Quotas,
         batch: &mut super::Batch<'_, '_, '_, '_, 'd, R::Incoming<O>, O, X, R::Task>,
-    ) -> (Flow, ControlTurn<DataBlock>)
+    ) -> Admission<(Flow, ControlTurn<DataBlock>)>
     where
-        'd: 'call,
-        'turn: 'call,
         X: Plan<'d, Conn = conn::Id<'d, ID>>;
 
-    fn consume_head<'slot, 'reg, 'row, O: credit::Origin, X>(
-        entry: entry::Record<'slot, 'd, Self, Target<'d, ID>>,
+    fn consume_head<'reg, 'row, O: credit::Origin, X>(
+        entry: impl entry::Attached<Value = Self, Target = Target<'d, ID>>,
         binding: registry::Entry<'reg, R::Task>,
         row: Selected<'row, R::Incoming<O>, WORK_LANES>,
         quotas: &mut Self::Quotas,
@@ -79,14 +63,14 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
 
     fn poll_head<O: credit::Origin, X>(
         batch: &mut super::Batch<'_, '_, '_, '_, 'd, R::Incoming<O>, O, X, R::Task>,
-        state: Dequeued<'_, 'd, Self, Target<'d, ID>>,
-        requeue: Requeue,
+        record: impl entry::Detached<Value = Self, Target = Target<'d, ID>>,
+        requeue: bool,
     ) -> (Flow, ControlTurn<DataBlock>)
     where
         X: Plan<'d, Conn = conn::Id<'d, ID>>,
     {
         works::pending(
-            state,
+            record,
             requeue,
             batch.index,
             batch.turn.owner,
@@ -96,9 +80,9 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
 
     fn poll_fixed<O: credit::Origin, X, Route, Reply, Case, const N: usize>(
         batch: &mut super::Batch<'_, '_, '_, '_, 'd, R::Incoming<O>, O, X, R::Task>,
-        state: Dequeued<'_, 'd, Self, Target<'d, ID>>,
+        record: impl entry::Detached<Value = Self, Target = Target<'d, ID>>,
         outcome: Poll<(Reply, Id<'d>)>,
-        requeue: Requeue,
+        requeue: bool,
         quota: [&mut u32; N],
         tag: Case,
     ) -> (Flow, ControlTurn<DataBlock>)
@@ -108,18 +92,14 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
         Route: PolicyOf,
         Reply: dispatch::Emit<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
     {
-        const {
-            assert!(N <= 1);
-        }
         let Poll::Ready((output, request)) = outcome else {
-            return Self::poll_head(batch, state, requeue);
+            return Self::poll_head(batch, record, requeue);
         };
         let turn = &mut *batch.turn;
         let carrier = &mut *batch.native;
         let book = &mut *batch.book;
         let table = &mut *batch.table;
         let index = &mut *batch.index;
-        let record = state.into_parts().0;
         let queue = record.owners();
         let stream = Quota::new(quota).discard(record).stream();
         let binding = table.entry(index, stream);
@@ -164,9 +144,9 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
 
     fn poll_body<O: credit::Origin, X, E: Debug, const N: usize>(
         batch: &mut super::Batch<'_, '_, '_, '_, 'd, R::Incoming<O>, O, X, R::Task>,
-        state: Dequeued<'_, 'd, Self, Target<'d, ID>>,
+        mut record: impl entry::Detached<Value = Self, Target = Target<'d, ID>>,
         outcome: Chunked<'d, E>,
-        requeue: Requeue,
+        requeue: bool,
         quota: [&mut u32; N],
     ) -> (Flow, ControlTurn<DataBlock>)
     where
@@ -180,9 +160,8 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
         let index = &mut *batch.index;
         let quota = Quota::new(quota);
         let (queue, control) = match outcome {
-            Chunked::Held | Chunked::Pending => return Self::poll_head(batch, state, requeue),
+            Chunked::Held | Chunked::Pending => return Self::poll_head(batch, record, requeue),
             Chunked::Item(item) => {
-                let mut record = state.into_parts().0;
                 let queue = record.owners();
                 batch.sent = true;
                 let stream = record.target().stream();
@@ -246,7 +225,6 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
                 (queue, control)
             }
             Chunked::Done => {
-                let record = state.into_parts().0;
                 let queue = record.owners();
                 let stream = quota.discard(record).stream();
                 batch.sent = true;
@@ -277,37 +255,26 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
         (queued_flow(queue, turn.owner, false), control)
     }
 
-    fn drive<'brand, O: credit::Origin, X>(
+    fn drive<O: credit::Origin, X>(
         batch: &mut super::Batch<'_, '_, '_, '_, 'd, R::Incoming<O>, O, X, R::Task>,
-        mut tasks: Pin<&mut Scope<'brand, super::Pool<'d, Self, ID>>>,
+        mut tasks: Pin<&mut Self::Tasks>,
         quotas: &mut Self::Quotas,
         driver: &mut Local<'d>,
     ) -> (Progress, bool)
     where
-        R: super::Worker<'d, ID, Task = fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
         X: Plan<'d, Conn = conn::Id<'d, ID>>,
     {
-        use result::Selection;
-
         let mut progress = Progress::default();
         loop {
-            let flow = {
-                let mut scope = tasks.as_mut().reborrow();
-                let item = match scope.as_mut().select(
-                    owner::Scope::Exact(owner::Owner::from(batch.turn.owner)),
-                    batch.turn.work,
-                ) {
-                    Selection::Idle => break,
-                    Selection::Yielded => {
-                        progress.exhaust();
-                        break;
-                    }
-                    Selection::Ready(item) => item,
-                };
-                let (flow, control) = Self::poll(item, driver, quotas, batch);
-                batch.book.requests.account(control);
-                flow
+            let (flow, control) = match Self::poll(tasks.as_mut(), driver, quotas, batch) {
+                Admission::Empty => break,
+                Admission::Exhausted => {
+                    progress.exhaust();
+                    break;
+                }
+                Admission::Item(result) => result,
             };
+            batch.book.requests.account(control);
             progress.record();
             if matches!(flow, Flow::Yield) {
                 break;
@@ -316,25 +283,23 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
         (progress, batch.sent)
     }
 
-    fn write<'brand, 'row, O: credit::Origin, X>(
+    fn write<'row, O: credit::Origin, X>(
         turn: &mut super::Turn<'_, '_, 'd, X>,
         row: Selected<'row, R::Incoming<O>, WORK_LANES>,
         carrier: &mut Connection<'d, X::Fields>,
         tasks: &mut registry::Table,
-        index: &mut exact::Table<crate::Key, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
-        mut scope: Pin<&mut Scope<'brand, super::Pool<'d, Self, ID>>>,
+        index: &mut exact::Table<crate::Key, R::Task>,
+        mut entries: impl entry::Scope<'d, Value = Self, Target = Target<'d, ID>, Task = R::Task>,
         quotas: &mut Self::Quotas,
     ) -> ControlTurn<DataBlock>
     where
         X: Plan<'d, Conn = conn::Id<'d, ID>>,
-        R: super::Worker<'d, ID, Task = fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
         'd: 'row,
     {
         if !carrier.protocol().is_idle() {
             return ControlTurn::blocked(DataBlock::Egress).apply(row);
         }
         let key = row.key();
-        let mut entries = scope.as_mut().reborrow();
         if let Some(binding) = tasks.entry(index, key) {
             if let Some(entry) = entries.entry(binding.task()) {
                 return Self::consume_head::<O, X>(entry, binding, row, quotas, carrier, turn);

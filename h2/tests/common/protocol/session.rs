@@ -1,4 +1,8 @@
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::metadata::{block::Plan, section::rules::Push},
+    literal,
+};
 use sark_h2::{
     conn::{event::Event, machine::Connection},
     frame::{
@@ -8,10 +12,6 @@ use sark_h2::{
         payload::{Continuation, Payload, PushPromise},
     },
     stream::Id,
-};
-use sark_http::{
-    field::metadata::{block::Plan, section::rules::Push},
-    literal,
 };
 
 use crate::common::{

@@ -1,13 +1,13 @@
 use dope_quic::wire::stream::Id;
 use dope_test::alloc::Tracker;
 use o3::{alloc, buffer::storage::inline};
+use sark_core::http::field::metadata::block;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     VarInt,
     conn::{Connection, Error, io::Send, output::Content},
     frame::{EncodeError, Header, Payload, Settings, TYPE_DATA},
 };
-use sark_http::field::metadata::block;
 
 #[test]
 fn keeps_bounded_prefix() {

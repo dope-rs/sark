@@ -5,6 +5,7 @@ use crate::common::{
 };
 use dope_quic::{errors::Code, wire::stream::Id};
 use o3::buffer::{resident, storage};
+use sark_core::{http::field::metadata::block, literal};
 use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::{
     conn::{
@@ -16,8 +17,6 @@ use sark_h3::{
     frame::TYPE_DATA,
     link::{Handoff, Status},
 };
-use sark_http::field::metadata::block;
-use sark_http::literal;
 
 #[test]
 fn release_payload_budget() {

@@ -4,8 +4,8 @@ use std::{net::SocketAddr, ops::ControlFlow, time::Duration};
 
 use o3::depot::arena::slab;
 use sark::{Guard, Head};
+use sark_core::http::field::{Entry, Pseudo};
 use sark_h2::stream;
-use sark_http::field::{Entry, Pseudo};
 
 type Key = slab::raw::Packed<stream::Id, stream::Issuer>;
 

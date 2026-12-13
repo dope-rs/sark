@@ -2,7 +2,7 @@ use crate::{
     conn::Error,
     frame::numbers::ErrorCode,
     server::{
-        RequestHead, Selected,
+        RequestHead, Selected, Target,
         task::{self, Connection, run, works::BUILD_LANE},
     },
 };
@@ -10,21 +10,23 @@ use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use o3::depot::{array::Index, map::keyed::exact::Refusal};
 use sark_core::{
     body::{credit, flow},
-    deadline::control::Transitions,
+    http::{field::metadata::section::rules, payload::response::status::Code},
     life,
-    request::Projection,
+    manifold::{
+        deadline::control::Transitions,
+        task::{Storage, entry::Scope},
+    },
+    request::{Id, Projection},
     route,
 };
-use sark_http::{field::metadata::section::rules, payload::response::status::Code, request::Id};
-use sark_task::Storage;
 use std::{convert::Infallible, task::Poll};
 
-pub(in crate::server) fn opened<'row, 'slot, 'brand, 'd, ID, I, Flat, Case, C, O, F, M>(
+pub(in crate::server) fn opened<'row, 'slot, 'd, ID, I, P, Case, C, O, F, M>(
     mut row: Selected<'row, I>,
     progress: Poll<Result<(), C::Error>>,
     ledger: &mut credit::Ledger<'_, O>,
     carrier: &mut Connection<'d, F>,
-    storage: run::Streams<'slot, 'brand, 'd, Flat, ID, Case, &'slot mut Flat::Quotas>,
+    storage: run::Streams<'slot, 'd, P, ID, Case, &'slot mut <P::Value as Storage>::Quotas>,
     mode: &mut M,
 ) where
     ID: Identity + 'd,
@@ -32,7 +34,7 @@ pub(in crate::server) fn opened<'row, 'slot, 'brand, 'd, ID, I, Flat, Case, C, O
     I: run::Reset<'d, O>,
     C: flow::Codec<'d>,
     F: rules::Policy,
-    Flat: Storage<'d>,
+    P: Scope<'d, Target = Target<'d, ID>, Value: Storage>,
     M: life::Mode<conn::Id<'d, ID>, crate::Key, Observer: Transitions<crate::Key>>,
 {
     match progress {

@@ -1,6 +1,5 @@
 use o3::depot::capacity::Count;
-use sark_core::manifold::stream::Boundary;
-use sark_http::{
+use sark_core::http::{
     field::metadata::{
         block,
         hpack::decode::Admission,
@@ -8,6 +7,7 @@ use sark_http::{
     },
     payload::response::Method,
 };
+use sark_core::manifold::stream::Boundary;
 
 use crate::{
     Endpoint, conn,

@@ -8,6 +8,7 @@ use crate::{
     },
 };
 use o3::depot::{array::Index, map::keyed::exact::Refusal};
+use sark_core::http::{field::metadata::section::rules, method::Method};
 use sark_core::{
     body::{admit, credit, flow},
     request,
@@ -16,7 +17,6 @@ use sark_core::{
         guard::{Guard, Head},
     },
 };
-use sark_http::{field::metadata::section::rules, method::Method};
 use std::{convert::Infallible, ops::ControlFlow};
 
 type Checked<T> = Result<T, ControlFlow<ErrorCode>>;

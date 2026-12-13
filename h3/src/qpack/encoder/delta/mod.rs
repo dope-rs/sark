@@ -3,7 +3,7 @@ mod journal;
 use delta::buffer::Storage;
 pub(crate) use journal::Journal;
 use o3::depot::map::ledger::Position;
-use sark_http::{
+use sark_core::http::{
     field::metadata::{integer, map::record::Entry, strings},
     payload::compress::dynamic::{self, mode, table},
 };

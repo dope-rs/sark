@@ -37,7 +37,7 @@ use crate::{
     },
 };
 use reuse::Reuse;
-use sark_http::h1::framing;
+use sark_core::http::h1::framing;
 
 mod budgets;
 mod outcome;

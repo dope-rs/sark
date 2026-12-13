@@ -2,6 +2,11 @@ use crate::common::headers::{self, Capture};
 use std::hint;
 
 use dope_test::alloc::Tracker;
+use sark_core::http::field::metadata::{
+    block::Response,
+    map::{self, Owned, record::Entry},
+    packed::prefix::Prefix,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code, Status,
@@ -9,11 +14,6 @@ use sark_grpc::{
     protocol::{request, response},
 };
 use sark_h2::conn::machine::Connection;
-use sark_http::field::metadata::block::Response;
-use sark_http::field::metadata::{
-    map::{Owned, record::Entry},
-    packed::prefix::Prefix,
-};
 
 #[test]
 fn request_reuse_is_zero() {
@@ -95,9 +95,9 @@ fn decode_packs_once() {
 fn metadata_packs_once() {
     assert!(matches!(
         Metadata::try_with(usize::MAX),
-        Err(sark_grpc::metadata::Error::Pack(
-            sark_http::field::metadata::map::Error::Reserve(o3::alloc::Error::Overflow)
-        ))
+        Err(sark_grpc::metadata::Error::Pack(map::Error::Reserve(
+            o3::alloc::Error::Overflow
+        )))
     ));
     const CAPACITY: usize =
         2 * Prefix::LEN + b"x-request-id".len() + b"42".len() + b"trace-bin".len() + 4;

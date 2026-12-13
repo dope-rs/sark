@@ -9,12 +9,12 @@ use o3::{
     },
     mem::slot,
 };
-use sark_core::manifold::stream::Boundary;
-use sark_core::route::fault::Full;
-use sark_http::{
+use sark_core::http::{
     field,
     payload::{compress::dynamic, response},
 };
+use sark_core::manifold::stream::Boundary;
+use sark_core::route::fault::Full;
 
 use crate::{
     block::Initial,

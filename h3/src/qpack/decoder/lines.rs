@@ -1,6 +1,6 @@
 use core::marker;
 
-use sark_http::{
+use sark_core::http::{
     field::{
         Indexing,
         metadata::{block, section::rules},

@@ -6,11 +6,11 @@ use dope::{
     core::driver::{route::Identity, schedule::clock},
     manifold::network::listener::conn,
 };
+use sark_core::http::owner;
 use sark_core::{
     body::credit,
     life::{self, audit, exchange, response::Record, sequence},
 };
-use sark_http::owner;
 
 use crate::server::deadline::{self, domain};
 

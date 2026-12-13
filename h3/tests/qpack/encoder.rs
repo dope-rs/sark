@@ -1,8 +1,8 @@
 use core::num::NonZero;
-use sark_http::field::{Lower, metadata::block};
+use sark_core::http::field::{Lower, metadata::block};
 
+use sark_core::literal;
 use sark_h3::conn::Error;
-use sark_http::literal;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},

@@ -1,10 +1,10 @@
 use core::slice;
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use dope_quic::wire::stream::Id;
 use o3::{depot::queue::group, mem::credit};
+use sark_core::literal;
 use sark_h3::frame::Header;
-use sark_http::literal;
 
 use crate::common::{
     conn::{
@@ -27,6 +27,7 @@ use crate::common;
 use std::num::NonZero;
 
 use dope_quic::wire::varint::VarInt;
+use sark_core::http::field::metadata::{block::Connect, integer, section::rules::RetainRaw};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -39,7 +40,6 @@ use sark_h3::{
     frame::{Settings, TYPE_HEADERS},
     qpack::{DeltaSign, decoder, dynamics, encoder},
 };
-use sark_http::field::metadata::{block::Connect, integer, section::rules::RetainRaw};
 
 #[test]
 fn keeps_required_count() {

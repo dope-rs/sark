@@ -64,7 +64,6 @@ impl Inline {
     pub(in crate::app) fn definition(&self, paths: &Paths) -> proc_macro2::TokenStream {
         use quote::quote;
         let core = &paths.core;
-        let http = &paths.http;
         let marker = &self.marker;
         let bound = &self.bound;
         let request = &self.request;
@@ -76,8 +75,8 @@ impl Inline {
                 #core::manifold::Route<__State> for #target
             {
                 type Request = #request;
-                type Kind = #http::payload::response::dispatch::Sync;
-                type Stream<'d> = #http::payload::response::dispatch::Never;
+                type Kind = #core::http::payload::response::dispatch::Sync;
+                type Stream<'d> = #core::http::payload::response::dispatch::Never;
                 type Bound<'d> = #bound;
             }
             #metadata
@@ -153,7 +152,7 @@ impl Entry {
                 quote::quote!(<#route as #core::manifold::Route<#state>>::Request)
             }
             Mode::Duplex { .. } => {
-                quote::quote!(<#route as #core::duplex::Route<#env, #state>>::Request)
+                quote::quote!(<#route as #core::manifold::duplex::Route<#env, #state>>::Request)
             }
         }
     }
@@ -169,7 +168,6 @@ impl Entry {
         use quote::quote;
         let state_ty = spec.state.ty();
         let core = &paths.core;
-        let http = &paths.http;
         let h1 = &paths.h1;
         let route = &self.route;
         let invoke = if self.mode.is_upgrade() {
@@ -181,22 +179,22 @@ impl Entry {
                 Mode::Sync => quote! {
                     for<#stream> #route: #core::manifold::Route<
                         #state_ty,
-                        Kind = #http::payload::response::dispatch::Sync,
-                        Stream<#stream> = #http::payload::response::dispatch::Never,
+                        Kind = #core::http::payload::response::dispatch::Sync,
+                        Stream<#stream> = #core::http::payload::response::dispatch::Never,
                     >,
                 },
                 Mode::Fiber { .. } | Mode::Stream { .. } => task_bound(paths, self, state_ty),
                 Mode::Duplex { .. } => quote! {
-                    #route: #core::duplex::Route<#env, #state_ty>,
-                    <#route as #core::duplex::Route<#env, #state_ty>>::Session:
-                        #core::duplex::Session<'d>,
+                    #route: #core::manifold::duplex::Route<#env, #state_ty>,
+                    <#route as #core::manifold::duplex::Route<#env, #state_ty>>::Session:
+                        #core::manifold::duplex::Session<'d>,
                 },
             }
         };
         let guards = &self.guards;
         let request = (!self.request.any()).then(|| {
             quote! {
-                #schema: #http::request::Fields<Error = ::core::convert::Infallible>,
+                #schema: #core::request::Fields<Error = ::core::convert::Infallible>,
             }
         });
         let path = if self.request.path {
@@ -207,7 +205,7 @@ impl Entry {
         };
         let header = (!self.request.header).then(|| {
             quote! {
-                #schema: #http::request::Fields<Header = #http::request::Discard>,
+                #schema: #core::request::Fields<Header = #core::request::Discard>,
             }
         });
         let query = (!self.request.query).then(|| {
@@ -231,8 +229,7 @@ fn task_bound(paths: &Paths, entry: &Entry, state: &syn::Type) -> proc_macro2::T
     let route = &entry.route;
     let core = &paths.core;
     let fiber = &paths.fiber;
-    let http = &paths.http;
-    let dispatch = quote::quote!(#http::payload::response::dispatch);
+    let dispatch = quote::quote!(#core::http::payload::response::dispatch);
     if matches!(
         entry.mode,
         Mode::Stream { .. } | Mode::Fiber { stream: true, .. }

@@ -2,6 +2,10 @@ use std::time::{Duration, Instant};
 
 use dope_quic::{conn::stream::event::Item, errors::Code, wire::stream::Id};
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::metadata::{block, section::rules, strings::Encoding},
+    literal,
+};
 use sark_h3::{
     VarInt,
     conn::{
@@ -16,9 +20,6 @@ use sark_h3::{
     manifold::{self, Session},
     qpack::encoder::Encoder,
 };
-use sark_http::field::metadata::block;
-use sark_http::field::metadata::{section::rules, strings::Encoding};
-use sark_http::literal;
 
 use crate::common::{
     conn::{bridge::Pair, build::Fields as _, next_event},

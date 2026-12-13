@@ -49,17 +49,15 @@ use dope_test::{
     reclaim, turn,
 };
 use o3::{base::cell::region, depot::capacity, mem};
+use sark_core::http::payload::compress::dynamic::hash;
 use sark_core::{
-    deadline::control,
-    life,
-    life::{mode::Observed, session::Disabled},
-    manifold::schedule::seat::exchange::Policy,
+    life::{self, mode::Observed, session::Disabled},
+    manifold::{deadline::control, schedule::seat::exchange::Policy},
 };
 use sark_h3::{
     conn::options,
     manifold::server::{self, failure, rotation, startup},
 };
-use sark_http::payload::compress::dynamic::hash;
 use std::iter::repeat_n;
 
 use crate::common::h3::{
@@ -247,8 +245,8 @@ impl<'a> Scenario<'a> {
         wire: usize,
         resident: usize,
     ) -> result::Result<(Proof<'a>, Vec<String>), String> {
+        use sark_core::http::field::metadata::block::Connect;
         use sark_h3::conn::options::plan::Config;
-        use sark_http::field::metadata::block::Connect;
         self.config.protocol.protocol.extended_connect = Connect::Enabled;
         self.config.protocol.egress = options::Egress {
             write_capacity: slots,
@@ -287,7 +285,7 @@ impl<'a> Scenario<'a> {
         resident: usize,
     ) -> result::Result<(Proof<'a>, Vec<String>), String> {
         use o3::base::time::Positive;
-        use sark_core::deadline::{Phase, config::Config};
+        use sark_core::manifold::deadline::{Phase, config::Config};
         let head = action != Some(CancelAction::StopSending);
         let mut blocker = Spec::new(b"/async/stream/two_park", b"");
         blocker.read_after_polls = None;

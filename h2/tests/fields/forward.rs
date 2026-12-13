@@ -2,13 +2,15 @@ use crate::common::{
     hpack::{Fields, GET},
     protocol::{Session, session::Frame},
 };
+use sark_core::http::field::{
+    Indexing,
+    metadata::block::{Plan, Response},
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{event::Event, machine::Connection},
     frame::Block,
 };
-use sark_http::field::Indexing;
-use sark_http::field::metadata::block::{Plan, Response};
 
 #[test]
 fn forwards_never_indexed() {

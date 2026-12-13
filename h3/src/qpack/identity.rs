@@ -1,5 +1,5 @@
 use o3::{alloc, buffer::write::Sink};
-use sark_http::field::metadata::map::record;
+use sark_core::http::field::metadata::map::record;
 
 /// Ordered decompressed field names and values, independent of QPACK encoding.
 #[derive(Debug, PartialEq, Eq)]

@@ -27,6 +27,7 @@ use dope_quic::{
 };
 use dope_test::harness::Executor;
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Reports};
+use sark_core::http::field::metadata::block;
 use sark_h3::{
     conn::{
         event::{Event, Origin},
@@ -34,7 +35,6 @@ use sark_h3::{
     },
     manifold::{self, server::startup},
 };
-use sark_http::field::metadata::block;
 use std::{net::SocketAddr, num::NonZero};
 
 #[test]

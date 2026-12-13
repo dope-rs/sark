@@ -1,5 +1,5 @@
 use o3::depot::map::ledger;
-use sark_http::payload::compress::dynamic::insert;
+use sark_core::http::payload::compress::dynamic::insert;
 
 use crate::qpack::{dynamics, statics, stream};
 

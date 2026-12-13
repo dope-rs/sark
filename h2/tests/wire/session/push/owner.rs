@@ -6,15 +6,15 @@ use crate::common::{
         session::{Authority, Frame},
     },
 };
+use sark_core::http::field::metadata::{
+    block::Response,
+    map::record::Entry,
+    section::rules::{Discard, RejectPush, RetainRaw},
+};
 use sark_h2::{
     conn::{Association, Error, Protocol},
     frame::Block,
     stream::Id,
-};
-use sark_http::field::metadata::{
-    block::Response,
-    map::record::Entry,
-    section::rules::{Discard, RejectPush, RetainRaw},
 };
 
 #[test]

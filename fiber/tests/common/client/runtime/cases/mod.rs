@@ -7,7 +7,7 @@ use dope::core::{
 };
 use sark_client::Client;
 use sark_client::{Ready, config::Config};
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 use self::stream::Exchange;
 use crate::common::client::{

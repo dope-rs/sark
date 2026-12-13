@@ -14,7 +14,7 @@ use crate::common::{
     server::peer::{Endpoint as _, Receive as _, Response as _},
 };
 use dope_test::harness::server::Pair;
-use sark_http::preface::CLIENT;
+use sark_core::http::preface::CLIENT;
 
 #[test]
 fn selects_protocol_owners() {

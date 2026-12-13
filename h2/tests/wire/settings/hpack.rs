@@ -11,6 +11,11 @@ use o3::{
     base::cell::region,
     buffer::{resident, storage},
 };
+use sark_core::http::field::metadata::{
+    block::{Plan, Response},
+    hpack::decode,
+    section::rules,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{
@@ -23,8 +28,6 @@ use sark_h2::{
     hpack::encode::Encoder,
     stream::Id,
 };
-use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::field::metadata::{hpack::decode, section::rules};
 
 #[test]
 fn initial_encoder_clamp() {

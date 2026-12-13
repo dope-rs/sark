@@ -1,9 +1,9 @@
 use std::num::NonZero;
 
 use crate::common::{capacity::Fragments, protocol::Session};
+use sark_core::http::field::metadata::{block::Plan, hpack::decode, integer::PrefixedInt};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{conn::Error, stream::Id};
-use sark_http::field::metadata::{block::Plan, hpack::decode, integer::PrefixedInt};
 
 #[test]
 fn rejects_large_length() {

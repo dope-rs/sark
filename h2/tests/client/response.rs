@@ -6,14 +6,13 @@ use crate::common::{
     hpack::Fields,
     protocol::{Session, conn::Controls, preface::Preface, session::Frame},
 };
+use sark_core::http::field::metadata::{block::Response, map::record::Entry};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{event::Event, machine::Connection},
     frame::{Ack, Block, numbers::ErrorCode},
     hpack::encode::Encoder,
 };
-use sark_http::field::metadata::block::Response;
-use sark_http::field::metadata::map::record::Entry;
 
 const HINTS: Entry<'static> = Entry::new(b":status", b"103");
 const PHASE: Entry<'static> = Entry::new(b"x-phase", b"retained");

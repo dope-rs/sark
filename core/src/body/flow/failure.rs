@@ -1,10 +1,10 @@
+use crate::json::{parsing, segment};
 use crate::route::Reject;
 use core::{convert::Infallible, fmt::Debug};
 use o3::{
     alloc,
     buffer::{segments, storage::AllocError},
 };
-use sark_json::{parsing, segment};
 use segments::assembly;
 
 pub trait Failure: Debug {
@@ -78,8 +78,8 @@ impl Failure for AllocError {
 
 impl Failure for parsing::Error<'_> {
     fn reject(&self) -> Reject {
+        use crate::json::Error;
         use parsing::Error::{Missing, Parse};
-        use sark_json::Error;
         match self {
             Missing(_) => Reject::BadRequest,
             Parse(Error::Invalid | Error::Depth | Error::Token(_)) => Reject::BadRequest,

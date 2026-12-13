@@ -3,7 +3,7 @@ use std::{mem::size_of, time};
 use dope::core::driver::schedule::clock;
 use dope_fiber::reply::order::Depth;
 use o3::base::time::Positive;
-use sark_http::h1::framing;
+use sark_core::http::h1::framing;
 
 const KEEP_ALIVE_MARGIN: time::Duration = time::Duration::from_secs(1);
 

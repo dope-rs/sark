@@ -1,6 +1,6 @@
 use dope_quic::wire::varint;
 use o3::buffer::{storage::inline, write::Sink};
-use sark_http::{field, payload::response::Method};
+use sark_core::http::{field, payload::response::Method};
 
 use crate::{
     conn,

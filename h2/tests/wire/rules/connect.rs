@@ -6,15 +6,17 @@ use common::{
 };
 use sark_h2::conn::machine::Connection;
 
+use sark_core::http::field::metadata::{
+    block::{Plan, Response},
+    map::record::Entry,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::frame::Block;
-use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn uses_local_policy() {
+    use sark_core::http::field::metadata::block::Form;
     use sark_h2::conn::event::Event;
-    use sark_http::field::metadata::block::Form;
 
     let standard = Fields::new(&[
         Entry::new(b":method", b"CONNECT"),
@@ -76,12 +78,12 @@ fn connect_requires_opt_in() {
         headers::entry,
         protocol::{conn::Controls, preface::Preface},
     };
+    use sark_core::literal;
     use sark_h2::{
         conn::Error,
         frame::{Ack, numbers::SettingId},
         hpack::encode,
     };
-    use sark_http::literal;
 
     let standard = [
         literal!(entry(b":method", b"CONNECT")),

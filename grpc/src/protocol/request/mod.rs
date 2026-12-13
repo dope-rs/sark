@@ -1,8 +1,10 @@
 use std::{mem, time::Duration};
 
-use sark_http::{
-    field,
-    field::metadata::{Metadata, block},
+use sark_core::{
+    http::field::{
+        self,
+        metadata::{Metadata, block},
+    },
     literal,
 };
 

@@ -6,7 +6,7 @@ use crate::{
         owners::Projection,
         requests,
         server::{
-            failure,
+            Handle, failure,
             lane::Plan,
             session,
             task::ingress::{self, head},
@@ -17,13 +17,18 @@ use dope_quic::stream::release;
 use o3::depot::arena::slab::key;
 use sark_core::{
     body::credit::Origin,
-    deadline::timeline::Transition,
+    http::payload::response::status::Code,
     life::{Mode as _, Outcome, exchange},
-    manifold::schedule::seat::exchange::{Bound, Clock},
-    manifold::task::response::{self, State::Complete},
+    manifold::{
+        deadline::timeline::Transition,
+        schedule::seat::exchange::{Bound, Clock},
+        task::{
+            Storage as _,
+            entry::Attached,
+            response::{self, State::Complete},
+        },
+    },
 };
-use sark_http::payload::response::status::Code;
-use sark_task::Storage as _;
 use std::ops::{ControlFlow, Deref, DerefMut};
 
 mod book;
@@ -148,14 +153,15 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
         self.finish(native, id, closing, outcome, None)
     }
 
-    pub(super) fn stream<'plane, X, const N: usize>(
+    pub(super) fn stream<R, X, const N: usize>(
         mut self,
         id: requests::Id,
         mut owner: Staged<'_, 'd, M>,
-        stored: super::Installed<'plane, '_, 'd, A::Task, A::Queued, ID, N>,
+        stored: super::Installed<'_, A::Task, R, N>,
         native: &mut head::Head<'_, '_, 'd, X, ID>,
     ) -> ControlFlow<()>
     where
+        R: Attached<Value = A::Queued, Target = Handle<'d, ID>>,
         X: Plan<'d, ID, App = A, Retention = M>,
     {
         let (task, mut entry, quota) = stored;
@@ -182,7 +188,7 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
             Err(code) => Err(code),
         };
         drop(owner);
-        quota.discard(entry);
+        quota.release(entry.vacate());
         drop(task);
         self.finish(native, id, false, outcome, None)
     }

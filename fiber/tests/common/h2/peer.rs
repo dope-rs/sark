@@ -10,6 +10,7 @@ use std::{
 };
 
 use o3::alloc;
+use sark_core::http::field::metadata::{block::Response, map::Owned};
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{Status, metadata::Metadata, protocol::request};
 use sark_h2::{
@@ -25,8 +26,6 @@ use sark_h2::{
     },
     stream::Id,
 };
-use sark_http::field::metadata::block::Response;
-use sark_http::field::metadata::map::Owned;
 
 #[derive(Debug)]
 pub enum Error {
@@ -117,8 +116,8 @@ impl<'a, 'd, W: io::Write> Peer<'a, 'd, W> {
 
     pub fn try_fragment(&mut self, fragment: NonZero<usize>) -> Result<(), Error> {
         let (stream, client) = (&mut *self.socket, &mut *self.client);
+        use sark_core::http::preface::CLIENT;
         use sark_h2::frame::{self, layout, numbers, payload};
-        use sark_http::preface::CLIENT;
 
         let fragment = fragment.get();
         let output = client.protocol().output().0;

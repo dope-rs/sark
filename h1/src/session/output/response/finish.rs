@@ -7,12 +7,12 @@ use o3::{
     buffer::{hold, resident::bound, write::Sink},
     depot::arena::slab,
 };
+use sark_core::http::payload::response::dispatch;
 use sark_core::life::{
     self, exchange,
     response::{Capture, Record},
     sequence,
 };
-use sark_http::payload::response::dispatch;
 
 use crate::{
     session::{self, Slot, output::ready},

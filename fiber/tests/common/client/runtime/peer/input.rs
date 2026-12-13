@@ -1,4 +1,4 @@
-use sark_http::h1::{
+use sark_core::http::h1::{
     framing::RequestBody,
     head::{Limit, request},
 };

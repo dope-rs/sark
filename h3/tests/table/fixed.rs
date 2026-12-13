@@ -1,11 +1,11 @@
 use crate::common::field::Text;
 use dope_test::alloc::Tracker;
 use o3::base::time;
-use sark_h3::qpack::encoder::Encoder;
-use sark_http::{
+use sark_core::http::{
     field::{Entry, date::Stamp},
     payload::response::status::Source,
 };
+use sark_h3::qpack::encoder::Encoder;
 use std::marker::PhantomData;
 
 #[test]

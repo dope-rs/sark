@@ -1,4 +1,5 @@
 use dope_quic::wire::stream::Id;
+use sark_core::http::field::metadata::{block, integer};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -8,7 +9,6 @@ use sark_h3::{
     frame,
     qpack::decoder,
 };
-use sark_http::field::metadata::block;
 
 #[test]
 fn rejects_split_overflow() {
@@ -45,7 +45,7 @@ fn rejects_split_overflow() {
                 Error::Qpack(decoder::Error::Integer {
                     prefix: 8,
                     available: 11,
-                    cause: sark_http::field::metadata::integer::Overflow {
+                    cause: integer::Overflow {
                         value: 255,
                         shift: 63,
                         byte: 2

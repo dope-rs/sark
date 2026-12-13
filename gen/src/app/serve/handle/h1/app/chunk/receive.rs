@@ -154,7 +154,6 @@ pub(super) fn arms(
     let h1 = &paths.h1;
     let params = names.ident("params");
     let [stage, fields] = names.idents(["__head_stage", "__query_fields"]);
-    let http = &paths.http;
     let [input, line] = names.idents(["input", "line"]);
     let proof = tokens::local("__proof");
     let empty = quote!(let #fields = #h1::session::serve::Query::default(););
@@ -204,8 +203,8 @@ pub(super) fn arms(
             let arm = quote! {
                 #open
                 let #line = match #proof {
-                    #http::h1::head::line::Delimiter::Space(proof) => proof.matched(),
-                    #http::h1::head::line::Delimiter::Query(proof) => proof.queried(#reader),
+                    #core::http::h1::head::line::Delimiter::Space(proof) => proof.matched(),
+                    #core::http::h1::head::line::Delimiter::Query(proof) => proof.queried(#reader),
                 };
                 if let ::core::option::Option::Some(#line) = #line {
                     #close

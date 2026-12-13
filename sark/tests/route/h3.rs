@@ -2,15 +2,17 @@ use sark_h3::qpack::encoder::Encoder;
 
 use dope_quic::wire::stream::Id;
 use sark_core::{decode::Decode, manifold::stream::Boundary};
+use sark_core::{
+    http::field::{
+        self, Entry, Pseudo, Value,
+        metadata::{section::storage::Tag, strings::Encoding},
+    },
+    literal,
+};
 use sark_h3::conn::{
     event::{Event, Rejection},
     io::{Receive, Step},
 };
-use sark_http::field::{
-    self, Entry, Pseudo, Value,
-    metadata::{section::storage::Tag, strings::Encoding},
-};
-use sark_http::literal;
 
 use crate::common::h3::{Framing, H3PlainRouter, H3Router, REQUEST, Routing};
 

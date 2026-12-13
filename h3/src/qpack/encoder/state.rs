@@ -1,6 +1,6 @@
 use core::num::NonZero;
 use o3::{alloc, depot::heap::packed};
-use sark_http::{
+use sark_core::http::{
     field::metadata::strings,
     payload::compress::dynamic::{hash, mode, plan, table::delta::buffer::Storage},
 };

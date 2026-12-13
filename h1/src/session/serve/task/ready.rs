@@ -9,8 +9,8 @@ use dope::{
     manifold::network::{listener::conn, wire::Spec},
 };
 use o3::{base::cell::region, buffer::write::consume::Consume as _, mem::slot};
+use sark_core::request;
 use sark_core::{life, route};
-use sark_http::request;
 
 pub(super) fn install<'env, 'd, const OP: usize, const ADVANCE: bool, D, ID, W, L>(
     app: Pin<&mut D>,

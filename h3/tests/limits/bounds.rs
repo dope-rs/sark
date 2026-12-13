@@ -1,7 +1,7 @@
 use crate::common::message::capacity::Capacity as _;
+use sark_core::http::payload::compress::dynamic::plan::{Error::Capacity, Pair};
 use sark_core::manifold::lane::limits::Bound;
 use sark_h3::conn::options::{Cause, Config, Error, Resource, plan};
-use sark_http::payload::compress::dynamic::plan::{Error::Capacity, Pair};
 
 #[test]
 fn rejects_invalid_bounds() {

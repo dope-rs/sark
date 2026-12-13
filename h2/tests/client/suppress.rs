@@ -1,11 +1,11 @@
 use crate::common::headers;
 use o3::depot::map;
+use sark_core::http::field::metadata::block::Response;
 use sark_core::manifold::{
     schedule::{Activation, Egress, Quiescence, Runtime},
     stream::Boundary,
 };
 use sark_h2::conn::{DataBlock, config::Config, machine::Connection};
-use sark_http::field::metadata::block::Response;
 
 #[test]
 fn last_data_release() {

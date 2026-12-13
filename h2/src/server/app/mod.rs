@@ -16,14 +16,13 @@ use dope::manifold::app::receive;
 use dope::manifold::network::{listener::conn::Id, wire};
 use o3::{buffer::resident::bound, depot::map};
 use sark_core::{
-    deadline::control,
+    http::field::metadata::section::rules,
     life::{
         self, exchange,
         session::report::{Close, Report, Scope},
     },
-    manifold::{schedule, server::drain},
+    manifold::{deadline::control, schedule, server::drain},
 };
-use sark_http::field::metadata::section::rules;
 
 mod error;
 pub mod link;

@@ -17,7 +17,6 @@ pub(super) fn build(
     mut st: syn::ItemStruct,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let ns_core = &paths.core;
-    let ns_http = &paths.http;
     use quote::{format_ident, quote};
     use syn::{Fields, ext::IdentExt, visit::Visit};
 
@@ -134,8 +133,8 @@ pub(super) fn build(
     let admitted = head.iter().map(|field| {
         let name = syn::LitByteStr::new(field.name.value().as_bytes(), field.name.span());
         quote::quote_spanned! {name.span()=>
-            const _: #ns_http::field::Name<&'static ::core::primitive::str> =
-                #ns_http::literal!(#ns_http::field::Name::try_bytes(#name));
+            const _: #ns_core::http::field::Name<&'static ::core::primitive::str> =
+                #ns_core::literal!(#ns_core::http::field::Name::try_bytes(#name));
         }
     });
     let qplan = FieldPlan::collect(&queries, qkinds)?;
@@ -180,7 +179,7 @@ pub(super) fn build(
         (
             proc_macro2::TokenStream::new(),
             quote! {
-                impl #ns_http::request::Unselected for #name<'static> {
+                impl #ns_core::request::Unselected for #name<'static> {
                     type Storage = #head_raw;
                     type Failure = #error;
                     const RETAIN: ::core::primitive::bool = #full;
@@ -196,7 +195,7 @@ pub(super) fn build(
             decl,
             quote! {
                 #def
-                impl #ns_http::request::Fields for #name<'static> {
+                impl #ns_core::request::Fields for #name<'static> {
                     type Header = #slot;
                     type RawHeaders = #head_raw;
                     type Error = #error;
@@ -218,7 +217,7 @@ pub(super) fn build(
         let qwire = symbols.ident("__WIRE");
         let entries = local("entries");
         let syntax = symbols.ident("__QuerySyntax");
-        let cursor = quote!(#ns_http::request::query);
+        let cursor = quote!(#ns_core::request::query);
         let qsource = symbols.ident("__Source");
         let names = qplan.entries().iter().map(|field| {
             let slot = field.slot;
@@ -242,9 +241,9 @@ pub(super) fn build(
                 impl #ns_core::route::field::query::Fields<#name<'static>> for #raw_head {
                     type Input<L, V> = L;
 
-                    fn parse_input<#qsource: #ns_http::o3::buffer::raw::Source>(
+                    fn parse_input<#qsource: #ns_core::o3::buffer::raw::Source>(
                         #v_heads: &mut Self,
-                        input: &#ns_http::h1::head::line::Request<#qsource>,
+                        input: &#ns_core::http::h1::head::line::Request<#qsource>,
                     ) -> ::core::result::Result<(), #error> {
                         <Self as #ns_core::route::field::query::Fields<#name<'static>>>::parse_line(
                             #v_heads,
@@ -298,7 +297,7 @@ pub(super) fn build(
         st.generics.params.insert(0, syn::parse_quote!('d));
     }
     st.generics.params.push(syn::parse_quote!(
-        #bytes_id = #ns_http::request::Bytes<'d>
+        #bytes_id = #ns_core::request::Bytes<'d>
     ));
     let bytes_v = quote!(&'req [::core::primitive::u8]);
     let (view_t, store_t) = match storage {
@@ -405,7 +404,7 @@ pub(super) fn build(
             #raw_ty
             type Body = #body_ty;
             type Frame = #frame;
-            type View<'req, 'd, #src_id: #ns_http::request::Source + 'req, #body_id> =
+            type View<'req, 'd, #src_id: #ns_core::request::Source + 'req, #body_id> =
                 #name<'d, #view_t> where 'd: 'req;
 
             const AUTHORITY: ::core::primitive::bool = #has_peer;
@@ -431,7 +430,7 @@ pub(super) fn build(
                     #ns_core::route::Input::Retain(#v_err) => match #v_err {},
                 }
             }
-            fn try_view<'req, 'body: 'req, #src_id: #ns_http::request::Source + 'req>(
+            fn try_view<'req, 'body: 'req, #src_id: #ns_core::request::Source + 'req>(
                 #v_req: &'req <Self::Head as #ns_core::request::Projection<Self>>::Data<#src_id>,
                 #v_body: #input_t,
             ) -> ::core::result::Result<

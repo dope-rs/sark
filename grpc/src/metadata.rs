@@ -3,7 +3,7 @@ use field::metadata::{
     map::record::{Entry, Span},
 };
 use o3::buffer::pool::packed::fold::Records;
-use sark_http::field;
+use sark_core::http::field;
 
 use crate::protocol::section::{PREFIX, Valid};
 

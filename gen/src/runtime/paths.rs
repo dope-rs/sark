@@ -6,9 +6,7 @@ use crate::runtime;
 
 /// Admitted generator-owned paths; user syntax is never rewritten.
 pub(crate) struct Paths {
-    pub(crate) core: Path,
-    pub(crate) http: Path,
-    pub(crate) json: Path,
+    pub(crate) core: proc_macro2::TokenStream,
     pub(crate) fiber: Path,
     pub(crate) h1: Path,
     pub(crate) h2: Path,
@@ -17,9 +15,7 @@ pub(crate) struct Paths {
 }
 
 pub(crate) enum Library {
-    Protocol,
-    Http,
-    Json,
+    Core,
     Fiber,
     H1,
     H2,
@@ -28,17 +24,19 @@ pub(crate) enum Library {
 }
 
 impl Library {
-    fn name(&self) -> &str {
-        match self {
-            Self::Protocol => "sark or sark-fiber",
-            Self::Http => "sark, sark-fiber, or sark-json",
-            Self::Json => "sark-json",
+    fn missing(&self) -> syn::Error {
+        let name = match self {
+            Self::Core => "sark-core, sark, or sark-fiber",
             Self::Fiber => "sark-fiber",
             Self::H1 => "sark-h1",
             Self::H2 => "sark-h2",
             Self::H3 => "sark-h3",
             Self::Grpc => "sark-grpc",
-        }
+        };
+        syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!("generated code requires `{name}` as a direct dependency"),
+        )
     }
 }
 
@@ -61,13 +59,7 @@ impl Path {
     pub(crate) fn require(&self) -> syn::Result<()> {
         match self {
             Self::Found(_) => Ok(()),
-            Self::Missing { package, .. } => Err(syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!(
-                    "generated code requires `{}` as a direct dependency",
-                    package.name()
-                ),
-            )),
+            Self::Missing { package, .. } => Err(package.missing()),
         }
     }
 }
@@ -86,63 +78,35 @@ impl ToTokens for Path {
 
 impl Paths {
     pub(crate) fn resolve(need: runtime::Requirement) -> syn::Result<Self> {
-        let fiber = runtime::lookup("sark-fiber")?;
-        let in_fiber = matches!(fiber, Some(proc_macro_crate::FoundCrate::Itself));
-        let fiber = runtime::path("sark-fiber", fiber)?;
-        let json = runtime::optional("sark-json")?;
-        let h1 = runtime::optional("sark-h1")?;
-        let h2 = runtime::optional("sark-h2")?;
-        let h3 = runtime::optional("sark-h3")?;
+        let fiber = Path::dependency(Library::Fiber, runtime::optional("sark-fiber")?);
+        if matches!(need, runtime::Requirement::Fiber(_)) {
+            fiber.require()?;
+        }
+        let core = if let Some(root) = runtime::optional("sark-core")? {
+            root.into_token_stream()
+        } else if let Some(root) = runtime::optional("sark")? {
+            quote::quote!(#root::core)
+        } else if let Path::Found(root) = &fiber {
+            quote::quote!(#root::sark_core)
+        } else {
+            return Err(Library::Core.missing());
+        };
         let grpc = if matches!(need, runtime::Requirement::Fiber(true)) {
             runtime::optional("sark-grpc")?
         } else {
             None
         };
-        let (core, http) = if in_fiber {
-            (
-                Path::Found(quote::quote!(::sark_core)),
-                Path::Found(quote::quote!(::sark_http)),
-            )
-        } else if let Some(root) = runtime::optional("sark")? {
-            (
-                Path::Found(quote::quote!(#root::core)),
-                Path::Found(quote::quote!(#root::http)),
-            )
-        } else if let Some(root) = &fiber {
-            (
-                Path::Found(quote::quote!(#root::sark_core)),
-                Path::Found(quote::quote!(#root::sark_http)),
-            )
-        } else {
-            (
-                Path::dependency(Library::Protocol, None),
-                match &json {
-                    Some(root) => Path::Found(quote::quote!(#root::sark_http)),
-                    None => Path::dependency(Library::Http, None),
-                },
-            )
-        };
         let paths = Self {
             core,
-            http,
-            fiber: Path::dependency(Library::Fiber, fiber),
-            json: Path::dependency(Library::Json, json),
-            h1: Path::dependency(Library::H1, h1),
-            h2: Path::dependency(Library::H2, h2),
-            h3: Path::dependency(Library::H3, h3),
+            fiber,
+            h1: Path::dependency(Library::H1, runtime::optional("sark-h1")?),
+            h2: Path::dependency(Library::H2, runtime::optional("sark-h2")?),
+            h3: Path::dependency(Library::H3, runtime::optional("sark-h3")?),
             grpc: Path::dependency(Library::Grpc, grpc),
         };
-        match need {
-            runtime::Requirement::Portable => paths.core.require()?,
-            runtime::Requirement::Fiber(grpc) => {
-                paths.fiber.require()?;
-                if grpc {
-                    paths.h2.require()?;
-                    paths.grpc.require()?;
-                }
-            }
-            runtime::Requirement::Json => paths.json.require()?,
-            runtime::Requirement::Http => paths.http.require()?,
+        if matches!(need, runtime::Requirement::Fiber(true)) {
+            paths.h2.require()?;
+            paths.grpc.require()?;
         }
         Ok(paths)
     }
@@ -151,16 +115,7 @@ impl Paths {
         &self,
         tokens: proc_macro2::TokenStream,
     ) -> syn::Result<proc_macro2::TokenStream> {
-        for path in [
-            &self.core,
-            &self.http,
-            &self.json,
-            &self.fiber,
-            &self.h1,
-            &self.h2,
-            &self.h3,
-            &self.grpc,
-        ] {
+        for path in [&self.fiber, &self.h1, &self.h2, &self.h3, &self.grpc] {
             if let Path::Missing { used, .. } = path
                 && used.get()
             {

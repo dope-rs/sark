@@ -12,7 +12,6 @@ use dope::core::driver::{
         clock, ready,
     },
 };
-use dope_fiber::task::storage::fixed::schedule::entry;
 use dope_quic::{
     conn::{id, scope, stream::resident::Handle},
     runtime::mux::{auth, router},
@@ -25,14 +24,17 @@ use o3::{
 };
 use sark_core::{
     body::{credit, flow},
-    deadline::timeline::Transition,
-    duplex::input::PushError,
+    http::field::metadata::section::{state::decode::Head, storage::Bytes},
     life::{self, Event, Mode as _, Outcome},
-    manifold::{lane, stream::Boundary, task::app::Spec},
+    manifold::{
+        deadline::timeline::Transition,
+        duplex::input::PushError,
+        lane,
+        stream::Boundary,
+        task::{Quota, Storage, app::Spec},
+    },
     request, route,
 };
-use sark_http::field::metadata::section::{state::decode::Head, storage::Bytes};
-use sark_task::{Quota, Storage};
 use std::{convert::Infallible, num::NonZero, ops::ControlFlow, pin::Pin};
 
 mod body;
@@ -141,11 +143,7 @@ fn deliver<'d, X, L, A, const ID: u8>(
     });
 }
 
-type Installed<'slot, 'quota, 'd, Task, Flat, const ID: u8, const N: usize> = (
-    Task,
-    entry::Record<'slot, 'd, Flat, server::Handle<'d, ID>>,
-    Quota<'quota, N>,
-);
+type Installed<'quota, Task, Record, const N: usize> = (Task, Record, Quota<'quota, N>);
 
 pub struct Buffers<'d> {
     pub(super) request: credit::Limits,
@@ -160,7 +158,7 @@ pub struct Data<'d> {
 
 pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID>> {
     type Task;
-    type Queued: Storage<'d>;
+    type Queued: Storage;
 
     type Incoming<O: credit::Origin>;
 

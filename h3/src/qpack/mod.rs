@@ -6,7 +6,7 @@ use o3::{
     alloc,
     buffer::{pool, write::Sink},
 };
-use sark_http::{field::metadata::integer, payload::compress::dynamic::plan};
+use sark_core::http::{field::metadata::integer, payload::compress::dynamic::plan};
 
 use crate::frame;
 
@@ -154,7 +154,7 @@ impl frame::Wire for (&frame::Header, Option<varint::VarInt>, Prefix<'_>) {
 
 impl Section {
     pub(crate) fn new(encoded: u64, required: u64, base: u64, lines: Vec<u8>) -> Self {
-        use sark_http::field::metadata::integer::PrefixedInt;
+        use sark_core::http::field::metadata::integer::PrefixedInt;
         let (delta, sign) = if base >= required {
             (base - required, DeltaSign::Positive)
         } else {

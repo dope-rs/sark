@@ -10,6 +10,13 @@ use sark_h2::Endpoint;
 
 use crate::common::headers::entry;
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::metadata::{
+        block::{Plan, Response},
+        map::record::Entry,
+    },
+    literal,
+};
 use sark_h2::{
     conn::{
         Error, Protocol, config,
@@ -25,9 +32,6 @@ use sark_h2::{
     stream,
     stream::Id,
 };
-use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::field::metadata::map::record::Entry;
-use sark_http::literal;
 
 #[test]
 fn reuses_resource_capacity() {

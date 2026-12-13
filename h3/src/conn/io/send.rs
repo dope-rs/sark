@@ -11,12 +11,14 @@ use o3::{
     },
     depot::capacity,
 };
-use sark_core::manifold::stream::Boundary;
-use sark_http::{
-    self, field,
-    field::metadata::{block, section::rules},
+use sark_core::http::{
+    field::{
+        self,
+        metadata::{block, section::rules},
+    },
     payload::response::Method,
 };
+use sark_core::manifold::stream::Boundary;
 
 use crate::{
     conn,

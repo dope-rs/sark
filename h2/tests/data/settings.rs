@@ -14,6 +14,13 @@ use crate::common::{INITIAL_SETTINGS, headers::entry, protocol::preface::Preface
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::Shared;
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::metadata::{
+        block::{Plan, Response},
+        section::rules,
+    },
+    literal,
+};
 use sark_h2::{
     conn::{
         Error, config,
@@ -27,8 +34,6 @@ use sark_h2::{
         numbers::{Flags, ParseError, SettingId},
     },
 };
-use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::{field::metadata::section::rules, literal};
 
 use crate::common::protocol::conn::Authority;
 
@@ -174,6 +179,7 @@ fn capacity_order() {
 
 #[test]
 fn default_hpack_foot() {
+    use sark_core::http::payload::compress::dynamic::hash;
     use sark_h2::{
         conn::{
             Build,
@@ -181,7 +187,6 @@ fn default_hpack_foot() {
         },
         hpack::encode::Create,
     };
-    use sark_http::payload::compress::dynamic::hash;
 
     let valid = Validated::<Response>::new(Config::default())
         .expect("default H2 configuration must be valid");

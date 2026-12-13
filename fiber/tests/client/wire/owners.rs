@@ -11,7 +11,7 @@ use sark_client::{
     protocol::codec::output::DATA_LIMIT,
     reply,
 };
-use sark_http::{method::Method, payload::response::status};
+use sark_core::http::{method::Method, payload::response::status};
 
 #[test]
 fn scoped_keeps_backing() -> Result<(), peer::Run> {

@@ -1,7 +1,7 @@
 use crate::{
     conn::event,
     server::{
-        RequestHead, Vacant,
+        RequestHead, Target, Vacant,
         lane::Plan,
         response::status,
         task::{
@@ -18,21 +18,18 @@ use dope::{
     },
     manifold::network::listener::conn,
 };
-use dope_fiber::task::{Fiber, storage::fixed::schedule::entry};
 use o3::mem::slot;
 use sark_core::{
     body::{admit, credit},
-    deadline::{control::Transitions, timeline::Transition},
     life::Mode as _,
     manifold::{
         self,
         schedule::{ControlTurn, WorkClass},
-        task::{Charge, Handler},
+        task::{Charge, Handler, Storage, StreamSlot, entry},
     },
+    request::Id,
     route,
 };
-use sark_http::request::Id;
-use sark_task::{Storage, StreamSlot};
 use std::convert::Infallible;
 
 pub(in crate::server::task) fn buffered<
@@ -87,9 +84,7 @@ where
         && let Some(_permit) = permit
         && (WRITABLE || carrier.protocol().is_idle())
     {
-        if let Some(observer) = turn.mode.observer() {
-            Transitions::transition(observer, call.stream(), Transition::ResponseReady);
-        }
+        turn.reply_ready(call.stream());
         return finish::complete_buffered::<_, Route, _, _, _, N, TASK, METHOD>(
             row, head, body, carrier, app, storage, turn,
         );
@@ -101,9 +96,7 @@ where
         body,
     }))
     .move_to_back(WorkClass::Control.egress_lane(!room));
-    if let Some(observer) = turn.mode.observer() {
-        Transitions::transition(observer, call.stream(), Transition::ResponseReady);
-    }
+    turn.reply_ready(call.stream());
     drop(storage);
     ControlTurn::idle()
 }
@@ -111,14 +104,13 @@ where
 pub(in crate::server::task) fn launch<
     'row,
     'task,
-    'brand,
     'env,
     'd,
     ID,
     I,
     Q,
     O,
-    Flat,
+    P,
     Case,
     Future,
     S,
@@ -137,7 +129,7 @@ pub(in crate::server::task) fn launch<
         impl FnOnce(credit::Loan<Product<'d, Q, admit::Finished>, O>) -> I,
     ),
     (storage, handler): (
-        Tasks<'task, 'brand, 'd, Flat, ID, Case, TOTAL>,
+        Tasks<'task, 'd, P, ID, Case, TOTAL>,
         Handler<'_, 'env, 'd, K, S>,
     ),
 ) -> ControlTurn<crate::conn::DataBlock>
@@ -147,11 +139,9 @@ where
     I: run::Incoming<'d>,
     O: credit::Origin,
     Q: route::Own<'d, Infallible, Infallible>,
-    Flat: Storage<'d, Quotas = [u32; TOTAL]>,
-    Case: Copy
-        + entry::Variant<Flat, Value = entry::Future<Case, Future, Id<'d>>>
-        + Charge<[u32; TOTAL], QUOTA>,
-    Future: Fiber<'d>,
+    P: entry::Scope<'d, Target = Target<'d, ID>>,
+    P::Value: Storage<Quotas = [u32; TOTAL]> + From<entry::Future<Case, Future, Id<'d>>>,
+    Case: Charge<[u32; TOTAL], QUOTA>,
     K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
     X: Plan<'d, Conn = conn::Id<'d, ID>, Evidence = event::Retirement>,
 {

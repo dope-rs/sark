@@ -6,8 +6,13 @@ use o3::{
     alloc,
     buffer::{pool, write::consume},
 };
-use sark_http::{
-    field::metadata::{integer, lower, lower::plain, packed, section::storage},
+use sark_core::http::{
+    field::metadata::{
+        integer,
+        lower::{self, plain},
+        packed,
+        section::storage,
+    },
     payload::compress::dynamic,
 };
 

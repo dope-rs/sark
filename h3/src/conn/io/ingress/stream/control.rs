@@ -1,5 +1,5 @@
 use dope_quic::wire::stream::{Id, Kind};
-use sark_http::field::metadata::{block, section::rules};
+use sark_core::http::field::metadata::{block, section::rules};
 
 use crate::{
     Source,

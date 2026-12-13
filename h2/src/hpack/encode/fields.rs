@@ -1,9 +1,8 @@
 use dynamic::table::delta;
 use o3::buffer::write::consume;
-use sark_http::{
-    self, field,
+use sark_core::http::{
     field::{
-        Lower, Origin,
+        self, Lower, Origin,
         metadata::{
             block::{Connect, encode::Lines},
             integer,

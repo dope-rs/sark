@@ -7,13 +7,13 @@ use crate::common::{
         session::{Frame, Wire},
     },
 };
+use sark_core::http::field::metadata::{block::Plan, map::record::Entry};
 use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h2::{
     conn::{Error, Protocol},
     frame::{self, numbers::ErrorCode},
     stream::{self, Id},
 };
-use sark_http::field::metadata::{block::Plan, map::record::Entry};
 
 #[test]
 fn idle_frames() {

@@ -1,7 +1,5 @@
 mod finish;
 
-use crate::session::output::Polling;
-
 use core::{mem::MaybeUninit, ops::ControlFlow, pin::Pin, task::Poll};
 use dope::{
     core::driver::{self, route::Identity},
@@ -18,22 +16,28 @@ use dope::{
     },
     net::link::egress::data,
 };
-use dope_fiber::task::{Fiber, context, storage::Scope, storage::fixed::Id, storage::fixed::Slab};
-use o3::{base::num, buffer::resident::bound::Bound, depot::arena::slab, mem};
-use sark_core::life::{self, exchange, sequence};
-use sark_http::payload::response::dispatch::route::{Mounted, PolicyOf};
-use sark_http::{
-    field::date::{Clock, Value as _},
-    payload::response::dispatch,
+use o3::{buffer::resident::bound::Bound, depot::arena::slab, mem};
+use sark_core::{
+    http::{
+        field::date::{Clock, Value as _},
+        payload::response::dispatch::{
+            self,
+            route::{Mounted, PolicyOf},
+        },
+    },
+    life::{self, exchange, sequence},
+    manifold::task::{
+        StreamSlot,
+        exec::{Invoke, Lookup},
+    },
     request,
 };
-use sark_task::StreamSlot;
 
 use crate::{
     Content,
     session::{
         Dispatch, Drive, Native, Output,
-        output::{Activity, Frame, ready},
+        output::{Activity, Pending, Polling, ready},
     },
     wire::{
         head::Connection,
@@ -112,9 +116,9 @@ impl<'d, A, S> Response<'d, A, S> {
         }
     }
 
-    pub fn poll<'s, 'turn, 'w, const ACTIVATE: bool, const N: usize, ID, W, L, D>(
+    pub fn poll<'turn, 'w, const ACTIVATE: bool, ID, W, L, D>(
         &mut self,
-        pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
+        pool: &mut impl Lookup<D::Task, ID, Key = A::Key>,
         quotas: &mut D::Quotas,
         turn: &mut Drive<'_, 'turn, 'w, 'd, D, ID, W, L>,
         polling: Polling<'turn, 'd>,
@@ -124,8 +128,8 @@ impl<'d, A, S> Response<'d, A, S> {
         ID: Identity,
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S, TransportTag: 'd>,
-        D: crate::session::Dispatch<'d, ID, W, L, Activity = A>,
-        A: Activity<Key = Id<'s, 'd, ID>>,
+        D: Dispatch<'d, ID, W, L, Activity = A>,
+        A: Activity,
     {
         let Some(key) = <A as Activity>::key(&self.active) else {
             return ControlFlow::Continue(());
@@ -145,9 +149,9 @@ impl<'d, A, S> Response<'d, A, S> {
         D::poll_slot::<ACTIVATE>(member, self, quotas, turn, polling, exchange)
     }
 
-    fn discard<'s, const N: usize, ID, W, L, D>(
+    fn discard<ID, W, L, D>(
         &mut self,
-        pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
+        pool: &mut impl Lookup<D::Task, ID, Key = A::Key>,
         quotas: &mut D::Quotas,
         life: &mut L,
         exchange: Option<exchange::Id<conn::Id<'d, ID>, u64>>,
@@ -155,8 +159,8 @@ impl<'d, A, S> Response<'d, A, S> {
         ID: Identity,
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S>,
-        D: crate::session::Dispatch<'d, ID, W, L, Activity = A>,
-        A: Activity<Key = Id<'s, 'd, ID>>,
+        D: Dispatch<'d, ID, W, L, Activity = A>,
+        A: Activity,
     {
         let Some(key) = <A as Activity>::key(&self.active) else {
             return;
@@ -174,57 +178,46 @@ impl<'d, A, S> Response<'d, A, S> {
     }
 }
 
-impl<'s, 'd, ID: Identity, S> Response<'d, super::Active<Id<'s, 'd, ID>>, S> {
-    pub fn cancel<const N: usize, W, L, D>(
+impl<'d, I, S> Response<'d, super::Active<I>, S> {
+    pub fn cancel<ID: Identity, W, L, D>(
         &mut self,
-        pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
+        pool: &mut impl Lookup<D::Task, ID, Key = I>,
         quotas: &mut D::Quotas,
         life: &mut L,
         id: conn::Id<'d, ID>,
     ) where
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S>,
-        D: crate::session::Dispatch<'d, ID, W, L, Activity = super::Active<Id<'s, 'd, ID>>>,
+        D: Dispatch<'d, ID, W, L, Activity = super::Active<I>>,
     {
         let exchange = life.current(&self.session, id);
-        self.discard::<N, ID, W, L, D>(pool, quotas, life, exchange);
+        self.discard::<ID, W, L, D>(pool, quotas, life, exchange);
     }
 }
 
-impl<'s, 'd, ID: Identity, B: Bound, K: Copy, S>
-    Response<'d, super::Active<Id<'s, 'd, ID>, (egress::NonEmpty<Content<'d, Frame<'d>>, B>, K)>, S>
-{
-    pub fn cancel<const N: usize, W, L, D>(
+impl<'d, I, B: Bound, K: Copy, S> Response<'d, super::Active<I, Pending<'d, B, K>>, S> {
+    pub fn cancel<ID: Identity, W, L, D>(
         &mut self,
-        pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
+        pool: &mut impl Lookup<D::Task, ID, Key = I>,
         quotas: &mut D::Quotas,
         life: &mut L,
         id: conn::Id<'d, ID>,
     ) where
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S, TransportTag = K>,
-        D: crate::session::Dispatch<
-                'd,
-                ID,
-                W,
-                L,
-                Activity = super::Active<
-                    Id<'s, 'd, ID>,
-                    (egress::NonEmpty<Content<'d, Frame<'d>>, B>, K),
-                >,
-            >,
+        D: Dispatch<'d, ID, W, L, Activity = super::Active<I, Pending<'d, B, K>>>,
         D::Mode: exec::Mode<Bound = B>,
     {
         let exchange = life.current(&self.session, id);
         self.active.cancel(life, &mut self.session, id);
-        self.discard::<N, ID, W, L, D>(pool, quotas, life, exchange);
+        self.discard::<ID, W, L, D>(pool, quotas, life, exchange);
     }
 }
 
 impl<'d, A, S> Response<'d, A, S> {
-    pub fn poll_future<'turn, 'w, const ACTIVATE: bool, ID, W, L, D, F, Index>(
+    pub fn poll_future<'turn, 'w, const ACTIVATE: bool, ID, W, L, D, F>(
         &mut self,
-        future: super::Selected<'_, F, Metadata<'d>, Index>,
+        future: F,
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
         turn: &mut Drive<'_, 'turn, 'w, 'd, D, ID, W, L>,
         polling: Polling<'turn, 'd>,
@@ -234,27 +227,24 @@ impl<'d, A, S> Response<'d, A, S> {
         ID: Identity,
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S, TransportTag: 'd>,
-        D: crate::session::Dispatch<'d, ID, W, L, Activity = A>,
-        F: Fiber<'d>,
-        Index: num::raw::Word,
+        D: Dispatch<'d, ID, W, L, Activity = A>,
+        F: Invoke<'d, Metadata<'d>>,
     {
         if !ACTIVATE && self.reason.is_some() {
             return ControlFlow::Break(ControlFlow::Continue(()));
         }
-        let ctx = &mut *turn.ctx;
-        let permit = match polling.admit(ctx.work()) {
-            None => return ControlFlow::Break(ControlFlow::Break(())),
-            Some(context::Continue::Permit(permit)) => permit,
-            Some(context::Continue::Exhausted) => {
-                ctx.control().wake_target().wake();
-                if !L::ENABLED {
-                    turn.life.observe(life::Event::TaskPollPending(exchange));
-                }
-                return ControlFlow::Break(ControlFlow::Break(()));
-            }
+        let work = turn.ctx.work();
+        let permit = match polling {
+            Polling::Wait => return ControlFlow::Break(ControlFlow::Break(())),
+            Polling::Ready => work.permit(),
+            Polling::Admitted(lease) => Some(lease.commit()),
         };
-        let mut cx = context::Context::new(ctx.control().wake_target(), ctx.work(), turn.driver);
-        match cx.admitted(permit).invoke(future) {
+        let target = turn.ctx.control().wake_target();
+        let Some(permit) = permit else {
+            super::exhausted(target, turn.life, exchange);
+            return ControlFlow::Break(ControlFlow::Break(()));
+        };
+        match future.invoke(target, work, permit, turn.driver) {
             Poll::Ready(reply) => ControlFlow::Continue(reply),
             Poll::Pending => {
                 turn.life.observe(life::Event::TaskPollPending(exchange));

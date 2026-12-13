@@ -31,10 +31,10 @@ use o3::{
     mem::{Rejected, slot::Occupied},
 };
 use sark_core::{
-    duplex::{self, machine},
+    http::{field::date, h1::head},
     life::sequence,
+    manifold::duplex::{self, machine},
 };
-use sark_http::{field::date, h1::head};
 
 mod check;
 mod conn;

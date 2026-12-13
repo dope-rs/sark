@@ -140,8 +140,8 @@ pub enum Identity {
 
 impl Recorded for Identity {
     fn select<C: Copy>(event: life::Event<C, u64>) -> Option<Self> {
+        use sark_core::http::owner::Change;
         use sark_core::life::Event;
-        use sark_http::owner::Change;
 
         Some(match event {
             Event::ExchangeOpened(exchange) => Identity::Opened(exchange.stream()),
@@ -163,8 +163,8 @@ impl Recorded for Identity {
 
 impl Recorded for &str {
     fn select<C: Copy>(event: life::Event<C, u64>) -> Option<Self> {
+        use sark_core::http::owner::Change;
         use sark_core::route::Reject;
-        use sark_http::owner::Change;
 
         Some(match event {
             life::Event::SessionOpened(_) => "session-opened",

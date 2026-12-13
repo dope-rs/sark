@@ -2,8 +2,8 @@ use std::{marker, num};
 
 use crate::block;
 use o3::buffer::{bytes::window::reserve, storage::inline};
+use sark_core::http::preface::CLIENT;
 use sark_core::manifold::lane::limits::Bound;
-use sark_http::preface::CLIENT;
 
 use crate::{
     Endpoint,

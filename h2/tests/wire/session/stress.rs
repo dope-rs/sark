@@ -6,9 +6,8 @@ use crate::common::{
         session::{Frame, Wire},
     },
 };
+use sark_core::{http::field::metadata::block::Plan, literal};
 use sark_h2::conn::Continuation;
-use sark_http::field::metadata::block::Plan;
-use sark_http::literal;
 
 use crate::common::headers::entry;
 

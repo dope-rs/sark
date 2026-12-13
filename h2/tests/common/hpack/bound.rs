@@ -1,5 +1,5 @@
 use o3::{alloc, buffer::write::Sink};
-use sark_http::field::metadata::{
+use sark_core::http::field::metadata::{
     hpack::huffman::source::{Measured, Overflow, Source},
     integer::PrefixedInt,
     map::record::Entry,

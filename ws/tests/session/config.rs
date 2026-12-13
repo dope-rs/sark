@@ -1,7 +1,7 @@
 use dope::core::driver::route::KeyTag;
 use dope_test::alloc::Tracker;
 use o3::alloc;
-use sark_http::uri::target::{Origin, Target};
+use sark_core::http::uri::target::{Origin, Target};
 use sark_ws::client::{Config, Error, channel::Factory, headers};
 
 #[test]

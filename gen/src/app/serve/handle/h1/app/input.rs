@@ -26,7 +26,7 @@ pub(super) fn receive(
     let names = &context.plan.spec.state_generics;
     let state_ty = context.plan.spec.state.ty();
     let h1 = &paths.h1;
-    let http = &paths.http;
+    let core = &paths.core;
     let fiber = &paths.fiber;
     let identity = names.ident("__ID");
     let wire = names.ident("__W");
@@ -64,7 +64,7 @@ pub(super) fn receive(
     let recv_fn = if enabled {
         quote! {
             fn retention(&self) -> #receive::limits::Budget { self.#f_stamp.1 }
-            fn receive<#scope_lt, #retained: #http::o3::buffer::bytes::TryRetain>(
+            fn receive<#scope_lt, #retained: #core::o3::buffer::bytes::TryRetain>(
                 self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
                 #ctx: #native,
                 #input: ::core::option::Option<#scoped::Head<#scope_lt, #wire_lt, 'd, #wire, #identity::Path>>,
@@ -84,7 +84,7 @@ pub(super) fn receive(
         }
     } else {
         quote! {
-            fn receive<#scope_lt, #retained: #http::o3::buffer::bytes::TryRetain>(
+            fn receive<#scope_lt, #retained: #core::o3::buffer::bytes::TryRetain>(
                 self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
                 mut #ctx: #native, #input: #retained,
                 #driver: &mut #fiber::dope::core::driver::Local<'d>,
@@ -107,7 +107,7 @@ pub(super) fn receive(
                 #state_ty: #h1::server::listener::failure::Policy<#wire>,
             {
                 type TransportTag = #tag;
-                fn prefixed(#prefix: #http::preface::Prefix) -> Self::Conn { #initial }
+                fn prefixed(#prefix: #core::http::preface::Prefix) -> Self::Conn { #initial }
                 fn receive_head<#scope_lt>(
                     self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
                     #ctx: #native,

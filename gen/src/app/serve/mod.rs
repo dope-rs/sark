@@ -86,9 +86,6 @@ pub(in crate::app::serve) struct Fiber<'a> {
 pub(in crate::app::serve) struct Execution<'a, 'spec> {
     tasks: Vec<Task<'a, 'spec>>,
     fibers: Vec<(Task<'a, 'spec>, &'a Fiber<'spec>)>,
-    identity: syn::Ident,
-    fiber: syn::Ident,
-
     slab_bounds: Vec<proc_macro2::TokenStream>,
 }
 
@@ -100,7 +97,6 @@ impl<'a, 'spec> Execution<'a, 'spec> {
         let mut tasks = Vec::new();
         let mut fibers = Vec::new();
         let mut slabs = Vec::new();
-        let owner = &spec.name;
         for route in &plan.entries {
             let task = match &route.mode {
                 Mode::Fiber { task: spec, fiber } => {
@@ -126,8 +122,6 @@ impl<'a, 'spec> Execution<'a, 'spec> {
         Self {
             tasks,
             fibers,
-            identity: quote::format_ident!("__{}Task", owner),
-            fiber: quote::format_ident!("__{}Fiber", owner),
             slab_bounds: slabs,
         }
     }

@@ -20,18 +20,18 @@ pub(super) fn decode(
     marker: &syn::Ident,
     imports: &mut types::Imports,
 ) -> syn::Result<TokenStream> {
-    let ns_json = &paths.json;
+    let ns_core = &paths.core;
     let scoped = quote::format_ident!("{}Scoped", name);
     let count = fields.len();
     let contract = quote::quote! {
-        type Fields = #ns_json::segment::Fields<#count>;
-        const SCHEMA: <Self::Fields as #ns_json::segment::Layout>::Schema<'static> = SCHEMA;
+        type Fields = #ns_core::json::segment::Fields<#count>;
+        const SCHEMA: <Self::Fields as #ns_core::json::segment::Layout>::Schema<'static> = SCHEMA;
     };
     let owned = emit(paths, name, fields, &contract, None, imports)?;
     let request = emit(paths, &scoped, fields, &contract, Some(marker), imports)?;
     Ok(quote::quote! {
         use super::{#name, #scoped};
-        const SCHEMA: &#ns_json::segment::Schema<'_, #count> = &#ns_json::segment::Schema::new(#order, [#(#schema,)*]);
+        const SCHEMA: &#ns_core::json::segment::Schema<'_, #count> = &#ns_core::json::segment::Schema::new(#order, [#(#schema,)*]);
         #owned
         #request
     })
@@ -45,18 +45,17 @@ fn emit(
     marker: Option<&syn::Ident>,
     imports: &mut types::Imports,
 ) -> syn::Result<TokenStream> {
-    let ns_json = &paths.json;
-    let ns_http = &paths.http;
+    let ns_core = &paths.core;
     let request = marker.is_some();
     let count = fields.len();
-    let table = quote::quote!(#ns_json::segment::Fields<#count>);
+    let table = quote::quote!(#ns_core::json::segment::Fields<#count>);
 
     let (imp, target, lives, context) = if request {
         (
             quote::quote!(<'req>),
             quote::quote!(#value<'req>),
             quote::quote!(<'d, 'req>),
-            quote::quote!(#ns_http::request::Id<'req>),
+            quote::quote!(#ns_core::request::Id<'req>),
         )
     } else {
         (
@@ -69,16 +68,16 @@ fn emit(
     let marker = marker.map(|marker| quote::quote!(#marker: ::core::marker::PhantomData,));
     if fields.is_empty() {
         return Ok(quote::quote! {
-            impl #imp #ns_json::segment::Decode<#context> for #target {
-                type State<'d> = #ns_json::segment::Ready<'d, Self, #table>;
+            impl #imp #ns_core::json::segment::Decode<#context> for #target {
+                type State<'d> = #ns_core::json::segment::Ready<'d, Self, #table>;
 
                 #schema
 
                 fn start<'d>(
-                    document: #ns_json::segment::Document<'d, #table>,
+                    document: #ns_core::json::segment::Document<'d, #table>,
                     _: #context,
                 ) -> Self::State<'d> {
-                    #ns_json::segment::Ready::new(
+                    #ns_core::json::segment::Ready::new(
                         Self { #marker },
                         document,
                     )
@@ -199,7 +198,7 @@ fn emit(
         let rejected =
             admitted.then(|| quote::quote!(#input::Admitted(input) => input.release(budget),));
         (
-            quote::quote!(__document: #ns_json::segment::Project<'d, #table, #input #lives, #selected>,),
+            quote::quote!(__document: #ns_core::json::segment::Project<'d, #table, #input #lives, #selected>,),
             quote::quote!(__document: document.project(#input::Select),),
             quote::quote!(self.__document.reset();),
             quote::quote! {
@@ -233,7 +232,7 @@ fn emit(
         )
     } else {
         (
-            quote::quote!(__document: #ns_json::segment::Document<'d, #table>,),
+            quote::quote!(__document: #ns_core::json::segment::Document<'d, #table>,),
             quote::quote!(__document: document,),
             TokenStream::new(),
             quote::quote!(let document = &self.__document;),
@@ -247,7 +246,8 @@ fn emit(
         }
     });
     let tags = compound.then(|| {
-        let rejected = admitted.then(|| quote::quote!(Admitted(#ns_json::segment::Admitted<'d>),));
+        let rejected =
+            admitted.then(|| quote::quote!(Admitted(#ns_core::json::segment::Admitted<'d>),));
         quote::quote! {
             #[derive(::core::default::Default)]
             enum #input #lives {
@@ -275,7 +275,7 @@ fn emit(
             }
         }
     });
-    let raw = quote::quote!(#ns_json::o3::mem::slot::raw);
+    let raw = quote::quote!(#ns_core::o3::mem::slot::raw);
     Ok(quote::quote! {
         #tags
 
@@ -284,17 +284,17 @@ fn emit(
             __context: #context,
             __fields: #raw::Prefix<#ty>,
             #storage
-            __error: ::core::option::Option<::core::result::Result<(), #ns_json::parsing::Error<'d>>>,
+            __error: ::core::option::Option<::core::result::Result<(), #ns_core::json::parsing::Error<'d>>>,
         }
 
-        impl #lives #ns_json::segment::Materialize<'d, #target> for #state #lives {
+        impl #lives #ns_core::json::segment::Materialize<'d, #target> for #state #lives {
             fn step(
                 &mut self,
                 budget: ::core::num::NonZero<::core::primitive::usize>,
-            ) -> ::core::task::Poll<::core::result::Result<#target, #ns_json::parsing::Error<'d>>> {
+            ) -> ::core::task::Poll<::core::result::Result<#target, #ns_core::json::parsing::Error<'d>>> {
                 if self.__error.is_some() {
                     let mut remaining = budget.get();
-                    if #ns_json::segment::Materialize::release(self, &mut remaining).is_pending() {
+                    if #ns_core::json::segment::Materialize::release(self, &mut remaining).is_pending() {
                         return ::core::task::Poll::Pending;
                     }
                     return match self.__error.take() {
@@ -347,11 +347,11 @@ fn emit(
             }
         }
 
-        impl #imp #ns_json::segment::Decode<#context> for #target {
+        impl #imp #ns_core::json::segment::Decode<#context> for #target {
             type State<'d> = #state #lives;
             #schema
 
-            fn start<'d>(document: #ns_json::segment::Document<'d, #table>, context: #context) -> Self::State<'d> {
+            fn start<'d>(document: #ns_core::json::segment::Document<'d, #table>, context: #context) -> Self::State<'d> {
                 #state {
                     __context: context,
                     #init

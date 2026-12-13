@@ -20,7 +20,7 @@ use dope_fiber::{session::Drive as _, task::Join};
 use dope_test::{harness::peer::AcceptScript, turn};
 use o3::buffer::raw::Chunks as _;
 use sark_client::config::Config;
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 #[test]
 fn admits_after_head() {

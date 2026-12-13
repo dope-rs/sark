@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
+use sark_core::http::{field::head::Qualities, payload::response::status::Code};
 use sark_fiber::request::BodyLen;
-use sark_http::{field::head::Qualities, payload::response::status::Code};
 
 use crate::common::{h1::fields, route::chunked::apps::JsonReq, support::Fixed};
 

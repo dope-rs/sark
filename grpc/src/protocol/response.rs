@@ -1,10 +1,14 @@
 use std::mem;
 
-use sark_http::{
-    field::metadata::{Metadata, block},
-    field::{self, Constant as _},
+use sark_core::{
+    http::{
+        field::{
+            self, Constant as _,
+            metadata::{Metadata, block},
+        },
+        payload::response::status,
+    },
     literal,
-    payload::response::status,
 };
 
 use crate::{

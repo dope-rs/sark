@@ -151,10 +151,10 @@ fn observes_both_listeners() {
     use dope::runtime::random::HashState;
     use dope_test::harness::{GUARD, scenario::process::Deadline};
     use o3::base::cell::region::Seed;
+    use sark_core::http::field::date;
     use sark_core::life::mode::Disabled;
     use sark_h1::server::run::Root;
     use sark_h2::server::runtime;
-    use sark_http::field::date;
 
     if consts::OS != "linux" {
         return;

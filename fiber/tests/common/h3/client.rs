@@ -19,6 +19,13 @@ use dope_quic::{
 };
 use o3::buffer::hold::evidence;
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::{
+        field::{Entry, Lower, Pseudo, Value, metadata::block::Connect},
+        payload::compress::dynamic::hash,
+    },
+    literal,
+};
 use sark_h3::{
     conn::{
         event::{Completion, Event},
@@ -29,11 +36,6 @@ use sark_h3::{
     link::Flush,
     manifold::{Notification, Session},
     stream::Owned,
-};
-use sark_http::{
-    field::{Entry, Lower, Pseudo, Value, metadata::block::Connect},
-    literal,
-    payload::compress::dynamic::hash,
 };
 
 use crate::common::h3::{

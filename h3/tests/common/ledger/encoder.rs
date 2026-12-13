@@ -1,8 +1,8 @@
+use sark_core::http::field;
 use sark_h3::qpack::{
     encoder,
     stream::{self, Instruction},
 };
-use sark_http::field;
 
 use crate::common::ledger::Section as _;
 

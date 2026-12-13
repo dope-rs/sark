@@ -1,7 +1,7 @@
 use o3::{alloc, buffer::write::Staged};
-use sark_http::{
-    field,
-    field::metadata::{integer, map::record::Entry, strings},
+use sark_core::http::field::{
+    self,
+    metadata::{integer, map::record::Entry, strings},
 };
 
 use crate::qpack::{encoder, ledger::Relative, literal, statics};

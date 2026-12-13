@@ -1,7 +1,7 @@
 use std::{mem, num::NonZero};
 
 use o3::buffer::{View, write::consume::scope};
-use sark_http::{
+use sark_core::http::{
     h1::head::{Limit, ParseError, response::Cursor},
     payload::response::{Method, status::Code},
 };

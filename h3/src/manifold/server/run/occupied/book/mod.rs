@@ -15,6 +15,7 @@ use dope_quic::{
     wire::stream,
 };
 use o3::depot::array::Index;
+use sark_core::http::field::metadata::{block, section::state::decode};
 use sark_core::{
     body::credit,
     life::{self, Mode as _, Outcome, audit::Snapshot, exchange},
@@ -23,7 +24,6 @@ use sark_core::{
         stream::Boundary,
     },
 };
-use sark_http::field::metadata::{block, section::state::decode};
 use std::pin::Pin;
 
 mod entries;

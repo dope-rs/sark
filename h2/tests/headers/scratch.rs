@@ -3,12 +3,12 @@ use crate::common::protocol::Session;
 use crate::common::protocol::session::Frame;
 use dope_test::alloc::Tracker;
 use o3::{alloc, buffer::storage::Shared};
+use sark_core::http::field::metadata::{
+    block::Plan, hpack::decode, map::record::Entry, strings::Encoding,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::hpack::encode::{self, Encoder, Mode};
 use sark_h2::{conn::Error, frame::Block};
-use sark_http::field::metadata::block::Plan;
-use sark_http::field::metadata::strings::Encoding;
-use sark_http::field::metadata::{hpack::decode, map::record::Entry};
 
 #[test]
 fn encoder_alloc_error() {

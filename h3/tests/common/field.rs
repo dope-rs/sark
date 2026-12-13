@@ -1,8 +1,12 @@
 use std::cell::Cell;
 
-use sark_http::field::{self, Lower, Pseudo, Value};
-use sark_http::literal;
-use sark_http::payload::response::headers::{Application, Fields, Group, Line};
+use sark_core::{
+    http::{
+        field::{self, Lower, Pseudo, Value},
+        payload::response::headers::{Application, Fields, Group, Line},
+    },
+    literal,
+};
 
 const TEXT: field::Entry<'static, Application> = field::Entry::new(
     literal!(Lower::try_header(b"content-type")),

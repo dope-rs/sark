@@ -1,5 +1,5 @@
 use dope_quic::wire::stream::Id;
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use crate::common::{atomic::Setup, stream::Stream as _};
 

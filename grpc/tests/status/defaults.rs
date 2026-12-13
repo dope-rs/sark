@@ -1,6 +1,6 @@
 use crate::common::headers::{self, Fields};
+use sark_core::http::field::{Encode as _, base64::Encoder, metadata::map::record::Entry};
 use sark_grpc::{Code, Status};
-use sark_http::field::{Encode as _, base64::Encoder, metadata::map::record::Entry};
 
 #[test]
 fn decodes_messages() {

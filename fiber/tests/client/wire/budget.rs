@@ -11,7 +11,7 @@ use dope_fiber::task::time::budget::Elapsed;
 use o3::buffer::{hold, raw::Chunks as _, storage::provided::account};
 use sark_client::config::{Config, Stage};
 use sark_client::{Error, Safety, exchange::capacity, exchange::timeout, protocol};
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 #[test]
 fn response_at_cap_succeeds() -> Result<(), peer::Run> {

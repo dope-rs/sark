@@ -27,6 +27,13 @@ use o3::{
         map::{Entry, keyed::exact},
     },
 };
+use sark_core::http::field::metadata::{
+    block,
+    section::{
+        rules::{RawSelection, RejectPush},
+        state::decode::Head,
+    },
+};
 use sark_core::{
     body::credit,
     life::{self, Mode as _, exchange},
@@ -44,13 +51,6 @@ use sark_h2::{
                 events::{self, Stream as _},
             },
         },
-    },
-};
-use sark_http::field::metadata::{
-    block,
-    section::{
-        rules::{RawSelection, RejectPush},
-        state::decode::Head,
     },
 };
 use std::{borrow::BorrowMut, convert::Infallible, marker::PhantomData, ops::ControlFlow};

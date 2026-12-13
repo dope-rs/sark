@@ -1,5 +1,5 @@
 use o3::buffer::write::{Init, consume};
-use sark_http::payload::response::{Encode, exact, status};
+use sark_core::http::payload::response::{Encode, exact, status};
 
 use crate::common::support::Reply;
 

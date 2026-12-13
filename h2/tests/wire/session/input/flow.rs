@@ -6,6 +6,7 @@ use crate::common::{
         session::{Frame, Wire},
     },
 };
+use sark_core::http::field::metadata::{block::Plan, map::record::Entry};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{conn::event::Event, frame::numbers::Type};
 use sark_h2::{
@@ -20,8 +21,6 @@ use sark_h2::{
     stream,
     stream::Id,
 };
-use sark_http::field::metadata::block::Plan;
-use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn data_emits_updates() {

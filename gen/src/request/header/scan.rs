@@ -5,7 +5,7 @@ pub(in crate::request) fn build(
     slot: &proc_macro2::TokenStream,
     span: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let ns_http = &paths.http;
+    let ns_core = &paths.core;
     let v_name = local("name");
     quote::quote! {
         fn slice(
@@ -15,7 +15,7 @@ pub(in crate::request) fn build(
         }
 
         fn span(
-            #v_name: #ns_http::field::metadata::map::record::Span<'_>,
+            #v_name: #ns_core::http::field::metadata::map::record::Span<'_>,
         ) -> ::core::option::Option<Self::Header> {
             if let ::core::option::Option::Some(#v_name) = #v_name.as_slice() {
                 return Self::slice(#v_name);

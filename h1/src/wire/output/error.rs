@@ -1,14 +1,12 @@
 use core::mem;
 
+use crate::http::codec::canned;
 use o3::buffer::{
     storage::{AllocError, BuildError},
     write::consume,
 };
-use sark_http::{
-    h1::{
-        codec::canned,
-        head::{line::Version, request::Coding},
-    },
+use sark_core::http::{
+    h1::head::{line::Version, request::Coding},
     payload::{
         compress, owned,
         response::{exact, status::Code},

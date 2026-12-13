@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 
 use o3::buffer::{segments, storage::NonEmpty, write};
-use sark_core::duplex::{self, Directive};
+use sark_core::manifold::duplex::{self, Directive};
 
 use crate::server::{
     ConnState, Phase, WS_MAX_ACC, WS_MAX_FRAME,

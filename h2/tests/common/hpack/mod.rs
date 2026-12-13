@@ -1,9 +1,9 @@
 use o3::{alloc, buffer::write::Sink};
+use sark_core::http::field::{Indexing, metadata::map::record::Entry};
 use sark_h2::hpack::{
     capacity,
     encode::{self, Encoder},
 };
-use sark_http::field::{Indexing, metadata::map::record::Entry};
 
 pub mod bound;
 pub mod stream;

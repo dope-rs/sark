@@ -2,7 +2,7 @@ use std::{cell::Cell, marker::PhantomData};
 
 use crate::common::Yield;
 use cartel_redis::client::settings;
-use sark_http::payload::response::{Encoded, Output, exact, status};
+use sark_core::http::payload::response::{Encoded, Output, exact, status};
 
 use crate::common::route::glue::task;
 

@@ -7,12 +7,12 @@ use crate::{
         task::run,
     },
 };
+use sark_core::http::{field::metadata::section::rules, payload::response::status::Code};
 use sark_core::{
     body::{self, admit, credit},
     life::{self, exchange, mode},
     manifold::{schedule::LANES, task::response::State},
 };
-use sark_http::{field::metadata::section::rules, payload::response::status::Code};
 
 pub enum Incoming<'d, O: credit::Origin> {
     Open(credit::Loan<Buffered<'d, Fields, body::Segmented>, O>),

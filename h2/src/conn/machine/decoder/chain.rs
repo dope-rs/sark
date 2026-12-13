@@ -2,8 +2,8 @@ use core::{mem::MaybeUninit, ops::ControlFlow};
 
 use crate::block::Initial;
 use o3::buffer::{self, resident, storage, write::consume::Consume as _};
+use sark_core::http::field::metadata::section::rules;
 use sark_core::life::session;
-use sark_http::field::metadata::section::rules;
 
 use crate::{
     Endpoint, conn,

@@ -15,9 +15,9 @@ use dope_quic::{conn::scope, stream::Retain, wire::stream};
 use o3::mem::slot;
 use sark_core::{
     body,
-    deadline::timeline::Transition,
     life::{self, Event, Outcome, exchange},
     manifold::{
+        deadline::timeline::Transition,
         stream::Boundary,
         task::response::{self, State::Complete},
     },

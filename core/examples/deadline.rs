@@ -15,7 +15,7 @@ use o3::{
         heap::{self, keyed},
     },
 };
-use sark_core::deadline::{self, Book as _, Phase, Scheduled};
+use sark_core::manifold::deadline::{self, Book as _, Phase, Scheduled};
 
 #[derive(Debug)]
 pub enum Error {

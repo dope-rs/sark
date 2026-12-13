@@ -1,9 +1,9 @@
 use crate::common::requests::GUARDS;
-use sark_core::{request::binding, route::guard::Head};
-use sark_http::{
-    h1::target,
+use sark_core::{
+    http::h1::target,
     request::{Form, Layout, span::Span},
 };
+use sark_core::{request::binding, route::guard::Head};
 
 #[test]
 fn guard_paths() {

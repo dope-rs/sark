@@ -18,9 +18,10 @@ use crate::{
 use o3::mem::slot;
 use sark_core::{
     body::{admit, credit, flow},
-    deadline::{control::Transitions, timeline::Transition},
+    http::{field::metadata::section::rules, method::Method, payload::response::status::Code},
     life::{self, Mode as _},
     manifold::{
+        deadline::{control::Transitions, timeline::Transition},
         schedule::{ControlTurn, WorkClass},
         stream::Boundary,
         task::response::State,
@@ -28,7 +29,6 @@ use sark_core::{
     request,
     route::{self, guard},
 };
-use sark_http::{field::metadata::section::rules, method::Method, payload::response::status::Code};
 use std::{mem, ops::ControlFlow};
 
 pub trait Incoming<'d>: Sized {

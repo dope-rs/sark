@@ -796,8 +796,6 @@ dependencies = [
  "sark-h1",
  "sark-h2",
  "sark-h3",
- "sark-http",
- "sark-json",
 ]
 
 [[package]]
@@ -810,7 +808,8 @@ dependencies = [
  "dope-test",
  "o3",
  "pin-project",
- "sark-http",
+ "sark-core",
+ "sark-h1",
 ]
 
 [[package]]
@@ -820,31 +819,15 @@ dependencies = [
  "dope-core",
  "dope-manifold",
  "dope-net",
+ "dope-runtime",
  "dope-test",
+ "libdeflate-sys",
+ "memchr",
+ "miniz_oxide",
  "o3",
  "pin-project",
- "sark-http",
- "sark-json",
-]
-
-[[package]]
-name = "sark-dual"
-version = "0.42.0"
-dependencies = [
- "dope",
- "dope-fiber",
- "dope-quic",
- "dope-test",
- "dope-tls",
- "o3",
- "pin-project",
- "sark",
- "sark-core",
- "sark-fiber",
- "sark-h1",
- "sark-h2",
- "sark-h3",
- "sark-http",
+ "ryu",
+ "sark-gen",
 ]
 
 [[package]]
@@ -862,6 +845,7 @@ dependencies = [
  "dope-tls",
  "o3",
  "pin-project",
+ "prost",
  "sark",
  "sark-client",
  "sark-core",
@@ -870,9 +854,6 @@ dependencies = [
  "sark-h1",
  "sark-h2",
  "sark-h3",
- "sark-http",
- "sark-json",
- "sark-task",
  "sark-ws",
 ]
 
@@ -891,14 +872,12 @@ name = "sark-grpc"
 version = "0.42.0"
 dependencies = [
  "dope",
- "dope-fiber",
  "dope-test",
  "o3",
  "pin-project",
  "prost",
  "sark-core",
  "sark-h2",
- "sark-http",
 ]
 
 [[package]]
@@ -914,13 +893,10 @@ name = "sark-h1"
 version = "0.42.0"
 dependencies = [
  "dope",
- "dope-fiber",
  "dope-test",
  "o3",
  "pin-project",
  "sark-core",
- "sark-http",
- "sark-task",
  "sark-ws",
 ]
 
@@ -930,15 +906,12 @@ version = "0.42.0"
 dependencies = [
  "clap",
  "dope",
- "dope-fiber",
  "dope-test",
  "dope-tls",
  "o3",
  "pin-project",
  "sark-core",
  "sark-gen",
- "sark-http",
- "sark-task",
 ]
 
 [[package]]
@@ -946,51 +919,12 @@ name = "sark-h3"
 version = "0.42.0"
 dependencies = [
  "dope",
- "dope-fiber",
  "dope-quic",
  "dope-test",
  "o3",
  "pin-project",
  "sark-core",
  "sark-gen",
- "sark-http",
- "sark-task",
-]
-
-[[package]]
-name = "sark-http"
-version = "0.42.0"
-dependencies = [
- "dope-core",
- "dope-runtime",
- "dope-test",
- "libdeflate-sys",
- "memchr",
- "miniz_oxide",
- "o3",
-]
-
-[[package]]
-name = "sark-json"
-version = "0.42.0"
-dependencies = [
- "dope-core",
- "dope-test",
- "o3",
- "ryu",
- "sark-gen",
- "sark-http",
-]
-
-[[package]]
-name = "sark-task"
-version = "0.42.0"
-dependencies = [
- "dope-core",
- "dope-fiber",
- "o3",
- "sark-core",
- "sark-http",
 ]
 
 [[package]]
@@ -998,12 +932,10 @@ name = "sark-ws"
 version = "0.42.0"
 dependencies = [
  "dope",
- "dope-fiber",
  "dope-test",
  "o3",
  "pin-project",
  "sark-core",
- "sark-http",
 ]
 
 [[package]]

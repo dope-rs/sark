@@ -1,14 +1,16 @@
 //! The fixed QPACK field index.
-use sark_http::field::{
-    self, Origin,
-    date::Stamp,
-    metadata::{
-        block::{encode::Fixed, table},
-        integer::PrefixedInt,
-        map::record,
+use sark_core::{
+    http::field::{
+        self, Origin,
+        date::Stamp,
+        metadata::{
+            block::{encode::Fixed, table},
+            integer::PrefixedInt,
+            map::record,
+        },
     },
+    literal,
 };
-use sark_http::literal;
 
 /// Names and value validity are admitted once by the shared HTTP table owner.
 pub(crate) const STATIC: Table<'_> = Table(DATA.0);

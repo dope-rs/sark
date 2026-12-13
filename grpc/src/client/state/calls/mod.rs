@@ -28,7 +28,7 @@ use crate::{
     },
     message, metadata,
 };
-use sark_http::payload::response::status;
+use sark_core::http::payload::response::status;
 
 mod sealed;
 pub(in crate::client) use sealed::Record;

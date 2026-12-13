@@ -25,7 +25,6 @@ pub(super) fn build(
     }
     let symbols = &spec.state_generics;
     let ns_core = &paths.core;
-    let ns_http = &paths.http;
     let ns_fiber = &paths.fiber;
     let ns_h1 = &paths.h1;
     let api = &spec.name;
@@ -174,7 +173,7 @@ pub(super) fn build(
                         #profile, #g_prep, #g_d, #g_start, #g_report, #g_error>(
                         #v_state: &#l_env #state_ty, #v_config: Self::Config,
                         #v_plan: #ns_h1::server::run::Plan<#g_id, #g_date, #profile, Self::Input, #g_d, #family>,
-                        #v_wire: #g_prep, #n_clock: &#g_clock #ns_http::field::date::Clock,
+                        #v_wire: #g_prep, #n_clock: &#g_clock #ns_core::http::field::date::Clock,
                         #v_core: &mut #ns_drive::life::Core<#l_core, 'd, #g_start, #g_report>,
                         (#domains, #seed): (
                             &'d mut <Self::Input as #ns_fiber::dope::manifold::app::receive::Resources>::Domains,
@@ -326,7 +325,7 @@ pub(super) fn build(
                 #v_plan: #ns_h1::server::run::Plan<#g_id, #g_date, #profile, #input, #deadline, #family>,
                 #v_prov: #provider,
                 #v_config: #config,
-                #n_clock: &#ns_http::field::date::Clock,
+                #n_clock: &#ns_core::http::field::date::Clock,
                 #v_core: &mut #ns_drive::life::Core<#env, 'd, #start, #g_report>,
                 (#source, #client): (
                     &'d mut <#provider as #ns_drive::settings::Resource>::Domains,

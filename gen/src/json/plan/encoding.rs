@@ -44,23 +44,22 @@ pub(super) fn object(
     size: proc_macro2::TokenStream,
     write: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let ns_json = &paths.json;
-    let ns_http = &paths.http;
+    let ns_core = &paths.core;
     let (imp, _, bounds) = generics.split_for_impl();
     let sink = &names.sink;
     let writer = &names.writer;
     quote::quote! {
-        impl #imp #ns_json::writing::TrySize for #target #bounds {
-            fn try_size(&self) -> ::core::result::Result<::core::primitive::usize, #ns_http::payload::response::exact::Overflow> {
+        impl #imp #ns_core::json::writing::TrySize for #target #bounds {
+            fn try_size(&self) -> ::core::result::Result<::core::primitive::usize, #ns_core::http::payload::response::exact::Overflow> {
                 #size
             }
         }
 
-        impl #imp #ns_json::writing::TryEncode for #target #bounds {
-            fn try_write<#sink: #ns_json::o3::buffer::write::Init>(
+        impl #imp #ns_core::json::writing::TryEncode for #target #bounds {
+            fn try_write<#sink: #ns_core::o3::buffer::write::Init>(
                 &self,
                 #writer: &mut #sink,
-            ) -> ::core::result::Result<(), <#sink as #ns_json::o3::buffer::write::Sink>::Error> {
+            ) -> ::core::result::Result<(), <#sink as #ns_core::o3::buffer::write::Sink>::Error> {
                 #write
             }
         }
@@ -123,7 +122,7 @@ impl Encoding {
             }
             (Some(class.scalar), class.optional)
         };
-        let ns_json = &paths.json;
+        let ns_core = &paths.core;
         let item = &names.item;
         let binding = &names.value;
         let writer = &names.writer;
@@ -141,16 +140,16 @@ impl Encoding {
         };
         let len = match kind {
             Some(Scalar::U64 | Scalar::I64 | Scalar::F64) => {
-                quote::quote!(#ns_json::writing::Size::json_size(#input))
+                quote::quote!(#ns_core::json::writing::Size::json_size(#input))
             }
             Some(Scalar::Bool) => quote::quote!(if #value { 4usize } else { 5usize }),
             Some(_) if mode.raw => quote::quote!((#input).len()),
-            _ => quote::quote!(#ns_json::writing::TrySize::try_size(#input)?),
+            _ => quote::quote!(#ns_core::json::writing::TrySize::try_size(#input)?),
         };
         let emission = match kind {
             None => Self::new(
                 len,
-                quote::quote!(#ns_json::writing::TryEncode::try_write(#input, #writer)?;),
+                quote::quote!(#ns_core::json::writing::TryEncode::try_write(#input, #writer)?;),
             ),
             Some(Scalar::U64) => Self::new(len, call(names, quote::quote!(put_u64), value)),
             Some(Scalar::I64) => Self::new(len, call(names, quote::quote!(put_i64), value)),
@@ -174,8 +173,8 @@ impl Encoding {
         Ok(if mode.seq {
             let project = mode.nested.then(|| {
                 quote::quote! {
-                    use #ns_json::writing::Nested as _;
-                    let #item = #ns_json::writing::Item(#item);
+                    use #ns_core::json::writing::Nested as _;
+                    let #item = #ns_core::json::writing::Item(#item);
                     let #item = #item.into_ref();
                 }
             });
@@ -247,8 +246,7 @@ impl Encoding {
         project: Option<proc_macro2::TokenStream>,
         names: &Names,
     ) -> Self {
-        let ns_json = &paths.json;
-        let ns_http = &paths.http;
+        let ns_core = &paths.core;
         let write = self.finish(names, None);
         let len = self.len;
         let size = &names.len;
@@ -259,7 +257,7 @@ impl Encoding {
         let sequence = |sep, element| {
             quote::quote! {
                 use ::core::iter::{IntoIterator as _, Iterator as _};
-                let mut #iter = #ns_json::writing::Item(&#access).into_iter();
+                let mut #iter = #ns_core::json::writing::Item(&#access).into_iter();
                 if let ::core::option::Option::Some(mut #item) = #iter.next() {
                     loop {
                         {
@@ -277,8 +275,8 @@ impl Encoding {
             }
         };
         let measure = sequence(
-            quote::quote!(#size = #ns_http::payload::response::exact::Overflow::try_add(#size, 1)?;),
-            quote::quote!(#size = #ns_http::payload::response::exact::Overflow::try_add(#size, #len)?;),
+            quote::quote!(#size = #ns_core::http::payload::response::exact::Overflow::try_add(#size, 1)?;),
+            quote::quote!(#size = #ns_core::http::payload::response::exact::Overflow::try_add(#size, #len)?;),
         );
         let emit = sequence(comma, write);
         Self {

@@ -1,4 +1,3 @@
-mod client;
 pub mod common;
 mod deadline;
 mod limits;

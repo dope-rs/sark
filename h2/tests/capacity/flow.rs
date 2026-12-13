@@ -1,6 +1,6 @@
 use crate::common::capacity::POST;
 use crate::common::protocol::Session;
-use sark_http::field::metadata::block::Response;
+use sark_core::http::field::metadata::block::Response;
 use std::ops::ControlFlow;
 
 use o3::buffer::storage::Shared;

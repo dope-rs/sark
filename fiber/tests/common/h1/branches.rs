@@ -1,6 +1,6 @@
 use std::{cell::Cell, marker::PhantomData};
 
-use sark_core::duplex;
+use sark_core::manifold::duplex;
 
 use crate::common::h1::{Connect, Session};
 

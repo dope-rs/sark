@@ -9,12 +9,12 @@ use dope::{
     core::driver::{route::KeyTag, settings, settings::claim::Needs},
     manifold::timing,
 };
+use sark_core::http::field::metadata::block::{Plan, Response};
 use sark_h2::{
     conn::config::{Error, capacity::Payload, payload::Error::RetentionOverflow},
     frame,
     server::{self, runtime},
 };
-use sark_http::field::metadata::block::{Plan, Response};
 
 #[test]
 fn preserves_protocol() {

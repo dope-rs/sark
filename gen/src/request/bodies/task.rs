@@ -32,8 +32,6 @@ impl Task<'_> {
         ranges: &syn::Ident,
     ) -> Option<Output> {
         let ns_core = &paths.core;
-        let ns_http = &paths.http;
-        let ns_json = &paths.json;
         let source = &self.body.source;
         let request = self.request;
         let param_ty = self.captures;
@@ -72,9 +70,9 @@ impl Task<'_> {
                 quote::quote!(match #error {}),
             ),
             Source::Json(ty) => (
-                quote::quote!(#ns_json::segment::Decoder<'d,
-                    <#ty as #ns_json::segment::IntoRequest>::Request<'d>,
-                    #ns_http::request::Id<'d>>),
+                quote::quote!(#ns_core::json::segment::Decoder<'d,
+                    <#ty as #ns_core::json::segment::IntoRequest>::Request<'d>,
+                    #ns_core::request::Id<'d>>),
                 quote::quote!(#ns_core::body::flow::Failure::reject(&#error)),
             ),
             Source::AsciiU64(_) => return None,
@@ -99,13 +97,13 @@ impl Task<'_> {
             Source::Raw {
                 segmented: false, ..
             } => quote::quote!(
-                #request<'d, #ns_http::request::Bytes<'d>, #ns_http::request::Bytes<'d>>
+                #request<'d, #ns_core::request::Bytes<'d>, #ns_core::request::Bytes<'d>>
             ),
             Source::Raw {
                 segmented: true, ..
             }
             | Source::Json(_) => quote::quote!(
-                #request<'d, #ns_http::request::Bytes<'d>,
+                #request<'d, #ns_core::request::Bytes<'d>,
                     <#codec as #ns_core::body::flow::Codec<'d>>::Output<#inline, #ranges>>
             ),
             Source::AsciiU64(_) => return None,
@@ -117,19 +115,19 @@ impl Task<'_> {
                 ..
             }
         )
-        .then(|| quote::quote!(let #value = #ns_http::request::Bytes::new(#id, #value);));
+        .then(|| quote::quote!(let #value = #ns_core::request::Bytes::new(#id, #value);));
         let own = quote::quote! {
                 type Fields = (#param_ty, #heads_ty, #auth_ty);
                 type Codec = #codec;
                 type Error = #ns_core::route::Input<
-                    #error_ty, ::core::convert::Infallible, #ns_http::o3::mem::rc::Error,
+                    #error_ty, ::core::convert::Infallible, #ns_core::o3::mem::rc::Error,
                 >;
 
                 fn fields(
                     #input: <Self::Head as #ns_core::request::Projection<Self>>::Data<
-                        #ns_http::o3::buffer::storage::Shared
+                        #ns_core::o3::buffer::storage::Shared
                     >,
-                    #id: #ns_http::request::Id<'d>,
+                    #id: #ns_core::request::Id<'d>,
                 ) -> ::core::result::Result<Self::Fields, <Self as #ns_core::route::Own<'d, #inline, #ranges>>::Error> {
                     #head
                     ::core::result::Result::Ok((#params, #headers, #auth_val))
@@ -139,7 +137,7 @@ impl Task<'_> {
                     #parts: Self::Fields,
                     #owner: impl ::core::borrow::Borrow<#closed> + ::core::convert::Into<#closed>,
                     #part: <Self::Codec as #ns_core::body::flow::Codec<'d>>::Part,
-                    #id: #ns_http::request::Id<'d>,
+                    #id: #ns_core::request::Id<'d>,
                 ) -> Self::Ready {
                     #length
                     #finish
@@ -153,7 +151,7 @@ impl Task<'_> {
                         #ns_core::route::Input::Params(#error) => #on_error,
                         #ns_core::route::Input::Body(#error) => match #error {},
                         #ns_core::route::Input::Retain(
-                            #ns_http::o3::mem::rc::Error::Exhausted,
+                            #ns_core::o3::mem::rc::Error::Exhausted,
                         ) => #ns_core::route::Reject::Unavailable,
                     }
                 }

@@ -14,10 +14,10 @@ use dope::{
 };
 use o3::buffer::write::Sink;
 use sark_core::{
-    duplex::{self, machine},
+    http::h1::switch::Kind,
     life::{self, sequence},
+    manifold::duplex::{self, machine},
 };
-use sark_http::h1::switch::Kind;
 
 pub(in crate::session) fn connect<
     'turn,

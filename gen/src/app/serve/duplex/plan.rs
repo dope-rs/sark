@@ -169,10 +169,10 @@ impl<'spec> Plan<'spec> {
 
         let mut families = self.families(mux);
         match (families.next(), families.next()) {
-            (None, _) => return quote!(#ns_core::duplex::Never),
+            (None, _) => return quote!(#ns_core::manifold::duplex::Never),
             (Some((_, route)), None) => {
                 let state = self.spec.state.ty();
-                return quote!(<#route as #ns_core::duplex::Route<#l_env, #state>>::Session);
+                return quote!(<#route as #ns_core::manifold::duplex::Route<#l_env, #state>>::Session);
             }
             _ => {}
         }
@@ -200,10 +200,10 @@ impl<'spec> Plan<'spec> {
             .map(|(family, route)| {
                 let slot = family.index();
                 let session =
-                    quote::quote!(<#route as #core::duplex::Route<#env, #state>>::Session);
+                    quote::quote!(<#route as #core::manifold::duplex::Route<#env, #state>>::Session);
                 let wrapped = self.wrap(family, mux, quote::quote!(#value));
                 quote::quote! {
-                    impl #params #core::duplex::Construct<#session, #slot> for #issuer
+                    impl #params #core::manifold::duplex::Construct<#session, #slot> for #issuer
                     where #bounds {
                         type Output = #output;
 
@@ -249,7 +249,7 @@ impl<'spec> Plan<'spec> {
         let values = self.spec.state_generics.arguments();
         let clauses = &self.spec.state_generics.predicates;
         let bounds = quote! { #( #lives: #l_env, )* #( #clauses, )* };
-        let route_b = quote!(#(#routes: #ns_core::duplex::Route<#l_env, #state>,)*);
+        let route_b = quote!(#(#routes: #ns_core::manifold::duplex::Route<#l_env, #state>,)*);
         quote! {
             #[doc(hidden)]
             enum #ident<#l_env, #( #lives, )* #driver #( #decls, )*>
@@ -257,17 +257,17 @@ impl<'spec> Plan<'spec> {
                 #bounds
                 #route_b
             {
-                #( #variants(<#routes as #ns_core::duplex::Route<#l_env, #state>>::Session,), )*
+                #( #variants(<#routes as #ns_core::manifold::duplex::Route<#l_env, #state>>::Session,), )*
             }
 
             impl<#l_env, #( #lives, )* 'd, #( #decls, )*>
-                #ns_core::duplex::Session<'d>
+                #ns_core::manifold::duplex::Session<'d>
                 for #ident<#l_env, #( #lives, )* #driver #values>
             where
                 #bounds
                 'd: #l_env,
                 #route_b
-                #( <#routes as #ns_core::duplex::Route<#l_env, #state>>::Session: #ns_core::duplex::Session<'d>, )*
+                #( <#routes as #ns_core::manifold::duplex::Route<#l_env, #state>>::Session: #ns_core::manifold::duplex::Session<'d>, )*
             {
                 fn receive(
                     &mut self,
@@ -275,15 +275,15 @@ impl<'spec> Plan<'spec> {
                     #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>,
                     #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>,
                     #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>,
-                ) -> #ns_core::duplex::Directive {
+                ) -> #ns_core::manifold::duplex::Directive {
                     match self { #( Self::#variants(#v_sess) => #v_sess.receive(#v_input, #v_output, #v_buf, #v_pend), )* }
                 }
 
-                fn finish(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::duplex::Directive {
+                fn finish(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::manifold::duplex::Directive {
                     match self { #( Self::#variants(#v_sess) => #v_sess.finish(#v_output, #v_buf, #v_pend), )* }
                 }
 
-                fn activate(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::duplex::Directive {
+                fn activate(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::manifold::duplex::Directive {
                     match self { #( Self::#variants(#v_sess) => #v_sess.activate(#v_output, #v_buf, #v_pend), )* }
                 }
             }

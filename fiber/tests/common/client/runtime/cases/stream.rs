@@ -12,7 +12,7 @@ use dope_test::alloc::Tracker;
 use sark_client::Client;
 use sark_client::config::Config;
 use sark_client::{Failure, protocol::response};
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 use crate::common::client::{
     Shutdown,

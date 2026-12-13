@@ -31,11 +31,11 @@ use dope_quic::wire::stream::Id;
 pub use events::Events;
 pub use ingress::receive::Receive;
 use o3::buffer::hold;
-use sark_core::manifold::stream::Boundary;
-use sark_http::{
-    field,
-    field::metadata::{block, section::rules},
+use sark_core::http::field::{
+    self,
+    metadata::{block, section::rules},
 };
+use sark_core::manifold::stream::Boundary;
 pub use send::Send;
 
 use crate::{conn, stream};

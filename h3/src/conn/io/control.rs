@@ -1,6 +1,6 @@
 use dope_quic::wire::stream::{Direction, Id};
 use o3::buffer::storage::inline;
-use sark_http::field::metadata::{block, section::rules};
+use sark_core::http::field::metadata::{block, section::rules};
 
 use crate::{conn, conn::io::write::feedback::Feedback, frame, stream};
 

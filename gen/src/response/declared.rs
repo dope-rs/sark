@@ -60,8 +60,9 @@ pub(crate) fn build(
         quote::quote!(),
         quote::quote!(#name),
     );
-    let ns_http = &paths.http;
-    let output = syn::parse2(quote::quote!(#ns_http::payload::response::declared::Reply<#name>))?;
+    let ns_core = &paths.core;
+    let output =
+        syn::parse2(quote::quote!(#ns_core::http::payload::response::declared::Reply<#name>))?;
     let metadata = configs::build(
         paths,
         name,
@@ -74,12 +75,12 @@ pub(crate) fn build(
         #st
 
         #fields
-        impl #ns_http::payload::response::declared::Spec for #name {
-            const STATUS: #ns_http::payload::response::status::Code = #status;
+        impl #ns_core::http::payload::response::declared::Spec for #name {
+            const STATUS: #ns_core::http::payload::response::status::Code = #status;
             const BODY: &'static [::core::primitive::u8] = #body;
-            const HEAD: #ns_http::payload::response::declared::Head<'static, #output> =
-                #ns_http::payload::response::declared::Head::<#output>::new::<{
-                    #ns_http::payload::response::declared::Head::<#output>::LEN
+            const HEAD: #ns_core::http::payload::response::declared::Head<'static, #output> =
+                #ns_core::http::payload::response::declared::Head::<#output>::new::<{
+                    #ns_core::http::payload::response::declared::Head::<#output>::LEN
                 }>();
         }
 

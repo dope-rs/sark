@@ -3,6 +3,10 @@ use crate::common::{
     hpack::{Fields, GET},
     protocol::Session,
 };
+use sark_core::http::{
+    field::metadata::{block::Plan, map::record::Entry},
+    preface::CLIENT,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{event::Event, machine::Connection},
@@ -13,10 +17,6 @@ use sark_h2::{
         payload::{Continuation, Ping},
     },
     stream::Id,
-};
-use sark_http::{
-    field::metadata::{block::Plan, map::record::Entry},
-    preface::CLIENT,
 };
 
 fn assert_chunks(wire: &[u8], widths: impl IntoIterator<Item = usize>, kind: Type) {

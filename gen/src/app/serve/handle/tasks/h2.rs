@@ -41,6 +41,7 @@ pub(in crate::app::serve::handle) fn emit(
     queued: &flat::Flat,
     request: &TokenStream,
     contract: &TokenStream,
+    task_id: &TokenStream,
 ) -> TokenStream {
     let paths = context.paths;
     let key_ty = paths.h2_key();
@@ -48,15 +49,11 @@ pub(in crate::app::serve::handle) fn emit(
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let fiber = &paths.fiber;
-    let http = &paths.http;
     let id = names.ident("__ID");
-    let brand = names.lifetime("brand");
-    let flat = &queued.ty;
     let count = context.plan.quotas.len();
     let carrier = names.ident("__connection");
     let [origin, lane] = names.idents(["__Origin", "__X"]);
-    let [plane, call, turn, row, slot, reg] =
-        names.lives(["__plane", "__call", "__turn", "__row", "__slot", "__reg"]);
+    let [row, reg] = names.lives(["__row", "__reg"]);
     let [state, driver, batch, quotas, native, entry] = names.idents([
         "__selected",
         "__driver",
@@ -65,13 +62,10 @@ pub(in crate::app::serve::handle) fn emit(
         "__turn",
         "__entry",
     ]);
-    let [item, outcome, requeue, arm, done] =
-        names.idents(["__item", "__outcome", "__requeue", "__arm", "__completed"]);
-    let task_ns = quote!(#fiber::dope_fiber::task);
-    let schedule = quote!(#task_ns::storage::fixed::schedule::entry);
+    let [tasks, outcome, requeue, arm, done] =
+        names.idents(["__tasks", "__outcome", "__requeue", "__arm", "__completed"]);
     let target = quote!(#h2::server::Target<'d, #id>);
     let conn = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #id>);
-    let task_id = quote!(#task_ns::storage::fixed::Id<#brand, 'd, #id, #core::o3::depot::arena::slab::external::Key<#core::o3::base::num::Epoch>>);
     let [reg_task, incoming] = names.idents(["__task", "__incoming"]);
     let mut heads = Vec::new();
     let mut calls = Vec::new();
@@ -83,7 +77,7 @@ pub(in crate::app::serve::handle) fn emit(
             let head = flat::case(&queued.name, &task.phase("Head"));
             calls.push(Call::Future(quote! {
                 #terminal::poll_stream::<_, #request, _, _, #head, #n>(
-                    #batch, #state, #outcome, #requeue, #head::Value, #quota,
+                    #batch, #state, #outcome, #requeue, #head, #quota,
                 )
             }));
             calls.push(Call::Head(quote! {
@@ -101,7 +95,7 @@ pub(in crate::app::serve::handle) fn emit(
             let case = flat::case(&queued.name, &task.phase("Future"));
             calls.push(Call::Future(quote! {
                 <Self as #contract>::poll_fixed::<_, _, #route, _, _, #n>(
-                    #batch, #state, #outcome, #requeue, #quota, #case::Value,
+                    #batch, #state, #outcome, #requeue, #quota, #case,
                 )
             }));
         }
@@ -123,27 +117,37 @@ pub(in crate::app::serve::handle) fn emit(
             #select
         }
     };
-    let poll = super::poll(context, queued, calls);
+    let owner = quote!(#fiber::dope::core::driver::schedule::ready::node::owner);
+    let scope = quote!(#owner::Scope::Exact(#owner::Owner::from(#batch.turn.owner)));
+    let poll = super::poll(
+        context,
+        queued,
+        calls,
+        scope,
+        quote!(#batch.turn.work),
+        None,
+    );
     quote! {
-        fn poll<#plane, #call, #turn, #origin: #core::body::credit::Origin, #lane>(
-            #item: #schedule::Item<#plane, #turn, 'd, #flat, #target>,
-            #driver: &#call mut #fiber::dope::core::driver::Local<'d>,
+        fn poll<#origin: #core::body::credit::Origin, #lane>(
+            #tasks: ::core::pin::Pin<&mut Self::Tasks>,
+            #driver: &mut #fiber::dope::core::driver::Local<'d>,
             #quotas: &mut [u32; #count],
             #batch: &mut #h2::server::task::run::Batch<
                 '_, '_, '_, '_, 'd, #request, #origin, #lane, #task_id,
             >,
-        ) -> (#fiber::dope::core::driver::schedule::app::step::Flow,
-            #core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>)
+        ) -> #core::o3::mem::quota::Admission<(
+            #fiber::dope::core::driver::schedule::app::step::Flow,
+            #core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>,
+        )>
         where
-            'd: #call,
-            #turn: #call,
             #lane: #h2::server::lane::Plan<'d, Conn = #conn>,
         {
+            let mut #tasks = #tasks.reborrow();
             #poll
         }
 
-        fn consume_head<#slot, #reg, #row, #origin: #core::body::credit::Origin, #lane>(
-            #entry: #schedule::Record<#slot, 'd, #flat, #target>,
+        fn consume_head<#reg, #row, #origin: #core::body::credit::Origin, #lane>(
+            #entry: impl #core::manifold::task::entry::Attached<Value = Self, Target = #target>,
             #reg_task: #h2::server::task::registry::Entry<#reg, #task_id>,
             #incoming: #core::o3::depot::queue::indexed::lanes::entry::raw::Slot<
                 #row, #key_ty,
@@ -152,7 +156,7 @@ pub(in crate::app::serve::handle) fn emit(
             >,
             #quotas: &mut [u32; #count],
             #carrier: &mut #h2::conn::machine::Connection<
-                'd, #http::field::metadata::block::Plan, #lane::Fields,
+                'd, #core::http::field::metadata::block::Plan, #lane::Fields,
                 #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
             >,
             #native: &mut #h2::server::task::run::Turn<'_, '_, 'd, #lane>,

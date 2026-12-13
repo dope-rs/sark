@@ -3,11 +3,11 @@ use crate::{
     wire::{self, parsing::Rejection},
 };
 use o3::{base::cell::region, buffer::storage, mem::slot};
+use sark_core::request;
 use sark_core::{
     body::{self, admit, credit, flow},
     route,
 };
-use sark_http::request;
 
 pub trait Buffering<'d, Q: route::Schema>: Sized {
     type Codec: flow::Codec<'d>;

@@ -18,9 +18,9 @@ use dope::{
     runtime::process::{self, control},
 };
 use dope_test::harness::{GUARD, scenario::process::Deadline, support::file::Directory};
+use sark_core::http::field::metadata::block::Response;
 use sark_core::{life::mode, manifold::stream::Boundary};
 use sark_h2::{conn::machine::Connection, server::runtime::Plan};
-use sark_http::field::metadata::block::Response;
 
 #[test]
 fn unix_generated_task() {

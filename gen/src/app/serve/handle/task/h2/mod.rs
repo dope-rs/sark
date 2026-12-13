@@ -31,7 +31,7 @@ fn quotas(count: usize, app: &Ident) -> TokenStream {
 }
 
 fn streams(
-    h2: &Path,
+    paths: &Paths,
     [router, this, storage]: [&Ident; 3],
     turn: impl ToTokens,
     key: impl ToTokens,
@@ -39,6 +39,8 @@ fn streams(
     quota: &TokenStream,
     app: Option<&Ident>,
 ) -> TokenStream {
+    let h2 = &paths.h2;
+    let fiber = &paths.fiber;
     let tasks = local("tasks");
     let (mutable, state, borrow) = match app {
         Some(app) => {
@@ -55,8 +57,9 @@ fn streams(
         let #mutable #this = #router.core.as_mut().project();
         #state
         let #storage = #h2::server::task::run::Streams {
-            scope: #this.#tasks #borrow.reborrow(), table: #router.registry, index: #router.index, quota: #quota,
-            connection: #turn.owner, key: #key, parent: #turn.wake.into(), tag: #case::Value,
+            scope: #fiber::task::Slot(#this.#tasks #borrow.reborrow()),
+            table: #router.registry, index: #router.index, quota: #quota,
+            connection: #turn.owner, key: #key, parent: #turn.wake, tag: #case,
         };
     }
 }
@@ -72,7 +75,6 @@ fn task(
 ) -> (TokenStream, TokenStream) {
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
-    let http = &paths.http;
     let fiber = &paths.fiber;
     let [identity, origin, fields, bundle, count, lane, prefix] = names.idents([
         "__ID", "__Origin", "__Fields", "__X", "__DATA", "__LANE", "__PREFIX",
@@ -117,8 +119,8 @@ fn task(
             quote!(#policy: #h2::server::task::run::Fallback,)
         });
         let (name,param,policy)=if prefixed {
-            (quote!(begin_prefix),quote!(const #prefix:usize,#fields:#http::field::metadata::section::rules::RawSelection,),
-                quote!(#http::field::metadata::section::rules::RetainRaw<#prefix,#fields>))
+            (quote!(begin_prefix),quote!(const #prefix:usize,#fields:#core::http::field::metadata::section::rules::RawSelection,),
+                quote!(#core::http::field::metadata::section::rules::RetainRaw<#prefix,#fields>))
         } else {
             (quote!(begin),TokenStream::new(),quote!(Self::Plan))
         };
@@ -126,7 +128,7 @@ fn task(
         quote! {
         fn #name<#origin:#core::body::credit::Origin,#fallback #bundle,#param>(
             #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
-            #head:#http::field::metadata::section::state::decode::Head<#policy>,
+            #head:#core::http::field::metadata::section::state::decode::Head<#policy>,
             #opening:&mut #h2::server::task::run::Opening<'_, '_, '_, '_, 'd, Self::Incoming<#origin>, #origin, #bundle, #lanes>,
             #permit:#fiber::dope::core::driver::schedule::app::Permit<'_, 'd>,
         )->Result<::core::ops::ControlFlow<#h2::frame::numbers::ErrorCode>,#h2::conn::Error>
@@ -184,7 +186,6 @@ pub(super) fn application(
     h2: &Path,
 ) -> TokenStream {
     let core = &paths.core;
-    let http = &paths.http;
     let fiber = &paths.fiber;
     let name = &context.name;
     let key_ty = paths.h2_key();
@@ -201,7 +202,7 @@ pub(super) fn application(
                 quote!(#spec::State),
                 quote!(#spec::Failure),
                 quote!(#spec::Build),
-                quote!(#http::field::metadata::section::rules::RetainRaw<{ #grpc::protocol::section::PREFIX }, #grpc::protocol::section::Destination>),
+                quote!(#core::http::field::metadata::section::rules::RetainRaw<{ #grpc::protocol::section::PREFIX }, #grpc::protocol::section::Destination>),
                 quote!(#spec::Egress),
                 quote! {
                     __G: #grpc::server::call::Application<'d> + #h2::server::task::run::Fallback,
@@ -269,18 +270,18 @@ pub(super) fn application(
                 fn expire<__Mode, __Timers>(
                     self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
                     native: &mut #h2::conn::machine::Connection<
-                        'd, #http::field::metadata::block::Plan, Self::Fields,
+                        'd, #core::http::field::metadata::block::Plan, Self::Fields,
                         #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                     >,
                     owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
-                    mode: &mut #core::deadline::control::Project<'_, 'd, __Mode, __Timers, #key_ty>,
+                    mode: &mut #core::manifold::deadline::control::Project<'_, 'd, __Mode, __Timers, #key_ty>,
                     egress: &mut #core::manifold::schedule::Egress,
                 ) -> #h2::server::task::response::Deadline
                 where
                     __Mode: #core::life::Mode<
                         #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #key_ty,
                     >,
-                    __Timers: #core::deadline::control::State<
+                    __Timers: #core::manifold::deadline::control::State<
                         'd, #key_ty, Due: ::core::convert::Into<#h2::server::task::timers::Due>,
                     >,
                 {
@@ -352,7 +353,7 @@ pub(super) fn application(
                 fn has_work(
                     self: ::core::pin::Pin<&Self>, state: &Self::State,
                     native: &mut #h2::conn::machine::Connection<
-                        'd, #http::field::metadata::block::Plan, Self::Fields,
+                        'd, #core::http::field::metadata::block::Plan, Self::Fields,
                         #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                     >,
                     limits: &Self::Config,
@@ -381,7 +382,7 @@ pub(super) fn application(
                 fn closing<__Mode>(
                     self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
                     native: &mut #h2::conn::machine::Connection<
-                        'd, #http::field::metadata::block::Plan, Self::Fields,
+                        'd, #core::http::field::metadata::block::Plan, Self::Fields,
                         #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                     >,
                     owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
@@ -406,7 +407,7 @@ pub(super) fn application(
                 fn retired<__Mode>(
                     self: ::core::pin::Pin<&Self>, state: &Self::State,
                     native: &#h2::conn::machine::Connection<
-                        'd, #http::field::metadata::block::Plan, Self::Fields,
+                        'd, #core::http::field::metadata::block::Plan, Self::Fields,
                         #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                     >,
                     owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,

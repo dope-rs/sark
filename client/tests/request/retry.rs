@@ -1,4 +1,4 @@
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 use std::{num::NonZero, time::Duration};
 
 use crate::common::retry::{AGGRESSIVE, STALE};

@@ -26,7 +26,7 @@ use o3::{
     },
     mem::Lease,
 };
-use sark_http::field::{Value, head::Qualities};
+use sark_core::http::field::{Value, head::Qualities};
 
 use crate::files::{Coding, Error};
 

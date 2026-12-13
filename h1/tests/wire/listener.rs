@@ -7,16 +7,14 @@ use dope::{
     },
     manifold::timing::{Throughput, interval},
 };
+use sark_core::http::field::date::Clock;
 use sark_h1::server::{date, listener, run};
 
 #[test]
 fn date_keeps_two_owners() {
     assert_eq!(
         alloc::Layout::new::<date::Root<'static, 'static, KeyTag<0>>>(),
-        alloc::Layout::new::<(
-            interval::Interval<'static, KeyTag<0>>,
-            &'static sark_http::field::date::Clock
-        )>(),
+        alloc::Layout::new::<(interval::Interval<'static, KeyTag<0>>, &'static Clock)>(),
     );
 }
 

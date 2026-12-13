@@ -2,11 +2,11 @@
 
 use std::{convert::Infallible, fmt};
 
+use crate::http::owner::{self, cause::Acquire, evidence::Cause};
 use hold::evidence;
 use o3::buffer::{hold, segments};
-use sark_http::owner::{self, cause::Acquire, evidence::Cause};
 
-use crate::{body::credit, deadline, route};
+use crate::{body::credit, manifold::deadline, route};
 
 pub mod audit;
 pub mod endpoint;

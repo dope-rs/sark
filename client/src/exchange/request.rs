@@ -11,7 +11,7 @@ use o3::{
     alloc,
     buffer::{pool, write::Sink as _},
 };
-use sark_http::{
+use sark_core::http::{
     field, method,
     payload::response::{Method, status},
     uri::target,

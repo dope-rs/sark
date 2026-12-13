@@ -13,6 +13,7 @@ use crate::common::{
 use dope_quic::{errors::Code, wire::stream::Id};
 use o3::buffer::{resident, storage};
 use sark_core::manifold::stream::Boundary;
+use sark_core::{http::field::metadata::block, literal};
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -25,7 +26,6 @@ use sark_h3::{
     link::{Handoff, Status},
     qpack::{encoder::Encoder, stream::Instruction},
 };
-use sark_http::{field::metadata::block, literal};
 
 #[test]
 fn rank_shift() {

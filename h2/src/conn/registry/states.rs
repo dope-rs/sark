@@ -26,7 +26,7 @@ use o3::{
         queue::links,
     },
 };
-use sark_http::field::metadata::block::{Content, Initial};
+use sark_core::http::field::metadata::block::{Content, Initial};
 
 pub(crate) enum Update {
     Applied,

@@ -12,12 +12,12 @@ pub(super) fn emit_scan(
 ) -> Option<TokenStream> {
     let [tail, suffix, _] = names;
     let miss = fallback.map(|next| {
-        let http = &paths.http;
+        let core = &paths.core;
         quote! {
             let #suffix = if #only {
-                #http::field::scan::Match::find(b'/', #tail)
+                #core::http::field::scan::Match::find(b'/', #tail)
             } else {
-                #http::field::scan::Match::find2(b'/', b'?', #tail)
+                #core::http::field::scan::Match::find2(b'/', b'?', #tail)
             };
             #tail = match #suffix {
                 ::core::option::Option::Some(#suffix) => #suffix.tail(),

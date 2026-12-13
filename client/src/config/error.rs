@@ -4,7 +4,7 @@ use dope::{
 };
 use dope_fiber::reply::layout;
 use o3::{buffer::pool, depot::capacity};
-use sark_http::uri::target;
+use sark_core::http::uri::target;
 
 #[derive(Debug)]
 pub enum Error {

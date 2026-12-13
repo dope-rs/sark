@@ -10,9 +10,7 @@ readme.workspace = true
 license.workspace = true
 
 [dependencies]
-dope-fiber.workspace = true
 sark-core.workspace = true
-sark-http.workspace = true
 dope.workspace = true
 o3.workspace = true
 pin-project.workspace = true

@@ -9,7 +9,7 @@ use crate::common::client::{
     runtime::cases::Request,
 };
 use sark_client::{Error, Safety, config::Config, reply::decode::Policy};
-use sark_http::{method::Method, payload::compress::inflate};
+use sark_core::http::{method::Method, payload::compress::inflate};
 
 const GZIP: &str = "Content-Encoding: gzip\r\n";
 

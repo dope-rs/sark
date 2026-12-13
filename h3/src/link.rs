@@ -5,8 +5,8 @@ use std::num::NonZero;
 
 use dope_quic::wire::stream::Id;
 use o3::buffer::resident;
+use sark_core::http::field::metadata::{block, section::rules};
 use sark_core::manifold::stream::Boundary;
-use sark_http::field::metadata::{block, section::rules};
 
 use crate::conn::{self, event, io};
 

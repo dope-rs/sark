@@ -1,9 +1,9 @@
 use crate::common::headers::{self, Capture};
+use sark_core::http::field::metadata::map::record::Entry;
 use sark_grpc::{
     metadata::{Error, Metadata},
     protocol::{request, response},
 };
-use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn admits_pseudo_values() {

@@ -11,8 +11,8 @@ use o3::{
     },
     mem::{self, slot},
 };
+use sark_core::http::{field::metadata::section::Policy, preface};
 use sark_core::life::session;
-use sark_http::{field::metadata::section::Policy, preface};
 
 use crate::{
     conn,

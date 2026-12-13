@@ -36,11 +36,11 @@ use o3::{
     },
     mem::{self, Rejected, slot},
 };
+use sark_core::http::payload::response::{Encode, bounded, dispatch, encoded, status::Code};
 use sark_h1::{
     pump,
     wire::{self, recv::BODY_CAPACITY},
 };
-use sark_http::payload::response::{Encode, bounded, dispatch, encoded, status::Code};
 
 use crate::common::{Content, GROUP, fields};
 

@@ -1,4 +1,5 @@
 use dope_quic::wire::{stream::Id, varint};
+use sark_core::http::field::metadata::{block, section::rules};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn,
@@ -9,8 +10,6 @@ use sark_h3::{
         output::Content,
     },
 };
-use sark_http::field::metadata::block;
-use sark_http::field::metadata::section::rules;
 
 use crate::common::{conn::next_event, message::promise::Authority};
 

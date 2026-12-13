@@ -9,7 +9,6 @@ use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::conn::egress::metadata::arena;
 use dope::manifold::service::health;
 use dope::net::link::egress;
-use dope_fiber::task::wait;
 use o3::{alloc, buffer::storage::Shared};
 
 use crate::client::{
@@ -22,7 +21,7 @@ pub struct Factory<ID: Identity = KeyTag<0>> {
     pub(super) codec: codec::Codec,
     pub(super) staging: port::Plan<Shared>,
     pub(super) egress: egress::Config,
-    waiter_capacity: wait::Capacity,
+    waits: usize,
     route: PhantomData<fn() -> ID>,
 }
 
@@ -37,7 +36,7 @@ impl<ID: Identity> Factory<ID> {
             codec,
             staging: stage,
             egress,
-            waiter_capacity: wait::Capacity::new(waits),
+            waits,
             route: PhantomData,
         })
     }
@@ -105,7 +104,7 @@ impl<ID: Identity> storage::Build for Factory<ID> {
         Ok(channel::Port {
             codec: self.codec,
             egress: self.egress,
-            shared: channel::SharedState::new(self.waiter_capacity, store.driver()),
+            shared: channel::SharedState::new(self.waits),
             io,
         })
     }

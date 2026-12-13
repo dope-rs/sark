@@ -1,5 +1,12 @@
 use core::mem;
 
+use crate::{
+    http::payload::response::{
+        declared,
+        dispatch::{self, route::PolicyOf},
+    },
+    request,
+};
 use o3::{
     buffer::resident::bound,
     depot::{
@@ -8,17 +15,12 @@ use o3::{
         map::keyed::exact,
     },
 };
-use sark_http::{
-    payload::response::{
-        declared,
-        dispatch::{self, route::PolicyOf},
-    },
-    request,
-};
 
 use crate::{request::Projection, route};
 
 pub mod client;
+pub mod deadline;
+pub mod duplex;
 pub mod lane;
 pub mod schedule;
 pub mod server;

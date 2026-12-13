@@ -2,7 +2,7 @@ use std::{cell::Cell, ops::ControlFlow};
 
 use dope_test::harness::observe::VecCellExt as _;
 use sark::{Guard, Head};
-use sark_http::{o3::buffer::resident::bound, payload::response::status};
+use sark_core::{http::payload::response::status, o3::buffer::resident::bound};
 
 use crate::common::support::Fixed;
 

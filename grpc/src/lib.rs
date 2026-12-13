@@ -1,8 +1,8 @@
 pub use o3;
 use o3::buffer::{pool, storage};
 use o3::depot::arena::slab;
+use sark_core::{http::field, literal};
 use sark_h2::stream;
-use sark_http::{field, literal};
 
 type Key = slab::raw::Packed<stream::Id, stream::Issuer>;
 
@@ -133,7 +133,7 @@ impl Code {
         Self::from_u8(value)
     }
 }
-use sark_http::field::metadata::section::{self, rules};
+use sark_core::http::field::metadata::section::{self, rules};
 
 use crate::protocol::section::PREFIX;
 

@@ -39,20 +39,20 @@ impl Plan {
             Source::Raw {
                 segmented: split, ..
             } => {
-                let http = &paths.http;
+                let core = &paths.core;
                 let owned = if *split {
-                    quote::quote!(::core::option::Option<#http::o3::buffer::segments::raw::Data<'d>>)
+                    quote::quote!(::core::option::Option<#core::o3::buffer::segments::raw::Data<'d>>)
                 } else {
-                    quote::quote!(#http::request::Bytes<'d>)
+                    quote::quote!(#core::request::Bytes<'d>)
                 };
                 Some((owned, quote::quote!(#param)))
             }
             Source::Json(ty) => {
-                let json = &paths.json;
+                let core = &paths.core;
                 named.named.push(syn::parse_quote!(#vis body: #param));
                 Some((
-                    quote::quote!(<#ty as #json::segment::IntoRequest>::Request<'d>),
-                    quote::quote!(<#ty as #json::parsing::Request>::View<'req>),
+                    quote::quote!(<#ty as #core::json::segment::IntoRequest>::Request<'d>),
+                    quote::quote!(<#ty as #core::json::parsing::Request>::View<'req>),
                 ))
             }
             Source::Discarded | Source::AsciiU64(_) => None,
@@ -236,8 +236,6 @@ impl Plan {
         proc_macro2::TokenStream,
     ) {
         let ns_core = &paths.core;
-        let ns_http = &paths.http;
-        let ns_json = &paths.json;
         let parsed = local("__sark_parsed_body");
         let len = local("__sark_body_len");
         let bytes = local("__sark_body_bytes");
@@ -249,19 +247,19 @@ impl Plan {
                     quote::quote!(#loan, #value: ::core::convert::AsRef<[u8]>,),
                     quote::quote!(&#loan mut #value),
                     proc_macro2::TokenStream::new(),
-                    quote::quote!(#ns_json::parsing::Error<'req>),
+                    quote::quote!(#ns_core::json::parsing::Error<'req>),
                     quote::quote! {
                         let #bytes: &'body [u8] =
                             <#value as ::core::convert::AsRef<[u8]>>::as_ref(#input);
                         #length
-                        let #parsed = <#ty as #ns_json::parsing::Request>::decode(#bytes)
+                        let #parsed = <#ty as #ns_core::json::parsing::Request>::decode(#bytes)
                             .map_err(#ns_core::route::Input::Body)?;
                     },
                 )
             }
             Source::Raw { .. } => {
                 let length = has_len.then(|| quote::quote! {
-                    let #len = <#body as #ns_http::payload::response::Body<'d, #ranges>>::len(&#input);
+                    let #len = <#body as #ns_core::http::payload::response::Body<'d, #ranges>>::len(&#input);
                 });
                 (
                     quote::quote!(#body,),
@@ -273,7 +271,7 @@ impl Plan {
             }
             Source::AsciiU64(_) => (
                 quote::quote!(#loan,),
-                quote::quote!(&#loan mut ::core::result::Result<u64, #ns_http::field::text::IntError>),
+                quote::quote!(&#loan mut ::core::result::Result<u64, #ns_core::http::field::text::IntError>),
                 proc_macro2::TokenStream::new(),
                 quote::quote!(::core::convert::Infallible),
                 quote::quote!(let #parsed = *#input;),

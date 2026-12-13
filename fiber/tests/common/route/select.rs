@@ -1,4 +1,4 @@
-use sark_http::payload::response::status;
+use sark_core::http::payload::response::status;
 
 use crate::common::support::Fixed;
 

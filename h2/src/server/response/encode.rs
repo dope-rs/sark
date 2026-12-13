@@ -10,23 +10,25 @@ use crate::{
 };
 use o3::buffer::{hold, segments, storage};
 use sark_core::{
-    life,
-    manifold::{stream::Boundary, task::response::State},
-};
-use sark_http::{
-    field::{self, date},
-    payload::{
-        owned,
-        response::{
-            Body, Destination, Encoded, Method,
-            dispatch::{self, chunk::Chunk, route::PolicyOf},
-            encoded,
-            status::Code,
+    http::{
+        field::{self, date},
+        payload::{
+            owned,
+            response::{
+                Body, Destination, Encoded, Method,
+                dispatch::{self, chunk::Chunk, route::PolicyOf},
+                encoded,
+                status::Code,
+            },
         },
+    },
+    life,
+    manifold::{
+        stream::Boundary,
+        task::{StreamSlot, response::State},
     },
     request,
 };
-use sark_task::StreamSlot;
 use std::time::Instant;
 
 type Native<'a, 'd> = (streams::Egress<'a, 'd, Plan>, crate::Key);

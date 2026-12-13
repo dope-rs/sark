@@ -19,13 +19,13 @@ use dope::{
 };
 use dope_test::harness::signals::Progress;
 use o3::base::cell::region::Seed;
+use sark_core::http::payload::response::status;
 use sark_core::{
-    deadline,
     life::{self, audit, mode::Observed},
+    manifold::deadline,
 };
 use sark_fiber::{Config, server::Build};
 use sark_h1::server::run;
-use sark_http::payload::response::status;
 
 use crate::common::{
     Topology,

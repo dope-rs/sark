@@ -11,8 +11,8 @@ use dope::{
 };
 use o3::alloc;
 use sark_core::{
-    deadline::{config, timeline},
     life::{self, exchange},
+    manifold::deadline::{config, timeline},
 };
 
 use crate::server::deadline;

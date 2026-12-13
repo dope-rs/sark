@@ -3,7 +3,7 @@ use core::num::NonZero;
 
 use dope_quic::wire::varint;
 use o3::buffer::write::Sink;
-use sark_http::field::metadata::integer;
+use sark_core::http::field::metadata::integer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 /// Exact decoder-stream capacity shortage.

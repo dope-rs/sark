@@ -2,7 +2,7 @@ use crate::common::{
     conn::{build::Fields as _, next_event},
     message::{Frame as _, promise::Authority},
 };
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use dope_quic::{errors::Code, wire::stream::Id};
 use sark_core::manifold::stream::Boundary;

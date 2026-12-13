@@ -6,8 +6,6 @@ use proc_macro2::Span;
 #[derive(Clone, Copy)]
 pub(crate) enum Requirement {
     Portable,
-    Json,
-    Http,
     Fiber(bool),
 }
 
@@ -15,10 +13,6 @@ pub(crate) enum Requirement {
 pub(crate) enum H1<'a> {
     Available(Option<&'a proc_macro2::TokenStream>),
     Missing,
-}
-
-pub(crate) fn optional(package: &str) -> syn::Result<Option<syn::Path>> {
-    path(package, lookup(package)?)
 }
 
 fn lookup(package: &str) -> syn::Result<Option<FoundCrate>> {
@@ -71,8 +65,8 @@ fn lookup(package: &str) -> syn::Result<Option<FoundCrate>> {
     }
 }
 
-fn path(package: &str, found: Option<FoundCrate>) -> syn::Result<Option<syn::Path>> {
-    let name = match found {
+fn optional(package: &str) -> syn::Result<Option<syn::Path>> {
+    let name = match lookup(package)? {
         Some(FoundCrate::Itself) => package.replace('-', "_"),
         Some(FoundCrate::Name(name)) => name,
         None => return Ok(None),

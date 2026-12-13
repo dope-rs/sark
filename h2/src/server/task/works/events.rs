@@ -17,13 +17,15 @@ use dope::{
 use o3::depot::array::Index;
 use sark_core::{
     body::credit,
-    deadline::control::Transitions,
+    http::{
+        field::metadata::section::{rules, state::decode::Head},
+        owner::cause,
+    },
     life::{self, Mode as _, exchange},
-    manifold::{schedule::seat::Occupied, server::drain::Events, stream::Boundary},
-};
-use sark_http::{
-    field::metadata::section::{rules, state::decode::Head},
-    owner::cause,
+    manifold::{
+        deadline::control::Transitions, schedule::seat::Occupied, server::drain::Events,
+        stream::Boundary,
+    },
 };
 use std::{convert::Infallible, ops::ControlFlow};
 

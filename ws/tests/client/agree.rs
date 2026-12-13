@@ -1,8 +1,4 @@
-use crate::common::client::Failure;
-use crate::common::client::Goal;
-use crate::common::client::Probe;
-use dope::{core::dope_sys::thread, runtime::process};
-use dope_test::reclaim;
+use sark_core::http::field;
 use sark_ws::{
     client::{self, headers},
     upgrade::{self, Negotiation},
@@ -26,39 +22,39 @@ fn reject_negotiation() {
 }
 
 #[test]
-fn handshake_error_survives() -> Result<(), Failure> {
-    use std::{io::Read as _, net::TcpListener, time::Duration};
+fn config_rejects_injection() {
+    use client::{Config, Error};
+    let endpoint = |host| Config::new(host, "/ws").expect("endpoint");
+    let invalid = field::Error::InvalidByte { index: 1, byte: 0 };
+    assert!(matches!(
+        endpoint("127.0.0.1").user_agent("a\0b"),
+        Err(Error::Agent(error)) if error == invalid
+    ));
+    assert!(matches!(
+        endpoint("127.0.0.1").with_header("X-Probe", "a\0b"),
+        Err(Error::Header(headers::Error::Value(error))) if error == invalid
+    ));
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
-    let address = listener.local_addr().expect("peer address");
-    let peer = move || {
-        let (mut stream, _) = listener.accept().expect("accept client");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("read timeout");
-        assert_eq!(stream.read(&mut [0; 1]).expect("closed handshake"), 0);
-    };
-    thread::Join::scope(peer, process::STACK, |_| {
-        let config = client::Config::new("localhost", "/");
-        let config = config.expect("endpoint");
-        let probe = Probe::new(address, config)
-            .with_headers(vec![("X-Large".into(), "x".repeat(16 * 1024))]);
-        let probe = probe.expect("headers");
-        let mut retired = reclaim::Events::default();
-        let seen = probe.run(Goal::Close, &mut retired)?;
-        retired.assert_stop();
+    let host = "safe.example\r\nX-Injected: yes";
+    let second = "/ws\r\n\r\nGET /second";
+    assert!(matches!(Config::new(host, "/ws"), Err(Error::Target(_))));
+    assert!(matches!(
+        endpoint("safe.example").with_host(host),
+        Err(Error::Target(_))
+    ));
+    for path in [
+        "/ws HTTP/1.1\r\nHost: injected.example",
+        second,
+        "https://other.example/ws",
+        "*",
+    ] {
         assert!(matches!(
-            seen.close(),
-            Some(client::CloseReason::Handshake(client::Error::Header(
-                headers::Error::Length {
-                    additional: 16384,
-                    maximum: 16384,
-                    ..
-                }
-            )))
+            Config::new("safe.example", path),
+            Err(Error::Origin(_))
         ));
-        Ok::<_, Failure>(())
-    })
-    .expect("peer")?;
-    Ok(())
+    }
+    assert!(matches!(
+        endpoint("safe.example").with_path(second),
+        Err(Error::Origin(_))
+    ));
 }

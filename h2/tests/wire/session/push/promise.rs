@@ -9,15 +9,15 @@ use crate::common::{
 };
 use o3::buffer::storage::Shared;
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::metadata::{block::Response, map::record::Entry, section::rules},
+    literal,
+};
 use sark_h2::{
     Endpoint,
     conn::{Association, Error, Protocol, config::Config, event::Event, machine::Connection},
     frame::{Ack, Block, numbers::ErrorCode},
     stream::{Id, State},
-};
-use sark_http::{
-    field::metadata::{block::Response, map::record::Entry, section::rules},
-    literal,
 };
 
 type Client<'d> = Connection<'d, Response, rules::RetainRaw, Shared, Authority>;

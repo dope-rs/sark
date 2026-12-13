@@ -1,7 +1,7 @@
 use core::mem;
 
 use o3::{alloc, buffer::write::consume};
-use sark_http::{
+use sark_core::http::{
     field::metadata::hpack::huffman::source, payload::compress::dynamic::table::delta::buffer,
 };
 

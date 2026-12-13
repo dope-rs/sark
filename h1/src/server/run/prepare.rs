@@ -1,6 +1,6 @@
 use dope::net;
 
-use sark_http::field::date;
+use sark_core::http::field::date;
 
 /// Failure while allocating one driver-local HTTP/1 slot.
 #[derive(Debug)]

@@ -14,6 +14,13 @@ use sark_core::manifold::{
     client::event::{self, Classify as _},
     stream::Boundary,
 };
+use sark_core::{
+    http::field::metadata::{
+        block::{Plan, Response},
+        map::record::Entry,
+    },
+    request,
+};
 use sark_h2::{
     conn::{
         Error, Protocol,
@@ -25,8 +32,6 @@ use sark_h2::{
     stream,
     stream::Id,
 };
-use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::{field::metadata::map::record::Entry, request};
 
 #[test]
 fn rejects_unpromised() {

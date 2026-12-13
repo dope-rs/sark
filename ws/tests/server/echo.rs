@@ -7,7 +7,7 @@ use o3::buffer::{
     segments::raw::Data,
     write::{Sink as _, raw::Slice},
 };
-use sark_core::duplex::{Directive, Session as _, machine};
+use sark_core::manifold::duplex::{Directive, Session as _, machine};
 use sark_ws::server::{Error, Response, Session};
 
 fn check_output<'a>(

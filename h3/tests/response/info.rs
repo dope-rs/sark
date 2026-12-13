@@ -1,5 +1,5 @@
+use sark_core::http::field::metadata::block;
 use sark_h3::{conn::Error, frame};
-use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},

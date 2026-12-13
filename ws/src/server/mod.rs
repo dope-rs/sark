@@ -1,5 +1,5 @@
 use o3::buffer::bytes::window::Snapshot;
-use sark_core::duplex;
+use sark_core::manifold::duplex;
 
 use crate::inbound;
 

@@ -1,7 +1,7 @@
 use dope::core::Errno;
 use o3::{alloc, buffer::pool, depot::heap::packed};
+use sark_core::http::payload::compress::dynamic::plan;
 use sark_core::manifold::lane::limits;
-use sark_http::payload::compress::dynamic::plan;
 
 use crate::{
     conn::options::{Cause, Resource},

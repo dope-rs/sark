@@ -3,7 +3,7 @@ use o3::{
     base::cell::region,
     buffer::{self, resident, storage},
 };
-use sark_http::{
+use sark_core::http::{
     h1::head::response::Coding,
     payload::compress::inflate::{self, Checked},
 };

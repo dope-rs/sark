@@ -86,7 +86,6 @@ fn h3_entry(
     let spec = context.plan.spec;
     let names = &spec.state_generics;
     let core = &paths.core;
-    let http = &paths.http;
     let state = spec.state.ty();
     let route = &item.entry.route;
     let schema = &item.schema;
@@ -142,7 +141,7 @@ fn h3_entry(
             let #head = match #native.encoder(
                 #root.id(),
                 #root.method(),
-                #http::o3::mem::slot::Vacant::new(&mut #initial),
+                #core::o3::mem::slot::Vacant::new(&mut #initial),
                 #core::manifold::task::response::State::Complete(#core::life::Outcome::Rejected),
             ).admit::<#schema, #guard, #state>(#head, &#method, #this)
             {
@@ -176,7 +175,7 @@ fn h3_entry(
         serve::Mode::Duplex { .. } => quote! {
             drop(#head);
             #root.vacant().status(
-                #http::payload::response::status::Code::INTERNAL_SERVER_ERROR,
+                #core::http::payload::response::status::Code::INTERNAL_SERVER_ERROR,
                 #native,
             )
         },

@@ -24,25 +24,27 @@ use o3::buffer::{
     segments, storage,
 };
 use sark::{Guard, Head};
-use sark_core::{body, duplex};
-use sark_fiber::files::body::Body;
-use sark_h3::frame;
-use sark_http::{
-    field, literal,
-    method::Method,
-    payload::{
-        Kind,
-        response::{
-            self, Encoded, Output,
-            dispatch::{
-                Emit, Polled, Stream, Transaction,
-                chunk::{self, Chunk},
+use sark_core::{body, manifold::duplex};
+use sark_core::{
+    http::{
+        field,
+        method::Method,
+        payload::{
+            Kind,
+            response::{
+                self, Encoded, Output,
+                dispatch::{
+                    Emit, Polled, Stream, Transaction,
+                    chunk::{self, Chunk},
+                },
+                encoded, exact, headers, status,
             },
-            encoded, exact, headers, status,
         },
     },
-    request,
+    literal, request,
 };
+use sark_fiber::files::body::Body;
+use sark_h3::frame;
 
 use crate::common::chunks::{Chunks, Trace};
 use crate::common::h3::proof::{
@@ -234,7 +236,7 @@ impl<'state> Guard<State<'state>> for Deny {
     }
 }
 
-#[sark_json::json(try_encode)]
+#[sark_core::json(try_encode)]
 pub(crate) struct JsonOutput<'d> {
     pub(crate) value: request::Bytes<'d>,
 }

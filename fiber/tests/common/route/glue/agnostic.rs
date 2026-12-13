@@ -1,7 +1,9 @@
-use sark_http::{
-    field::{Entry, Lower, Pseudo, Value, head},
+use sark_core::{
+    http::{
+        field::{Entry, Lower, Pseudo, Value, head},
+        payload::response::status,
+    },
     literal,
-    payload::response::status,
 };
 
 use crate::common::support::Text;

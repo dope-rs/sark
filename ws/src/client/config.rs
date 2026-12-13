@@ -1,7 +1,7 @@
 use std::{borrow::Cow, num};
 
 use o3::{alloc::Global, base::time::Positive};
-use sark_http::{field, uri::target};
+use sark_core::http::{field, uri::target};
 
 use crate::client::{self, headers};
 

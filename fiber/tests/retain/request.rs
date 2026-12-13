@@ -7,6 +7,7 @@ use o3::{
     buffer::{Residency as _, resident, segments, storage},
     mem::{Rejected, slot},
 };
+use sark_core::request::{Fields, Seq};
 use sark_core::{
     body::{
         admit::{Length, Plan, Retention},
@@ -15,11 +16,8 @@ use sark_core::{
     },
     route::Own,
 };
+use sark_h1::http::chunk::Limit;
 use sark_h1::{View, wire::read::Chunked};
-use sark_http::{
-    h1::chunk::Limit,
-    request::{Fields, Seq},
-};
 use std::{mem::MaybeUninit, num::NonZero, task::Poll};
 
 type Whole<'d> = <WholeReq<'static> as Own<'d>>::Codec;

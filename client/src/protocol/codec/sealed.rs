@@ -4,7 +4,7 @@ use o3::{
     buffer::{self, hold, resident, storage::Shared},
     mem::slot,
 };
-use sark_http::h1::head::{self, response};
+use sark_core::http::h1::head::{self, response};
 
 use crate::protocol::{Error, codec::Storage};
 

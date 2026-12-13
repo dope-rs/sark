@@ -3,8 +3,8 @@ use dope::manifold::client::app::request;
 use dope::net::link::egress::data::pair;
 use o3::base::Either;
 use o3::buffer::{pool, resident, segments, storage::Shared};
+use sark_core::http::field::metadata::block::Response;
 use sark_h2::conn::machine;
-use sark_http::field::metadata::block::Response;
 use std::convert::Infallible;
 
 type Output<'d> = Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>;

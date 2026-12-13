@@ -36,10 +36,18 @@ use dope_test::{
     reclaim,
 };
 use sark_core::{
-    deadline::{config::Config, control},
-    life,
-    life::mode::{self, Observed},
-    manifold::stream::Boundary,
+    http::field::{self, Lower, Value, metadata::block::Response},
+    literal,
+};
+use sark_core::{
+    life::{
+        self,
+        mode::{self, Observed},
+    },
+    manifold::{
+        deadline::{config::Config, control},
+        stream::Boundary,
+    },
 };
 use sark_h2::{
     conn::{self, config, machine::Connection},
@@ -50,9 +58,6 @@ use sark_h2::{
     },
     stream,
 };
-use sark_http::field::metadata::block::Response;
-use sark_http::field::{self, Lower, Value};
-use sark_http::literal;
 
 use crate::common::h2::{apps::*, facts::*, peer::Peer, *};
 

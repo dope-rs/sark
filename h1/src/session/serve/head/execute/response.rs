@@ -18,12 +18,12 @@ use dope::{
     },
 };
 use o3::buffer::write::Sink;
+use sark_core::http::payload::{fixed, response::dispatch};
 use sark_core::life::{
     self, exchange,
     response::{Capture, Record},
     sequence,
 };
-use sark_http::payload::{fixed, response::dispatch};
 
 fn advance<'a, 'c, 'f, 'd, const HEAD: bool, K: Copy, A, S, T: switch::Engine<'d>, C>(
     turn: &mut serve::Turn<'_, 'd, A, S, T, C, K>,

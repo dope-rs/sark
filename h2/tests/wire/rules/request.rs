@@ -6,6 +6,9 @@ use crate::common::{
         session::{Frame, Wire},
     },
 };
+use sark_core::http::field::metadata::{
+    block::Plan, lower::Error::SinkProgress, map::record::Entry, strings::Encoding,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{Error::Header, event::Event},
@@ -15,10 +18,6 @@ use sark_h2::{
     conn::{config::Config, machine::Connection},
     frame::{Block, numbers::ErrorCode},
 };
-use sark_http::field::metadata::block::Plan;
-use sark_http::field::metadata::lower::Error::SinkProgress;
-use sark_http::field::metadata::map::record::Entry;
-use sark_http::field::metadata::strings::Encoding;
 use std::num::NonZero;
 
 #[test]

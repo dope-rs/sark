@@ -2,7 +2,7 @@ use o3::buffer::{
     storage::{self, NonEmpty, Shared},
     write::{self, consume::Consume as _},
 };
-use sark_core::duplex::Directive;
+use sark_core::manifold::duplex::Directive;
 
 use crate::{
     fragment, frame, inbound,

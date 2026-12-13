@@ -11,7 +11,7 @@ use o3::{
     },
     depot::{capacity::Count, map},
 };
-use sark_http::{
+use sark_core::http::{
     field::metadata::{block, section::rules},
     payload::compress::dynamic::{self, hash},
 };

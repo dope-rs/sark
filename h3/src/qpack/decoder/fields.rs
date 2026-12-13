@@ -1,7 +1,7 @@
 use core::marker::PhantomData;
 
 use o3::buffer::{pool, write};
-use sark_http::field::{
+use sark_core::http::field::{
     Indexing,
     metadata::{
         block, lower,

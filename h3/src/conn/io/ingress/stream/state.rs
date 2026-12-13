@@ -1,8 +1,6 @@
 use core::ops::ControlFlow;
 use dope_quic::wire::{stream::Id, varint::VarInt};
-use sark_core::manifold::stream::Boundary;
-use sark_http::{
-    self,
+use sark_core::http::{
     field::metadata::{
         block::{self, Response},
         section::{
@@ -12,6 +10,7 @@ use sark_http::{
     },
     payload::response::Method,
 };
+use sark_core::manifold::stream::Boundary;
 
 use crate::{
     conn,

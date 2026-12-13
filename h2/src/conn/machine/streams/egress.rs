@@ -10,8 +10,8 @@ use crate::{
     stream,
 };
 use core::ops::ControlFlow;
+use sark_core::http::field;
 use sark_core::{life, manifold::stream::Boundary};
-use sark_http::field;
 
 #[repr(transparent)]
 pub struct Egress<'a, 'd, R: Initial> {

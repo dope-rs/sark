@@ -23,7 +23,6 @@ pub(super) struct Bounds {
 impl Http {
     pub(super) fn bounds(self, paths: &Paths, plan: &ProtocolPlan<'_>) -> Bounds {
         let core = &paths.core;
-        let http = &paths.http;
         let fiber = &paths.fiber;
         let state = plan.spec.state.ty();
         let [env, value, frame, window] = plan.spec.state_generics.lives([
@@ -54,9 +53,9 @@ impl Http {
                     let bound = &inline.bound;
                     makers.extend(quote! {
                         #request: #owned,
-                        #output: #http::payload::response::dispatch::Emit<'d, 'd, #route, #ranges,
-                            Kind = #http::payload::response::dispatch::Sync,
-                            Stream = #http::payload::response::dispatch::Never, Bound = #bound>,
+                        #output: #core::http::payload::response::dispatch::Emit<'d, 'd, #route, #ranges,
+                            Kind = #core::http::payload::response::dispatch::Sync,
+                            Stream = #core::http::payload::response::dispatch::Never, Bound = #bound>,
                     });
                     quote!(#output)
                 } else {

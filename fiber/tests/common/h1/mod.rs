@@ -8,10 +8,8 @@ pub mod ws;
 
 use core::{cell::Cell, convert::Infallible, marker::PhantomData};
 
-use sark_fiber::{
-    driver::route::{Identity, KeyTag},
-    sark_http::payload::response::status::Code,
-};
+use sark_core::http::payload::response::status::Code;
+use sark_fiber::driver::route::{Identity, KeyTag};
 
 use crate::common::support::Fixed;
 
@@ -75,7 +73,7 @@ sark_fiber::define_route! {
     }
 }
 
-use sark_fiber::sark_core::duplex;
+use sark_core::manifold::duplex;
 
 pub struct Session<'a, ID, const N: usize = 0>(
     [(&'a Cell<usize>, &'a [u8]); N],

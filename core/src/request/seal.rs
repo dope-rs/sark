@@ -1,5 +1,7 @@
-use crate::request::{Values, Wire};
-use sark_http::field::metadata::packed;
+use crate::{
+    http::field::metadata::packed,
+    request::{Values, Wire},
+};
 
 pub trait Seal {}
 

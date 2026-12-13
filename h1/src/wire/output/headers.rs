@@ -2,19 +2,21 @@ use crate::wire::output::{Error, sealed::head::grouped};
 use crate::wire::response::{self, Context, Writer, framing};
 use core::marker::PhantomData;
 use o3::buffer::write;
-use sark_http::payload::response::dispatch::route::PolicyOf;
-use sark_http::{
-    field::{self, Lower, date::Value},
-    h1::head::{line::Version, request::Coding},
-    literal,
-    payload::{
-        compress,
-        response::{
-            Content,
-            headers::{self, Application},
-            status::Code,
+use sark_core::{
+    http::{
+        field::{self, Lower, date::Value},
+        h1::head::{line::Version, request::Coding},
+        payload::{
+            compress,
+            response::{
+                Content,
+                dispatch::route::PolicyOf,
+                headers::{self, Application},
+                status::Code,
+            },
         },
     },
+    literal,
 };
 
 struct GzipHeader;

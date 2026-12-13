@@ -33,8 +33,8 @@ use dope_test::{
 use o3::base::{cell::region::Seed, time::Positive};
 use sark_core::{
     body,
-    deadline::{self, config},
     life::{mode, session::Config},
+    manifold::deadline::{self, config},
 };
 use sark_h1::{
     server::run,
@@ -45,7 +45,7 @@ use sark_h1::{
 fn retires_body() {
     use o3::{alloc, buffer::segments::assembly};
     use sark_core::body::ingress;
-    use sark_http::h1::chunk;
+    use sark_h1::http::chunk;
 
     reject_body(
         MALFORMED_CHUNK,

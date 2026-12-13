@@ -1,16 +1,18 @@
 use crate::wire::Failure;
 use o3::buffer::{storage, write};
-use sark_core::life::response::{Capture, Record};
-use sark_http::payload::response::dispatch::route::PolicyOf;
-use sark_http::{
+use sark_core::http::{
     h1::head::request::Coding,
     owner::evidence,
     payload::{
         compress::{self, Compression, Gzip},
         fixed,
-        response::{Encode, dispatch},
+        response::{
+            Encode,
+            dispatch::{self, route::PolicyOf},
+        },
     },
 };
+use sark_core::life::response::{Capture, Record};
 
 mod error;
 mod grant;
@@ -32,7 +34,7 @@ pub enum Written<'d, I, N: Grant> {
 }
 
 fn external(base: usize, len: usize, body: impl Encode) -> Result<storage::Exact, Error> {
-    use sark_http::payload::response::Encoded;
+    use sark_core::http::payload::response::Encoded;
 
     if base.checked_add(len).is_none() {
         return Err(Error::Overflow { base, added: len });

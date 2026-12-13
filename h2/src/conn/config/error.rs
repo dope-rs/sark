@@ -1,8 +1,8 @@
 use std::num;
 
 use o3::buffer::{bytes::window::reserve, hold::limits, pool};
+use sark_core::http::payload::compress::dynamic::plan;
 use sark_core::manifold::lane::limits::Bound;
-use sark_http::payload::compress::dynamic::plan;
 
 use crate::{
     conn::{

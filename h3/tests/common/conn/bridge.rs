@@ -1,4 +1,4 @@
-use sark_http::field::metadata::{block, section::rules::RetainRaw};
+use sark_core::http::field::metadata::{block, section::rules::RetainRaw};
 use std::{fmt, net::Ipv4Addr, time::Instant};
 
 use dope_quic::{

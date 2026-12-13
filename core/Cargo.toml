@@ -13,8 +13,12 @@ license.workspace = true
 dope-manifold.workspace = true
 dope-core.workspace = true
 dope-net.workspace = true
-sark-http.workspace = true
-sark-json.workspace = true
+dope-runtime.workspace = true
+libdeflate-sys = "=1.27.0"
+memchr = "=2.8.3"
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+ryu = "1.0.23"
+sark-gen.workspace = true
 o3.workspace = true
 pin-project.workspace = true
 

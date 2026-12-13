@@ -73,12 +73,12 @@ pub(crate) fn build(
     attrs: &Attrs,
 ) -> proc_macro2::TokenStream {
     use quote::quote;
-    let ns_http = &paths.http;
+    let ns_core = &paths.core;
     let max = match &attrs.max_body {
         Some(value) => quote!(#value),
         None => quote!(1024 * 1024),
     };
-    let route = quote!(#ns_http::payload::response::dispatch::route);
+    let route = quote!(#ns_core::http::payload::response::dispatch::route);
     let mode = match output {
         Some(_) if !attrs.gzip => quote!(#route::Mode::Plain),
         Some(_) if attrs.required_gzip => quote!(#route::Mode::RequiredGzip),
@@ -87,16 +87,16 @@ pub(crate) fn build(
             let lifetime = syn::Lifetime::new("'static", proc_macro2::Span::call_site());
             let ty = Lifetimes::new(output).response(&lifetime, None, &[]);
             let emit = quote! {
-                <#ty as #ns_http::payload::response::dispatch::Emit<'static, 'static, #name>>
+                <#ty as #ns_core::http::payload::response::dispatch::Emit<'static, 'static, #name>>
             };
             quote! {
                 match #emit::BODY {
-                    #ns_http::payload::Kind::Inline
-                        if #emit::MAX_LEN < <#ns_http::payload::compress::Gzip
-                            as #ns_http::payload::compress::Compression>::OPTIONAL_MIN =>
+                    #ns_core::http::payload::Kind::Inline
+                        if #emit::MAX_LEN < <#ns_core::http::payload::compress::Gzip
+                            as #ns_core::http::payload::compress::Compression>::OPTIONAL_MIN =>
                         #route::Mode::Plain,
-                    #ns_http::payload::Kind::Inline => #route::Mode::Gzip,
-                    #ns_http::payload::Kind::Static | #ns_http::payload::Kind::Stream =>
+                    #ns_core::http::payload::Kind::Inline => #route::Mode::Gzip,
+                    #ns_core::http::payload::Kind::Static | #ns_core::http::payload::Kind::Stream =>
                         #route::Mode::Plain,
                 }
             }
@@ -104,9 +104,9 @@ pub(crate) fn build(
         None => quote!(#route::Mode::Plain),
     };
     let stamp = if attrs.date {
-        quote!(#ns_http::field::date::Stamp)
+        quote!(#ns_core::http::field::date::Stamp)
     } else {
-        quote!(#ns_http::field::date::Omit)
+        quote!(#ns_core::http::field::date::Omit)
     };
     quote! {
         impl #params #name {

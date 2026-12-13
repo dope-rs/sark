@@ -155,7 +155,8 @@ fn streaming_body_until_eof() -> Result<(), peer::Run> {
 #[test]
 fn exact_framing_failures() -> Result<(), peer::Run> {
     use sark_client::{Error::Protocol, protocol::Error};
-    use sark_http::h1::{chunk, codec::decode::chunks, head::Boundary};
+    use sark_core::http::h1::head::Boundary;
+    use sark_h1::http::{chunk, codec::decode::chunks};
 
     let wires: [&[u8]; 6] = [
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",

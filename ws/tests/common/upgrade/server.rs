@@ -1,4 +1,4 @@
-use sark_http::h1::head::{Admission as _, Limit, ParseError, request::scan};
+use sark_core::http::h1::head::{Admission as _, Limit, ParseError, request::scan};
 use sark_ws::upgrade::{self, request::Admission};
 
 #[derive(Debug, PartialEq, Eq)]

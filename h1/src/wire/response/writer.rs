@@ -4,11 +4,10 @@ use o3::buffer::{
     self,
     write::{self, Init as _, Sink as _, consume},
 };
-use sark_http::payload::response::dispatch::route::PolicyOf;
-use sark_http::{
+use sark_core::http::{
     field::{self, Lower, date::Value},
     h1::head::line::Version,
-    payload::response::{headers, status::Code},
+    payload::response::{dispatch::route::PolicyOf, headers, status::Code},
 };
 
 use crate::wire::response::{Context, Count, Error, consts, count_field};

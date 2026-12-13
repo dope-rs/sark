@@ -1,6 +1,6 @@
 use dope_quic::wire::varint;
 use o3::buffer::{storage::inline, write};
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use crate::{
     conn,

@@ -2,12 +2,12 @@ use crate::common::conn::bridge::Pair;
 use dope_quic::wire::stream::Id;
 use dope_test::setup::Clock;
 use o3::base::time::Positive;
+use sark_core::http::field::metadata::block;
 use sark_core::life::session::Config;
 use sark_h3::manifold::{
     Session,
     server::rotation::{Drain, Expired, Failure, State},
 };
-use sark_http::field::metadata::block;
 
 #[test]
 fn closes_once() {

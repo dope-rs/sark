@@ -4,7 +4,7 @@ use crate::{Failure, Safety, exchange::timeout, reply};
 use dope::core::driver::schedule::clock::Check;
 use dope_fiber::task::{Fiber, PollFn, context::Context, time::budget};
 use reply::decode::Decoder;
-use sark_http::payload::compress::inflate::Checked;
+use sark_core::http::payload::compress::inflate::Checked;
 
 pub(in crate::exchange) fn scoped<'app, 'd, E>(
     decoder: &'app Decoder<'d>,

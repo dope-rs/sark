@@ -1,6 +1,6 @@
 use dope::core::Errno;
 use o3::alloc;
-use sark_http::payload::compress::dynamic::{plan, table::delta::buffer};
+use sark_core::http::payload::compress::dynamic::{plan, table::delta::buffer};
 
 #[derive(Debug)]
 pub enum Error {

@@ -1,6 +1,6 @@
 use crate::common::hpack::{GET, SHORTEST_LITERALS};
+use sark_core::http::field::{Indexing, metadata::map::record::Entry};
 use sark_h2::hpack::encode::{Encoder, Mode};
-use sark_http::field::{Indexing, metadata::map::record::Entry};
 
 #[test]
 fn never_existing_matches() {

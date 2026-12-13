@@ -13,7 +13,7 @@ use dope::net::link::egress::data;
 use dope::net::{Listen, Transport};
 
 use crate::server::run::Root;
-use sark_http::field::date;
+use sark_core::http::field::date;
 
 type Service<'watch, 'w, 'd, Date, ID, A, E> =
     Root<'w, 'd, Date, listener::Listener<'watch, 'w, 'd, topology::Bundle<ID, A, E>>>;

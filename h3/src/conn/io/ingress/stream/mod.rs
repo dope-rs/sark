@@ -1,6 +1,6 @@
 use dope_quic::wire::stream::{Direction, Id};
+use sark_core::http::field::metadata::{block, section::rules};
 use sark_core::manifold::stream::Boundary;
-use sark_http::field::metadata::{block, section::rules};
 
 mod control;
 mod decoder;

@@ -22,7 +22,7 @@ pub(super) fn scalar(
     index: usize,
     request: bool,
 ) -> syn::Result<TokenStream> {
-    let ns_json = &paths.json;
+    let ns_core = &paths.core;
     let name = &field.name;
     let class = scalar::Classified::of(&field.ty)?;
     let decode = match class.scalar {
@@ -40,9 +40,9 @@ pub(super) fn scalar(
         }
         scalar::Scalar::Token => {
             if field.mode.plain && !field.mode.raw {
-                quote::quote!(#ns_json::Token::plain(value))
+                quote::quote!(#ns_core::json::Token::plain(value))
             } else {
-                quote::quote!(#ns_json::Token::raw(value))
+                quote::quote!(#ns_core::json::Token::raw(value))
             }
         }
         scalar::Scalar::F64
@@ -81,7 +81,7 @@ pub(super) fn scalar(
     } else {
         quote::quote! {
             let ::core::option::Option::Some(value) = (#selected) else {
-                break '__field ::core::result::Result::Err(#ns_json::parsing::Error::Missing(#name));
+                break '__field ::core::result::Result::Err(#ns_core::json::parsing::Error::Missing(#name));
             };
             #decode
         }
@@ -96,7 +96,7 @@ pub(super) fn release(
     values: [TokenStream; 2],
     context: &TokenStream,
 ) -> [TokenStream; 2] {
-    let ns_json = &paths.json;
+    let ns_core = &paths.core;
     if field.mode.seq && !field.mode.nested {
         return values.map(|value| {
             quote::quote! {
@@ -114,9 +114,9 @@ pub(super) fn release(
         });
     }
     let release = if field.mode.seq {
-        quote::quote!(#ns_json::segment::Nested::<_, #context>::retire)
+        quote::quote!(#ns_core::json::segment::Nested::<_, #context>::retire)
     } else {
-        quote::quote!(<#ty as #ns_json::segment::Decode<#context>>::release)
+        quote::quote!(<#ty as #ns_core::json::segment::Decode<#context>>::release)
     };
     values.map(|value| {
         quote::quote! {
@@ -152,7 +152,7 @@ pub(super) fn tree(paths: &Paths, leaves: &mut [Tree]) -> Tree {
         step: last,
         release: r,
     } = tree(paths, right);
-    let ns_json = &paths.json;
+    let ns_core = &paths.core;
     let release = match (l.is_empty(), r.is_empty()) {
         (true, true) => TokenStream::new(),
         (false, true) => quote::quote! { let place = place.split().0; #l },
@@ -168,8 +168,8 @@ pub(super) fn tree(paths: &Paths, leaves: &mut [Tree]) -> Tree {
         pattern: quote::quote!((#p, #q)),
         step: quote::quote! {
             match place.select() {
-                #ns_json::o3::base::Either::Left(place) => { #first }
-                #ns_json::o3::base::Either::Right(place) => { #last }
+                #ns_core::o3::base::Either::Left(place) => { #first }
+                #ns_core::o3::base::Either::Right(place) => { #last }
             }
         },
         release,

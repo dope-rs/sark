@@ -4,19 +4,19 @@ use o3::buffer::{
     storage::{self, Shared},
     write::{self, Sink as _, consume},
 };
-use sark::http::{
+use sark::core::http::{
     field::{self, Lower, Value},
     payload::{
-        fixed, response,
+        fixed,
         response::{
-            Encoded,
+            self, Encoded,
             dispatch::{Never, Transaction},
             encoded, exact, headers,
             status::{self, Code},
         },
     },
 };
-use sark_json::writing::{Size, TryEncode};
+use sark_core::json::writing::{Size, TryEncode};
 
 #[derive(Debug)]
 pub enum Error {
@@ -169,7 +169,7 @@ pub struct RawReply<'req> {
     pub owned: Value<storage::Shared>,
 }
 
-#[sark_json::json(try_encode)]
+#[sark_core::json(try_encode)]
 pub struct Body {
     pub ok: bool,
     pub value: u64,

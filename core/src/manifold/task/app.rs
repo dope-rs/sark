@@ -1,10 +1,10 @@
 use std::{fmt, pin::Pin};
 
+use crate::http::field::metadata::section::rules;
 use dope_core::driver::schedule::ready::node::owner;
 use o3::buffer::resident::bound;
-use sark_http::field::metadata::section::rules;
 
-use crate::duplex;
+use crate::manifold::duplex;
 
 pub trait Spec<'d>: duplex::Application<'d> + Sized {
     type Plan: rules::Policy;

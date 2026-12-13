@@ -35,12 +35,15 @@ use dope::{
     net::link::egress::data,
 };
 use sark_core::{
-    deadline::{
-        Scheduled,
-        control::{self, State as _},
-    },
     life::session::report::{Report, Scope},
-    manifold::{schedule, server::drain},
+    manifold::{
+        deadline::{
+            Scheduled,
+            control::{self, State as _},
+        },
+        schedule,
+        server::drain,
+    },
 };
 
 type Context<'a, 'w, 'd, ID, A, W, B, M> = conn::Ctx<

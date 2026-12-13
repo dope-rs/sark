@@ -1,7 +1,10 @@
 use std::{convert::Infallible, ops::ControlFlow};
 
+use crate::{
+    http::{method::Method, payload::response::dispatch},
+    request::Form,
+};
 use o3::{base::Either, buffer::resident::bound};
-use sark_http::{method::Method, payload::response::dispatch, request::Form};
 
 /// A protocol-neutral view of a routed request head.
 #[derive(Clone, Copy)]

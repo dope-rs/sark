@@ -1,8 +1,12 @@
-use dope::core::driver::{route::Identity, schedule::ready::wake::queue};
-use dope_fiber::task::{Fiber, context};
+use dope::core::driver::{
+    Local,
+    route::Identity,
+    schedule::ready::wake::{Address, queue},
+};
 use o3::depot::queue::resident::Fixed;
+use sark_core::manifold::client::Operation;
 
-use std::{pin::Pin, task};
+use std::{pin::Pin, task::Poll};
 
 use crate::client::manifold::{
     error, handle,
@@ -42,21 +46,18 @@ where
     }
 }
 
-impl<'app, 'd, P: ?Sized + 'app, K: Upload, D: crate::Codec, ID: Identity> Fiber<'d>
+impl<'app, 'd, P: ?Sized + 'app, K: Upload, D: crate::Codec, ID: Identity> Operation<'d>
     for Write<'_, 'app, '_, 'd, P, K, D, ID>
 where
     cancels::Key: From<(crate::Key, K)>,
 {
     type Output = Result<(), error::Error>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.project();
+    fn poll(self: Pin<&mut Self>, driver: &mut Local<'d>, wake: Address<'d>) -> Poll<Self::Output> {
+        let this = self.project();
         let Some(owner) = this.cap.as_deref_mut() else {
-            return task::Poll::Pending;
+            return Poll::Pending;
         };
-        let wake = context.completion();
-        let driver = context.driver();
         let result = handle::poll_sender(
             owner.port,
             &wake,

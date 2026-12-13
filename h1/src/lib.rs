@@ -9,13 +9,11 @@ use std::{convert::Infallible, mem, num::NonZero, ops};
 
 use dope::net::link::egress::data;
 use o3::buffer::{self, bytes::scope, pool, storage};
-use sark_http::{
-    h1,
-    payload::{compress::Gzip, fixed, response::dispatch},
-};
+use sark_core::http::payload::{compress::Gzip, fixed, response::dispatch};
 use storage::range;
 use wire::{InputError, recv::BODY_CAPACITY};
 
+pub mod http;
 pub mod pump;
 pub mod server;
 pub mod session;
@@ -33,7 +31,7 @@ type Counted<S, K> = (S, <S as dispatch::Extent<K>>::Count);
 
 /// Canonical zero-copy interim response emitted only when an admitted request
 /// actually suspends for body input.
-pub const CONTINUE_100: fixed::Body = fixed::Body::new(h1::CONTINUE_100);
+pub const CONTINUE_100: fixed::Body = fixed::Body::new(http::CONTINUE_100);
 
 /// Maximum non-adjacent payload ranges retained by one chunked request.
 pub use sark_core::body::ingress::MAX_CHUNK_PAYLOAD_RANGES;

@@ -2,38 +2,43 @@ use crate::{
     conn::io::replies::Pending,
     frame::ErrorCode,
     manifold::server::{
-        Selected, failure,
+        failure,
         lane::Plan,
         rotation,
-        task::{flow, ingress, pending},
+        task::{ingress, pending},
     },
 };
 use dope::core::driver::{
     self,
-    schedule::{app::step, ready},
+    schedule::{
+        app::step,
+        ready::{self, node::owner::Scope::Any},
+    },
 };
-use dope_fiber::task::context::Requeue;
 use dope_quic::{conn::id, runtime::mux::auth, stream::Retain};
 use o3::mem::slot;
 use sark_core::{
-    deadline::timeline::Transition,
+    http::payload::response::dispatch::{self, route::PolicyOf},
     life::{self, Event, Mode as _, Outcome},
-    manifold::task::response::State::Complete,
-};
-use sark_http::{
-    payload::response::dispatch::{self, route::PolicyOf},
+    manifold::{
+        deadline::timeline::Transition,
+        task::{
+            Quota,
+            entry::{Detached, Ready as _},
+            response::State::Complete,
+        },
+    },
     request::Id,
 };
-use sark_task::Quota;
 use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, task::Poll};
 
 pub trait Reply<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
     super::Application<'d, ID>
 {
-    fn poll<'plane, 'scope, V, L, Auth, const N: usize>(
-        selected: Selected<'plane, 'd, Self::Queued, ID>,
+    fn poll<'scope, V, L, Auth, const N: usize>(
+        record: impl Detached<Value = Self::Queued, Target = Self::Target>,
         outcome: Poll<(V, Id<'d>)>,
-        requeue: Requeue,
+        requeue: bool,
         (driver, life): (&mut driver::Local<'d>, &mut X::Mode),
         quota: Quota<'_, N>,
         conns: super::Connections<'scope, 'd, Auth, X, ID, L>,
@@ -47,9 +52,8 @@ pub trait Reply<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
         Auth: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
         let Poll::Ready((value, request)) = outcome else {
-            return pending::<true, _, _, ID>(selected, requeue, life, parent);
+            return pending::<true, _, _, ID>(record, requeue, life, parent);
         };
-        let record = selected.into_parts().0;
         let queue = record.owners();
         let target = quota.discard(record);
         if let Some(parent) = parent {
@@ -125,7 +129,7 @@ pub trait Reply<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
                 Err(code) => slot.finish(&mut native, id, closing, Err(code), None),
             }
         });
-        flow(queue, parent.is_some())
+        queue.flow(Any, parent.is_some())
     }
 }
 

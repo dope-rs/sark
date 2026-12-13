@@ -9,8 +9,8 @@ use o3::{
         keyed::{Cells, Fixed, inline, ring},
     },
 };
+use sark_core::http::payload::response::Method;
 use sark_core::manifold::stream::FRONT;
-use sark_http::payload::response::Method;
 
 use crate::{
     conn::{

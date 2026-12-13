@@ -1,35 +1,40 @@
 use crate::manifold::server::{
-    Selected, failure,
+    failure,
     lane::Plan,
     rotation,
-    task::{flow, ingress, pending},
+    task::{ingress, pending},
 };
 use dope::core::driver::{
     self,
-    schedule::{app::step, ready},
+    schedule::{
+        app::step,
+        ready::{self, node::owner::Scope::Any},
+    },
 };
-use dope_fiber::task::{context::Requeue, storage::fixed::schedule::entry};
 use dope_quic::{conn::id, runtime::mux::auth, stream::Retain};
 use o3::mem::slot;
 use sark_core::{
-    deadline::timeline::Transition,
+    http::payload::response::dispatch::{self, route::PolicyOf},
     life::{self, Event, Mode as _, Outcome},
-    manifold::task::{self, response::State::Complete},
-};
-use sark_http::{
-    payload::response::dispatch::{self, route::PolicyOf},
+    manifold::{
+        deadline::timeline::Transition,
+        task::{
+            Body, Quota,
+            entry::{Detached, Ready as _, Record as _, Reuse},
+            response::State::Complete,
+        },
+    },
     request::Id,
 };
-use sark_task::Quota;
 use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, task::Poll};
 
 pub trait Stream<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
     super::Application<'d, ID>
 {
-    fn poll<'plane, 'scope, V, Tag, L, Auth, const N: usize>(
-        selected: Selected<'plane, 'd, Self::Queued, ID>,
+    fn poll<'scope, V, Tag, L, Auth, const N: usize>(
+        mut record: impl Detached<Value = Self::Queued, Target = Self::Target>,
         outcome: Poll<(V, Id<'d>)>,
-        requeue: Requeue,
+        requeue: bool,
         (driver, life): (&mut driver::Local<'d>, &mut X::Mode),
         (body_tag, quota): (Tag, Quota<'_, N>),
         conns: super::Connections<'scope, 'd, Auth, X, ID, L>,
@@ -38,15 +43,14 @@ pub trait Stream<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
     where
         R: PolicyOf,
         V: dispatch::Emit<'d, 'd, R, Infallible>,
-        Tag: entry::Variant<Self::Queued, Value = task::Body<Tag, V::Stream>>,
+        Self::Queued: From<Body<Tag, V::Stream>>,
         X::Recv: Retain<'d>,
         L: rotation::Policy<'d>,
         Auth: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
         let Poll::Ready((value, request)) = outcome else {
-            return pending::<true, _, _, ID>(selected, requeue, life, parent);
+            return pending::<true, _, _, ID>(record, requeue, life, parent);
         };
-        let mut record = selected.into_parts().0;
         let queue = record.owners();
         let target = *record.target();
         let entry = record.idle().vacate();
@@ -95,7 +99,7 @@ pub trait Stream<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
                 slot::Vacant::new(&mut pending),
                 Complete(Outcome::Completed),
             );
-            match writer.consume::<R, V, _>(request, value, (entry, body_tag)) {
+            match writer.consume::<R, V, _>(request, value, Reuse(entry, body_tag)) {
                 Ok((reply, Some(entry))) => {
                     selected.stream(id, reply, (task, entry, quota), &mut native)
                 }
@@ -112,7 +116,7 @@ pub trait Stream<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
                 }
             }
         });
-        flow(queue, parent.is_some())
+        queue.flow(Any, parent.is_some())
     }
 }
 

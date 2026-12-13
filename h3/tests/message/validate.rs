@@ -1,5 +1,4 @@
-use sark_http::field::metadata::block;
-use sark_http::literal;
+use sark_core::{http::field::metadata::block, literal};
 
 use crate::common::{
     conn::{Connection as _, build::Fields as _, next_event},
@@ -10,9 +9,9 @@ use crate::common::{
 use crate::common;
 
 use dope_quic::wire::stream::Id;
+use sark_core::http::field::metadata::block::Connect;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::conn::{Connection, Error, event::Event, io::Receive};
-use sark_http::field::metadata::block::Connect;
 
 #[test]
 fn isolates_bad_requests() {
@@ -66,7 +65,7 @@ fn isolates_bad_requests() {
 
 #[test]
 fn gates_connect_by_setting() {
-    use sark_http::field::metadata::block::Form;
+    use sark_core::http::field::metadata::block::Form;
 
     let standard = CONNECT.try_headers().expect("CONNECT fields");
     let mut conn = Connection::<_, _, block::Plan>::try_validate(Connect::Disabled)

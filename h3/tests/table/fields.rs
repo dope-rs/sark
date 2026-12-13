@@ -1,6 +1,13 @@
 use dope_quic::wire::stream::Id;
 use dope_test::alloc::{Activity, Tracker};
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::{
+        field::metadata::block,
+        payload::compress::dynamic::{ENTRY_OVERHEAD, table::delta::buffer::Storage},
+    },
+    literal,
+};
 use sark_h3::{
     conn::{self, Connection, io::Send, output::Content},
     frame::ErrorCode,
@@ -9,15 +16,12 @@ use sark_h3::{
         encoder::{Encoder, Error},
     },
 };
-use sark_http::field::metadata::block;
-use sark_http::literal;
-use sark_http::payload::compress::dynamic::{ENTRY_OVERHEAD, table::delta::buffer::Storage};
 
 use crate::common::{
     conn::next_event,
     field::{REQUEST, entry},
 };
-use sark_http::field::metadata::strings::Encoding;
+use sark_core::http::field::metadata::strings::Encoding;
 
 #[test]
 fn cold_delta_allocates() {

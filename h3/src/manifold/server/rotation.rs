@@ -3,8 +3,8 @@ use crate::{conn, manifold};
 use dope::core::driver::schedule::clock;
 use dope_quic::wire::stream::Id;
 use o3::base::time::Positive;
+use sark_core::http::field::metadata::{block, section::rules};
 use sark_core::life::session;
-use sark_http::field::metadata::{block, section::rules};
 
 /// Exact failure to arm a connection's finite lifetime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

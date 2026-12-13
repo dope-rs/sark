@@ -6,7 +6,7 @@ use quote::quote;
 use crate::{
     app::serve::{self, flat, handle},
     macros::tokens::local,
-    runtime::paths::Path,
+    runtime::paths::{Path, Paths},
 };
 
 pub(super) struct Tasks {
@@ -21,15 +21,46 @@ enum Call {
     Body(TokenStream),
 }
 
+pub(super) fn key(
+    paths: &Paths,
+    brand: &syn::Lifetime,
+    id: impl quote::ToTokens,
+    active: bool,
+) -> TokenStream {
+    if !active {
+        return quote!(::core::convert::Infallible);
+    }
+    let fiber = &paths.fiber;
+    let core = &paths.core;
+    quote!(#fiber::dope_fiber::task::storage::fixed::Id<
+        #brand, 'd, #id, #core::o3::depot::arena::slab::external::Key<#core::o3::base::num::Epoch>,
+    >)
+}
+
 fn poll(
     context: &handle::Context<'_, '_, '_>,
     queued: &flat::Flat,
     calls: Vec<Call>,
+    scope: TokenStream,
+    work: TokenStream,
+    wake: Option<TokenStream>,
 ) -> TokenStream {
     let paths = context.paths;
+    let core = &paths.core;
     let fiber = &paths.fiber;
     let names = &context.plan.spec.state_generics;
-    let [item, driver, state, cx, permit, arm, outcome, requeue] = names.idents([
+    let [
+        tasks,
+        item,
+        driver,
+        state,
+        cx,
+        permit,
+        arm,
+        outcome,
+        requeue,
+    ] = names.idents([
+        "__tasks",
         "__item",
         "__driver",
         "__selected",
@@ -47,23 +78,37 @@ fn poll(
                 done,
             ),
             Call::Body(done) => (
-                quote!(let #outcome = #fiber::sark_task::Chunked::poll(#arm, #cx.admitted(#permit));),
+                quote!(let #outcome = #fiber::task::Slot(#arm).chunk(#cx.admitted(#permit));),
                 done,
             ),
             Call::Head(done) => (TokenStream::new(), done),
         };
         arms.push(quote! {
             #step
-            let #requeue = #cx.into_requeue();
+            let #requeue = #cx.into_requeue() == #fiber::dope_fiber::task::context::Requeue::Requested;
+            let #state = #fiber::task::Slot(#state.into_parts().0);
             #finish
         });
     }
     let value = quote!(#state.parts_mut().0.value());
     let select = flat::select(paths, &queued.name, value, &arm, &arms);
-    quote! {{
+    let choice = quote!(#fiber::dope_fiber::task::storage::fixed::schedule::result::Selection);
+    let admit = quote!(#core::o3::mem::quota::Admission);
+    quote! {
+        let #item = match #tasks.as_mut().select(#scope, #work) {
+            #choice::Idle => {
+                #wake
+                return #admit::Empty;
+            }
+            #choice::Yielded => {
+                #wake
+                return #admit::Exhausted;
+            }
+            #choice::Ready(#item) => #item,
+        };
         let (mut #state, mut #cx, #permit) = #item.into_parts(#driver);
-        #select
-    }}
+        #admit::Item(#select)
+    }
 }
 
 impl Tasks {
@@ -77,16 +122,17 @@ impl Tasks {
         let names = &context.plan.spec.state_generics;
         let core = &context.paths.core;
         let [parent, task] = names.idents(["__parent", "__task"]);
+        let wake = quote! {
+            if let ::core::option::Option::Some(#parent) = #parent { #parent.wake(); }
+        };
         if !has_task {
-            let ident = &context.exec.fiber;
-            let never = names.ident("never");
             return Self {
                 drive: quote! {
-                    if let ::core::option::Option::Some(#parent) = #parent { #parent.wake(); }
+                    #wake
                     #core::o3::mem::quota::Admission::Empty
                 },
-                resume: quote!(match #task { #ident::__Never(#never, _) => match *#never {} }),
-                cancel: quote!(match #task { #ident::__Never(#never, _) => match #never {} }),
+                resume: quote!(match *#task {}),
+                cancel: quote!(match #task {}),
             };
         }
 
@@ -96,7 +142,6 @@ impl Tasks {
             work,
             driver,
             tasks,
-            item,
             conns,
             life,
             entry,
@@ -108,7 +153,6 @@ impl Tasks {
             "__work",
             "__driver",
             "__tasks",
-            "__item",
             "__conns",
             "__life",
             "__entry",
@@ -127,14 +171,14 @@ impl Tasks {
         let mut bodies = false;
         for task in context.exec.queued() {
             let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
-            let quota = quote!(#fiber::sark_task::Quota::new(#quota));
+            let quota = quote!(#core::manifold::task::Quota::new(#quota));
             let body = task.route.is_streaming();
             if matches!(task.route.mode, serve::Mode::Fiber { .. }) {
                 let route = task.route();
                 let tagged;
                 let (action, delivery) = if body {
                     let key = flat::case(phase, &task.phase("Body"));
-                    tagged = quote!((#key::Value, #quota));
+                    tagged = quote!((#key, #quota));
                     (quote!(Stream), &tagged)
                 } else {
                     (quote!(Reply), &quota)
@@ -154,27 +198,15 @@ impl Tasks {
                 }));
             }
         }
-        let poll = poll(context, queued, calls);
-        let schedule = quote!(#fiber::dope_fiber::task::storage::fixed::schedule);
-        let ready = quote!(#fiber::dope::core::driver::schedule::ready);
+        let any = quote!(#fiber::dope::core::driver::schedule::ready::node::owner::Scope::Any);
+        let poll = poll(context, queued, calls, any, quote!(#work), Some(wake));
         let drive = quote! {
             #scope
-            let #item = match #tasks.as_mut().select(#ready::node::owner::Scope::Any, #work) {
-                #schedule::result::Selection::Idle => {
-                    if let ::core::option::Option::Some(#parent) = #parent { #parent.wake(); }
-                    return #core::o3::mem::quota::Admission::Empty;
-                }
-                #schedule::result::Selection::Yielded => {
-                    if let ::core::option::Option::Some(#parent) = #parent { #parent.wake(); }
-                    return #core::o3::mem::quota::Admission::Exhausted;
-                }
-                #schedule::result::Selection::Ready(#item) => #item,
-            };
-            #core::o3::mem::quota::Admission::Item(#poll)
+            #poll
         };
         let stop = quote!(::core::ops::ControlFlow::Break(()));
         let next = quote!(::core::ops::ControlFlow::Continue(()));
-        let storage = quote!(<Self::Queued as #fiber::sark_task::Storage<'d>>);
+        let storage = quote!(<Self::Queued as #core::manifold::task::Storage>);
         let resume = if bodies {
             quote! {
                 #scope
@@ -194,7 +226,7 @@ impl Tasks {
         let cancel = quote! {
             #scope
             let Some(#entry) = #tasks.entry(&#task) else { return #stop };
-            #storage::cancel(#entry, #quotas);
+            #storage::cancel(#fiber::task::Slot(#entry), #quotas);
             #next
         };
         Self {

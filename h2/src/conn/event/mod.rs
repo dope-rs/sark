@@ -12,18 +12,18 @@ use o3::{
     },
     mem,
 };
-use sark_core::{
-    life::{self, exchange, owners::Projection, session},
-    manifold::stream::Boundary,
-    route::fault::Full,
-};
-use sark_http::{
+use sark_core::http::{
     field::metadata::{
         block,
         hpack::decode,
         section::{self, rules, state::decode::Head},
     },
     owner::{self, cause},
+};
+use sark_core::{
+    life::{self, exchange, owners::Projection, session},
+    manifold::stream::Boundary,
+    route::fault::Full,
 };
 
 use crate::{

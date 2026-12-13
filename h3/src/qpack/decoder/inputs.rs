@@ -1,6 +1,6 @@
 use std::{marker, num::NonZero, ops::ControlFlow};
 
-use sark_http::field::metadata::integer;
+use sark_core::http::field::metadata::integer;
 
 use crate::{
     qpack::{

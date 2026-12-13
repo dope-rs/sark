@@ -2,12 +2,11 @@ use o3::{
     buffer::{pool, resident, segments::queue, storage},
     mem,
 };
-use sark_core::life::session;
-use sark_http::{
-    self,
+use sark_core::http::{
     field::metadata::{block, section::rules},
     payload::compress::dynamic::{mode, plan},
 };
+use sark_core::life::session;
 
 use crate::{
     Endpoint,

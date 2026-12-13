@@ -74,7 +74,7 @@ pub(super) fn task_events(
                 let handler = handler(paths, &this, fiber.slot);
                 let key = quote!(#input.key());
                 let streams = streams(
-                    h2,
+                    paths,
                     [&router, &this, &storage],
                     &turn,
                     key,
@@ -147,7 +147,7 @@ pub(super) fn task_response(
     let names = &spec.state_generics;
     let [router, turn] = names.idents(["__http_router", "__turn"]);
     let core = &paths.core;
-    let http = &paths.http;
+    let fiber = &paths.fiber;
     let state = spec.state.ty();
     let identity = names.ident("__ID");
     let phase = &def.phase;
@@ -157,10 +157,11 @@ pub(super) fn task_response(
     let duplex = context.plan.duplex.ty(paths, true);
     let [f_state, f_tasks] = ["state", "tasks"].map(local);
     let quotas = super::quotas(context.plan.quotas.len(), &this);
-    let (out_p, out_e) = if context.exec.queued().next().is_some() {
+    let scope = quote!(#fiber::task::Slot(#this.#f_tasks.reborrow()));
+    let (out_p, out_e) = if def.end || !context.exec.fibers().is_empty() {
         (
             quote!(let #this=#router.core.as_mut().project();),
-            quote!(::core::ops::ControlFlow::Continue((#this.#f_tasks, #quotas, &mut *#router.registry, &mut *#router.index))),
+            quote!(::core::ops::ControlFlow::Continue((#scope, #quotas, &mut *#router.registry, &mut *#router.index))),
         )
     } else {
         (
@@ -232,7 +233,7 @@ pub(super) fn task_response(
                 let family = family.index();
                 let head = &plan.head;
                 let opening = quote!(#h2::server::response::opening::Duplex::<#head, #h2::conn::event::Buf<'d>>);
-                let code = quote!(#http::payload::response::status::Code);
+                let code = quote!(#core::http::payload::response::status::Code);
                 if item.entry.mode.is_upgrade() {
                     arms.extend(quote! {
                         #phase::#open(_) => #opening::reject(#row, #code::INTERNAL_SERVER_ERROR, #conn, #turn),
@@ -275,7 +276,7 @@ pub(super) fn task_response(
             #phase::Task => {
                 let #this = #router.core.as_mut().project();
                 <#queued as #h2::server::task::run::Queued<'d, #identity, Self>>::write::<#origin, _>(
-                    #turn, #row, #conn, #router.registry, #router.index, #this.#f_tasks, #quotas,
+                    #turn, #row, #conn, #router.registry, #router.index, #scope, #quotas,
                 )
             }
         });

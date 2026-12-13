@@ -7,7 +7,7 @@ use crate::{
         handle::{
             self, decode, dispatch, head,
             task::h2::{self, input::task_input},
-            tasks::h2::emit,
+            tasks::{self, h2::emit},
         },
     },
     macros::tokens::local,
@@ -28,14 +28,12 @@ pub(in crate::app::serve::handle::task) fn build(
     let core = &paths.core;
     let key_ty = paths.h2_key();
     let fiber = &paths.fiber;
-    let http = &paths.http;
     let name = &context.name;
     let core_id = &context.core_ident;
     let shape = &dispatch.shape;
     let bounds = &shape.base_bounds;
     let env = names.lifetime("env");
     let brand = names.lifetime("brand");
-    let full = &context.exec.fiber;
     let [id, wire, mode, lane] = names.idents(["__ID", "__W", "__M", "__X"]);
     let turn = names.lifetime("__turn");
     let [native, driver, requests, registry, index] = names.idents([
@@ -46,6 +44,7 @@ pub(in crate::app::serve::handle::task) fn build(
         "__index",
     ]);
     let active = shape.core.queued;
+    let task_t = tasks::key(paths, &brand, &id, active);
     let mutable = active.then(|| quote!(mut));
     let routes = &calls.routes;
     let makers = &calls.makers;
@@ -63,28 +62,24 @@ pub(in crate::app::serve::handle::task) fn build(
         #id: #fiber::Identity + 'd,
         #wire: #fiber::dope::manifold::network::wire::Spec + #env,
     });
-    let call_a = shape.core.with_native(
-        quote!(#fiber::manifold::runtime::Prepared<#h2::server::Target<'d, #id>>),
-        &id,
-        &wire,
-        &h2_queue.ty,
-    );
+    let target = quote!(#h2::server::Target<'d, #id>);
+    let prepared = quote!(#fiber::manifold::runtime::Prepared<#target>);
+    let queue_t = &h2_queue.ty;
+    let call_a = shape.core.with_native(&prepared, &id, &wire, queue_t);
     let ctor = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
     let (input, incoming, def) = task_input(paths, context);
-    let (life_op, rows) = h2::task(paths, context, parser, h2, &input, &h2_queue.ty, &ctor);
+    let (life_op, rows) = h2::task(paths, context, parser, h2, &input, queue_t, &ctor);
     let request = quote!(#core_id #call_a);
-    let queue_t = if active {
-        h2_queue.ty.clone()
-    } else {
-        quote!(::core::convert::Infallible)
-    };
     let actual_b = quote!(#bounds #routes #makers);
     let selected = if active {
         let contract = quote!(#h2::server::task::run::Queued<'d, #id, #request>);
-        let methods = emit(h2, context, h2_queue, &incoming, &contract);
+        let methods = emit(h2, context, h2_queue, &incoming, &contract, &task_t);
         quote! {
             impl #params #contract for #queue_t
             where #actual_b {
+                type Tasks = <#prepared as #fiber::manifold::runtime::Storage>::Tasks<
+                    #brand, 'd, (), Self, #id,
+                >;
                 #methods
             }
         }
@@ -103,7 +98,7 @@ pub(in crate::app::serve::handle::task) fn build(
     let (idx_type, reg_type, new_idx, count, take, close, report) = if active {
         let report = names.ident("__report");
         (
-            quote!(#core::o3::depot::map::keyed::exact::Table<#key_ty, #full<#brand, 'd, #id>>),
+            quote!(#core::o3::depot::map::keyed::exact::Table<#key_ty, #task_t>),
             quote!(#h2::server::task::registry::Table),
             quote!(#core::o3::depot::map::keyed::exact::Table::try_new(#capacity)),
             quote!(#index.len()),
@@ -123,7 +118,8 @@ pub(in crate::app::serve::handle::task) fn build(
         )
     };
     let quotas = super::quotas(context.plan.quotas.len(), &this);
-    let (drive, cancel) = if active {
+    let scope = names.ident("__scope");
+    let (drive, cancel, awake) = if active {
         (
             quote! {
                 let #this = self.project();
@@ -134,13 +130,15 @@ pub(in crate::app::serve::handle::task) fn build(
             },
             quote! {
                 let #this = self.project();
-                #task.cancel(#this.#f_tasks.reborrow(), #quotas, #call, #observe)
+                #task.cancel(#fiber::task::Slot(#this.#f_tasks.reborrow()), #quotas, #call, #observe)
             },
+            quote!(self.project().#f_tasks.reborrow().try_wake(#scope);),
         )
     } else {
         (
             quote!((#core::manifold::server::drain::Progress::default(), false)),
             quote! { match *#task.task() {} },
+            TokenStream::new(),
         )
     };
     let plan = &parser.names.head_plan;
@@ -150,27 +148,6 @@ pub(in crate::app::serve::handle::task) fn build(
         &context.plan.entries,
         &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
     );
-    let target = quote!(#h2::server::Target<'d, #id>);
-    let scope = names.ident("__scope");
-    let task_t = if active {
-        quote!(#full<#brand, 'd, #id>)
-    } else {
-        quote!(::core::convert::Infallible)
-    };
-    let (sarg, awake) = if active {
-        (
-            quote!(#scope),
-            quote!(self.project().#f_tasks.as_mut().reborrow().as_mut().try_wake(#scope)),
-        )
-    } else {
-        (
-            quote!(_),
-            quote!(#fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Idle),
-        )
-    };
-    let effects = quote! {
-        fn wake(self: ::core::pin::Pin<&mut Self>, #sarg: #fiber::dope::core::driver::schedule::ready::node::owner::Scope<#target>) -> #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake { #awake }
-    };
     let app = h2::application(paths, context, h2);
     let lanes = h2::lanes(h2);
     let origin = names.ident("__Origin");
@@ -226,7 +203,10 @@ pub(in crate::app::serve::handle::task) fn build(
                     #core::life::Mode::diagnostic(#observe, &#cause);
                 }
             }
-            #effects
+            fn wake(
+                self: ::core::pin::Pin<&mut Self>,
+                #scope: #fiber::dope::core::driver::schedule::ready::node::owner::Scope<#target>,
+            ) { #awake }
             fn cancel<#mode>(
                 self: ::core::pin::Pin<&mut Self>,
                 #task: #h2::server::task::registry::Removed<'_, Self::Task>,
@@ -244,7 +224,7 @@ pub(in crate::app::serve::handle::task) fn build(
                 self: ::core::pin::Pin<&mut Self>,
                 #native: &mut #h2::server::task::run::Turn<'_, #turn, 'd, #lane>,
                 #carrier: &mut #h2::conn::machine::Connection<
-                    'd, #http::field::metadata::block::Plan, #lane::Fields,
+                    'd, #core::http::field::metadata::block::Plan, #lane::Fields,
                     #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                 >,
                 #requests: &mut #book,

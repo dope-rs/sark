@@ -1,6 +1,6 @@
 use dope::{core::control, core::driver::route::Identity, manifold::timing::interval};
 
-use sark_http::field::date::Clock;
+use sark_core::http::field::date::Clock;
 
 /// The clock borrow remains independent of the driver generation.
 ///

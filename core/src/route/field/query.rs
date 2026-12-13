@@ -1,12 +1,12 @@
-use core::{mem, ops};
-use o3::buffer;
-use sark_http::{
-    h1::head::line,
+use crate::{
+    http::h1::head::line,
     request::{
         RangeError,
         query::{Entries, Syntax},
     },
 };
+use core::{mem, ops};
+use o3::buffer;
 
 use crate::route::Schema;
 

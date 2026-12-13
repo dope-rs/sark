@@ -1,25 +1,28 @@
-use std::{num, task};
+use std::{num, pin::Pin, task::Poll};
 
 use dope::core::Errno;
 use dope::core::client;
+use dope::core::driver::Local;
 use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::driver::schedule::ready::wake::Address;
 use dope::manifold::app::receive;
 use dope::manifold::client::{close, conn, conn::open, deadline};
 use dope::manifold::network::conn::egress::metadata::batch;
 use dope::manifold::network::conn::egress::reserve::exact;
 use dope::manifold::network::conn::event;
 use dope::net::link::egress::{self, lane, load};
-use dope_fiber::task::{Fiber, context::PollCall, wait, wait::Waiter};
 use o3::{
     alloc,
     base::cell::region,
     buffer::{resident::staging, storage, write::consume::scope},
+    depot::queue::links::wait::{Endpoint as _, Waiter},
 };
-use sark_http::{
+use sark_core::http::{
     field,
     h1::{framing, head::ParseError},
     uri::target,
 };
+use sark_core::manifold::client::Operation;
 
 pub mod channel;
 #[doc(hidden)]
@@ -224,15 +227,18 @@ pub trait Handler<'d> {
 
 /// Activation failure retaining the caller's exact registration error.
 #[derive(Debug)]
-pub enum Active<E> {
-    Wait(E),
+pub enum Active<W = ()> {
+    QueueFull { capacity: usize, wake: W },
     Exhausted(open::Exhaustion),
 }
 
-impl Active<wait::Error<'_>> {
-    pub const fn cause(&self) -> Active<wait::Cause> {
+impl Active<Address<'_>> {
+    pub const fn cause(&self) -> Active {
         match self {
-            Self::Wait(error) => Active::Wait(error.cause()),
+            Self::QueueFull { capacity, .. } => Active::QueueFull {
+                capacity: *capacity,
+                wake: (),
+            },
             Self::Exhausted(cause) => Active::Exhausted(*cause),
         }
     }
@@ -255,7 +261,7 @@ impl<B: ?Sized, ID: Identity> Clone for Handle<'_, '_, '_, B, ID> {
 impl<'app, 'life, 'd, B: ?Sized, ID: Identity> Handle<'app, 'life, 'd, B, ID> {
     pub fn wait_active<'b>(
         &'b self,
-    ) -> impl Fiber<'d, Output = Result<(), Active<wait::Error<'d>>>> + 'b {
+    ) -> impl Operation<'d, Output = Result<(), Active<Address<'d>>>> + 'b {
         WaitActive::<'b, 'd, ID> {
             waiter: Waiter::new(),
             port: self.port,
@@ -265,8 +271,8 @@ impl<'app, 'life, 'd, B: ?Sized, ID: Identity> Handle<'app, 'life, 'd, B, ID> {
     pub fn send_text<'b>(
         &'b self,
         data: &'b str,
-    ) -> impl Fiber<'d, Output = Result<(), Error>> + 'b {
-        self.port.send(0x1, data.as_bytes())
+    ) -> impl Operation<'d, Output = Result<(), Error>> + 'b {
+        Write::<ID, 0x1>(self.port, data.as_bytes())
     }
 
     /// Claims the connector's sole capacity waiter until the driver is dropped.
@@ -280,47 +286,67 @@ impl<'app, 'life, 'd, B: ?Sized, ID: Identity> Handle<'app, 'life, 'd, B, ID> {
     pub fn send_binary<'b>(
         &'b self,
         data: &'b [u8],
-    ) -> impl Fiber<'d, Output = Result<(), Error>> + 'b {
-        self.port.send(0x2, data)
+    ) -> impl Operation<'d, Output = Result<(), Error>> + 'b {
+        Write::<ID, 0x2>(self.port, data)
     }
 
     pub fn close<'b>(
         &'b self,
         close: crate::inbound::Close<'b>,
-    ) -> impl Fiber<'d, Output = Result<(), Error>> + 'b {
-        self.port.close(close)
+    ) -> impl Operation<'d, Output = Result<(), Error>> + 'b {
+        Write::<ID, 0x8>(self.port, close.payload())
+    }
+}
+
+struct Write<'a, 'd, ID: Identity, const OP: u8>(&'a channel::Port<'d, ID>, &'a [u8]);
+
+impl<'d, ID: Identity, const OP: u8> Operation<'d> for Write<'_, 'd, ID, OP> {
+    type Output = Result<(), Error>;
+
+    fn poll(self: Pin<&mut Self>, driver: &mut Local<'d>, _: Address<'d>) -> Poll<Self::Output> {
+        let Self(port, data) = *self;
+        let plan = if OP == 0x8 {
+            plan::Plan::one(OP, data)
+        } else {
+            port.try_plan(OP, data)
+        }?;
+        Poll::Ready(port.try_commit(driver.region_token(), plan))
     }
 }
 
 #[pin_project::pin_project]
 struct WaitActive<'life, 'd: 'life, ID: Identity> {
     #[pin]
-    waiter: Waiter<'life, 'd>,
+    waiter: Waiter<'life, Address<'d>>,
     port: &'life channel::Port<'d, ID>,
 }
 
-impl<'d, ID: Identity> Fiber<'d> for WaitActive<'_, 'd, ID> {
-    type Output = Result<(), Active<wait::Error<'d>>>;
+impl<'d, ID: Identity> Operation<'d> for WaitActive<'_, 'd, ID> {
+    type Output = Result<(), Active<Address<'d>>>;
 
-    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.project();
+    fn poll(self: Pin<&mut Self>, _: &mut Local<'d>, wake: Address<'d>) -> Poll<Self::Output> {
+        let this = self.as_ref().project_ref();
         let port = *this.port;
         let result = match port.active() {
             Ok(true) => Ok(()),
             Err(cause) => Err(Active::Exhausted(cause)),
             Ok(false) => {
-                match port
-                    .shared
-                    .active_waiters
-                    .try_register(this.waiter.as_ref(), context)
-                {
-                    Ok(()) => return task::Poll::Pending,
-                    Err(cause) => Err(Active::Wait(cause)),
+                let queue = &port.shared.waiters;
+                if let Some(old) = this.waiter.current() {
+                    if old != wake {
+                        let _ = this.waiter.rearm(wake);
+                        old.wake();
+                    }
+                } else if let Err(wake) = queue.try_register(this.waiter, wake) {
+                    return Poll::Ready(Err(Active::QueueFull {
+                        capacity: queue.len(),
+                        wake,
+                    }));
                 }
+                return Poll::Pending;
             }
         };
-        this.waiter.as_ref().unregister();
-        task::Poll::Ready(result)
+        this.waiter.unregister();
+        Poll::Ready(result)
     }
 }

@@ -3,8 +3,8 @@ use std::ptr;
 use dope_test::alloc::Tracker;
 use o3::buffer::pool::{self, packed};
 use sark_core::request::binding::Head;
-use sark_http::{
-    field::metadata::{packed::Decoded, section::storage::Bytes},
+use sark_core::{
+    http::field::metadata::{packed::Decoded, section::storage::Bytes},
     request::{Form, Layout, Target, span::Span},
 };
 

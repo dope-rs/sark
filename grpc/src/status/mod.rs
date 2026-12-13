@@ -10,15 +10,15 @@ use o3::{
         map::keyed::exact,
     },
 };
-use sark_core::manifold::{client::event, stream::Section};
-use sark_h2::conn;
-use sark_http::{
+use sark_core::http::{
     field::{
         metadata::{Metadata, block, lower::plain, map},
         text::percent,
     },
     payload::response::status,
 };
+use sark_core::manifold::{client::event, stream::Section};
+use sark_h2::conn;
 
 use crate::{
     Retained, client, details, message, metadata,

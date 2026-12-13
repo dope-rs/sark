@@ -1,7 +1,9 @@
 use crate::wire::response::{Context, consts};
 use o3::buffer::write;
-use sark_http::field::date::{Stamp, Value};
-use sark_http::payload::response::dispatch::route::PolicyOf;
+use sark_core::http::{
+    field::date::{Stamp, Value},
+    payload::response::dispatch::route::PolicyOf,
+};
 
 pub(super) fn append<P: PolicyOf>(
     ctx: Context,

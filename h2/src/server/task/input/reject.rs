@@ -10,14 +10,14 @@ use crate::{
 };
 use sark_core::{
     body::{self, credit},
-    deadline::{control::Transitions, timeline::Transition},
+    http::{owner::cause, payload::response::dispatch},
     life::{self, Mode as _, exchange},
     manifold::{
+        deadline::{control::Transitions, timeline::Transition},
         schedule::{Wait, WorkClass},
         task::response::State,
     },
 };
-use sark_http::{owner::cause, payload::response::dispatch};
 use std::{convert::Infallible, ops::ControlFlow};
 
 pub(in crate::server) trait Reject: Sized {

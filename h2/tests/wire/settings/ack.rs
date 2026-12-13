@@ -6,6 +6,10 @@ use o3::{
     base::cell::region,
     buffer::{pool::Pool, resident, storage, write::consume::Consume as _},
 };
+use sark_core::http::field::metadata::{
+    block::{Plan, Response},
+    section::rules,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{
@@ -16,8 +20,6 @@ use sark_h2::{
     },
     frame::{Ack, numbers::ParseError},
 };
-use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::field::metadata::section::rules;
 
 #[test]
 fn scoped_ack_pressure() {

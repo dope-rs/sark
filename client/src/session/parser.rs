@@ -7,7 +7,7 @@ use dope::manifold::{
     network::{conn::egress, wire},
 };
 use o3::{base::cell::region, buffer::resident};
-use sark_http::h1::head::response;
+use sark_core::http::h1::head::response;
 
 use crate::{
     exchange::request,

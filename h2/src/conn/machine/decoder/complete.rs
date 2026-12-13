@@ -1,5 +1,4 @@
-use sark_core::manifold::stream::{Boundary, Section};
-use sark_http::{
+use sark_core::http::{
     field::metadata::{
         block,
         hpack::decode::Admission,
@@ -7,6 +6,7 @@ use sark_http::{
     },
     payload::response::Method,
 };
+use sark_core::manifold::stream::{Boundary, Section};
 
 use crate::{
     Endpoint, conn,

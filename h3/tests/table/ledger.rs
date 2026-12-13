@@ -1,6 +1,6 @@
 use core::num::NonZero;
 
-use sark_http::literal;
+use sark_core::literal;
 
 use crate::common::{field::entry, ledger::Encoder as _};
 use dope_test::alloc::Tracker;

@@ -1,5 +1,5 @@
 use o3::buffer::{segments::raw::Data, write::raw::Slice};
-use sark_core::duplex::{Directive, Session as _};
+use sark_core::manifold::duplex::{Directive, Session as _};
 use sark_ws::{fragment::Utf8, inbound, server};
 
 use crate::common::{Echo, protocol::Payload as _};

@@ -6,13 +6,13 @@ use std::ops::ControlFlow;
 
 use dope_test::alloc::Tracker;
 use o3::buffer::{segments, storage::Shared};
+use sark_core::http::field::metadata::block::{Plan, Response};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::conn::{
     config::Config,
     event::Event,
     machine::{Connection, streams},
 };
-use sark_http::field::metadata::block::{Plan, Response};
 
 #[test]
 fn padded_is_zero_alloc() {

@@ -4,7 +4,7 @@ use crate::common::{
     field::entry,
     message::promise::Authority,
 };
-use sark_http::{field::metadata::block, literal};
+use sark_core::{http::field::metadata::block, literal};
 
 use dope_quic::conn::life::options::{Config, Options};
 

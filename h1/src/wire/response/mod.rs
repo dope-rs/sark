@@ -1,14 +1,13 @@
 use std::mem;
 
 use o3::buffer::write::{self, consume};
-use sark_http::payload::response::dispatch::route::PolicyOf;
-use sark_http::{
+use sark_core::http::{
     field::date::Value,
     h1::{
         field,
         head::{line, request::Coding},
     },
-    payload::response::{Content, declared::Head, headers},
+    payload::response::{Content, declared::Head, dispatch::route::PolicyOf, headers},
 };
 
 use crate::wire::head::Connection;

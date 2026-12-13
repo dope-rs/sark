@@ -1,11 +1,12 @@
+use crate::http::codec::canned;
 use crate::wire::{Failure, InputError};
 use core::convert::Infallible;
 use dope::manifold::network::conn::Stated;
-use sark_core::route;
-use sark_http::{
-    h1::{codec::canned, field::syntax, head::Error},
+use sark_core::http::{
+    h1::{field::syntax, head::Error},
     payload::fixed,
 };
+use sark_core::route;
 
 #[derive(Clone, Copy)]
 pub struct Reason<'d> {

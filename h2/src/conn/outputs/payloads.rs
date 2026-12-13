@@ -3,8 +3,8 @@ use core::{
     mem::{MaybeUninit, align_of, size_of},
     num::NonZero,
 };
+use sark_core::http::owner::cause;
 use sark_core::life;
-use sark_http::owner::cause;
 
 use crate::{
     conn::{self, event, machine::ops::state, outputs::Payload},

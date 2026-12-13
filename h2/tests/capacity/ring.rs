@@ -1,10 +1,10 @@
 use crate::common::protocol::Session;
+use sark_core::http::field::metadata::block::{Plan, Response};
 use sark_core::manifold::client::io::Output;
 use sark_h2::{
     conn::{config::Config, event::Event, machine::Connection},
     frame::{Ack, payload::Ping},
 };
-use sark_http::field::metadata::block::{Plan, Response};
 
 #[test]
 fn outbound_wrap_has_slices() {

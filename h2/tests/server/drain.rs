@@ -1,6 +1,6 @@
+use sark_core::http::field::metadata::block::Plan;
 use sark_core::manifold::schedule::Quiescence;
 use sark_h2::conn::machine::{Connection, ops::Drain};
-use sark_http::field::metadata::block::Plan;
 
 #[test]
 fn drains_gracefully() {

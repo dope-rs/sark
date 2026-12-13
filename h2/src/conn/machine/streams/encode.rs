@@ -4,11 +4,11 @@ use o3::buffer::{
     storage::BuildError,
     write::{self, Sink as _},
 };
-use sark_core::manifold::stream::Boundary;
-use sark_http::{
+use sark_core::http::{
     field,
     payload::response::{Encoded, encoded::Prepared},
 };
+use sark_core::manifold::stream::Boundary;
 
 use crate::{
     block::Initial,

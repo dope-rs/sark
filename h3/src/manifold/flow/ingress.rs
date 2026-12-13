@@ -11,14 +11,13 @@ use dope_quic::{
 };
 use io::ingress::schedule::{Credit, Status};
 use o3::{buffer::segments, mem::slot};
+use sark_core::http::{
+    field::metadata::{block, section::rules},
+    owner::cause,
+};
 use sark_core::{
     life::{self, mode},
     manifold::stream::Boundary,
-};
-use sark_http::{
-    self,
-    field::metadata::{block, section::rules},
-    owner::cause,
 };
 
 use crate::{

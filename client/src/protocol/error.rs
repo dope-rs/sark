@@ -4,10 +4,10 @@ use o3::{
     alloc,
     buffer::{hold, storage::range, write::consume::scope},
 };
-use sark_http::h1::{
+use sark_core::http::h1::{framing, head, switch};
+use sark_h1::http::{
     chunk::{self, trailer},
     codec::decode::chunks,
-    framing, head, switch,
 };
 
 use crate::protocol::sequence;

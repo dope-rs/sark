@@ -1,8 +1,7 @@
 use delta::buffer::{self, Storage};
 use dynamic::{hash, mode, plan, table};
 use o3::buffer::write::{self, consume};
-use sark_http::{
-    self,
+use sark_core::http::{
     field::{
         self, Origin,
         metadata::{

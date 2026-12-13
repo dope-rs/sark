@@ -1,6 +1,9 @@
 //! gRPC request, response, and metadata field protocol.
 
-use sark_http::{field, literal, payload::compress::dynamic};
+use sark_core::{
+    http::{field, payload::compress::dynamic},
+    literal,
+};
 
 pub(crate) const fn list_size(field: field::Entry<'_>) -> usize {
     field.name().len() + field.value().get().len() + dynamic::ENTRY_OVERHEAD

@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use sark_core::deadline::{self, control};
+use sark_core::manifold::deadline::{self, control};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Deadline {

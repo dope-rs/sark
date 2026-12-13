@@ -72,7 +72,6 @@ pub(super) fn build<'source, 'spec>(
     let g_part = symbols.ident("__CORE");
     let g_queued = symbols.ident("__Queued");
     let ns_core = &paths.core;
-    let ns_http = &paths.http;
     let ns_fiber = &paths.fiber;
     use proc_macro2::TokenStream;
     use quote::quote;
@@ -94,10 +93,7 @@ pub(super) fn build<'source, 'spec>(
     let routes = &source.schema.routes;
     let tasks = exec.tasks();
     let fibers = exec.fibers().len();
-    let queued_b = surface.map_or_else(
-        || exec.queued().next().is_some(),
-        |plan| plan.has_tasks(exec),
-    );
+    let queued_b = shape.core.queued;
     let h1 = surface.is_some();
     let active = if h1 { queued_b } else { !tasks.is_empty() };
     let (_, makers) = exec.producers();
@@ -119,8 +115,6 @@ pub(super) fn build<'source, 'spec>(
         (fibers != 0).then(|| quote!(#f_makers: #values,))
     };
     let future_b = &exec.slab_bounds;
-    let identity = &exec.identity;
-    let fiber = &exec.fiber;
     let dflat = flat::direct(paths, spec, exec);
     let h2flat = queued::build(paths, source, exec, true);
     let h3flat = queued::build(paths, source, exec, false);
@@ -164,7 +158,7 @@ pub(super) fn build<'source, 'spec>(
     };
     let ids_f = (fibers != 0).then(|| {
         quote! {
-            #f_ids: #ns_http::request::Seq<'d>,
+            #f_ids: #ns_core::request::Seq<'d>,
         }
     });
     let ids_mv = (fibers != 0).then(|| quote! { #f_ids: #v_ids, });
@@ -172,7 +166,7 @@ pub(super) fn build<'source, 'spec>(
         TokenStream::new()
     } else {
         quote! {
-            let #v_ids = #ns_http::request::Seq::new(#n_bind.sequence());
+            let #v_ids = #ns_core::request::Seq::new(#n_bind.sequence());
         }
     };
     let fields = if !active {
@@ -198,39 +192,6 @@ pub(super) fn build<'source, 'spec>(
         } else {
             let prod_i = make(inline, &quote!(::core::convert::Infallible));
             quote!(#prod_i #f_tasks: #v_tasks, #ids_mv #quota_mv)
-        }
-    };
-    let id_def = if !h1 {
-        TokenStream::new()
-    } else if !active {
-        quote! {
-            struct #identity<#g_brand, 'd, __TASK_ID: #ns_fiber::Identity> {
-                driver: ::core::marker::PhantomData<
-                    fn(&#g_brand (), &'d (), __TASK_ID) -> (&#g_brand (), &'d ()),
-                >,
-            }
-        }
-    } else {
-        quote! {
-            type #identity<#g_brand, 'd, __TASK_ID> =
-                #ns_fiber::dope_fiber::task::storage::fixed::Id<#g_brand, 'd, __TASK_ID>;
-        }
-    };
-    let fdef = if !queued_b {
-        quote! {
-            enum #fiber<#g_brand, 'd, __TASK_ID: #ns_fiber::Identity> {
-                __Never(
-                    ::core::convert::Infallible,
-                    ::core::marker::PhantomData<
-                        fn(&#g_brand (), &'d (), __TASK_ID) -> (&#g_brand (), &'d ()),
-                    >,
-                ),
-            }
-        }
-    } else {
-        quote! {
-            type #fiber<#g_brand, 'd, __TASK_ID> =
-                #ns_fiber::dope_fiber::task::storage::fixed::Id<#g_brand, 'd, __TASK_ID, #ns_fiber::o3::depot::arena::slab::external::Key<#ns_fiber::o3::base::num::Epoch>>;
         }
     };
     let extras = match surface {
@@ -295,10 +256,11 @@ pub(super) fn build<'source, 'spec>(
     } = &spec.state
     {
         let public = generics.declaration();
-        let paired = spec
-            .dual
-            .as_ref()
-            .map(|dual| dual::build(paths, spec, state, generics, h1, active, dual));
+        let paired = if spec.dual {
+            Some(dual::build(paths, spec, state, generics, h1, active))
+        } else {
+            None
+        };
         let mut declared = decls.iter();
         let _state = declared.next_back();
         let args = crate::types::arguments(declared);
@@ -409,8 +371,6 @@ pub(super) fn build<'source, 'spec>(
         #ddef
         #h2def
         #h3def
-        #id_def
-        #fdef
         #[::pin_project::pin_project(!Unpin)]
         struct #core_id #core_def
         where

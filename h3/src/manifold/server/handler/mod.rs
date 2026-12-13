@@ -22,19 +22,19 @@ use dope_quic::{
 };
 use o3::buffer::hold::evidence;
 use sark_core::{
-    deadline::control,
-    duplex,
+    http::{field::metadata::block, payload::compress::dynamic::hash},
     life::{
         self,
         endpoint::{Event, Mode, Outcome, Snapshot},
         session::{self, report::Scope},
     },
     manifold::{
+        deadline::control,
+        duplex,
         schedule::seat::exchange::Policy,
         task::app::{Owners, Spec},
     },
 };
-use sark_http::{field::metadata::block, payload::compress::dynamic::hash};
 use schedule::ready::node::owner;
 
 use crate::{

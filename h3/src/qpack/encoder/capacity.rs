@@ -1,5 +1,5 @@
 use o3::buffer::storage::inline;
-use sark_http::field::metadata::integer;
+use sark_core::http::field::metadata::integer;
 
 use crate::qpack::encoder;
 

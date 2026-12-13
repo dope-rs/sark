@@ -18,11 +18,11 @@ use o3::{
     buffer::{hold, pool},
     depot::array,
 };
-use sark_core::deadline;
 use sark_core::life::{
     self, audit,
     session::report::{Cause, Event, Scope, Sink},
 };
+use sark_core::manifold::deadline;
 use sark_h2::{conn::Error, server::app::link, stream};
 
 use crate::common::h2::Key;
@@ -346,7 +346,7 @@ pub struct PoolLog<'a, 'name> {
 
 impl<'d, ID: Identity> life::Observer<conn::Id<'d, ID>, Key> for PoolLog<'_, '_> {
     fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, Key>) {
-        use sark_http::owner::{Change, cause};
+        use sark_core::http::owner::{Change, cause};
 
         if let life::Event::ResponseOwnership(effect) = &event
             && effect.change() == Change::StagingReleased(cause::Staging::Closed)
@@ -452,7 +452,7 @@ impl<'d, ID: Identity> life::Observer<conn::Id<'d, ID>, Key> for Log<'_, '_> {
                 ("response-body-copied", exchange.stream().identity())
             }
             Event::ResponseOwnership(effect) => {
-                use sark_http::owner::{Change, cause};
+                use sark_core::http::owner::{Change, cause};
 
                 let exchange = *effect.key();
                 let kind = match effect.change() {

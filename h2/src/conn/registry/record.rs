@@ -7,8 +7,8 @@ use o3::depot::{
     },
     queue::links,
 };
+use sark_core::http::{field::metadata::block::Content, payload::response::Method};
 use sark_core::manifold::stream::Section;
-use sark_http::{field::metadata::block::Content, payload::response::Method};
 
 use crate::{block::Initial, conn::registry::Store, flow, frame::numbers, stream};
 

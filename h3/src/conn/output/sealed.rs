@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 
 use o3::buffer::segments;
-use sark_http::payload::response::dispatch::chunk::Chunk;
+use sark_core::http::payload::response::dispatch::chunk::Chunk;
 
 use dope_quic::stream::send::Buffer;
 

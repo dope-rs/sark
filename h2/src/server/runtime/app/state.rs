@@ -21,14 +21,16 @@ use dope::{
 };
 use o3::buffer::resident;
 use sark_core::{
-    deadline::control::{self, State as _},
+    http::payload::compress::dynamic::hash,
     life::{
         Mode,
         session::report::{Close, Event, Sink},
     },
-    manifold::schedule,
+    manifold::{
+        deadline::control::{self, State as _},
+        schedule,
+    },
 };
-use sark_http::payload::compress::dynamic::hash;
 use std::{convert::Infallible, pin::Pin};
 
 pub struct State<

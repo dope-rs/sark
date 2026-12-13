@@ -10,12 +10,14 @@ use crate::common::h2::{
 
 use dope_test::harness::server::Pair;
 use sark_core::{
+    http::field::{Entry, Lower, Pseudo, Value},
+    literal,
+};
+use sark_core::{
     life::mode::{self, Observed},
     manifold::stream::Boundary,
 };
 use sark_h2::{conn::event::Event, frame::numbers::Increment};
-use sark_http::field::{Entry, Lower, Pseudo, Value};
-use sark_http::literal;
 
 #[test]
 fn folds_scalar_until_fin() {

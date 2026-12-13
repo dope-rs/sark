@@ -9,21 +9,21 @@ use o3::{
     buffer::resident,
     depot::{capacity::Count, heap::keyed},
 };
-use sark_core::{
+use sark_core::http::field::metadata::block::Plan;
+use sark_core::manifold::{
     deadline::{
         Phase, Poll,
         config::Config,
         control::{Change, Policy, Project, State, Transitions},
         timeline::Transition,
     },
-    manifold::stream::Boundary,
+    stream::Boundary,
 };
 use sark_h2::{
     conn::{config, event::Event},
     frame::{Block, numbers::ErrorCode},
     server::task::timers::{Critical, Due},
 };
-use sark_http::field::metadata::block::Plan;
 use std::time::Duration;
 
 #[test]

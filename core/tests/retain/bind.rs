@@ -5,7 +5,7 @@ use dope_core::driver::{Binding, schedule::ready::node::owner::Capacity, setting
 use dope_test::{alloc::Tracker, harness::Executor};
 use o3::buffer::storage;
 use sark_core::request::{BindError, Parts, binding::Head, frame::proof};
-use sark_http::request::{Bound, Error, Seq};
+use sark_core::request::{Bound, Error, Seq};
 
 #[test]
 fn rejects_foreign_span() {

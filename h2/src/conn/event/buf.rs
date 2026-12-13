@@ -1,5 +1,5 @@
 use o3::{buffer::segments, mem};
-use sark_core::duplex::input;
+use sark_core::manifold::duplex::input;
 
 use crate::conn::event::DataPayload;
 

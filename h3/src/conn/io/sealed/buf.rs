@@ -8,7 +8,7 @@ use o3::{
     },
     mem::{self, Rejected, rc},
 };
-use sark_core::duplex::input::{self, Buffer, Take};
+use sark_core::manifold::duplex::input::{self, Buffer, Take};
 
 use crate::{Source, conn};
 

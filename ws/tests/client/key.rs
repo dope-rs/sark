@@ -1,4 +1,4 @@
-use sark_http::field::base64;
+use sark_core::http::field::base64;
 use sark_ws::upgrade::{Key, KeyError};
 
 #[test]

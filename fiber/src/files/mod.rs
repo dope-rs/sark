@@ -33,10 +33,12 @@ use o3::{
     depot::queue::indexed::fifo::resident::Admission,
     mem::{Rejected, credit, rc},
 };
-use sark_http::{
-    field::{Value, head::Qualities, text::Ascii},
+use sark_core::{
+    http::{
+        field::{Value, head::Qualities, text::Ascii},
+        payload::response::status::Code,
+    },
     literal,
-    payload::response::status::Code,
 };
 
 use body::{Body, Method, Mode};

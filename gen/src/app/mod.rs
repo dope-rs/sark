@@ -42,7 +42,7 @@ impl App {
         paths: &Paths,
         h1: H1<'_>,
     ) -> syn::Result<proc_macro2::TokenStream> {
-        if self.spec.dual.is_some() {
+        if self.spec.dual {
             match h1 {
                 H1::Available(Some(_)) => {
                     return Err(syn::Error::new_spanned(

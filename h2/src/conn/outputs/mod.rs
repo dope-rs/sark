@@ -17,8 +17,8 @@ use o3::{
     },
     depot::{capacity::Count, queue::group::capacity},
 };
+use sark_core::http::{payload::compress::dynamic, preface::CLIENT};
 use sark_core::route::fault;
-use sark_http::{payload::compress::dynamic, preface::CLIENT};
 
 use crate::conn::{self, build, event, machine::ops::state::Flow};
 

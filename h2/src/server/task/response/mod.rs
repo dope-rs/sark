@@ -10,21 +10,13 @@ pub use terminal::Terminal;
 
 use crate::{
     conn::Install,
-    server::{
-        Target, response,
-        task::{registry, run},
-    },
+    server::{response, task::run},
 };
-use dope::{core::driver::route::Identity, manifold::network::listener::conn};
-use dope_fiber::task::storage::fixed::schedule::entry::Record;
 use o3::depot::{map::keyed::exact::phase, queue::indexed::lanes::entry};
 use sark_core::manifold::task::response::State;
-use sark_task::{Quota, Storage};
 use std::{convert::Infallible, mem};
 
 type Row<'row, I, const N: usize, Stage> = entry::raw::Slot<'row, crate::Key, I, N, Stage>;
-type Held<'s, 'd, F, ID, const D: bool = false> =
-    Record<'s, 'd, F, Target<'d, ID>, Target<'d, ID>, D>;
 
 fn render<'d, I: run::Incoming<'d>, const HEAD: bool>(head: response::Head<'d>) -> I {
     if HEAD {
@@ -115,21 +107,19 @@ impl<'d, I: run::Incoming<'d>> Source<'d, I, true> for phase::Occupied {
 }
 
 pub trait Finish: entry::raw::Phase {
+    const FRESH: bool;
+
     fn store<'r, 'd, I: run::Incoming<'d>, const N: usize, const HEAD: bool>(
         row: Row<'r, I, N, Self>,
         head: response::Head<'d>,
     ) -> Row<'r, I, N, phase::Occupied>;
 
     fn retire<I, T, const N: usize>(row: Row<'_, I, N, Self>, payload: T);
-
-    fn park<'s, 'd, F, ID: Identity + 'd, const D: bool>(
-        source: Held<'s, 'd, F, ID, D>,
-    ) -> Held<'s, 'd, F, ID> {
-        source.idle()
-    }
 }
 
 impl Finish for phase::Occupied {
+    const FRESH: bool = false;
+
     fn store<'r, 'd, I: run::Incoming<'d>, const N: usize, const HEAD: bool>(
         mut row: Row<'r, I, N, Self>,
         head: response::Head<'d>,
@@ -145,6 +135,8 @@ impl Finish for phase::Occupied {
 }
 
 impl Finish for phase::Vacant {
+    const FRESH: bool = true;
+
     fn retire<I, T, const N: usize>(_: Row<'_, I, N, Self>, payload: T) {
         drop(payload);
     }
@@ -154,45 +146,6 @@ impl Finish for phase::Vacant {
         head: response::Head<'d>,
     ) -> Row<'r, I, N, phase::Occupied> {
         row.insert(render::<_, HEAD>(head))
-    }
-
-    fn park<'s, 'd, F, ID: Identity + 'd, const D: bool>(
-        mut source: Held<'s, 'd, F, ID, D>,
-    ) -> Held<'s, 'd, F, ID> {
-        source.target().report.finish();
-        source.idle()
-    }
-}
-
-pub trait Installed<'d, ID: Identity + 'd> {
-    fn held<Task, const N: usize, Stage: Finish>(
-        self,
-        binding: registry::Entry<'_, Task>,
-        quota: [&mut u32; N],
-    ) -> impl End<'d, conn::Id<'d, ID>>;
-}
-
-impl<'slot, 'd, ID, Flat, const D: bool> Installed<'d, ID> for Held<'slot, 'd, Flat, ID, D>
-where
-    ID: Identity + 'd,
-    Flat: Storage<'d>,
-{
-    fn held<Task, const N: usize, Stage: Finish>(
-        self,
-        binding: registry::Entry<'_, Task>,
-        quota: [&mut u32; N],
-    ) -> impl End<'d, conn::Id<'d, ID>> {
-        (Stage::park(self), binding, Quota::new(quota))
-    }
-}
-
-impl<'d, ID: Identity + 'd> Installed<'d, ID> for (Infallible, Infallible) {
-    fn held<Task, const N: usize, Stage: Finish>(
-        self,
-        _: registry::Entry<'_, Task>,
-        _: [&mut u32; N],
-    ) -> impl End<'d, conn::Id<'d, ID>> {
-        self.0
     }
 }
 

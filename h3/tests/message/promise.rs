@@ -1,6 +1,8 @@
+use sark_core::{
+    http::field::metadata::{block, section::rules},
+    literal,
+};
 use sark_h3::{conn::io::Send, frame::ErrorCode};
-use sark_http::field::metadata::{block, section::rules};
-use sark_http::literal;
 
 use crate::common::{
     conn::{

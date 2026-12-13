@@ -1,10 +1,10 @@
 use crate::common::protocol::Session;
 use crate::common::protocol::conn::Controls;
+use sark_core::http::field::metadata::block::Response;
 use sark_h2::{
     conn::{Error, config::Push, event::Event, machine::Connection},
     frame::{Ack, numbers::SettingId},
 };
-use sark_http::field::metadata::block::Response;
 
 #[test]
 fn accepts_only_zero() {

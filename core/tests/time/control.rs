@@ -5,13 +5,13 @@ use o3::{
     buffer::hold,
     depot::{arena::slab::key::Handle, capacity::Count, heap::keyed},
 };
-use sark_core::deadline::{
+use sark_core::life::{self, exchange, mode};
+use sark_core::manifold::deadline::{
     Phase, Poll,
     config::Config,
     control::{Change, Disabled, Due, Policy, Project, State, Transitions},
     timeline::Transition,
 };
-use sark_core::life::{self, exchange, mode};
 
 #[test]
 fn physical_expiry() {

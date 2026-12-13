@@ -18,12 +18,12 @@ use o3::buffer::{
     resident::bound,
     write::{Sink, consume::Consume as _},
 };
+use sark_core::http::{h1::head::line, payload::response::dispatch::Sync};
 use sark_core::life::{
     self, exchange,
     response::{Capture, Record},
     sequence,
 };
-use sark_http::{h1::head::line, payload::response::dispatch::Sync};
 
 pub trait Seal<'input, 'cursor, 'fresh>: Sealed {
     type Wire: buffer::raw::Source;

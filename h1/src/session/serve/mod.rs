@@ -1,3 +1,4 @@
+use crate::http::codec::canned;
 use crate::session::output::Activity;
 use crate::wire::{
     self,
@@ -5,33 +6,26 @@ use crate::wire::{
     parsing::{Reason, Rejection},
     response::Context,
 };
-use core::{borrow::Borrow, convert::Infallible, num::NonZero, pin::Pin};
-use dope_fiber::task::storage::{
-    Scope,
-    fixed::{Admit, Id, Slab},
-};
+use core::{borrow::Borrow, convert::Infallible, num::NonZero};
 use o3::{
     base::cell::region,
     buffer::{self, storage},
-    depot::arena::slab,
     mem::slot,
 };
 use sark_core::{
     body::{admit, credit, flow},
+    http::{
+        h1::{
+            field,
+            head::{Admission, Error, line, request::Admitted},
+        },
+        payload::response::Method,
+    },
     life::exchange,
-    request::{Projection, Read, Values, Wire, binding, frame::proof},
+    manifold::task::exec::Install,
+    request::{self, Projection, Read, Values, Wire, binding, frame::proof},
     route::{self, field::query},
 };
-use sark_http::{
-    h1::{
-        codec::canned,
-        field,
-        head::{Admission, Error, line, request::Admitted},
-    },
-    payload::response::Method,
-    request,
-};
-use sark_task::{Available, Quota};
 
 mod input;
 mod receive;
@@ -55,21 +49,11 @@ impl<'a, A> Start<'a, A> {
         }
     }
 
-    pub fn install<'s, 'd, Flat, Domain, const Q: usize>(
-        self,
-        (admitted, (), quota): (
-            Admit<'_, 's, 'd, Flat, Domain, slab::Heap>,
-            (),
-            Available<'_, Q>,
-        ),
-        future: Flat,
-    ) -> Installed<'a, 'd>
+    pub fn install<'d, P: Install>(self, permit: P, future: P::Task) -> Installed<'a, 'd>
     where
-        A: Activity<Id<'s, 'd, Domain>>,
+        A: Activity<(P::Key,)>,
     {
-        let (key, _) = admitted.insert(future);
-        quota.charge();
-        self.0.park(key);
+        self.0.park((permit.insert(future),));
         Installed {
             result: Ok(()),
             _owner: self.1,
@@ -90,27 +74,6 @@ impl<'d, 'q> Reserve<'d, 'q, 0> for () {
 
     fn reserve(self, _: [&'q mut u32; 0]) -> Result<(), Self::Error> {
         Ok(())
-    }
-}
-
-impl<'pool, 'brand, 'd, 'q, const Q: usize, const N: usize, Flat, Domain, Case> Reserve<'d, 'q, Q>
-    for (
-        &'pool mut Scope<'brand, Pin<&mut Slab<'d, Flat, N, Domain, slab::Heap>>>,
-        Case,
-    )
-{
-    type Permit = (
-        Admit<'pool, 'brand, 'd, Flat, Domain, slab::Heap>,
-        Case,
-        Available<'q, Q>,
-    );
-    type Error = Reason<'d>;
-
-    fn reserve(self, quota: [&'q mut u32; Q]) -> Result<Self::Permit, Self::Error> {
-        let busy = Reason::capacity(canned::SERVICE_UNAVAILABLE);
-        let quota = Quota::available(quota).ok_or(busy)?;
-        let admitted = self.0.admit().ok_or(busy)?;
-        Ok((admitted, self.1, quota))
     }
 }
 

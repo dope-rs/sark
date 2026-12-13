@@ -16,8 +16,8 @@ use o3::{
     depot::{capacity, map, queue::resident},
 };
 use port::error;
+use sark_core::http::field::metadata::block::Response;
 use sark_h2::conn::config::Validated;
-use sark_http::field::metadata::block::Response;
 
 use crate::{
     client::{

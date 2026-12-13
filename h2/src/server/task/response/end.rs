@@ -1,19 +1,20 @@
 use crate::{
     frame::numbers::ErrorCode,
-    server::task::{self, registry},
+    server::{Target, task::registry},
 };
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
-use dope_fiber::task::storage::{Scope, fixed};
-use o3::{
-    base::num::Epoch,
-    depot::{arena::slab::external, map::keyed::exact},
-};
+use o3::depot::map::keyed::exact;
 use sark_core::{
     life::{self, exchange},
-    manifold::stream::Boundary,
+    manifold::{
+        stream::Boundary,
+        task::{
+            Loan, Quota, Storage,
+            entry::{Attached, Scope},
+        },
+    },
 };
-use sark_task::{Quota, Storage};
-use std::{convert::Infallible, pin::Pin};
+use std::convert::Infallible;
 
 pub trait End<'d, C: Copy>: Sized {
     fn advance(self, key: crate::Key, boundary: Boundary) -> Result<(), ErrorCode>;
@@ -30,33 +31,32 @@ impl<'d, C: Copy> End<'d, C> for Infallible {
     }
 }
 
-impl<'brand, 'd, ID, Flat> End<'d, conn::Id<'d, ID>>
+impl<'d, ID, P> End<'d, conn::Id<'d, ID>>
     for (
-        Pin<&mut Scope<'brand, task::Pool<'d, Flat, ID>>>,
-        &mut Flat::Quotas,
+        P,
+        &mut <P::Value as Storage>::Quotas,
         &mut registry::Table,
-        &mut exact::Table<crate::Key, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
+        &mut exact::Table<crate::Key, P::Task>,
     )
 where
     ID: Identity + 'd,
-    Flat: Storage<'d>,
+    P: Scope<'d, Target = Target<'d, ID>, Value: Storage>,
 {
-    fn advance(self, key: crate::Key, boundary: Boundary) -> Result<(), ErrorCode> {
+    fn advance(mut self, key: crate::Key, boundary: Boundary) -> Result<(), ErrorCode> {
         let task = self.2.entry(self.3, key).ok_or(ErrorCode::InternalError)?;
-        let mut entries = self.0.reborrow();
-        let Some(mut entry) = entries.entry(task.task()) else {
+        let Some(mut entry) = self.0.entry(task.task()) else {
             task.discard();
             return Err(ErrorCode::InternalError);
         };
         let result = match boundary {
-            Boundary::More if Flat::clear_held(entry.value()).is_continue() => {
+            Boundary::More if P::Value::clear_held(entry.value()).is_continue() => {
                 entry.wake();
                 return Ok(());
             }
             Boundary::More => Err(ErrorCode::InternalError),
             Boundary::End => Ok(()),
         };
-        Flat::cancel(entry, self.1);
+        P::Value::cancel(entry, self.1);
         task.discard();
         result
     }
@@ -67,31 +67,27 @@ where
         mode: &mut M,
     ) {
         if let Some(task) = self.2.take_stream(self.3, call.stream()) {
-            task.cancel(self.0.reborrow(), self.1, call, mode);
+            task.cancel(self.0, self.1, call, mode);
         }
     }
 }
 
-impl<'slot, 'd, ID, F, Task, const N: usize> End<'d, conn::Id<'d, ID>>
-    for (
-        super::Held<'slot, 'd, F, ID>,
-        registry::Entry<'_, Task>,
-        Quota<'_, N>,
-    )
+impl<'d, ID, R, Task, const N: usize> End<'d, conn::Id<'d, ID>>
+    for (R, registry::Entry<'_, Task>, Quota<'_, N>)
 where
     ID: Identity + 'd,
-    F: Storage<'d>,
+    R: Attached<Target = Target<'d, ID>, Value: Storage>,
 {
     fn advance(mut self, _: crate::Key, boundary: Boundary) -> Result<(), ErrorCode> {
         let result = match boundary {
-            Boundary::More if F::clear_held(self.0.value()).is_continue() => {
+            Boundary::More if R::Value::clear_held(self.0.value()).is_continue() => {
                 self.0.wake();
                 return Ok(());
             }
             Boundary::More => Err(ErrorCode::InternalError),
             Boundary::End => Ok(()),
         };
-        self.2.discard(self.0);
+        self.2.release(self.0.vacate());
         self.1.discard();
         result
     }

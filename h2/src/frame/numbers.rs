@@ -3,8 +3,8 @@
 use std::num::NonZero;
 
 use o3::{base::num::bounded, buffer::bytes::window::reserve};
+use sark_core::http::field::metadata::block::ContentError;
 use sark_core::{manifold::client::event::Reset, route::fault};
-use sark_http::field::metadata::block::ContentError;
 
 use crate::{frame, stream};
 

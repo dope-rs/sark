@@ -1,5 +1,5 @@
 use crate::common::request::*;
-use sark::{core::route::Project, http::field::metadata::section::storage::Bytes};
+use sark::core::{http::field::metadata::section::storage::Bytes, route::Project};
 
 #[test]
 fn decodes_json() {

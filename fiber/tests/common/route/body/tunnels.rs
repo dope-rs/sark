@@ -7,7 +7,7 @@ use o3::buffer::{
     resident, segments,
     write::{self, Sink as _},
 };
-use sark_core::duplex;
+use sark_core::manifold::duplex;
 use sark_h1::server::listener::failure::Policy;
 use sark_ws::{
     frame,

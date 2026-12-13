@@ -11,8 +11,8 @@ use dope::{
 };
 
 use sark_core::{
-    deadline::config,
     life::{self, exchange, sequence},
+    manifold::deadline::config,
 };
 
 use crate::server::deadline::{self, domain, view};

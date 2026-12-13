@@ -6,7 +6,7 @@ use dope_fiber::{
     task::{Fiber, context::PollCall},
 };
 use sark_client::{Error, Failure, Request, Safety, exchange::capacity};
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 pub struct Pending;
 

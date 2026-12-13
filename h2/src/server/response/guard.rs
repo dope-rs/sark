@@ -10,13 +10,15 @@ use crate::{
 };
 use sark_core::{
     body::credit,
-    deadline::{control::Transitions, timeline::Transition},
+    http::method::Method,
     life::Mode as _,
-    manifold::schedule::WorkClass,
+    manifold::{
+        deadline::{control::Transitions, timeline::Transition},
+        schedule::WorkClass,
+    },
     request,
     route::{Schema, guard::Guard},
 };
-use sark_http::method::Method;
 use std::ops::ControlFlow;
 
 pub struct Selection<'row, I, V> {

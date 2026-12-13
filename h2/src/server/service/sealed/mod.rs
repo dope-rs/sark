@@ -16,15 +16,15 @@ use dope::{
     manifold::network::listener::conn::Id,
 };
 use o3::buffer::resident::bound;
+use sark_core::http::{
+    field::metadata::section::{rules, state::decode},
+    payload::response::dispatch,
+};
 use sark_core::{
     body::{self, credit},
     decode::Decode,
     life::mode::Disabled,
     manifold::{self, schedule::LANES, stream::Boundary},
-};
-use sark_http::{
-    field::metadata::section::{rules, state::decode},
-    payload::response::dispatch,
 };
 use std::{convert::Infallible, ops::ControlFlow};
 

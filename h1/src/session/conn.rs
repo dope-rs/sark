@@ -29,10 +29,10 @@ use dope::{
 use o3::buffer::bytes::window;
 use o3::buffer::{resident, segments, storage, write::consume::Consume as _};
 use sark_core::{
-    duplex::{self, machine},
+    http::preface::Prefix,
     life::{self, audit::Snapshot, sequence},
+    manifold::duplex::{self, machine},
 };
-use sark_http::preface::Prefix;
 use std::{mem, pin::Pin};
 
 pub struct Conn<'d, R, A, S, T> {

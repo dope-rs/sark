@@ -11,7 +11,7 @@ pub(in crate::request) fn build(
     fields: &values::FieldPlan,
     slot: &proc_macro2::Ident,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    let ns_http = &paths.http;
+    let ns_core = &paths.core;
     use quote::quote;
     let [rest, probe, word] = ["rest", "__probe", "__probe_word"].map(local);
 
@@ -20,9 +20,9 @@ pub(in crate::request) fn build(
     Ok(quote! {
         fn prefix(
             #rest: &[::core::primitive::u8],
-        ) -> #ns_http::request::Prefix<Self::Header> {
+        ) -> #ns_core::request::Prefix<Self::Header> {
             let ::core::option::Option::Some(#probe) = #rest.first_chunk::<8>() else {
-                return #ns_http::request::Prefix::Short;
+                return #ns_core::request::Prefix::Short;
             };
             let #word = ::core::primitive::u64::from_le_bytes(*#probe);
             #dispatch
@@ -126,8 +126,8 @@ impl Plan {
     }
 
     fn miss(start: usize, paths: &Paths) -> proc_macro2::TokenStream {
-        let ns_http = &paths.http;
-        quote::quote! { return #ns_http::request::Prefix::Miss(#start); }
+        let ns_core = &paths.core;
+        quote::quote! { return #ns_core::request::Prefix::Miss(#start); }
     }
 }
 
@@ -157,9 +157,9 @@ impl Case {
         let variant = &entry.variant;
         let len = entry.bytes.len();
         let (probe, tail) = Probe::new(&entry.bytes);
-        let ns_http = &paths.http;
+        let ns_core = &paths.core;
         let body = quote::quote! {
-            return #ns_http::request::Prefix::User(#kind::#variant, #len);
+            return #ns_core::request::Prefix::User(#kind::#variant, #len);
         };
         Ok((
             first.to_ascii_lowercase() | 0x20,

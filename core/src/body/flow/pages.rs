@@ -1,3 +1,4 @@
+use crate::body::ingress::Boundary;
 use crate::body::{
     self, Page, admit,
     credit::{self, Balance, Parts},
@@ -15,7 +16,6 @@ use o3::{
     },
     mem::{Rejected, slot},
 };
-use sark_http::h1::chunk::Boundary;
 use segments::assembly;
 
 pub struct Pages<'d, C: flow::Buffer<'d>, P> {

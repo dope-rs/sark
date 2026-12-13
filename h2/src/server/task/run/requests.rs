@@ -7,12 +7,12 @@ use o3::{
     alloc,
     depot::{array::Index, map},
 };
+use sark_core::http::field::metadata::section::rules;
 use sark_core::{
     body::credit,
     life::{self, Mode, Observer, audit},
     manifold::schedule::{self, Runtime, Wake},
 };
-use sark_http::field::metadata::section::rules;
 use std::marker::PhantomData;
 
 pub struct Requests<'d, R: super::Family<'d>, const N: usize> {

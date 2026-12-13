@@ -5,11 +5,10 @@ use o3::{
     buffer::{self, resident, storage::Shared},
     mem::rc,
 };
-use sark_http::request::{Bytes, Form, Source};
 
 use crate::{
     request::{
-        self,
+        self, Bytes, Form, Source,
         binding::{Head, Parsed},
         field,
         frame::proof,

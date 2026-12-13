@@ -3,7 +3,7 @@ use std::{cell::Cell, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use dope::{core::io::socket::Listener, runtime::process};
 use dope_tls::{config::keys::Identity, rustls, tls::client::Plan};
-use sark::http::payload::response::dispatch::{Stream, chunk::Chunk};
+use sark::core::http::payload::response::dispatch::{Stream, chunk::Chunk};
 use sark_fiber::Config;
 use sark_fiber::fiber::{IntoStream as _, IterStream};
 

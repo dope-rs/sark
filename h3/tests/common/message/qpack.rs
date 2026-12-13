@@ -1,10 +1,10 @@
 use dope_quic::wire::stream::Id;
 use o3::{alloc, buffer::write::Sink};
+use sark_core::literal;
 use sark_h3::{
     frame::{Prefix, STREAM_TYPE_QPACK_ENCODER},
     qpack::encoder::Encoder,
 };
-use sark_http::literal;
 
 use crate::common::{
     conn::build,

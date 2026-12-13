@@ -14,6 +14,9 @@ autoexamples = false
 name = "download"
 
 [[example]]
+name = "dual"
+
+[[example]]
 name = "hello"
 
 [[example]]
@@ -30,24 +33,22 @@ dope-fiber.workspace = true
 sark-core.workspace = true
 sark-gen.workspace = true
 sark-h1.workspace = true
-sark-http.workspace = true
-sark-task.workspace = true
+sark-h2.workspace = true
+sark-h3.workspace = true
 dope.workspace = true
+dope-quic.workspace = true
 o3.workspace = true
 pin-project.workspace = true
 
 [dev-dependencies]
 dope-gen.workspace = true
+prost = { workspace = true, features = ["derive"] }
 clap = { workspace = true, features = ["env"] }
 sark-client.workspace = true
 sark-grpc.workspace = true
-sark-h2.workspace = true
-sark-h3.workspace = true
 sark-ws.workspace = true
-dope-quic.workspace = true
 dope-test.workspace = true
 sark.workspace = true
-sark-json.workspace = true
 dope-tls.workspace = true
 cartel-redis.workspace = true
 cartel-pg.workspace = true

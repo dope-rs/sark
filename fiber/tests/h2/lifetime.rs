@@ -9,6 +9,10 @@ use crate::common::h2::{
 
 use dope_test::harness::server::Pair;
 use sark_core::{
+    http::field::{Entry, Pseudo, Value},
+    literal,
+};
+use sark_core::{
     life::{
         audit,
         mode::{self, Observed},
@@ -19,8 +23,6 @@ use sark_h2::{
     conn::{config, event::Event},
     frame::numbers::{ErrorCode, Increment},
 };
-use sark_http::field::{Entry, Pseudo, Value};
-use sark_http::literal;
 
 #[test]
 fn records_exchange_life() {

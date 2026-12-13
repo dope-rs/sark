@@ -2,7 +2,7 @@ use crate::common::upgrade::client::{
     ACCEPT, Admit as _, INVALID_FIELDS, REJECTED_FIELD, RETAINED_FIELDS,
 };
 use dope_test::alloc::Tracker;
-use sark_http::{
+use sark_core::http::{
     h1::{
         field::{Connection, syntax},
         head::{ParseError, line::Version},
@@ -98,7 +98,7 @@ fn rejects_malformed_fields() {
 
 #[test]
 fn splits_keep_admission() {
-    use sark_http::{
+    use sark_core::http::{
         h1::head::{Limit, response::State},
         payload::response::Method,
     };

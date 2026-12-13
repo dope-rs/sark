@@ -14,15 +14,15 @@ use crate::{
 use o3::buffer::{hold, write};
 use sark_core::{
     body::flow,
-    deadline::control::Transitions,
-    duplex::{self, input, machine::FinishError},
+    http::field::metadata::section::rules,
     life::{self, exchange, owners, session::report::Report},
     manifold::{
+        deadline::control::Transitions,
+        duplex::{self, input, machine::FinishError},
         schedule::{ControlTurn, DataTurn, WorkClass},
         stream::Boundary,
     },
 };
-use sark_http::field::metadata::section::rules;
 use std::ops::ControlFlow;
 
 pub struct DuplexState<S> {
@@ -135,7 +135,7 @@ impl<'d, D: duplex::Session<'d>> DuplexState<Session<'d, D>> {
         M: life::Mode<Owner, crate::Key, Observer: Transitions<crate::Key>>,
         P: Report<Owner, crate::Key, crate::conn::Error>,
     {
-        use sark_core::duplex::{
+        use sark_core::manifold::duplex::{
             input::{Feed, Work},
             machine,
         };

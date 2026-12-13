@@ -13,7 +13,7 @@ use sark_core::{
     request::{Projection, Values, Wire, binding, frame::proof},
     route,
 };
-use sark_http::{h1::head::line, request::Layout};
+use sark_core::{http::h1::head::line, request::Layout};
 
 impl<'input, 'cursor, 'fresh, Q, Line> serve::ReadHead<'input, 'cursor, 'fresh, Q, Wire, Line>
     for line::Request<&'input mut Cursor<'cursor, 'fresh>>

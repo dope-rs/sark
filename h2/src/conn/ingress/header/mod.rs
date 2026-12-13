@@ -3,8 +3,8 @@ use crate::{
     frame::{self, layout, numbers},
     stream,
 };
+use sark_core::http::field::metadata::block;
 use sark_core::manifold::stream::Section;
-use sark_http::field::metadata::block;
 
 mod input;
 

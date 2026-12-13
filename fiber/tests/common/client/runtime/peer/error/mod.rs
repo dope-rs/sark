@@ -1,7 +1,7 @@
 use std::{convert::Infallible, str};
 
 use dope_test::harness::peer;
-use sark_http::h1::head::ParseError;
+use sark_core::http::h1::head::ParseError;
 
 mod from;
 

@@ -8,7 +8,7 @@ use o3::{
     },
     mem::Rejected,
 };
-use sark_core::duplex::{self, Directive, input, machine};
+use sark_core::manifold::duplex::{self, Directive, input, machine};
 
 #[derive(Default)]
 pub struct Buf(pub VecDeque<storage::NonEmpty<storage::Shared>>);

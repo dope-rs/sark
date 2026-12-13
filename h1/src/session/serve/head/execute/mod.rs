@@ -19,19 +19,23 @@ use dope::{
 };
 use o3::mem::slot;
 use sark_core::{
-    duplex::{self, machine},
+    http::{
+        field::date::Value as _,
+        owner::evidence::Cause,
+        payload::{
+            compress,
+            response::dispatch::{self, route::PolicyOf},
+        },
+    },
     life::{self, response::Capture, sequence},
-    manifold::{self, Invoke},
+    manifold::{
+        self, Invoke,
+        duplex::{self, machine},
+        task::StreamSlot,
+    },
+    request,
     route::{self, Project},
 };
-use sark_http::payload::response::dispatch::route::PolicyOf;
-use sark_http::{
-    field::date::Value as _,
-    owner::evidence::Cause,
-    payload::{compress, response::dispatch},
-    request,
-};
-use sark_task::StreamSlot;
 
 pub trait Execute<
     'env,

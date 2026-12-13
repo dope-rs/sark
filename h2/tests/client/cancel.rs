@@ -8,6 +8,7 @@ use crate::common::{
     },
 };
 use o3::buffer::pool::Pool;
+use sark_core::http::field::metadata::block::Response;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{
@@ -18,7 +19,6 @@ use sark_h2::{
     },
     frame::{Ack, Block, HEADER_LEN, numbers::ErrorCode},
 };
-use sark_http::field::metadata::block::Response;
 
 #[test]
 fn preserves_reset_reasons() {

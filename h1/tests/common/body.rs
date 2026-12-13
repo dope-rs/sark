@@ -3,11 +3,11 @@ use sark_core::body::{
     admit::{Length, Plan},
     flow, ingress,
 };
+use sark_h1::http::chunk::Limit;
 use sark_h1::{
     View,
     wire::{self, body::Decode, read},
 };
-use sark_http::h1::chunk::Limit;
 use std::mem::MaybeUninit;
 
 pub const FRAMING: &[(&[u8], &[u8])] = &[

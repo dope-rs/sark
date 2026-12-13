@@ -3,11 +3,10 @@ use crate::common::{
     hpack::Fields,
     protocol::{rules::Request, session::Frame},
 };
+use sark_core::http::field::metadata::{block::Plan, map::record::Entry};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{conn::event::Event, stream::Id};
 use sark_h2::{frame::Block, hpack::encode::Encoder};
-use sark_http::field::metadata::block::Plan;
-use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn continues_after_failure() {

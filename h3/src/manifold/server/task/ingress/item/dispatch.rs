@@ -3,11 +3,11 @@ use dope_quic::{
     stream,
     wire::stream::{Direction, Id},
 };
+use sark_core::http::field::metadata::block;
 use sark_core::{
     life,
     manifold::{stream::Boundary, task::app::Spec},
 };
-use sark_http::field::metadata::block;
 
 use crate::{
     conn::{

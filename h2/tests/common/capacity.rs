@@ -2,6 +2,19 @@ use std::num::NonZero;
 
 use o3::alloc;
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::{
+        field::{
+            self,
+            metadata::{
+                block::{Plan, Response},
+                map::record::Entry,
+            },
+        },
+        preface::CLIENT,
+    },
+    literal,
+};
 use sark_h2::{
     conn::{
         self, config,
@@ -16,12 +29,6 @@ use sark_h2::{
     },
     hpack::encode::{self, Encoder},
     stream::Id,
-};
-use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::{
-    field::{self, metadata::map::record::Entry},
-    literal,
-    preface::CLIENT,
 };
 
 use crate::common::{headers::entry, hpack, protocol::Session};
