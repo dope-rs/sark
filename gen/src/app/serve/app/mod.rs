@@ -11,6 +11,7 @@ use crate::{
     macros::tokens::local,
     runtime::paths::Paths,
 };
+mod dual;
 mod h1;
 mod h2;
 
@@ -294,6 +295,10 @@ pub(super) fn build<'source, 'spec>(
     } = &spec.state
     {
         let public = generics.declaration();
+        let paired = spec
+            .dual
+            .as_ref()
+            .map(|dual| dual::build(paths, spec, state, generics, h1, active, dual));
         let mut declared = decls.iter();
         let _state = declared.next_back();
         let args = crate::types::arguments(declared);
@@ -307,6 +312,7 @@ pub(super) fn build<'source, 'spec>(
                 ::core::marker::PhantomData<fn() -> (#driver_r #(&#lives (),)* #(*const #types,)*)>
             );
             #api_vis type #api #public = #name<#driver_p #(#lives,)* #args #state>;
+            #paired
         }
     } else {
         quote!(#api_vis struct #api;)

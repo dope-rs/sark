@@ -4,7 +4,7 @@ use syn::{ext::IdentExt, visit::Visit};
 
 use crate::{
     app::{files, inputs, route::plan::Plan, scope::Exports},
-    runtime::paths::Paths,
+    runtime::{self, paths::Paths},
     types,
 };
 
@@ -50,6 +50,7 @@ impl State {
 
 pub(super) struct Spec {
     pub(super) vis: Exports,
+    pub(super) dual: Option<syn::Path>,
     pub(super) name: proc_macro2::Ident,
     pub(super) state: State,
     pub(super) driver: Driver,
@@ -185,6 +186,7 @@ impl Spec {
         let ns_core = &paths.core;
         let inputs::Input {
             grpc,
+            dual,
             vis,
             name,
             mut generics,
@@ -353,10 +355,28 @@ impl Spec {
                 "an application route count must fit in u32",
             ));
         }
+        let dual = if dual {
+            if !matches!(state, State::Declared { .. }) || matches!(driver, Driver::Present) {
+                return Err(syn::Error::new_spanned(
+                    &name,
+                    "dual requires declared worker state without a driver lifetime",
+                ));
+            }
+            paths.h3.require()?;
+            Some(runtime::optional("sark-dual")?.ok_or_else(|| {
+                syn::Error::new_spanned(
+                    &name,
+                    "generated code requires `sark-dual` as a direct dependency",
+                )
+            })?)
+        } else {
+            None
+        };
         let plan = Plan::new(&specs, mounts)?;
 
         Ok(Self {
             vis: Exports::new(vis, scope),
+            dual,
             name,
             state,
             driver,

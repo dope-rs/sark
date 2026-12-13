@@ -1,0 +1,29 @@
+[package]
+name = "sark-dual"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+dope.workspace = true
+dope-fiber.workspace = true
+dope-quic.workspace = true
+o3.workspace = true
+pin-project.workspace = true
+sark-core.workspace = true
+sark-fiber.workspace = true
+sark-h1.workspace = true
+sark-h2.workspace = true
+sark-h3.workspace = true
+sark-http.workspace = true
+
+[dev-dependencies]
+dope-test.workspace = true
+dope-tls.workspace = true
+sark.workspace = true
+
+[lints]
+workspace = true
