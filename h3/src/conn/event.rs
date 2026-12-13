@@ -200,7 +200,7 @@ impl<P: section::Policy, H> Event<'_, Token, P, H> {
                     ) => super::try_add_credit(released, *bytes).map(|released| (queued, released)),
                     (result, _) => result,
                 };
-                front.discard();
+                drop(front.detach());
             }
         }
         held

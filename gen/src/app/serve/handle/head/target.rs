@@ -26,11 +26,11 @@ pub(super) fn plan<M>(
     let span = quote!(::core::option::Option<::core::ops::Range<::core::primitive::usize>>);
     let variants = entries.iter().zip(params).map(|(item, param)| {
         let name = &item.prepared;
-        let captures = quote!(<<#param as #core::route::Schema>::RawParams as #core::route::RawParams>::Captures);
+        let captures = quote!(<#param as #core::route::Schema>::RawParams);
         let wire = quote!((::core::primitive::usize, #captures, #span));
         let input = if is_scalar(item.entry) {
             quote!(::core::ops::ControlFlow<
-                <<#param as #core::route::Schema>::Head as #core::request::raw::Compressed<#param>>::Query, #wire,
+                <<#param as #core::route::Schema>::Head as #core::request::binding::Compressed<#param>>::Query, #wire,
             >)
         } else {
             wire
@@ -47,7 +47,7 @@ pub(super) fn plan<M>(
         let name = &item.prepared;
         let query = item.entry.request.query;
         let input = if is_scalar(item.entry) {
-            let head = quote!(<<#param as #core::route::Schema>::Head as #core::request::raw::Compressed<#param>>);
+            let head = quote!(<<#param as #core::route::Schema>::Head as #core::request::binding::Compressed<#param>>);
             quote! {
                 if <#param as #core::route::Schema>::SCALAR_QUERY
                     && (_target.is_some() || _query.is_some())
@@ -100,7 +100,7 @@ pub(super) fn plan<M>(
                 self.selected.target = #path::Waiting(::core::option::Option::Some((range, end)));
                 return #modes::Retain;
             }
-            let ::core::option::Option::Some(route) = Self::select::<true, false>(method, path, ::core::option::Option::None) else {
+            let ::core::option::Option::Some(route) = Self::select::<true>(method, path, ::core::option::Option::None) else {
                 self.selected.target = #path::Missing;
                 return #modes::Discard;
             };

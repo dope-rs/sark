@@ -13,7 +13,7 @@ use dope::core::executor::{
 use dope::core::io::socket;
 use dope::core::topology::lending;
 use dope::manifold::app::{creation, env, receive};
-use dope::manifold::client::conn::engine::Machine;
+use dope::manifold::client::conn::engine::{Bundle, Machine};
 use dope::manifold::client::session::codec::staging;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::listener::topology::Layout;
@@ -38,18 +38,20 @@ type Provider<'life, 'd> = &'life channel::Port<'d>;
 type Owner<'life, 'd> = Machine<
     'life,
     'd,
-    KeyTag<0>,
-    Driver<'life, 'd, KeyTag<0>>,
-    service::Pool<
-        'd,
+    Bundle<
         KeyTag<0>,
-        tcp::Tcp,
-        sync::Preserve,
-        net::SocketAddr,
-        16,
-        discover::Silent<MAX_CONNECTIONS>,
+        Driver<'life, 'd, KeyTag<0>>,
+        service::Pool<
+            'd,
+            KeyTag<0>,
+            tcp::Tcp,
+            sync::Preserve,
+            net::SocketAddr,
+            16,
+            discover::Silent<MAX_CONNECTIONS>,
+        >,
+        Network,
     >,
-    Network,
 >;
 type Peer<'watch, 'port, 'w, 'd, F> =
     server::Listener<'watch, 'port, 'w, 'd, KeyTag<1>, tcp::Tcp, wire::Identity, F>;
@@ -113,7 +115,8 @@ fn completed<R>(result: Result<SessionRun<R>, Failure<R>>) -> Result<R, Failure<
 
 pub struct Plan {
     storage: settings::Settings,
-    pub setup: plan::Plan<KeyTag<0>, MAX_CONNECTIONS, plan::Standard, plan::External<staging::Direct>>,
+    pub setup:
+        plan::Plan<KeyTag<0>, MAX_CONNECTIONS, plan::Standard, plan::External<staging::Direct>>,
     peers: service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>>,
 }
 
@@ -293,10 +296,7 @@ impl Plan {
                                 &local,
                                 server::Config {
                                     direct_flights: Default::default(),
-                                    bind: bound.local_addr(),
-                                    backlog: socket::Backlog::fixed::<1>(),
                                     stream: Default::default(),
-                                    transport: Default::default(),
                                     egress: Default::default(),
                                     bound,
                                     wire: wire::Identity,

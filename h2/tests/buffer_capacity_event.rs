@@ -9,8 +9,8 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    conn::{config::Config, machine::Connection},
-    frame::{Ack, Block, layout::Headers, payload::Continuation},
+    conn::{Error, config::Config, machine::Connection},
+    frame::{Ack, Block, HEADER_LEN, layout::Headers, payload::Continuation},
     hpack::encode::Encoder,
 };
 use sark_http::field::metadata::map::record::Entry;
@@ -85,28 +85,40 @@ fn events_are_not_replayed() {
 
 #[test]
 fn headers_resume_once() {
-    let (mut client, mut server, id) = capacity::Upload::new(Config::default())
-        .try_connect()
-        .expect("capacity fixture");
-    client.ping([1; 8]).expect("queue the first ping");
-    client.ping([2; 8]).expect("queue the second ping");
+    let (mut client, mut server, id) = capacity::Upload::new(Config {
+        outbound_capacity: 4 * (HEADER_LEN + 8) - 1,
+        ..Config::default()
+    })
+    .try_connect()
+    .expect("capacity fixture");
+    for value in [1, 2] {
+        server.ping([0; 8]).expect("reserve output");
+        client.ping([value; 8]).expect("queue ping");
+    }
     let mut wire = client.protocol().output().0.to_vec();
     client.consume(usize::MAX);
 
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder capacity");
     let mut block = Vec::new();
     encoder
-        .try_encode([Entry::new(b"x-trailer", b"retained")], &mut block)
+        .try_encode([Entry::new(b"x-trailer", &[b'x'; 128])], &mut block)
         .expect("HPACK table");
-    let split = block.len() / 2;
-    Headers::new(id, Boundary::End, Block::More, None, &block[..split])
+    let (first, tail) = block.split_last_chunk::<64>().expect("continuation bytes");
+    Headers::new(id, Boundary::End, Block::More, None, first)
         .expect("construct the pressured HEADERS fragment")
         .encode(&mut wire)
         .expect("frame allocation");
-    Continuation::new(id, Block::End, &block[split..])
-        .expect("construct the pressured CONTINUATION fragment")
-        .encode(&mut wire)
-        .expect("frame allocation");
+    for (index, part) in tail.chunks(1).enumerate() {
+        let chain = if index + 1 == tail.len() {
+            Block::End
+        } else {
+            Block::More
+        };
+        Continuation::new(id, chain, part)
+            .expect("continuation")
+            .encode(&mut wire)
+            .expect("frame allocation");
+    }
 
     assert!(
         server
@@ -115,33 +127,35 @@ fn headers_resume_once() {
             .expect("pending ping")
             .is_ready()
     );
+    for value in [1, 2] {
+        if value == 2 {
+            assert!(matches!(
+                server.ingress().resume(),
+                Err(Error::OutputAppend(_))
+            ));
+            assert!(server.is_blocked());
+            assert!(!server.has_event());
+            server.consume(1);
+            assert!(server.ingress().resume().expect("retry ping").is_ready());
+            assert!(!server.is_blocked());
+        }
+        assert!(matches!(
+            Session::new(&mut server).try_event().expect("decode ping"),
+            Some(Event::Ping { ack: Ack::Required, opaque }) if opaque == [value; 8]
+        ));
+    }
+    assert!(server.ingress().resume().expect("trailers").is_ready());
     assert!(matches!(
-        Session::new(&mut server).try_event().expect("decode input"),
-        Some(Event::Ping {
-        ack: Ack::Required,
-        opaque,
-    }) if opaque == [1; 8]
-    ));
-    assert!(matches!(
-        Session::new(&mut server).try_event().expect("decode input"),
-        Some(Event::Ping {
-        ack: Ack::Required,
-        opaque,
-    }) if opaque == [2; 8]
-    ));
-
-    let _ = server
-        .ingress()
-        .resume()
-        .expect("resume the fragmented header block");
-    assert!(matches!(
-        Session::new(&mut server).try_event().expect("decode input"),
+        Session::new(&mut server).try_event().expect("decode trailers"),
         Some(Event::Trailers {
-        stream_id: actual,
-        boundary: Boundary::End,
-        ..
-    }) if actual == id
+            stream_id: actual,
+            boundary: Boundary::End,
+            head,
+        }) if actual == id && head.fields().iter().any(|field| {
+            field.name == b"x-trailer" && field.value == [b'x'; 128]
+        })
     ));
+    assert!(server.ingress().resume().expect("exhausted").is_pending());
 }
 
 #[test]

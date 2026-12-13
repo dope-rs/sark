@@ -1,9 +1,13 @@
 use o3::buffer::hold;
+use o3::depot::arena::slab;
 use sark_http::field::metadata::block;
 
+use crate::conn::machine::streams;
 use core::ops::ControlFlow;
 
-type InlineData = Option<ControlFlow<conn::DataBlock, flow::Inline>>;
+type Key = slab::raw::Packed<stream::Id, stream::Issuer>;
+
+type InlineData = Option<ControlFlow<conn::DataBlock, streams::Inline>>;
 
 pub mod conn;
 pub mod flow;

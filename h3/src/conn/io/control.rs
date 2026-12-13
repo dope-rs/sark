@@ -1,4 +1,4 @@
-use dope_quic::wire::stream::Direction;
+use dope_quic::wire::stream::{Direction, Id};
 use o3::buffer::storage::inline;
 use sark_http::field::metadata::{block, section::rules};
 
@@ -23,15 +23,20 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Control<'a, 'd
         Self { conn }
     }
 
+    fn require_uni(id: Id) -> Result<(), conn::Error> {
+        match id.direction() {
+            Direction::Uni => Ok(()),
+            Direction::Bidi => Err(conn::Error::StreamKind {
+                stream_id: id.get(),
+            }),
+        }
+    }
+
     pub fn open(&mut self, target: impl Into<stream::Target>) -> Result<(), conn::Error> {
         let conn = &mut *self.conn;
         let target = target.into();
         let id = target.stream_id();
-        if matches!(id.direction(), Direction::Bidi) {
-            return Err(conn::Error::StreamKind {
-                stream_id: id.get(),
-            });
-        }
+        Self::require_uni(id)?;
         if let Some(existing) = conn.session.control {
             return Err(conn::Error::ControlExists {
                 existing: existing.stream_id().get(),
@@ -47,18 +52,14 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Control<'a, 'd
     pub fn open_encoder(&mut self, target: impl Into<stream::Target>) -> Result<(), conn::Error> {
         let conn = &mut *self.conn;
         let target = target.into();
+        let id = target.stream_id();
         if let Some(existing) = conn.session.qpack_encoder {
             return Err(conn::Error::EncoderExists {
                 existing: existing.stream_id().get(),
-                attempted: target.stream_id().get(),
+                attempted: id.get(),
             });
         }
-        let id = target.stream_id();
-        if matches!(id.direction(), Direction::Bidi) {
-            return Err(conn::Error::StreamKind {
-                stream_id: id.get(),
-            });
-        }
+        Self::require_uni(id)?;
         const TYPE: u8 = {
             assert!(frame::STREAM_TYPE_QPACK_ENCODER.encoded_len() == 1);
             frame::STREAM_TYPE_QPACK_ENCODER.get() as u8
@@ -73,11 +74,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Control<'a, 'd
         let conn = &mut *self.conn;
         let target = target.into();
         let id = target.stream_id();
-        if matches!(id.direction(), Direction::Bidi) {
-            return Err(conn::Error::StreamKind {
-                stream_id: id.get(),
-            });
-        }
+        Self::require_uni(id)?;
         if let Some(existing) = conn.session.qpack_decoder {
             return Err(conn::Error::DecoderExists {
                 existing: existing.stream_id().get(),

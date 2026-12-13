@@ -10,7 +10,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_h2::hpack::encode::{self, Encoder, Mode};
 use sark_h2::{conn::Error, frame::Block};
 use sark_http::field::metadata::block::Plan;
-use sark_http::field::metadata::{hpack::decode, integer::PrefixedInt, map::record::Entry};
+use sark_http::field::metadata::{hpack::decode, map::record::Entry};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -60,112 +60,57 @@ fn encoder_alloc_rollback() {
 }
 
 #[test]
-fn huffman_allocation_error() {
-    let field = GET[3];
-    let wire = Literal(field)
+fn continuation_failures() {
+    let huffman = Literal(GET[3])
         .try_encode(false, Encoding::Huffman)
-        .expect("literal");
-    let mut conn = Session::<Plan>::try_connect().expect("connection");
-    let first = Frame::new(1, &[])
-        .try_headers(Boundary::End, Block::More)
-        .expect("HEADERS");
-    let _ = conn.ingress().ingest(&first).expect("header storage");
-    assert!(conn.next_event().is_none());
-    let last = Frame::new(1, &wire)
-        .try_continue(Block::End)
-        .expect("CONTINUATION");
-    let owner = Shared::try_copy(&last).expect("input owner");
-    let result = Tracker::fail_after(0, || conn.ingress().ingest(owner));
-    assert!(matches!(
-        result,
-        Err(Error::Hpack(decode::Error::Allocation(
-            alloc::Error::Exhausted
-        )))
-    ));
-}
-
-#[test]
-fn fragment_alloc_error() {
-    let field = GET[3];
-    let wire = Literal(field)
+        .expect("huffman");
+    let plain = Literal(GET[3])
         .try_encode(false, Encoding::Plain)
-        .expect("plain literal");
-    let mut conn = Session::<Plan>::try_connect().expect("connection");
-    let first = Frame::new(1, &[])
-        .try_headers(Boundary::End, Block::More)
-        .expect("HEADERS");
-    let _ = conn.ingress().ingest(&first).expect("header storage");
-    assert!(conn.next_event().is_none());
-    let part = Frame::new(1, &wire[..3])
-        .try_continue(Block::More)
-        .expect("CONTINUATION");
-    let owner = Shared::try_copy(&part).expect("input owner");
-    let result = Tracker::fail_after(0, || conn.ingress().ingest(owner));
-    assert!(matches!(
-        result,
-        Err(Error::Hpack(decode::Error::Allocation(
-            alloc::Error::Exhausted
-        )))
-    ));
-}
-
-#[test]
-fn index_alloc_error() {
-    for capacity in [0, 34] {
-        for chunk in [INDEXED_AUTHORITY.len(), 1] {
-            let mut update = Vec::new();
-            assert!(
-                PrefixedInt::<5>::new(capacity)
-                    .try_encode(0x20, &mut update)
-                    .is_ok()
-            );
+        .expect("literal");
+    let fail = decode::Error::Allocation(alloc::Error::Exhausted);
+    for (first, wire, chunks, expected) in [
+        (
+            b"".as_slice(),
+            huffman.as_slice(),
+            &[huffman.len()][..],
+            fail,
+        ),
+        (b"", plain.as_slice(), &[3], fail),
+        (
+            b"\x20",
+            INDEXED_AUTHORITY,
+            &[INDEXED_AUTHORITY.len(), 1],
+            fail,
+        ),
+        (
+            b"\x3f\x03",
+            INDEXED_AUTHORITY,
+            &[INDEXED_AUTHORITY.len(), 1],
+            fail,
+        ),
+        (
+            b"",
+            MISSING_INDEXED_NAME,
+            &[MISSING_INDEXED_NAME.len(), 1],
+            decode::Error::BadIndex,
+        ),
+    ] {
+        for &chunk in chunks {
             let mut conn = Session::<Plan>::try_connect().expect("connection");
-            let first = Frame::new(1, &update)
-                .try_headers(Boundary::End, Block::More)
-                .expect("HEADERS");
-            let _ = conn
-                .ingress()
-                .ingest(&first)
-                .expect("header storage and table limit");
+            Session::new(&mut conn)
+                .assert_feed(Frame::new(1, first).try_headers(Boundary::End, Block::More));
             assert!(conn.next_event().is_none());
-            let chain = if chunk == INDEXED_AUTHORITY.len() {
+            let end = if chunk == wire.len() {
                 Block::End
             } else {
                 Block::More
             };
-            let part = Frame::new(1, &INDEXED_AUTHORITY[..chunk])
-                .try_continue(chain)
-                .expect("CONTINUATION");
-            let owner = Shared::try_copy(&part).expect("input owner");
+            let part = Frame::new(1, &wire[..chunk])
+                .try_continue(end)
+                .expect("continuation");
+            let owner = Shared::try_copy(&part).expect("owner");
             let result = Tracker::fail_after(0, || conn.ingress().ingest(owner));
-            assert!(matches!(
-                result,
-                Err(Error::Hpack(decode::Error::Allocation(
-                    alloc::Error::Exhausted
-                )))
-            ));
+            assert_eq!(result, Err(Error::Hpack(expected)));
         }
-    }
-}
-
-#[test]
-fn rejects_missing_name() {
-    for chunk in [MISSING_INDEXED_NAME.len(), 1] {
-        let mut conn = Session::<Plan>::try_connect().expect("connection");
-        let first = Frame::new(1, &[])
-            .try_headers(Boundary::End, Block::More)
-            .expect("HEADERS");
-        let _ = conn.ingress().ingest(&first).expect("header storage");
-        let chain = if chunk == MISSING_INDEXED_NAME.len() {
-            Block::End
-        } else {
-            Block::More
-        };
-        let part = Frame::new(1, &MISSING_INDEXED_NAME[..chunk])
-            .try_continue(chain)
-            .expect("CONTINUATION");
-        let owner = Shared::try_copy(&part).expect("input owner");
-        let result = Tracker::fail_after(0, || conn.ingress().ingest(owner));
-        assert!(matches!(result, Err(Error::Hpack(decode::Error::BadIndex))));
     }
 }

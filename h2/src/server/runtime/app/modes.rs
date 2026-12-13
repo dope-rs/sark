@@ -3,7 +3,8 @@ use o3::buffer::resident;
 use std::{convert::Infallible, fmt, mem::take, pin};
 
 use crate::{
-    conn::{Error, ingress::PrefacePhase, machine::ops},
+    Key,
+    conn::{Error, ingress::PrefacePhase, machine::ops, outputs},
     server::{
         app::{self, link},
         runtime::{
@@ -12,7 +13,6 @@ use crate::{
             input,
         },
     },
-    stream::Key,
 };
 use dope::{
     core::{
@@ -35,10 +35,7 @@ use dope::{
         },
     },
 };
-use o3::{
-    buffer::{bytes, segments},
-    mem,
-};
+use o3::buffer::bytes;
 use sark_core::{
     deadline::control,
     life::{mode, session::report::Report},
@@ -63,9 +60,9 @@ pub enum Protocol<H, T> {
     Http2(T),
 }
 
-pub enum Sent<W> {
+pub enum Sent<W, T> {
     Serial(W),
-    Multiplexed,
+    Multiplexed(T),
 }
 
 impl<'w, 'd: 'w, ID, H, A, P, I> Application<'w, 'd, ID>
@@ -92,7 +89,7 @@ where
             Error,
             Sink: link::Wire<'d, wire::Identity, ID, runtime::Build<A::Build>>,
         >,
-    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<H::Egress>,
+    H::Egress: outputs::Carry<'d>,
 {
     type Conn = Protocol<H::Conn, State<'d, ID, A, control::Disabled>>;
     type Build = Infallible;
@@ -173,9 +170,7 @@ where
         match state {
             Protocol::Http1(state) => self.project().http.drain(state, conn, driver),
             Protocol::Http2(state) => {
-                let activity =
-                    State::<'d, ID, A, control::Disabled>::activity(&state.app, &state.carrier);
-                let drain = ops::Drain::begin(state.carrier.egress(), activity);
+                let drain = state.begin();
                 let complete = matches!(drain, ops::Drain::Complete)
                     || state.carrier.state().lifecycle().is_closing();
                 let this = self.project();
@@ -218,7 +213,7 @@ where
         let this = self.project();
         match state {
             Protocol::Http2(state) => {
-                let mut source = input::raw::Source::new(input);
+                let mut source = input::Source::new(input);
                 flow::turn::<false, _, _, _, _, _, _, _>(
                     this.h2,
                     state,
@@ -239,7 +234,7 @@ where
                 let Some(head) = input else {
                     return Ok(receive::Outcome::Continue);
                 };
-                let partial = !prefix.as_ref().is_empty();
+                let partial = !prefix.is_empty();
                 match take(prefix).read([head.input().as_ref()]) {
                     Ok((_, preface::Read::Pending(matched))) => {
                         *prefix = matched;
@@ -280,7 +275,7 @@ where
                         }
                         let result = match head.consume_max(count) {
                             Ok(rest) => {
-                                let mut source = input::raw::Source::new(rest);
+                                let mut source = input::Source::new(rest);
                                 flow::turn::<false, _, _, _, _, _, _, _>(
                                     this.h2,
                                     &mut selected,
@@ -334,7 +329,7 @@ where
             Error,
             Sink: link::Wire<'d, wire::Identity, ID, runtime::Build<A::Build>>,
         >,
-    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<H::Egress>,
+    H::Egress: outputs::Carry<'d>,
 {
     fn wake(
         self: pin::Pin<&mut Self>,
@@ -364,7 +359,8 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID, H, A, P, I> events::Sent<'w, 'd, ID, Self>
+impl<'a, 'w, 'd: 'w, ID, H, A, P, I>
+    events::Sent<'w, 'd, ID, Self, &'a mut Protocol<H::Conn, State<'d, ID, A, control::Disabled>>>
     for Cleartext<H, App<'d, ID, A, wire::Identity, P, mode::Disabled, control::Disabled>>
 where
     ID: Identity + 'd,
@@ -388,19 +384,27 @@ where
             Error,
             Sink: link::Wire<'d, wire::Identity, ID, runtime::Build<A::Build>>,
         >,
-    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<H::Egress>,
+    H::Egress: outputs::Carry<'d>,
 {
-    type Work =
-        Sent<<<H::Activity as events::Select<H>>::Send as events::Sent<'w, 'd, ID, H>>::Work>;
+    type Work = Sent<
+        <<H::Activity as events::Select<H>>::Send as events::Sent<
+            'w,
+            'd,
+            ID,
+            H,
+            &'a mut H::Conn,
+        >>::Work,
+        &'a mut State<'d, ID, A, control::Disabled>,
+    >;
 
     fn select(
-        state: &Protocol<H::Conn, State<'d, ID, A, control::Disabled>>,
+        state: &'a mut Protocol<H::Conn, State<'d, ID, A, control::Disabled>>,
     ) -> Option<Self::Work> {
         match state {
             Protocol::Http1(state) => {
                 <<H::Activity as events::Select<H>>::Send>::select(state).map(Sent::Serial)
             }
-            Protocol::Http2(_) => Some(Sent::Multiplexed),
+            Protocol::Http2(state) => state.is_busy().then_some(Sent::Multiplexed(state)),
             Protocol::Preface(_) => None,
         }
     }
@@ -408,21 +412,17 @@ where
     fn resume(
         work: Self::Work,
         app: pin::Pin<&mut Self>,
-        state: &mut Protocol<H::Conn, State<'d, ID, A, control::Disabled>>,
         mut conn: Link<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
     ) {
-        match (work, state) {
-            (Sent::Serial(work), Protocol::Http1(state)) => {
-                <<H::Activity as events::Select<H>>::Send>::resume(
-                    work,
-                    app.project().http,
-                    state,
-                    conn,
-                    driver,
-                )
-            }
-            (Sent::Multiplexed, Protocol::Http2(state)) => {
+        match work {
+            Sent::Serial(work) => <<H::Activity as events::Select<H>>::Send>::resume(
+                work,
+                app.project().http,
+                conn,
+                driver,
+            ),
+            Sent::Multiplexed(state) => {
                 flow::turn::<false, _, _, _, _, _, _, _>(
                     app.project().h2,
                     state,
@@ -432,7 +432,6 @@ where
                     schedule::Egress::Released,
                 );
             }
-            _ => {}
         }
     }
 }
@@ -461,7 +460,7 @@ where
             Error,
             Sink: link::Wire<'d, wire::Identity, ID, runtime::Build<A::Build>>,
         >,
-    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<H::Egress>,
+    H::Egress: outputs::Carry<'d>,
 {
     fn closing(
         self: pin::Pin<&mut Self>,

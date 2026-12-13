@@ -64,15 +64,11 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
         fields: S,
         boundary: Boundary,
     ) -> Result<hold::Charge, conn::Error> {
-        use crate::frame::TYPE_HEADERS;
-
         let conn = self.conn;
         let target = target.into();
         let capacity = capacity::Count::new((conn.qpack.qpack_encoder.maximum() / 32) as u32);
         let (fields, method) = Section::frame(
             target,
-            TYPE_HEADERS,
-            None,
             &mut conn.qpack.qpack_encoder,
             conn.settings.peer_settings.as_ref(),
             fields,
@@ -157,8 +153,6 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
         push_id: u64,
         fields: S,
     ) -> Result<hold::Charge, conn::Error> {
-        use crate::frame::TYPE_PUSH_PROMISE;
-
         let conn = self.conn;
         let target = target.into();
         if !H::REQUEST {
@@ -191,7 +185,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
             ),
         )
         .map_err(conn::Error::Encode)?;
-        let (fields, peer) = Section::prepared(target, TYPE_PUSH_PROMISE, Some(push_id), prepared)?;
+        let (fields, peer) = Section::prepared(target, Some(push_id), prepared)?;
         let ((identity, _), method) = peer.into_parts();
         let promise =
             match conn

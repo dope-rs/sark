@@ -18,5 +18,4 @@ pub(crate) enum End {
 pub enum Failure {
     Capacity(egress::Reject),
     Input(io::Error),
-    Mismatch(egress::Cause),
 }

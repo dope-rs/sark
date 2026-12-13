@@ -1,11 +1,9 @@
 use std::num::NonZero;
 
 use o3::depot::capacity;
+use sark_core::manifold::lane::limits::Bound;
 
-use crate::{
-    message,
-    server::config::error::{Error, Field, Operation},
-};
+use crate::{message, server::config::error::Field};
 
 const DEFAULT_STREAM_BYTES: usize = 16 << 20;
 const DEFAULT_BYTES: usize = 64 << 20;
@@ -36,35 +34,15 @@ impl Input {
         segments: usize,
         stream: usize,
         bytes: usize,
-    ) -> Result<Self, Error> {
-        let segments = NonZero::new(segments).ok_or(Error::ZeroCapacity(Field::InputSegments))?;
-        let count =
-            capacity::Count::try_from(messages).map_err(|error| Error::MaximumCapacity {
-                field: Field::InputMessages,
-                maximum: u32::MAX as usize,
-                error,
-            })?;
-        let framing = count.get() * message::HEADER_LEN;
-        let framed = stream.checked_add(framing).ok_or(Error::Overflow {
-            field: Field::StreamWireBytes,
-            operation: Operation::Add,
-            left: stream,
-            right: framing,
-        })?;
-        let wire = bytes.checked_add(framing).ok_or(Error::Overflow {
-            field: Field::ConnectionWireBytes,
-            operation: Operation::Add,
-            left: bytes,
-            right: framing,
-        })?;
-        let segments =
-            capacity::Count::try_nonzero(segments).map_err(|error| Error::MaximumCapacity {
-                field: Field::InputSegments,
-                maximum: u32::MAX as usize,
-                error,
-            })?;
+    ) -> Result<Self, Bound<Field>> {
+        let segments = Bound::try_positive(Field::InputSegments, segments)?;
+        let messages = Bound::try_count(Field::InputMessages, messages)?;
+        let framing = messages.get() * message::HEADER_LEN;
+        let framed = Bound::try_add(Field::StreamWireBytes, stream, framing)?;
+        let wire = Bound::try_add(Field::ConnectionWireBytes, bytes, framing)?;
+        let segments = Bound::try_narrow(Field::InputSegments, segments)?;
         Ok(Self {
-            messages: count,
+            messages,
             segments,
             stream_bytes: stream,
             bytes,
@@ -73,8 +51,8 @@ impl Input {
         })
     }
 
-    pub const fn messages(&self) -> usize {
-        self.messages.get()
+    pub const fn messages(&self) -> capacity::Count {
+        self.messages
     }
 
     pub const fn segments(&self) -> usize {
@@ -87,10 +65,6 @@ impl Input {
 
     pub const fn bytes(&self) -> usize {
         self.bytes
-    }
-
-    pub(in crate::server) const fn count(self) -> capacity::Count {
-        self.messages
     }
 
     pub const fn stream_wire(self) -> usize {

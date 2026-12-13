@@ -12,7 +12,7 @@ use dope_quic::wire::stream::Id;
 use o3::buffer::hold::evidence::On;
 use o3::buffer::{resident, segments, storage};
 use o3::mem::slot;
-use sark_core::manifold::stream::Boundary;
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::conn::{
     Error, Refusal,
     io::{Receive, Send, replies},
@@ -39,11 +39,11 @@ fn rejects_partial_batch() {
     assert!(matches!(
         replies::Data::try_new(Buffer::Owned(b"body".to_vec()))
             .map(|body| prepared.commit::<On>(Some(body), Boundary::End)),
-        Ok(Err(Refusal::Fatal(Error::BudgetWire {
-            retained: 0,
-            additional: 11,
+        Ok(Err(Refusal::Fatal(Error::BudgetWire(Full {
+            used: 0,
+            added: 11,
             limit: 2,
-        }))),
+        })))),
     ));
     assert!(conn.events().poll_write().expect("write queue").is_none());
 }
@@ -66,7 +66,9 @@ fn keeps_rejected_owner() {
     let body = Vec::with_capacity(32);
     let pointer = body.as_ptr();
 
-    let (error, body) = replies::Data::try_new(Buffer::Owned(body)).err().expect("empty DATA is rejected with its draft");
+    let (error, body) = replies::Data::try_new(Buffer::Owned(body))
+        .err()
+        .expect("empty DATA is rejected with its draft");
     assert!(
         matches!(&body, Buffer::Owned(_)),
         "rejected draft retains its owned body"
@@ -90,6 +92,19 @@ fn keeps_rejected_owner() {
 }
 
 #[test]
+fn wire_precedes_resident() {
+    let mut conn = Setup::new(2, 2, 2).try_build().expect("egress limits");
+    assert!(matches!(
+        conn.reply().send(Id::ZERO, b"abc".to_vec(), Boundary::End),
+        Err((Refusal::Fatal(Error::BudgetWire(Full {
+            used: 0,
+            added: 5,
+            limit: 2,
+        })), body)) if body == b"abc"
+    ));
+}
+
+#[test]
 fn releases_wire_credit() {
     let stream = Id::ZERO;
     let mut conn = Setup::new(8, 6, usize::MAX)
@@ -101,11 +116,11 @@ fn releases_wire_credit() {
         .expect("first write fits wire budget");
     assert!(
         (Send::new(&mut conn).owned(stream, b"abc".to_vec(), Boundary::More))
-            == (Err(Error::BudgetWire {
-                retained: 5,
-                additional: 5,
+            == (Err(Error::BudgetWire(Full {
+                used: 5,
+                added: 5,
                 limit: 6,
-            }))
+            })))
     );
     {
         let released = conn
@@ -142,11 +157,11 @@ fn tracks_resident_owner() {
     let second = (owner()).expect("second resident owner must allocate");
     assert!(
         (Send::new(&mut conn).shared(stream, second, Boundary::More))
-            == (Err(Error::BudgetResident {
-                retained: 48,
-                additional: 48,
+            == (Err(Error::BudgetResident(Full {
+                used: 48,
+                added: 48,
                 limit: 64,
-            })),
+            }))),
         "two tiny slices must not hide ninety-six resident bytes"
     );
     {
@@ -207,11 +222,11 @@ fn keeps_body_on_pressure() {
         } else {
             assert_eq!(
                 error,
-                Error::QueueRegular {
-                    queued: 1,
-                    additional: 1,
+                Error::QueueRegular(Full {
+                    used: 1,
+                    added: 1,
                     limit: 1,
-                }
+                })
             );
         }
         assert_eq!(body.front().as_ptr(), pointer);

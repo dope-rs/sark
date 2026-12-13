@@ -2,8 +2,6 @@ use std::convert::Infallible;
 
 use sark_core::deadline::{self, control};
 
-use crate::stream;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Deadline {
     Ready,
@@ -13,9 +11,9 @@ pub enum Deadline {
 }
 
 impl Deadline {
-    pub fn unpolled<'d, M, S>(mode: &mut control::Project<'_, 'd, M, S, stream::Key>) -> Self
+    pub fn unpolled<'d, M, S>(mode: &mut control::Project<'_, 'd, M, S, crate::Key>) -> Self
     where
-        S: control::State<'d, stream::Key, Due: Into<Infallible>>,
+        S: control::State<'d, crate::Key, Due: Into<Infallible>>,
     {
         match mode.poll_due() {
             deadline::Poll::Idle => Self::Ready,

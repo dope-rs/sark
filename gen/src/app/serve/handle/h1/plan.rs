@@ -1,6 +1,4 @@
-use std::{collections::BTreeMap, mem};
-
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::{Literal, Span, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::{
@@ -9,11 +7,11 @@ use crate::{
         serve::{
             self,
             bounds::{Bounds, Http},
-            duplex,
+            duplex, flat,
             handle::{
                 self, decode,
                 h1::route,
-                task::body::{Phase, Product, Stage},
+                task::body::{Phase, Stage},
             },
         },
     },
@@ -32,10 +30,8 @@ pub(in crate::app::serve) struct H1Plan<'source, 'spec> {
 }
 
 pub(in crate::app::serve) struct State {
-    pub(super) name: syn::Ident,
-    pub(super) tag: syn::Ident,
-    pub(super) active: TokenStream,
-    pub(super) inputs: Vec<Layouts>,
+    inputs: Vec<Layouts>,
+    initial: TokenStream,
     pub(super) cancel: TokenStream,
     pub(in crate::app::serve) definition: TokenStream,
     pub(in crate::app::serve) ty: TokenStream,
@@ -45,8 +41,61 @@ pub(in crate::app::serve) struct State {
 #[derive(Default)]
 pub(super) struct Layouts {
     pub(super) codec: TokenStream,
-    pub(super) open: [TokenStream; 2],
+    pub(super) input: [TokenStream; 2],
+    pub(super) work: [TokenStream; 2],
     pub(super) finish: TokenStream,
+    pub(super) buffered: TokenStream,
+    pub(super) waits: [Option<Wait>; 6],
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Wait {
+    Input(bool),
+    Work(bool),
+    Finish(bool),
+}
+
+impl Layouts {
+    fn new(item: &serve::RouteSpec<'_, serve::Mode<'_>>) -> Self {
+        let mut row = Self::default();
+        if !item.entry.mode.is_upgrade() {
+            let fixed = !item.is_bodyless();
+            let task = match &item.mode {
+                serve::Mode::Fiber { fiber, .. } => Some(fiber.body),
+                _ => None,
+            };
+            let work = matches!(task, Some(Body::Json));
+            let finish = work || matches!(task, Some(Body::Contiguous));
+            row.finish = quote!(());
+            row.waits = [
+                fixed.then_some(Wait::Input(true)),
+                Some(Wait::Input(false)),
+                finish.then_some(Wait::Finish(false)),
+                (fixed && work).then_some(Wait::Work(true)),
+                work.then_some(Wait::Work(false)),
+                task.is_some().then_some(Wait::Finish(true)),
+            ];
+        }
+        row
+    }
+}
+
+fn tag_test(tags: &[usize], count: usize) -> TokenStream {
+    if tags.is_empty() {
+        return quote!(false);
+    }
+    if tags.len() == count {
+        return quote!(self.0.tag() != 0);
+    }
+    let patterns = tags.chunk_by(|a, b| a + 1 == *b).map(|run| {
+        let mut values = run.iter().copied().map(Literal::usize_unsuffixed);
+        let first = values.next();
+        match values.next_back() {
+            Some(last) => quote!(#first..=#last),
+            None => quote!(#first),
+        }
+    });
+    quote!(::core::matches!(self.0.tag(), #(#patterns)|*))
 }
 
 impl State {
@@ -55,36 +104,22 @@ impl State {
         let core = &paths.core;
         let http = &paths.http;
         let h1 = &paths.h1;
-        let fiber = &paths.fiber;
         let symbols = &spec.state_generics;
         let state = spec.state.ty();
         let [query_i, query_c, query_f] =
             symbols.lives(["__query_input", "__query_cursor", "__query_fresh"]);
-        let id = symbols.ident("__ID");
+        let wire = quote!(&#query_i mut #core::o3::buffer::bytes::window::Cursor<
+            #query_c, #query_f, { #h1::wire::recv::BODY_CAPACITY }
+        >);
+        let source = quote!(#http::h1::head::line::Request<#wire>);
         let name = format_ident!("__{}H1State", spec.name);
-        let tag = format_ident!("__{}H1Tag", spec.name);
-        let active = quote!(#h1::session::output::raw::Active);
-        let mut bodies = plan
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|entry| !entry.1.entry.mode.is_upgrade())
-            .peekable();
-        let mut input_v = Vec::new();
-        let mut work_v = Vec::new();
         let mut bounds = Vec::new();
-        let mut own_b = Vec::new();
-        let mut params = Vec::new();
-        let mut args = Vec::new();
-        if bodies.peek().is_some() {
-            params.push(quote!(__Exchange));
-            args.push(quote!(#core::life::exchange::Id<
-                #fiber::dope::manifold::network::listener::conn::Id<'d, #id>, u64
-            >));
-        }
-        let mut tags = Vec::new();
-        let mut variants = vec![quote!(Empty = 0,)];
+        let mut inputs = Vec::with_capacity(plan.entries.len());
+        let mut count = 0;
         for item in &plan.entries {
+            let row = Layouts::new(item);
+            count += row.waits.iter().flatten().count();
+            inputs.push(row);
             let upgrade = item.entry.mode.is_upgrade();
             let request = &item.schema;
             if let serve::Mode::Fiber { fiber, .. } = &item.mode {
@@ -95,13 +130,17 @@ impl State {
                 };
                 if let Some(codec) = codec {
                     let bound = quote!(#request: #core::route::Own<'d, Codec = #codec>,);
-                    own_b.push(bound);
+                    bounds.push(bound);
                 }
             }
-            if !upgrade && item.entry.request.query {
-                let source = quote!(#http::h1::head::line::Request<
-                    &#query_i mut #h1::Cursor<#query_c, #query_f>
-                >);
+            if !upgrade
+                && item.entry.request.query
+                && item
+                    .entry
+                    .inline
+                    .as_ref()
+                    .is_none_or(|inline| symbols.is_used_by([&inline.request]))
+            {
                 bounds.push(quote! {
                     for<#query_i, #query_c, #query_f> #source:
                         ::core::borrow::Borrow<
@@ -132,193 +171,135 @@ impl State {
                     quote! {
                         <#project as #core::request::Projection<#request>>::Data<
                             #core::o3::buffer::storage::Shared
-                        >: #h1::session::raw::Origin<
+                        >: #h1::session::serve::Origin<
                             #request, #project, #core::o3::buffer::storage::Shared
                         >,
                     }
                 });
                 bounds.push(quote! {
-                    #project: #h1::wire::raw::Storage<#request, #line>,
+                    #project: #h1::wire::read::Storage<#request, #line>,
                     #finished
                     for<#query_i, #query_c, #query_f>
-                        #http::h1::head::line::Request<&#query_i mut #h1::Cursor<#query_c, #query_f>>:
-                        #h1::session::raw::ReadHead<
+                        #source:
+                        #h1::session::serve::ReadHead<
                             #query_i, #query_c, #query_f, #request, #project, #line,
-                            Wire = &#query_i mut #h1::Cursor<#query_c, #query_f>,
-                            Head = #http::h1::head::line::Request<&#query_i mut #h1::Cursor<#query_c, #query_f>>,
+                            Wire = #wire,
+                            Head = #source,
                         >,
                     #check
                 });
             }
         }
-        let mut input_p = BTreeMap::new();
-        let mut proofs = Vec::new();
-        let [request, life, root, selected] =
-            symbols.idents(["request", "lifecycle", "__request_root", "__selected"]);
-        let mut cancel = TokenStream::new();
-        let mut inputs =
-            Vec::with_capacity(bodies.clone().next_back().map_or(0, |item| item.0 + 1));
-        for (index, item) in bodies {
+        let bounds = quote!(#(#bounds)*);
+        if count == 0 {
+            return Self {
+                inputs,
+                initial: quote!(#name),
+                cancel: TokenStream::new(),
+                definition: quote! {
+                    pub struct #name;
+                    impl #h1::session::Request for #name {
+                        type Empty<'s> = ();
+                        type Selected<'s> = ::core::convert::Infallible;
+                        fn has_input(&self) -> bool { false }
+                        fn has_work(&self) -> bool { false }
+                    }
+                },
+                ty: quote!(#name),
+                bounds,
+            };
+        }
+        let slot = quote!(#core::o3::mem::slot);
+        let tag = serve::tag_repr(count);
+        let mut input_v = Vec::new();
+        let mut work_v = Vec::new();
+        let mut leaves = Vec::with_capacity(count);
+        let [request, life, selected] = symbols.idents(["request", "lifecycle", "__selected"]);
+        let mut cancel = Vec::with_capacity(count);
+        for (item, row) in plan.entries.iter().zip(&mut inputs) {
             let task = match &item.mode {
                 serve::Mode::Fiber { fiber, .. } => Some(fiber.body),
                 _ => None,
             };
-            let mut row = Layouts::default();
-            let mut decls = [const { None }; 4];
-            let build = |stage: Stage, fixed| {
-                stage.h1_product(paths, symbols, &tag, &item.schema, task, fixed)
-            };
-            for (phase, stage, fixed) in Stage::h1(&item.mode, item.is_bodyless()) {
-                let closed = stage.is_h1_done();
-                let variant = format_ident!("{phase}{index:04}");
-                let body_tag = format_ident!("{tag}{phase}{index:04}");
-                let discr = syn::LitInt::new(&variants.len().to_string(), tag.span());
-                tags.push(quote!(const #body_tag: #tag = #discr;));
-                let slot = match stage {
-                    Stage::Receiving(Phase::Finished) => 2,
-                    Stage::BufferedFinish => 3,
-                    _ => usize::from(fixed),
-                };
-                let (fields, layout) = decls[slot].get_or_insert_with(|| {
-                    let mut product = build(stage, fixed);
-                    for (field, argument) in &mut product.fields {
-                        let param = if *field == "request" {
-                            let body = if stage == Stage::BufferedFinish {
-                                "BufferedFinished"
-                            } else if closed {
-                                "Finished"
-                            } else if fixed {
-                                "FixedOpen"
-                            } else {
-                                "Open"
-                            };
-                            Some(format_ident!("__{body}Request{index:04}"))
-                        } else if *field == "ingress" && !closed {
-                            Some(format_ident!("__Ingress{index:04}"))
-                        } else {
-                            None
-                        };
-                        if let Some(param) = param {
-                            let concrete = mem::replace(argument, quote!(#param));
-                            input_p
-                                .entry(param.to_string())
-                                .or_insert((param, concrete));
-                        } else if *field == "exchange" {
-                            *argument = quote!(__Exchange);
+            let mut open = [const { None }; 2];
+            for wait in row.waits.into_iter().flatten() {
+                let path = flat::path(&slot, leaves.len(), count);
+                let ordinal = leaves.len() + 1;
+                if !matches!(wait, Wait::Input(_)) {
+                    work_v.push(ordinal);
+                }
+                let (layout, method) = match wait {
+                    Wait::Input(fixed) | Wait::Work(fixed) => {
+                        let i = usize::from(fixed);
+                        input_v.push(ordinal);
+                        if matches!(wait, Wait::Input(_)) {
+                            row.input[i] = path.clone();
                         }
+                        row.work[i] = path;
+                        let layout = open[i].get_or_insert_with(|| {
+                            let stage = if task.is_some() {
+                                Stage::Receiving(Phase::Open)
+                            } else {
+                                Stage::Buffered(Phase::Open)
+                            };
+                            let (layout, codec) =
+                                stage.h1_product(paths, symbols, &item.schema, task, fixed);
+                            if !fixed {
+                                row.codec = codec;
+                            }
+                            layout
+                        });
+                        let method = if matches!(task, None | Some(Body::Discarded)) {
+                            quote!(cancel)
+                        } else {
+                            quote!(cancel_open)
+                        };
+                        (layout.clone(), method)
                     }
-                    let layout = Product::h1_layout(paths, &tag, &product.fields);
-                    proofs.push(Product::proof(&layout, false));
-                    let fields = product.fields();
-                    if !fixed && !closed {
-                        row.codec = product.codec;
+                    Wait::Finish(buffered) => {
+                        let (stage, method) = if buffered {
+                            row.buffered = path;
+                            (Stage::BufferedFinish, quote!(cancel_buf))
+                        } else {
+                            row.finish = quote!((#path,));
+                            (Stage::Receiving(Phase::Finished), quote!(cancel_task))
+                        };
+                        let (layout, _) =
+                            stage.h1_product(paths, symbols, &item.schema, task, false);
+                        (layout, method)
                     }
-                    (fields, product.layout)
-                });
-                let method = if stage == Stage::BufferedFinish {
-                    format_ident!("cancel_buf")
-                } else {
-                    format_ident!("cancel")
                 };
-                cancel.extend(quote! {
-                    #name::#variant { .. } => unsafe {
-                        let #selected =
-                            #http::o3::mem::slot::raw::Adopt::occupied(#root.cast::<#layout>());
-                        <#layout>::#method(#selected, 0 as #tag, #life);
-                    },
-                });
-                if !closed {
-                    input_v.push(variant.clone());
-                }
-                if phase != "InputFixed" && phase != "InputChunked" {
-                    work_v.push(variant.clone());
-                }
-                variants.push(quote!(#variant { #fields } = #body_tag,));
+                leaves.push(layout);
+                cancel
+                    .push(quote!(#h1::session::serve::Input::#method(#selected.withdraw(), #life)));
             }
-            let [chunk, fixed, finish, _] = decls;
-            row.open = [chunk, fixed].map(|slot| slot.map(|slot| slot.1).unwrap_or_default());
-            if let Some(done) = finish {
-                row.finish = done.1;
-            } else if task.is_some() {
-                row.finish = build(Stage::Receiving(Phase::Finished), false).layout;
-            }
-            inputs.resize_with(index, Layouts::default);
-            inputs.push(row);
         }
-        for (param, argument) in input_p.into_values() {
-            params.push(quote!(#param));
-            args.push(argument);
-        }
-        let input_t = if input_v.is_empty() {
-            quote!(false)
-        } else {
-            quote!(matches!(self, #(#name::#input_v { .. })|*))
-        };
-        let work_t = if work_v.is_empty() {
-            quote!(false)
-        } else {
-            quote!(matches!(self, #(#name::#work_v { .. })|*))
-        };
-        let repr = serve::tag_repr(variants.len() - 1);
-        let params = (!params.is_empty()).then(|| quote!(<#(#params),*>));
-        let args = (!args.is_empty()).then(|| quote!(<#(#args),*>));
-        let layout = (!proofs.is_empty()).then(|| {
-            quote! {
-                impl #params #name #params {
-                    const __INPUT_LAYOUT: () = { #(#proofs)* };
-                }
-            }
-        });
+        let shape = flat::shape(&slot, &leaves);
+        let cancel = flat::dispatch(&quote!(#core::o3::base::Either), &selected, &cancel);
+        let input_t = tag_test(&input_v, count);
+        let work_t = tag_test(&work_v, count);
+        let sum = quote!(#slot::Sum<S, #tag>);
         let def = quote! {
-            type #tag = #repr;
-            #(#tags)*
-            #[repr(#repr)]
-            pub enum #name #params {
-                #(#variants)*
-            }
-            #layout
-            impl #params #h1::session::Request for #name #params {
+            pub struct #name<S: #slot::Shape>(#sum);
+            impl<S: #slot::Shape> #h1::session::Request for #name<S> {
+                type Empty<'s> = #slot::Empty<'s, S, #tag> where Self: 's;
+                type Selected<'s> = #slot::Arm<'s, S, #tag, &'s mut #sum> where Self: 's;
                 fn has_input(&self) -> bool { #input_t }
                 fn has_work(&self) -> bool { #work_t }
-                fn clear(&mut self) { *self = Self::Empty; }
             }
         };
-        let ty = quote!(#name #args);
-        let bounds = quote!(#(#own_b)* #(#bounds)*);
         Self {
-            name,
-            tag,
-            active,
             inputs,
+            initial: quote!(#name(::core::default::Default::default())),
             cancel: quote! {
-                let #root = ::core::ptr::from_mut(#request);
-                match unsafe { &mut *#root } { #cancel _ => {} }
+                if let ::core::result::Result::Ok(#selected) = #request.0.edit() {
+                    #cancel
+                }
             },
             definition: def,
-            ty,
+            ty: quote!(#name<#shape>),
             bounds,
         }
-    }
-
-    pub(super) fn input_tags(
-        &self,
-        index: usize,
-        empty: bool,
-    ) -> (TokenStream, TokenStream, TokenStream) {
-        let tag = &self.tag;
-        let fixed = if empty {
-            quote!(0 as #tag)
-        } else {
-            let fixed = format_ident!("{tag}InputFixed{index:04}");
-            quote!(#fixed)
-        };
-        let chunked = format_ident!("{tag}InputChunked{index:04}");
-        let state = &self.ty;
-        (
-            fixed,
-            quote!(#chunked),
-            quote!(const { <#state>::__INPUT_LAYOUT };),
-        )
     }
 }
 
@@ -375,10 +356,9 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
             .map(|entry| &entry.entry.route);
         quote! {
             <#h1::wire::output::Select<{
-                false #( || ::core::matches!(
-                    <#routes as #http::payload::response::dispatch::route::PolicyOf>::POLICY.mode,
-                    #http::payload::response::dispatch::route::Mode::Gzip | #http::payload::response::dispatch::route::Mode::RequiredGzip,
-                ) )*
+                false #( ||
+                    <#routes as #http::payload::response::dispatch::route::PolicyOf>::POLICY.allows_gzip()
+                )*
             }> as #h1::wire::output::Selected>::Compression
         }
     }
@@ -386,7 +366,8 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
     pub(in crate::app::serve) fn frame(&self, paths: &Paths) -> TokenStream {
         if self.streaming {
             let h1 = &paths.h1;
-            quote!(#h1::session::output::Frame<'d>)
+            let http = &paths.http;
+            quote!(<#http::payload::response::dispatch::chunk::Chunk<'d> as #h1::session::output::Encode>::Frame)
         } else {
             quote!(::core::convert::Infallible)
         }
@@ -394,31 +375,26 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
 
     pub(in crate::app::serve) fn output(&self, paths: &Paths) -> TokenStream {
         let core = &paths.core;
+        let http = &paths.http;
+        let fiber = &paths.fiber;
         let frame = self.frame(paths);
-        quote!(#core::manifold::Content<'d, #frame>)
+        let gzip = quote!(#http::payload::compress::Gzip);
+        quote!(#fiber::dope::net::link::egress::data::Content<'d, #frame, #core::o3::buffer::pool::Fixed<
+            { #gzip::SLOTS.get() }, { #gzip::CAPACITY.get() }
+        >>)
     }
 
-    pub(super) fn connection(
-        &self,
-        paths: &Paths,
-        state: TokenStream,
-        prefix: TokenStream,
-    ) -> TokenStream {
+    pub(super) fn connection(&self, paths: &Paths, prefix: TokenStream) -> TokenStream {
         let h1 = &paths.h1;
-        let active = if self.streaming {
-            let active = &self.state.active;
-            quote!(#active::Idle)
-        } else {
-            quote!(::core::default::Default::default())
-        };
+        let state = &self.state.initial;
         quote! {
             #h1::session::Conn {
                 recv: ::core::default::Default::default(),
                 prefix: #prefix,
                 receive: ::core::default::Default::default(),
                 state: #state,
-                response: #h1::session::output::raw::Response {
-                    active: #active,
+                response: #h1::session::output::Response {
+                    active: ::core::default::Default::default(),
                     session: ::core::default::Default::default(),
                     reason: ::core::option::Option::None,
                     connection: #h1::wire::head::Connection::KeepAlive,
@@ -430,7 +406,18 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
 
     pub(super) fn heads(
         &self,
-    ) -> impl Iterator<Item = (usize, &serve::RouteSpec<'spec, serve::Mode<'spec>>)> {
-        self.source.entries.iter().enumerate()
+    ) -> impl Iterator<
+        Item = (
+            usize,
+            &serve::RouteSpec<'spec, serve::Mode<'spec>>,
+            &Layouts,
+        ),
+    > {
+        self.source
+            .entries
+            .iter()
+            .zip(&self.state.inputs)
+            .enumerate()
+            .map(|(index, (item, row))| (index, item, row))
     }
 }

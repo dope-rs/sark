@@ -2,7 +2,7 @@ use common::{
     hpack::{self, Fields, bound::Literal},
     protocol::{
         Session,
-        rules::{Request, Retained, Settings},
+        rules::{Declared, Request, Settings},
         session::{Frame, Wire},
     },
 };
@@ -17,44 +17,27 @@ use std::num::NonZero;
 pub mod common;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    conn::{
-        config::{Config, Validated},
-        machine::Connection,
-    },
+    conn::{config::Config, machine::Connection},
     frame::{Block, numbers::ErrorCode},
 };
 use sark_http::field::metadata::map::record::Entry;
 
-use crate::common::protocol::rules::Declared;
-
 #[test]
-fn rejects_invalid_name() {
-    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    let [method, scheme, path, _] = hpack::GET;
-    let block = Fields::new(&[method, scheme, path, Entry::new(b":foo", b"bar")])
-        .try_encode()
-        .expect("protocol fixture");
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
-        .expect("request ingress");
-    assert!(conn.next_event().is_none());
-    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::ProtocolError);
-}
-
-#[test]
-fn rejects_missing_path() {
-    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    let [method, scheme, _, host] = hpack::GET;
-    let block = Fields::new(&[method, scheme, host])
-        .try_encode()
-        .expect("protocol fixture");
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
-        .expect("missing-path HEADERS frame fits ingress");
-    let stream = Id::FIRST_CLIENT;
-    assert!(!conn.state().streams().get(stream).is_some());
-    assert!(conn.next_event().is_none());
-    Wire::new(conn.protocol().output().0).assert_reset(stream, ErrorCode::ProtocolError);
+fn rejects_pseudo_fields() {
+    let [method, scheme, path, host] = hpack::GET;
+    for fields in [
+        &[method, scheme, path, Entry::new(b":foo", b"bar")][..],
+        &[method, scheme, host],
+    ] {
+        let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
+        let block = Fields::new(fields).try_encode().expect("request");
+        Session::new(&mut conn)
+            .assert_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End));
+        let stream = Id::FIRST_CLIENT;
+        assert!(!conn.state().streams().get(stream).is_some());
+        assert!(conn.next_event().is_none());
+        Wire::new(conn.protocol().output().0).assert_reset(stream, ErrorCode::ProtocolError);
+    }
 }
 
 #[test]
@@ -92,62 +75,38 @@ fn request_field_policy() {
 
 #[test]
 fn retains_declared_fields() {
-    let mut conn: Connection<Plan, Declared> = Validated::new(Config::default())
-        .expect("default H2 configuration must be valid")
-        .open()
-        .expect("declared-field plan accepts default configuration");
+    let mut conn = Connection::<Plan, Declared>::try_new().expect("declared fields");
+    Session::new(&mut conn).try_prime().expect("preface");
+    let block = Request::new(&[(b"x-ignored", b"discard-me"), (b"x-name", b"alice")])
+        .try_encode()
+        .expect("request");
     Session::new(&mut conn)
-        .try_prime()
-        .expect("protocol fixture");
-    Session::new(&mut conn)
-        .try_feed(
-            Frame::new(
-                1,
-                &Request::new(&[(b"x-ignored", b"discard-me"), (b"x-name", b"alice")])
-                    .try_encode()
-                    .expect("protocol fixture"),
-            )
-            .try_headers(Boundary::End, Block::End),
-        )
-        .expect("declared-field HEADERS frame fits ingress");
-    let event = Session::new(&mut conn)
-        .try_event()
-        .expect("decode input")
-        .expect("Headers event");
-    if let Event::Head { head, .. } = event {
-        let (headers, selected, _) = head.into_parts();
-        assert_eq!(selected, 14);
-        let retained = Retained::new(&headers)
-            .try_collect()
-            .expect("protocol fixture");
-        assert!(retained.iter().any(|(_, value)| *value == b"alice"));
-        assert!(!retained.iter().any(|(_, value)| *value == b"discard-me"));
-        assert_eq!(
-            retained.iter().map(|(_, value)| value.len()).sum::<usize>(),
-            selected
-        );
-    } else {
-        assert!(matches!(event, Event::Head { .. }));
-    }
+        .assert_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End));
+    let Some(Event::Head { head, .. }) = Session::new(&mut conn).try_event().expect("decode input")
+    else {
+        panic!("missing head");
+    };
+    let (headers, selected, _) = head.into_parts();
+    let expected: [&[u8]; 5] = [b"GET", b"http", b"/", b"x", b"alice"];
+    assert_eq!(selected, 14);
+    assert!(
+        headers
+            .iter_from(0)
+            .expect("headers")
+            .map(|field| field.expect("retained field").2)
+            .eq(expected)
+    );
 }
 
 /// Never-indexed x-name bytes exercise the declared tag's direct writer.
 #[test]
 fn rejects_tagged_value() {
-    let mut conn: Connection<Plan, Declared> = Validated::new(Config::default())
-        .expect("configuration")
-        .open()
-        .expect("connection");
+    let mut conn = Connection::<Plan, Declared>::try_new().expect("declared fields");
     Session::new(&mut conn).try_prime().expect("preface");
-    let block = Fields::new(&[
-        Entry::new(b":method", b"GET"),
-        Entry::new(b":scheme", b"http"),
-        Entry::new(b":path", b"/"),
-        Entry::new(b":authority", b"x"),
-        Entry::new(b"x-name", b"\0"),
-    ])
-    .try_never()
-    .expect("never-indexed literal block");
+    let [method, scheme, path, host] = hpack::GET;
+    let block = Fields::new(&[method, scheme, path, host, Entry::new(b"x-name", b"\0")])
+        .try_never()
+        .expect("never-indexed literal block");
     Session::new(&mut conn)
         .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
         .expect("malformed request rejected");
@@ -155,19 +114,9 @@ fn rejects_tagged_value() {
     Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::ProtocolError);
     drop(conn);
 
-    let mut conn: Connection<Plan, Declared> = Validated::new(Config {
-        local_settings: {
-            use sark_h2::conn::config::Settings;
-            Settings {
-                max_header_list_size: Some(64),
-                ..Settings::DEFAULT
-            }
-        },
-        ..Config::default()
-    })
-    .expect("tagged capacity")
-    .open()
-    .expect("connection");
+    let mut config = Config::default();
+    config.local_settings.max_header_list_size = Some(64);
+    let mut conn = Connection::<Plan, Declared>::with_config(config).expect("declared limit");
     Session::new(&mut conn).try_prime().expect("preface");
     let mut block = vec![0x04, 58, b'/'];
     block.extend_from_slice(&[b'x'; 57]);
@@ -192,74 +141,50 @@ fn rejects_tagged_value() {
 }
 
 #[test]
-fn accepts_header_limit() {
-    let max = Request::new(&[]).size();
-    let mut conn: Connection<Plan> = Settings::limited(max)
-        .try_connect()
-        .expect("header limit fixture");
-    Session::new(&mut conn)
-        .try_feed(
-            Frame::new(
-                1,
-                &Request::new(&[]).try_encode().expect("protocol fixture"),
-            )
-            .try_headers(Boundary::End, Block::End),
-        )
-        .expect("limit-sized HEADERS frame fits ingress");
-    let ev = Session::new(&mut conn)
-        .try_event()
-        .expect("decode input")
-        .expect("Headers event");
-    assert!(matches!(ev, Event::Head { .. }));
-    assert!(
+fn header_list_limit() {
+    let extra = Entry::new(b"x-name", b"retained-after-limit");
+    let mut block = Fields::new(&hpack::GET).try_encode().expect("GET");
+    for over in [false, true] {
+        let max = if over {
+            block.extend(
+                Literal(extra)
+                    .try_encode(true, Encoding::Huffman)
+                    .expect("literal"),
+            );
+            Request::new(&[(extra.name, extra.value)]).size() - 1
+        } else {
+            Request::new(&[]).size()
+        };
+        let mut conn: Connection<Plan> =
+            Settings::limited(max).try_connect().expect("header limit");
+        Session::new(&mut conn)
+            .assert_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End));
+        if !over {
+            assert!(matches!(
+                Session::new(&mut conn).try_event().expect("headers"),
+                Some(Event::Head { .. })
+            ));
+            assert!(
+                Wire::new(conn.protocol().output().0)
+                    .try_reset()
+                    .expect("wire")
+                    .is_none()
+            );
+            continue;
+        }
+        assert!(conn.next_event().is_none());
         Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol wire fixture")
-            .is_none()
-    );
-}
-
-#[test]
-fn rejects_header_limit() {
-    let extra = [(b"x-name".as_slice(), b"retained-after-limit".as_slice())];
-    let max = Request::new(&extra).size() - 1;
-    let mut conn: Connection<Plan> = Settings::limited(max)
-        .try_connect()
-        .expect("header limit fixture");
-    let mut block = Fields::new(&hpack::GET)
-        .try_encode()
-        .expect("request fields");
-    block.extend(
-        Literal(Entry::new(extra[0].0, extra[0].1))
-            .try_encode(true, Encoding::Huffman)
-            .expect("indexed field"),
-    );
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
-        .expect("oversized HEADERS frame fits ingress");
-    assert!(conn.next_event().is_none());
-    let rst = Wire::new(conn.protocol().output().0)
-        .try_reset()
-        .expect("protocol wire fixture")
-        .expect("RST_STREAM emitted");
-    assert!((rst) == (Id::FIRST_CLIENT, ErrorCode::ProtocolError));
-    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
-    conn.consume(usize::MAX);
-    let frame = Frame::new(3, &[0x82, 0x86, 0x84, 0xbe])
-        .try_headers(Boundary::End, Block::End)
-        .expect("indexed request");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
-        .expect("table stays synchronized");
-    let Some(Event::Head { head, .. }) = Session::new(&mut conn).try_event().expect("decode input")
-    else {
-        panic!("indexed head");
-    };
-    let (fields, _, _) = head.into_parts();
-    assert!(
-        fields
-            .iter()
-            .any(|field| field.name == extra[0].0 && field.value == extra[0].1)
-    );
+            .assert_reset(Id::FIRST_CLIENT, ErrorCode::ProtocolError);
+        assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
+        conn.consume(usize::MAX);
+        Session::new(&mut conn).assert_feed(
+            Frame::new(3, &[0x82, 0x86, 0x84, 0xbe]).try_headers(Boundary::End, Block::End),
+        );
+        let Some(Event::Head { head, .. }) =
+            Session::new(&mut conn).try_event().expect("decode input")
+        else {
+            panic!("indexed head");
+        };
+        assert_eq!(head.into_parts().0.get(extra.name), Some(extra.value));
+    }
 }

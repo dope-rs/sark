@@ -1,10 +1,10 @@
-use o3::mem;
+use o3::mem::slot;
 use sark_http::field::metadata::section::Policy;
 
 use crate::block::Initial;
-use crate::{conn::event, frame::numbers, stream};
+use crate::{conn::event, frame::numbers};
 
-type Vacant<'a, 'd, P, E, R> = mem::raw::Vacant<'a, event::Event<'d, R, P, E>>;
+type Vacant<'a, 'd, P, E, R> = slot::Vacant<'a, event::Event<'d, R, P, E>, (), slot::Tagged>;
 
 /// An admitted terminal notification retained until stream cleanup commits.
 pub(crate) struct Reset<'a, 'd, P: Policy, E: event::Evidence, R: Initial> {
@@ -22,7 +22,7 @@ impl<'a, 'd, P: Policy, E: event::Evidence, R: Initial> Reset<'a, 'd, P, E, R> {
 
     pub(crate) fn commit(
         self,
-        stream: stream::Key,
+        stream: crate::Key,
         error: numbers::ErrorCode,
         retired: Option<E::Retired>,
     ) {

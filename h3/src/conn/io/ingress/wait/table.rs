@@ -58,6 +58,10 @@ impl Table {
         Ok(Some(id))
     }
 
+    pub(in crate::conn) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(in crate::conn) fn has_ready(&self) -> bool {
         self.entries.front_pair(Lane::Ready.index()).is_some()
     }

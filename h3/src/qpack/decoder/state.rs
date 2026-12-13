@@ -141,10 +141,6 @@ impl State {
         self.bytes.len()
     }
 
-    pub(crate) const fn inline(&self) -> &inline::Bytes<CAPACITY> {
-        &self.bytes
-    }
-
     pub(crate) const fn bytes(&self) -> inline::Bytes<CAPACITY> {
         self.bytes
     }

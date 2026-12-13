@@ -33,7 +33,7 @@ pub struct Transport<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKE
 
 pub struct Credit<'scope> {
     id: Id,
-    inner: credit::Credit<'scope>,
+    pub(super) inner: credit::Credit<'scope>,
 }
 
 impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
@@ -122,6 +122,41 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
     }
 }
 
+impl<'scope> Credit<'scope> {
+    pub(super) fn receive<'d, const ID: u8, B: stream::Retain<'d>, const TRACKED: usize>(
+        scope: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
+        handle: Option<Handle<'scope>>,
+        id: Id,
+    ) -> Result<Receive<'d, Self>, manifold::Error> {
+        let (held, fin) = if let Some(handle) = handle.filter(|handle| handle.id() == id) {
+            scope.receiver().try_hold_eof(handle)?
+        } else {
+            let recv = scope.registry().resolve_recv(id)?;
+            scope.receiver().hold_eof(recv)
+        };
+        let Some(held) = held else {
+            return Ok(if fin {
+                Receive::Finished
+            } else {
+                Receive::Pending
+            });
+        };
+        let (mut buffer, credit) = held.into_parts();
+        let boundary = if fin { Boundary::End } else { Boundary::More };
+        match stream::Retain::try_retain(&mut buffer) {
+            Ok(bytes) => Ok(Receive::Segment {
+                bytes,
+                boundary,
+                credit: Self { id, inner: credit },
+            }),
+            Err(error) => {
+                credit.release(scope);
+                Err(manifold::Error::Retain(error))
+            }
+        }
+    }
+}
+
 impl<'d, 'scope, const ID: u8, B, const TRACKED: usize> link::Recv<'d>
     for Transport<'d, '_, 'scope, ID, B, TRACKED>
 where
@@ -131,40 +166,20 @@ where
     type Error = manifold::Error;
 
     fn recv_stream(&mut self, id: Id) -> Result<Receive<'d, Self::Credit>, Self::Error> {
-        let (held, fin) =
-            if let Some(handle) = self.receive_handle.filter(|handle| handle.id() == id) {
-                self.scope.receiver().try_hold_eof(handle)?
-            } else {
-                let recv = self.scope.registry().resolve_recv(id)?;
-                self.scope.receiver().hold_eof(recv)
-            };
-        let Some(held) = held else {
-            return Ok(if fin {
-                Receive::Finished
-            } else {
-                Receive::Pending
-            });
-        };
-        let (mut buffer, credit) = held.into_parts();
-        let credit = Credit { id, inner: credit };
-        let boundary = if fin { Boundary::End } else { Boundary::More };
-        match stream::Retain::try_retain(&mut buffer) {
-            Ok(bytes) => Ok(Receive::Segment {
-                bytes,
-                boundary,
-                credit,
-            }),
-            Err(error) => {
-                self.reject(credit);
-                Err(manifold::Error::Retain(error))
-            }
+        match Credit::receive(self.scope, self.receive_handle, id)? {
+            Receive::Finished if self.credits.has_debt(id) => Ok(Receive::Covered),
+            input => Ok(input),
         }
     }
 
-    fn accept(&mut self, credit: Self::Credit) -> Result<(), Self::Error> {
+    fn accept(
+        &mut self,
+        credit: Self::Credit,
+    ) -> Result<impl link::Accepted<'d, Self::Credit, Self::Error> + '_, Self::Error> {
         let Credit { id, inner } = credit;
-        self.credits.try_hold(id, inner, self.scope)?;
-        Ok(())
+        Ok(self
+            .credits
+            .try_hold(id, inner, self.scope, self.receive_handle)?)
     }
 
     fn reject(&mut self, credit: Self::Credit) {

@@ -1,12 +1,12 @@
 use crate::{
-    Cursor, Egress, pump,
+    Bound, Content, Cursor, Egress, pump,
     server::deadline::{self, Body, Head, Progress},
     switch,
-    wire::{Failure::Pump, head::Connection, recv::BODY_CAPACITY},
+    wire::{Failure::Pump, head::Connection, parsing::Reason, recv::BODY_CAPACITY},
 };
 use core::{
-    mem::{self, MaybeUninit},
-    ops::ControlFlow,
+    mem::MaybeUninit,
+    ops::{ControlFlow, RangeTo},
     pin::Pin,
 };
 use dope::{
@@ -20,27 +20,29 @@ use dope::{
             egress::{self, exec, reserve},
         },
         listener::conn::{
-            Bundle, Ctx, Failure, Id, Spec,
+            Bundle, Ctx, Failure, Id,
             write::{self, HEADER_CAPACITY, error},
         },
         wire::{self, receive::discard},
     },
 };
-use o3::mem::slot::Occupied;
+use o3::{
+    buffer::{self, write::consume},
+    mem::{Rejected, slot::Occupied},
+};
 use sark_core::{
     duplex::{self, machine},
     life::sequence,
-    manifold::Content,
 };
-use sark_http::{field::date, h1::head, payload::fixed};
+use sark_http::{field::date, h1::head};
 
 mod check;
 mod conn;
 mod dispatch;
 pub use conn::Conn;
 pub mod output;
-pub mod raw;
 mod request;
+pub mod serve;
 mod upgrade;
 mod writer;
 
@@ -54,17 +56,21 @@ use writer::{MINIMUM, commit_bytes, copied, publish, recorded_bytes, reject, ret
 pub enum Flow<'turn, 'd> {
     Continue,
     Admitted(Option<app::Lease<'turn, 'd>>),
+    CloseAfter(Stated),
     Closed,
 }
 
 type Completion<'turn, 'd> = Result<Result<Flow<'turn, 'd>, egress::Failure>, pump::Reject>;
 
-type Slot<'out, 'turn, 'a, 'w, 'd, ID, W, B, K, M, N> =
-    Occupied<'out, Egress<'turn, 'a, 'w, 'd, ID, W, B, K, M, N>>;
+type Checked<'a, 'c, 'f> = buffer::raw::Input<&'a mut Cursor<'c, 'f>, RangeTo<usize>>;
+type Prefix<'a, 'c, 'f> =
+    Result<Checked<'a, 'c, 'f>, Rejected<&'a mut Cursor<'c, 'f>, consume::Error>>;
 
-type Bound<'d, X> = <<X as Spec<'d>>::Mode as exec::Mode>::Bound;
-type BodySlot<'out, 'turn, 'a, 'w, 'd, X, const MEASURED: bool = false> =
-    Occupied<'out, write::raw::Staged<'turn, 'a, 'w, 'd, X, Bound<'d, X>, MEASURED>>;
+type Slot<'out, 'turn, 'a, 'w, 'd, X, G = Bound<'d, X>> =
+    Occupied<'out, Egress<'turn, 'a, 'w, 'd, X, G>>;
+
+type BodySlot<'out, 'turn, 'a, 'w, 'd, X, G = Bound<'d, X>, const COUNT: usize = 0> =
+    write::Staged<'out, 'turn, 'a, 'w, 'd, X, G, true, COUNT>;
 
 type Lane<'d, D, ID, W, L> = Bundle<
     'd,
@@ -78,7 +84,7 @@ type Lane<'d, D, ID, W, L> = Bundle<
 
 type Context<'a, 'w, 'd, D, ID, W, L> = Ctx<'a, 'w, 'd, Lane<'d, D, ID, W, L>>;
 
-type Turn<'turn, 'd, D, ID, W, L> = raw::Turn<
+type Turn<'turn, 'd, D, ID, W, L> = serve::Turn<
     'turn,
     'd,
     <D as Dispatch<'d, ID, W, L>>::Activity,
@@ -88,18 +94,9 @@ type Turn<'turn, 'd, D, ID, W, L> = raw::Turn<
     Id<'d, ID>,
 >;
 
-type Scope<'s, 'turn, 'd, D, ID, W, L> =
-    raw::RequestScope<'s, <D as Dispatch<'d, ID, W, L>>::Request, Turn<'turn, 'd, D, ID, W, L>, L>;
+type Scope<'s, 'turn, 'd, D, ID, W, L> = serve::RequestScope<'s, Turn<'turn, 'd, D, ID, W, L>, L>;
 
-type Output<'turn, 'a, 'w, 'd, D, ID, W, L> = write::raw::Turn<
-    'turn,
-    'a,
-    'w,
-    'd,
-    Lane<'d, D, ID, W, L>,
-    Bound<'d, Lane<'d, D, ID, W, L>>,
-    true,
->;
+type Output<'turn, 'a, 'w, 'd, D, ID, W, L> = Egress<'turn, 'a, 'w, 'd, Lane<'d, D, ID, W, L>>;
 
 type Native<'out, 'turn, 'a, 'w, 'd, D, ID, W, L> =
     Occupied<'out, Output<'turn, 'a, 'w, 'd, D, ID, W, L>>;
@@ -120,13 +117,13 @@ impl<N, const ROOM: usize> Admitted<N, ROOM> {
 }
 
 type Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L> =
-    output::raw::Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>;
+    output::Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>;
 
 type Step<'step, 'turn, 'd> =
-    ControlFlow<output::raw::Done<'step, 'turn, 'd>, output::raw::Proof<'step, true>>;
+    ControlFlow<output::Done<'step, 'turn, 'd>, output::Proof<'step, true>>;
 
 type Drive<'a, 'ctx, 'w, 'd, D, ID, W, L> =
-    output::raw::Turn<'a, 'd, L, Context<'ctx, 'w, 'd, D, ID, W, L>>;
+    output::Turn<'a, 'd, L, Context<'ctx, 'w, 'd, D, ID, W, L>>;
 
 const LINE_REREAD: usize = 8192;
 
@@ -145,7 +142,7 @@ enum Run {
 enum Resume<'d> {
     Idle,
     Input,
-    Reason(fixed::Body<'d>),
+    Reason(Reason<'d>),
 }
 
 enum Sent<'d> {
@@ -222,9 +219,9 @@ impl<D, L> Worker<'_, D, L> {
             let life = &mut *self.life;
             let clock = self.clock;
             let origin = fresh.len();
-            let prefix = mem::take(&mut session.prefix);
-            if !prefix.as_ref().is_empty()
-                && let Err(error) = pump::Operation::Prepare.write(&mut session.recv, prefix.as_ref())
+            if let Some(prefix) = session.prefix.take()
+                && let Err(error) =
+                    pump::Operation::Prepare.write(&mut session.recv, prefix.as_ref())
             {
                 life.diagnostic(&Pump(error));
                 ctx.close_after(Stated::Capacity);
@@ -292,12 +289,12 @@ impl<D, L> Worker<'_, D, L> {
             }
             let cause = 'admit: {
                 let mut backing = MaybeUninit::uninit();
-                let native = match write::raw::Turn::try_admit::<true>(ctx, driver, &mut backing) {
+                let native = match write::Turn::try_admit::<true>(ctx, driver, &mut backing) {
                     Ok(native) => native,
                     Err(cause) => break 'admit cause,
                 };
                 if fresh.is_empty() && session.recv.is_empty() && !session.state.has_work() {
-                    drop(write::raw::Turn::finish(native, write::End::Open));
+                    drop(write::Turn::finish(native, write::End::Open));
                     *tail = pump::Tail::Empty;
                     session.response.connection = Connection::KeepAlive;
                     let mut progress = Progress::default();
@@ -317,7 +314,7 @@ impl<D, L> Worker<'_, D, L> {
                     }
                     Cursor::Buffered(&mut session.recv)
                 };
-                let mut turn = raw::Turn {
+                let mut turn = serve::Turn {
                     clock,
                     id,
                     receive: &mut session.receive,
@@ -341,7 +338,7 @@ impl<D, L> Worker<'_, D, L> {
                     life,
                     native,
                 );
-                let raw::Turn {
+                let serve::Turn {
                     receive,
                     writer:
                         Writer {
@@ -368,6 +365,9 @@ impl<D, L> Worker<'_, D, L> {
                         break 'run (Flow::Closed, Progress::default());
                     }
                 };
+                if let Flow::CloseAfter(cause) = flow {
+                    ctx.close_after(cause);
+                }
                 if let Some(prefix) = transfer::NonZero::try_new(receive.discard)
                     && matches!(ctx.try_discard(prefix), discard::Start::Started)
                 {
@@ -412,7 +412,7 @@ impl<D, L> Worker<'_, D, L> {
                 );
                 Run::Polled
             }
-            Flow::Continue => Run::Continue,
+            Flow::Continue | Flow::CloseAfter(_) => Run::Continue,
             Flow::Closed => Run::Closed,
         };
         (result, progress)
@@ -420,7 +420,7 @@ impl<D, L> Worker<'_, D, L> {
 
     fn poll<'turn, 'w, 'd: 'w, const ACTIVATE: bool, ID, W>(
         &mut self,
-        response: &mut output::raw::Response<'d, D::Activity, L::Session>,
+        response: &mut output::Response<'d, D::Activity, L::Session>,
         ctx: &mut Context<'turn, 'w, 'd, D, ID, W, L>,
         driver: &mut driver::Local<'d>,
         polling: Polling<'turn, 'd>,
@@ -433,7 +433,7 @@ impl<D, L> Worker<'_, D, L> {
     {
         self.app.as_mut().poll::<ACTIVATE>(
             response,
-            &mut output::raw::Turn {
+            &mut output::Turn {
                 life: self.life,
                 clock: self.clock,
                 ctx,

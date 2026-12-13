@@ -10,12 +10,67 @@ use dope_quic::conn::life::options::{Config, Options};
 
 use std::time::{Duration, Instant};
 
-use sark_core::manifold::stream::Boundary;
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::{
     conn::{event::Event, io::Step, options},
     link::Flush,
     manifold::Session,
 };
+
+#[test]
+fn commits_admitted_stream() {
+    use crate::common::{field::REQUEST, message::capacity::Capacity as _};
+
+    let mut config = options::Config::single();
+    config.streams.capacity = 2;
+    let mut session = Session::<_, block::Response>::with_config(config).expect("client");
+    let mut pair = Pair::try_new().expect("QUIC pair");
+    pair.client.access(|mut scope| {
+        let first = session.egress().open_scope(&mut scope).expect("first");
+        let refused = session.egress().open_scope(&mut scope).expect("second");
+        let next = session.egress().open_scope(&mut scope).expect("third");
+        session
+            .send()
+            .bind(first)
+            .expect("first owner")
+            .headers(REQUEST, Boundary::End)
+            .expect("first request fills the regular queue");
+        assert!(matches!(
+            session
+                .send()
+                .bind(refused)
+                .expect("second owner")
+                .headers(REQUEST, Boundary::End),
+            Err(Error::QueueRegular(Full {
+                used: 1,
+                added: 1,
+                limit: 1,
+            }))
+        ));
+        assert!(matches!(
+            session.egress().flush_scope(&mut scope),
+            Ok(Flush::Drained)
+        ));
+        session
+            .send()
+            .bind(next)
+            .expect("third owner")
+            .headers(REQUEST, Boundary::End)
+            .expect("refused headers left the second receive slot vacant");
+        assert!(matches!(
+            session
+                .send()
+                .bind(refused)
+                .expect("second owner")
+                .headers(REQUEST, Boundary::End),
+            Err(Error::StreamCapacity {
+                stream_id,
+                active: 2,
+                capacity: 2,
+            }) if stream_id == refused.stream_id().get()
+        ));
+    });
+}
 
 #[test]
 fn settle_honors_quantum() {
@@ -46,10 +101,7 @@ fn settle_honors_quantum() {
                 Ok(Flush::Pending)
             ));
             let held = session.h3().retained(id).expect("pending ownership");
-            assert_eq!(
-                (held.logical_bytes, held.resident_bytes, held.owners),
-                (33, 33, 33)
-            );
+            assert_eq!((held.logical, held.resident, held.owners), (33, 33, 33));
             assert!(
                 session
                     .egress()
@@ -59,7 +111,7 @@ fn settle_honors_quantum() {
             );
             let held = session.h3().retained(id).expect("remaining ownership");
             assert_eq!(
-                (held.logical_bytes, held.resident_bytes, held.owners),
+                (held.logical, held.resident, held.owners),
                 (staged, staged, staged)
             );
             assert_eq!(session.h3().wire_len(), 3 * staged);
@@ -247,16 +299,16 @@ fn ack_wakes_retry() {
         .h3()
         .retained(request)
         .expect("blocked response owner charge must be measurable");
-    assert_eq!(held.logical_bytes, 8);
-    assert_eq!(held.resident_bytes, 8);
+    assert_eq!(held.logical, 8);
+    assert_eq!(held.resident, 8);
     assert_eq!(held.owners, 1);
     assert_eq!(
         h3.send().owned(request, vec![3], Boundary::End),
-        Err(Error::BudgetWire {
-            retained: 10,
-            additional: 3,
+        Err(Error::BudgetWire(Full {
+            used: 10,
+            added: 3,
             limit: DATA_WIRE_BYTES + 1,
-        }),
+        })),
         "the owner waiting below QUIC must remain charged to H3",
     );
     assert!(h3.h3().retained(request).expect("original retained charge") == held);
@@ -320,10 +372,7 @@ fn ack_wakes_retry() {
                 ));
             });
             let tail = h3.h3().retained(request).expect("staged terminal owner");
-            assert_eq!(
-                (tail.logical_bytes, tail.resident_bytes, tail.owners),
-                (1, 1, 1)
-            );
+            assert_eq!((tail.logical, tail.resident, tail.owners), (1, 1, 1));
         }
     }
     assert_eq!(server.view().send().charge().resident_bytes, 0);

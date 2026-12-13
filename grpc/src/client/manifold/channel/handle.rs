@@ -1,20 +1,25 @@
 use std::{borrow::BorrowMut, marker::PhantomData, mem, pin::Pin, task};
 
-use dope::core::executor::task::{Fiber, context::PollCall};
 use dope::{
     core::client,
     core::driver::{
         route::{Identity, KeyTag},
         schedule::ready::wake::{fanout, queue},
     },
+    manifold::client::conn,
 };
+use dope_fiber::task::{Fiber, context::PollCall};
 use o3::{base::cell::region, depot::queue::resident::Fixed};
 use sark_core::manifold::stream::Boundary;
-use sark_h2::stream;
 
 use crate::{
     client::{
-        manifold::{channel, error, handle, ops::cancels},
+        manifold::{
+            channel,
+            conn::State,
+            error, handle,
+            ops::cancels::{self, sealed},
+        },
         receive,
         state::ticket::Ticket,
     },
@@ -57,6 +62,35 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
         }
     }
 
+    fn try_call<T: Ticket<'d>, const SEND: bool>(
+        &self,
+        conn: conn::Id<'d, ID>,
+        empty: cancels::Empty<'life, 'd, ID>,
+        state: &mut State<'d, ID>,
+        call: (crate::Key, T),
+    ) -> Result<handle::Call<'app, 'life, 'd, P, T, SEND, ID>, error::Error>
+    where
+        cancels::Key: From<(crate::Key, T)>,
+    {
+        let key = call.into();
+        let rows = sealed::try_register(empty, conn, key).map_err(|cause| {
+            let shared = &self.port.shared;
+            let mut changed = false;
+            shared.cancel(state, conn, key, &mut changed);
+            if changed {
+                shared.refill(state);
+            }
+            error::Error::Cancel(cause)
+        })?;
+        Ok(handle::Call {
+            port: self.port,
+            connection: conn,
+            rows,
+            bound: self.bound,
+            call: Some(call),
+        })
+    }
+
     pub(super) fn try_start<T, C: crate::Codec>(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
@@ -68,11 +102,10 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
     ) -> task::Poll<Result<handle::Call<'app, 'life, 'd, P, T, false, ID>, error::Error>>
     where
         T: Ticket<'d>,
-        cancels::Key: From<(stream::Key, T)>,
+        cancels::Key: From<(crate::Key, T)>,
     {
         let shared = &self.port.shared;
-        let source = token.borrow_mut(&shared.state);
-        shared.drain(source);
+        let source = shared.get_mut(token);
         let (conn, active) = match source.phase.open() {
             Some(active) => active,
             None => return task::Poll::Ready(Err(source.unavailable())),
@@ -96,7 +129,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
             task::Poll::Ready(value) => value,
             task::Poll::Pending => return task::Poll::Pending,
         };
-        task::Poll::Ready(Ok(handle::Call::new(*self, *conn, source, value)))
+        task::Poll::Ready(self.try_call(*conn, shared.drain(source), source, value))
     }
 
     pub fn poll_unary<'a, D: crate::Codec + 'a>(
@@ -136,11 +169,11 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
     ) -> Result<handle::Call<'app, 'life, 'd, P, T, true, ID>, error::Error>
     where
         T: Ticket<'d>,
-        cancels::Key: From<(stream::Key, T)>,
+        cancels::Key: From<(crate::Key, T)>,
     {
         let shared = &self.port.shared;
         let source = token.borrow_mut(&shared.state);
-        shared.drain(source);
+        let empty = shared.drain(source);
         let (conn, active) = match source.phase.open() {
             Some(active) => active,
             None => return Err(source.unavailable()),
@@ -150,7 +183,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
             .start_reply::<T>(&mut source.input, path, target, metadata);
         active.ready.wake();
         let response = result?;
-        Ok(handle::Call::new(*self, *conn, source, response))
+        self.try_call(*conn, empty, source, response)
     }
 
     pub fn open_request<'a>(
@@ -258,7 +291,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity, T> Fiber<'d>
     for Open<'_, 'app, 'life, 'd, P, ID, T>
 where
     T: Ticket<'d>,
-    cancels::Key: From<(stream::Key, T)>,
+    cancels::Key: From<(crate::Key, T)>,
 {
     type Output = Result<handle::Call<'app, 'life, 'd, P, T, true, ID>, error::Error>;
 
@@ -305,7 +338,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C: Borrow
     for Waiter<'_, 'app, 'life, 'd, P, ID, D, C, T>
 where
     T: Ticket<'d>,
-    cancels::Key: From<(stream::Key, T)>,
+    cancels::Key: From<(crate::Key, T)>,
 {
     type Output = Result<handle::Call<'app, 'life, 'd, P, T, false, ID>, error::Error>;
 

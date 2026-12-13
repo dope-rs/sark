@@ -17,11 +17,14 @@ use dope::net::tcp;
 use dope::runtime::random::HashState;
 use dope_test::reclaim::{self, Reports};
 use o3::alloc;
-use sark_core::life::session::report::{Cause, Event, Report, Scope, Sink};
+use o3::depot::arena::slab;
+use sark_core::life::session::report::{Cause, Close, Event, Report, Scope, Sink};
 use sark_grpc::server::{Bank, config::Limits, runtime::state};
 use sark_h2::conn;
 use sark_h2::server::{self, app::link, runtime};
-use sark_h2::stream::Key;
+use sark_h2::stream;
+
+type Key = slab::raw::Packed<stream::Id, stream::Issuer>;
 
 const H2: u8 = 0;
 
@@ -104,33 +107,29 @@ impl Settings {
             .and_then(|needs| needs.apply_to(settings::Config::for_profile::<timing::Throughput>()))
             .map_err(Error::Layout)?;
         let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let native = Executor(context, layout).try_run(
-            &mut reports,
-            |core, domains, seed| {
-                let bank = &bank;
-                use sark_h2::server::runtime::app::App;
+        let native = Executor(context, layout).try_run(&mut reports, |core, domains, seed| {
+            let bank = &bank;
+            use sark_h2::server::runtime::app::App;
 
-                let (install, protocol) = plan.into_install(wire::Identity);
-                let app =
-                    App::plain(bank, protocol, report).map_err(manifold::BuildError::Factory)?;
-                let hash = HashState::new(core.driver(), listener::Domain::for_listener(H2));
-                let prepared = install
-                    .prepare(hash, core.driver(), seed.split().1.split().1.rank::<H2>())
+            let (install, protocol) = plan.into_install(wire::Identity);
+            let app = App::plain(bank, protocol, report).map_err(manifold::BuildError::Factory)?;
+            let hash = HashState::new(core.driver(), listener::Domain::for_listener(H2));
+            let prepared = install
+                .prepare(hash, core.driver(), seed.split().1.split().1.rank::<H2>())
+                .map_err(manifold::BuildError::Create)?;
+            let mut watch = listener::Watch::new();
+            let result = {
+                let (watch, wait) = watch.split();
+                let native = prepared
+                    .build(app, watch, core.driver(), domains)
                     .map_err(manifold::BuildError::Create)?;
-                let mut watch = listener::Watch::new();
-                let result = {
-                    let (watch, wait) = watch.split();
-                    let native = prepared
-                        .build(app, watch, core.driver(), domains)
-                        .map_err(manifold::BuildError::Create)?;
-                    OBSERVE.run(core, native, (), |app| {
-                        app.drive_until((), wait)
-                            .map(|exit| exit.map_continue(|_| ()))
-                    })
-                };
-                Ok::<_, manifold::BuildError<_>>(watch.finish(result))
-            },
-        );
+                OBSERVE.run(core, native, (), |app| {
+                    app.drive_until((), wait)
+                        .map(|exit| exit.map_continue(|_| ()))
+                })
+            };
+            Ok::<_, manifold::BuildError<_>>(watch.finish(result))
+        });
         assert!(matches!(&native, Ok(Ok(Ok((Ok(()), None))))), "{native:?}");
         let retired = reports.into_events().map_err(Error::Reclaim)?;
         assert!(
@@ -141,31 +140,32 @@ impl Settings {
     }
 }
 
-pub struct Diagnostic<'a, F> {
+pub struct Diagnostic<'a> {
     pub reports: &'a Cell<usize>,
-    pub expected: F,
-    pub observed: &'a Cell<Option<bool>>,
+    pub expected: &'a conn::Error,
+    pub closed: &'a Cell<Option<Result<Close, runtime::Build<state::Error>>>>,
 }
 
-impl<'d, F> Sink<Id<'d, KeyTag<H2>>, Key, conn::Error> for Diagnostic<'_, F>
-where
-    F: Fn(&conn::Error) -> bool,
-{
+impl<'d> Sink<Id<'d, KeyTag<H2>>, Key, conn::Error> for Diagnostic<'_> {
     fn report<A: fmt::Debug + ?Sized>(
         &mut self,
         event: Event<'_, Id<'d, KeyTag<H2>>, Key, conn::Error, A>,
     ) {
-        if let Event::Failure(Scope::Exchange(_), cause) = event {
-            self.observed.set(Some(
-                matches!(cause, Cause::Protocol(error) if (self.expected)(error)),
-            ));
-            self.reports.set(self.reports.get() + 1);
+        match event {
+            Event::Failure(Scope::Exchange(_), cause) => {
+                std::assert_matches!(cause, Cause::Protocol(error) if error == self.expected);
+                self.reports.set(self.reports.get() + 1);
+            }
+            Event::Closed(_, close) => {
+                assert!(self.closed.replace(Some(Ok(close))).is_none());
+            }
+            Event::Failure(_, _) => {}
         }
     }
 }
 
-impl<'d, F> link::Wire<'d, wire::Identity, KeyTag<H2>, runtime::Build<state::Error>>
-    for Diagnostic<'_, F>
+impl<'d> link::Wire<'d, wire::Identity, KeyTag<H2>, runtime::Build<state::Error>>
+    for Diagnostic<'_>
 {
     fn open<'w>(&mut self, cause: open::Error<'w, wire::Identity>)
     where
@@ -181,7 +181,7 @@ impl<'d, F> link::Wire<'d, wire::Identity, KeyTag<H2>, runtime::Build<state::Err
         match *cause.causes().0 {}
     }
 
-    fn construction(&mut self, _: runtime::Build<state::Error>) {
-        self.observed.set(Some(false));
+    fn construction(&mut self, cause: runtime::Build<state::Error>) {
+        self.closed.set(Some(Err(cause)));
     }
 }

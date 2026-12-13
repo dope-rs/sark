@@ -11,8 +11,8 @@ use crate::{
         event,
         ingress::{events, header, headers, input, input::Refill},
         machine::ops::state,
-        outputs, registry,
-        registry::history,
+        outputs,
+        registry::{history, states},
     },
     frame,
 };
@@ -110,11 +110,7 @@ where
             .bytes
             .try_consume(total)
             .map_err(conn::Error::Consume)?;
-        let entry = match registry::raw::Transition::find(
-            &mut active.store,
-            past,
-            stream,
-        ) {
+        let entry = match states::Transition::find(&mut active.store, past, stream) {
             Ok(entry) => entry,
             Err(_) => {
                 return egress
@@ -123,12 +119,10 @@ where
                     .map(|()| ControlFlow::Continue(()));
             }
         };
-        let key = entry.key();
         let notify = events::Reset::new(event, None);
-        entry.reset(
+        let (key, _) = entry.reset(
             error,
-            &mut active.pending_reset,
-            &mut active.reset_count,
+            &mut active.pending,
             matches!(Endpoint::of::<R>(), Endpoint::Server),
         );
         return state
@@ -142,19 +136,14 @@ where
         .map_err(conn::Error::Consume)?;
     match kind {
         headers::Kind::Headers { boundary, .. } => {
-            let done = match registry::raw::Transition::find(
-                &mut active.store,
-                past,
-                stream,
-            ) {
+            let done = match states::Transition::find(&mut active.store, past, stream) {
                 Ok(entry) => complete::complete::<R, F, E>(
                     entry,
                     ready,
                     event,
                     boundary,
                     matches!(Endpoint::of::<R>(), Endpoint::Server),
-                    &mut active.pending_reset,
-                    &mut active.reset_count,
+                    &mut active.pending,
                 )?,
                 Err(past) => {
                     drop(ready);

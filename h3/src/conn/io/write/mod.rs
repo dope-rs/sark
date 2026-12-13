@@ -4,10 +4,14 @@ use o3::{
     depot::queue::group,
     mem::Rejected,
 };
+use sark_core::route::fault::Overflow;
 
 use crate::{
-    conn,
-    conn::{Refusal, io::{Batch, sealed}, output},
+    conn::{
+        self, Refusal,
+        io::{Heads, sealed},
+        output::{self, WriteCharge},
+    },
     qpack::decoder::state::State,
     stream,
 };
@@ -21,6 +25,83 @@ pub(crate) mod plan;
 pub(in crate::conn) use credit::Credit;
 pub(crate) use entry::Stage;
 pub(in crate::conn) use entry::{Entry, Fin};
+
+type Regular = Result<WriteCharge, output::Overflow>;
+
+pub(super) struct Batch<T, const N: usize, const FIRST: bool> {
+    heads: Heads<T, N>,
+    regular: Regular,
+    critical: WriteCharge,
+}
+
+impl<T, const N: usize> Batch<T, N, false> {
+    pub(super) fn regular(heads: Heads<T, N>, regular: Regular) -> Self {
+        const { assert!(N != 0) }
+        Self {
+            heads,
+            regular,
+            critical: WriteCharge::default(),
+        }
+    }
+}
+
+impl<T, const N: usize> Batch<T, N, true> {
+    pub(super) fn critical<'d>(heads: Heads<T, N>, regular: Regular) -> Self
+    where
+        T: Stage<'d>,
+    {
+        const { assert!(N > 1) }
+        Self {
+            critical: heads[0].1.charge(),
+            heads,
+            regular,
+        }
+    }
+}
+
+impl<T> Batch<T, 1, true> {
+    pub(super) fn control<'d>(target: stream::Target, entry: T) -> Self
+    where
+        T: Stage<'d>,
+    {
+        Self {
+            critical: entry.charge(),
+            heads: [(target, entry)],
+            regular: Ok(WriteCharge::default()),
+        }
+    }
+
+    pub(super) const fn debit(&self) -> WriteCharge {
+        self.critical
+    }
+}
+
+impl<T, const N: usize, const FIRST: bool> Batch<T, N, FIRST> {
+    pub(super) const fn regular_len<const R: usize>() -> usize {
+        if FIRST {
+            assert!(R == 0);
+            N - 1
+        } else {
+            N * (R + 1)
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Heads<T, N>, Regular, WriteCharge) {
+        (self.heads, self.regular, self.critical)
+    }
+
+    pub(super) fn publish<'d, M: release::Mode>(
+        self,
+        queues: &mut Queues<'d>,
+    ) -> Result<M::Projection, Refusal>
+    where
+        T: Stage<'d>,
+    {
+        queues
+            .try_write::<M, _, N, FIRST>(self)
+            .map_err(Rejected::discard)
+    }
+}
 
 pub(crate) struct Queues<'d> {
     pub(crate) writes: group::Ledger<output::Write<'d>, 2>,
@@ -49,36 +130,25 @@ impl<'d> Queues<'d> {
         target: stream::Target,
         entry: impl Stage<'d>,
     ) -> Result<(), Refusal> {
-        let charge = entry.charge();
-        let zero = output::WriteCharge::default();
-        let (regular, critical) = if CRITICAL {
-            (zero, charge)
+        let [] = if CRITICAL {
+            Batch::control(target, entry).publish::<evidence::Off>(self)?
         } else {
-            (charge, zero)
+            let charge = entry.charge();
+            Batch::regular([(target, entry)], Ok(charge)).publish::<evidence::Off>(self)?
         };
-        let [] = self
-            .try_write::<evidence::Off, _, 1, CRITICAL>([(target, entry)], Ok(regular), critical)
-            .map_err(Rejected::discard)?;
         Ok(())
     }
 
-    pub(in crate::conn) fn try_write<
-        M: release::Mode,
-        T: Stage<'d>,
-        const N: usize,
-        const CRITICAL_FIRST: bool,
-    >(
+    pub(super) fn try_write<M: release::Mode, T: Stage<'d>, const N: usize, const FIRST: bool>(
         &mut self,
-        entries: Batch<T, N>,
-        regular: Result<output::WriteCharge, output::Overflow>,
-        critical: output::WriteCharge,
-    ) -> Result<M::Projection, Rejected<Batch<T, N>, Refusal>> {
-        let entries = (entries, [const { [] }; N]);
-        sealed::append::<M, T, (), N, 0, CRITICAL_FIRST>(self, entries, regular, critical, ())
-            .map_err(|rejected| {
+        batch: Batch<T, N, FIRST>,
+    ) -> Result<M::Projection, Rejected<Heads<T, N>, Refusal>> {
+        sealed::append::<M, T, (), N, 0, FIRST>(self, batch, [const { [] }; N], ()).map_err(
+            |rejected| {
                 let ((entries, _), Ok(error)) = rejected.into_parts();
                 Rejected::new(entries, error)
-            })
+            },
+        )
     }
 
     pub(crate) fn has_write(&self, feedback: &State) -> bool {
@@ -103,21 +173,23 @@ impl<'d> Queues<'d> {
     ) -> Result<hold::Charge, (conn::Error, hold::Charge)> {
         use group::drain::Drain;
 
-        let class = budget::WriteClass::Regular;
+        let key = stream.get();
         let mut retired = hold::Charge::default();
-        let Some(mut drain) = Drain::new(&mut self.writes, stream.get(), class.lane()) else {
-            return Ok(retired);
-        };
-        while let Some(item) = drain.next_entry() {
-            let write = item.get();
-            let next = match retired.try_add(write.content.retained()) {
-                Ok(next) => next,
-                Err(error) => return Err((conn::Error::Retention(error), retired)),
+        for class in [budget::WriteClass::Critical, budget::WriteClass::Regular] {
+            let Some(mut drain) = Drain::new(&mut self.writes, key, class.lane()) else {
+                continue;
             };
-            let debit = write.content.charge();
-            drop(item.remove());
-            self.write_budget.release(class, debit);
-            retired = next;
+            while let Some(item) = drain.next_entry() {
+                let write = item.get();
+                let next = match Overflow::try_add(retired, write.content.retained()) {
+                    Ok(next) => next,
+                    Err(error) => return Err((conn::Error::Retention(error), retired)),
+                };
+                let debit = write.content.charge();
+                drop(item.remove());
+                self.write_budget.release(class, debit);
+                retired = next;
+            }
         }
         Ok(retired)
     }

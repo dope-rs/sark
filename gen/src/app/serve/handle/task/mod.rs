@@ -32,7 +32,7 @@ pub(super) fn build(
     body: &Body,
     h2_queue: &flat::Flat,
     h3_queue: &flat::Flat,
-) -> syn::Result<proc_macro2::TokenStream> {
+) -> proc_macro2::TokenStream {
     let paths = ctx.paths;
     let g_target = ctx.plan.spec.state_generics.ident("__C");
     use quote::quote;
@@ -76,13 +76,7 @@ pub(super) fn build(
         Connect::Enabled => quote!(#ns_http::field::metadata::block::Connect::Enabled),
         Connect::Disabled => quote!(#ns_http::field::metadata::block::Connect::Disabled),
     };
-    let never = quote!(::core::convert::Infallible);
     let fibers = ctx.exec.queued().next().is_some();
-    let failure = if fibers {
-        quote!(#ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Error<#g_target>)
-    } else {
-        quote!(#never)
-    };
     let plan_def = &parser.plan;
     let plan = &parser.names.head_plan;
     let egress = decode::egress(
@@ -93,8 +87,8 @@ pub(super) fn build(
     );
     let (own, ret) = if fibers {
         (
-            quote!(#ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::OwnerCause),
-            quote!(#ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::RetireCause),
+            quote!(#ns_fiber::dope_fiber::task::storage::fixed::schedule::queue::OwnerCause),
+            quote!(#ns_fiber::dope_fiber::task::storage::fixed::schedule::queue::RetireCause),
         )
     } else {
         (
@@ -102,9 +96,9 @@ pub(super) fn build(
             quote!(::core::convert::Infallible),
         )
     };
-    let (h2_def, native) = worker::build(paths, ctx, disp, parser, h2_queue)?;
+    let (h2_def, native) = worker::build(paths, ctx, disp, parser, h2_queue);
     let quic = h3(ctx, disp, parser, body, h3_queue, fibers);
-    Ok(quote! {
+    quote! {
         #h2_def
         #bdef
         #plan_def
@@ -129,13 +123,12 @@ pub(super) fn build(
             type Plan = #plan;
             type Egress = #egress;
             type Target = #g_target;
-            type Admission = #failure;
             type OwnerCause = #own;
             type RetireCause = #ret;
         }
         #native
         #quic
-    })
+    }
 }
 
 fn h3(
@@ -166,7 +159,7 @@ fn h3(
     let work = if fibers {
         quote!(!matches!(
             self.project_ref().#f_core.project_ref().#f_tasks.as_pin_ref().owners().readiness(#n_scope),
-            #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Idle
+            #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Idle
         ))
     } else {
         quote!(false)
@@ -195,7 +188,7 @@ fn h3(
     let controls = quote! {
             fn register(
                 self: ::core::pin::Pin<&Self>,
-                #oarg: #fiber::dope::core::driver::schedule::ready::task::owner::Owner<
+                #oarg: #fiber::dope::core::driver::schedule::ready::node::owner::Owner<
                     Self::Target,
                 >,
             ) -> ::core::result::Result<(), Self::OwnerCause> {
@@ -204,7 +197,7 @@ fn h3(
 
             fn try_retire(
                 self: ::core::pin::Pin<&Self>,
-                #oarg: #fiber::dope::core::driver::schedule::ready::task::owner::Owner<
+                #oarg: #fiber::dope::core::driver::schedule::ready::node::owner::Owner<
                     Self::Target,
                 >,
             ) -> ::core::result::Result<(), Self::RetireCause> {
@@ -213,7 +206,7 @@ fn h3(
 
             fn has_work(
                 self: ::core::pin::Pin<&Self>,
-                #sarg: #fiber::dope::core::driver::schedule::ready::task::owner::Scope<
+                #sarg: #fiber::dope::core::driver::schedule::ready::node::owner::Scope<
                     Self::Target,
                 >,
             ) -> ::core::primitive::bool {
@@ -226,7 +219,9 @@ fn h3(
 
     let routes = &calls.routes;
     let makers = &calls.makers;
-    let (incoming, release) = &body.h3;
+    let incoming = &body.h3;
+    let release = &body.release;
+    let input = names.ident("__input");
     let [origin, id, lane, rotation, auth] =
         names.idents(["__Origin", "__H3_ID", "__X", "__Lifetime", "__Auth"]);
     let [loan, scope] = names.lives(["__loan", "__scope"]);
@@ -251,9 +246,9 @@ fn h3(
     };
     let task = names.ident("__task");
     let begin = ingress::build(paths, context, parser, h3);
-    let push = route::h3_push(paths, context, h3);
+    let push = route::h3_update(paths, context, true);
     let poll = route::h3_poll(paths, context, h3, &h3_queue.name);
-    let finish = route::h3_finish(paths, context, h3);
+    let finish = route::h3_update(paths, context, false);
     let http = &paths.http;
     let [
         root,
@@ -282,23 +277,25 @@ fn h3(
         #origin: #core::body::credit::Origin,
         #plan
     };
-    let receiver = quote!(mut #root: #h3::manifold::server::raw::Receiver<
+    let receiver = quote!(#root: #h3::manifold::server::run::Receiver<
             #loan, 'd, #lane, #origin, #id
         >);
-    let ledger = quote!(#ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>);
-    let buffers = quote!(#buffers: &#h3::manifold::server::raw::Buffers<'d>);
+    let ledger = quote!(#ledger: &mut #core::body::credit::Ledger<'_, #origin>);
+    let buffers = quote!(#buffers: &#h3::manifold::server::run::Buffers<'d>);
     let native = quote!(#native: &mut #h3::manifold::server::task::ingress::head::Head<
             '_, #scope, 'd, #lane, #id,
         >);
     quote! {
-        impl #params #h3::manifold::server::raw::Application<'d, #id> for #request
+        impl #params #h3::manifold::server::run::Application<'d, #id> for #request
         where #actual_b {
             type Task = #full<#brand, 'd, #fiber::dope::core::driver::route::KeyTag<#id>>;
-            type Incoming = #incoming;
+            type Incoming<#origin: #core::body::credit::Origin> = #incoming;
             type Queued = #queued;
             fn release<#origin: #core::body::credit::Origin>(
-                input: #core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, Self::Incoming>, #origin>,
-            ) -> #core::body::credit::Release<#origin> { #release }
+                #input: Self::Incoming<#origin>,
+            ) -> #core::body::credit::Release<#origin> {
+                match #input { #release }
+            }
             #controls
             fn resume(
                 self: ::core::pin::Pin<&mut Self>,
@@ -308,7 +305,7 @@ fn h3(
             fn h3_begin<#inputs>(
                 &self,
                 #head: #http::field::metadata::section::state::decode::Head<Self::Plan>,
-                #root: #h3::manifold::server::raw::Input<
+                #root: #h3::manifold::server::run::Input<
                     #loan, 'd, #lane, #origin, #id, true,
                 >,
                 #ledger,
@@ -321,7 +318,7 @@ fn h3(
                 #receiver,
                 #ledger,
                 #native,
-                #source: #h3::manifold::server::raw::Data<'d>,
+                #source: #h3::manifold::server::run::Data<'d>,
                 #buffers,
             ) where #bounds #retain { #push }
             fn poll_input<#inputs,>(

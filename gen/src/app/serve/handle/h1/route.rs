@@ -38,7 +38,7 @@ pub(super) fn storage(
     project: &TokenStream,
 ) -> TokenStream {
     let h1 = &paths.h1;
-    quote!(<#project as #h1::wire::raw::Storage<#request, #line>>)
+    quote!(<#project as #h1::wire::read::Storage<#request, #line>>)
 }
 
 pub(super) fn line_owner(paths: &Paths) -> TokenStream {

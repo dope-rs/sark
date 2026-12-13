@@ -1,13 +1,13 @@
 use std::mem;
 
 use dope::core::Errno;
-use dope::core::driver::schedule::ready::wake::{fanout::storage, table};
+use dope::core::driver::schedule::ready::wake::table;
 use dope::manifold::client::conn::open;
 use dope::manifold::client::{close, conn};
 use dope::manifold::network::conn::egress::reserve::exact;
 use o3::{
     buffer::{hold, write::consume::scope},
-    depot::queue::resident,
+    depot::{arena::linked::fifo, queue::resident},
 };
 use sark_core::manifold::client::io;
 
@@ -20,7 +20,8 @@ pub enum Error {
     NotConnected,
     Exhausted(open::Exhaustion),
     StaleCapability,
-    Change(storage::Reject),
+    Change(resident::Refusal),
+    Cancel(fifo::Conflict),
     Completion(table::Error),
     Sender(resident::Reject),
     Disconnected(close::Reason),

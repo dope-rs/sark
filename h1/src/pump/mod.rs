@@ -1,7 +1,22 @@
-use crate::wire::recv::BODY_CAPACITY;
+use crate::{
+    switch::{self, Engine},
+    wire::recv::BODY_CAPACITY,
+};
 use core::convert::Infallible;
-use o3::buffer::{bytes::window::Snapshot, storage, write::Sink};
-use std::{mem, ops};
+use dope::manifold::app::receive::{Failure, Outcome};
+use o3::buffer::{
+    View,
+    bytes::window::Snapshot,
+    hold, resident,
+    storage::{self, AllocError, alloc::Error::Allocation},
+    write::Sink,
+};
+use o3::mem::slot;
+use sark_core::duplex::{self, machine};
+use std::{
+    mem::{self, MaybeUninit},
+    ops,
+};
 
 use sark_http::h1::switch::Kind;
 
@@ -25,13 +40,13 @@ impl Operation {
             .map_err(|cause| self.reject(cause))
     }
 
-    pub(crate) fn reject(self, error: storage::AllocError) -> Reject {
+    pub(crate) fn reject(self, error: AllocError) -> Reject {
         match error {
-            storage::AllocError::Capacity(cause) => Reject::Capacity {
+            AllocError::Capacity(cause) => Reject::Capacity {
                 operation: self,
                 cause,
             },
-            storage::AllocError::Exhausted(cause) => Reject::Exhausted {
+            AllocError::Alloc(Allocation(cause)) => Reject::Exhausted {
                 operation: self,
                 cause,
             },
@@ -49,3 +64,59 @@ const _: () = {
     assert!(mem::align_of::<Tail>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Tail<Infallible>>() <= mem::size_of::<Tail<()>>());
 };
+
+impl<H> Tail<H> {
+    pub fn handoff<'d, D, T, S>(
+        self,
+        engine: &mut T,
+        source: &S,
+        budget: &resident::Budget<'d, S::Payer>,
+    ) -> Outcome
+    where
+        D: duplex::Session<'d>,
+        T: Engine<'d, Staged = H, Live = machine::Machine<'d, D>>,
+        S: hold::raw::Retain<'d>,
+    {
+        let Self::Handoff { range, .. } = self else {
+            return Outcome::Continue;
+        };
+        let input = match View::new(source).try_get(range) {
+            Ok(input) => input,
+            Err(error) => return Outcome::Failed(Failure::Hold(hold::Error::Range(error))),
+        };
+        let raw = match engine.staged_mut() {
+            Ok(raw) => raw,
+            Err(switch::Mode::Http | switch::Mode::Raw(_)) => return Outcome::CloseAfter,
+        };
+        let slot = match raw.input() {
+            machine::Access::Vacant(slot) => slot,
+            machine::Access::Blocked => return Outcome::CloseAfter,
+        };
+        match suffix(slot, input, *budget) {
+            Ok(()) => Outcome::Continue,
+            Err(error) => Outcome::Failed(Failure::Hold(error)),
+        }
+    }
+}
+
+fn suffix<'d, D: duplex::Session<'d>, S: hold::raw::Retain<'d>>(
+    slot: machine::Input<'_, 'd, D>,
+    view: View<'_, S>,
+    budget: resident::Budget<'d, S::Payer>,
+) -> Result<(), hold::Error> {
+    let Ok(view) = storage::NonEmpty::try_new(view) else {
+        let mut copy = MaybeUninit::<storage::Owned<resident::Budget<'d>>>::uninit();
+        S::try_copy(view, budget, slot::Vacant::new(&mut copy))?;
+        return Ok(());
+    };
+    retain(slot, view, budget)
+}
+
+pub(crate) fn retain<'d, D: duplex::Session<'d>, S: hold::raw::Retain<'d>>(
+    slot: machine::Input<'_, 'd, D>,
+    view: storage::NonEmpty<View<'_, S>>,
+    budget: resident::Budget<'d, S::Payer>,
+) -> Result<(), hold::Error> {
+    slot.commit(budget.try_retain(view)?.into());
+    Ok(())
+}

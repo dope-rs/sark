@@ -1,22 +1,18 @@
 use std::num::NonZero;
 
 use o3::{buffer::pool, depot::capacity};
+use sark_core::manifold::lane::limits::Bound;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    ZeroCapacity(Field),
-    MaximumCapacity {
-        field: Field,
-        maximum: usize,
-        error: capacity::Error,
-    },
-    Overflow {
-        field: Field,
-        operation: Operation,
-        left: usize,
-        right: usize,
-    },
+    Limit(Bound<Field>),
     Pool(pool::LayoutError),
+}
+
+impl From<Bound<Field>> for Error {
+    fn from(error: Bound<Field>) -> Self {
+        Self::Limit(error)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,10 +29,10 @@ pub enum Field {
     InputBytes,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Operation {
-    Add,
-    Multiply,
+impl Field {
+    fn try_nonzero(self, value: usize) -> Result<NonZero<u32>, Bound<Self>> {
+        Bound::try_narrow(self, Bound::try_positive(self, value)?)
+    }
 }
 
 const DEFAULT_CALLS: NonZero<u32> = NonZero::<u32>::MIN.saturating_add(255);
@@ -73,22 +69,13 @@ impl Input {
         segments: usize,
         bytes: usize,
     ) -> Result<Self, Error> {
-        let segments = Self::count(Field::InputSegments, segments)?;
+        let segments = Field::InputSegments.try_nonzero(segments)?;
         Ok(Self {
-            completed: Self::count(Field::CompletedResponses, done)?,
-            events: Self::count(Field::ResponseEvents, events)?,
-            messages: Self::count(Field::InputMessages, messages)?,
+            completed: Field::CompletedResponses.try_nonzero(done)?,
+            events: Field::ResponseEvents.try_nonzero(events)?,
+            messages: Field::InputMessages.try_nonzero(messages)?,
             segments,
             bytes,
-        })
-    }
-
-    fn count(field: Field, value: usize) -> Result<NonZero<u32>, Error> {
-        let value = NonZero::new(value).ok_or(Error::ZeroCapacity(field))?;
-        capacity::Count::try_nonzero(value).map_err(|error| Error::MaximumCapacity {
-            field,
-            maximum: u32::MAX as usize,
-            error,
         })
     }
 
@@ -143,7 +130,7 @@ impl Output {
 
     pub fn try_new(messages: usize) -> Result<Self, Error> {
         Ok(Self {
-            messages: Input::count(Field::OutputMessages, messages)?,
+            messages: Field::OutputMessages.try_nonzero(messages)?,
         })
     }
 
@@ -199,8 +186,8 @@ impl Limits {
         output: Output,
     ) -> Result<Self, Error> {
         Self::try_parts(
-            Input::count(Field::Calls, calls)?,
-            try_count(Field::MessageBytes, bytes)?,
+            Field::Calls.try_nonzero(calls)?,
+            Bound::try_count(Field::MessageBytes, bytes)?,
             input,
             output,
         )
@@ -213,19 +200,11 @@ impl Limits {
         output: Output,
     ) -> Result<Self, Error> {
         let count = calls.get() as usize;
-        let unary = try_count(Field::UnaryClaims, count + input.completed())?;
-        let slots = try_count(Field::CompletionSlots, count + unary.get())?.get();
+        let unary = Bound::try_count(Field::UnaryClaims, count + input.completed())?;
+        let slots = Bound::try_count(Field::CompletionSlots, count + unary.get())?.get();
         let layout =
             pool::Layout::new(output.messages(), bytes.get().max(1)).map_err(Error::Pool)?;
-        let inbound = input
-            .bytes()
-            .checked_add(bytes.get())
-            .ok_or(Error::Overflow {
-                field: Field::InputBytes,
-                operation: Operation::Add,
-                left: input.bytes(),
-                right: bytes.get(),
-            })?;
+        let inbound = Bound::try_add(Field::InputBytes, input.bytes(), bytes.get())?;
         Ok(Self {
             calls,
             bytes,
@@ -240,7 +219,7 @@ impl Limits {
 
     pub fn try_calls(self, calls: usize) -> Result<Self, Error> {
         Self::try_parts(
-            Input::count(Field::Calls, calls)?,
+            Field::Calls.try_nonzero(calls)?,
             self.bytes,
             self.input,
             self.output,
@@ -250,7 +229,7 @@ impl Limits {
     pub fn try_bytes(self, bytes: usize) -> Result<Self, Error> {
         Self::try_parts(
             self.calls,
-            try_count(Field::MessageBytes, bytes)?,
+            Bound::try_count(Field::MessageBytes, bytes)?,
             self.input,
             self.output,
         )
@@ -312,11 +291,3 @@ const _: () = {
     assert!(!core::mem::needs_drop::<Output>());
     assert!(!core::mem::needs_drop::<Limits>());
 };
-
-fn try_count(field: Field, value: usize) -> Result<capacity::Count, Error> {
-    capacity::Count::try_from(value).map_err(|error| Error::MaximumCapacity {
-        field,
-        maximum: u32::MAX as usize,
-        error,
-    })
-}

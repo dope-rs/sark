@@ -77,10 +77,7 @@ pub(super) fn flatten(
     }
 }
 
-pub(super) fn definitions(
-    paths: &Paths,
-    spec: &spec::Spec,
-) -> syn::Result<TokenStream> {
+pub(super) fn definitions(paths: &Paths, spec: &spec::Spec) -> syn::Result<TokenStream> {
     if spec.route_plan.mounts.is_empty() {
         return Ok(TokenStream::new());
     }
@@ -155,7 +152,7 @@ pub(super) fn definitions(
                 fn invoke_ready<#req>((request, state, _): (
                     <#request as #core::route::Own<'d, #inline, #ranges>>::Ready,
                     &#req #state, #fiber::driver::schedule::clock::timer::Timer<'d>,
-                )) -> impl #fiber::dope::core::executor::task::Fiber<'d, Output = Self::Output> + #req
+                )) -> impl #fiber::dope_fiber::task::Fiber<'d, Output = Self::Output> + #req
                 where 'd: #req
                 {
                     state.#field.serve::<#head>(request)

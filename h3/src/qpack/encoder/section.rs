@@ -1,10 +1,15 @@
-use std::{marker::PhantomData, mem};
+use std::mem;
 
-use o3::alloc;
+use o3::{alloc, depot::heap::packed};
 use sark_http::{
-    self, field,
-    field::Origin,
-    field::metadata::{block::Connect, map::record::Span, strings},
+    field::{
+        self, Origin,
+        metadata::{
+            block::{Connect, encode::Lines},
+            map::record::{Entry, Span},
+            strings,
+        },
+    },
     payload::{
         compress::dynamic::{ENTRY_OVERHEAD, mode, table::delta::buffer::Storage},
         response::Method,
@@ -31,24 +36,32 @@ pub(crate) trait Capture {
         false
     }
 
-    fn check<const TOTAL: bool>(&mut self, name: &[u8], value: usize)
-    -> Result<(), encoder::Error>;
+    fn check<const FIT: bool, const RAW: bool>(
+        &mut self,
+        name: &[u8],
+        value: usize,
+    ) -> Result<(), encoder::Error>;
 
-    fn try_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), alloc::Error>;
+    fn try_field<const RAW: bool>(&mut self, name: &[u8], value: &[u8])
+    -> Result<(), alloc::Error>;
 }
 
 impl Capture for () {
-    fn check<const TOTAL: bool>(&mut self, _: &[u8], _: usize) -> Result<(), encoder::Error> {
+    fn check<const FIT: bool, const RAW: bool>(
+        &mut self,
+        _: &[u8],
+        _: usize,
+    ) -> Result<(), encoder::Error> {
         Ok(())
     }
 
-    fn try_field(&mut self, _: &[u8], _: &[u8]) -> Result<(), alloc::Error> {
+    fn try_field<const RAW: bool>(&mut self, _: &[u8], _: &[u8]) -> Result<(), alloc::Error> {
         Ok(())
     }
 }
 
 impl Capture for (Identity, usize) {
-    fn check<const TOTAL: bool>(
+    fn check<const FIT: bool, const RAW: bool>(
         &mut self,
         name: &[u8],
         value: usize,
@@ -69,7 +82,11 @@ impl Capture for (Identity, usize) {
         Ok(())
     }
 
-    fn try_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), alloc::Error> {
+    fn try_field<const RAW: bool>(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+    ) -> Result<(), alloc::Error> {
         self.0
             .try_field(Span::from_slice(name), Span::from_slice(value))
     }
@@ -105,15 +122,15 @@ impl<C: Capture> Capture for Peer<C> {
         size as u64 <= self.remaining
     }
 
-    fn check<const TOTAL: bool>(
+    fn check<const FIT: bool, const RAW: bool>(
         &mut self,
         name: &[u8],
         value: usize,
     ) -> Result<(), encoder::Error> {
-        if name == b":protocol" && self.connect == Connect::Disabled {
+        if RAW && name == b":protocol" && self.connect == Connect::Disabled {
             return Err(encoder::Error::ConnectDisabled);
         }
-        if !TOTAL {
+        if !FIT {
             self.remaining = self
                 .remaining
                 .checked_sub(ENTRY_OVERHEAD as u64)
@@ -125,25 +142,29 @@ impl<C: Capture> Capture for Peer<C> {
                     value,
                 })?;
         }
-        self.capture.check::<false>(name, value)
+        self.capture.check::<false, RAW>(name, value)
     }
 
-    fn try_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), alloc::Error> {
-        if name == b":method" {
+    fn try_field<const RAW: bool>(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+    ) -> Result<(), alloc::Error> {
+        if RAW && name == b":method" {
             self.method = Some(Method::from_bytes(value));
         }
-        self.capture.try_field(name, value)
+        self.capture.try_field::<RAW>(name, value)
     }
 }
 
 struct Dynamic<'a> {
     delta: encoder::Delta<'a>,
-    permit: ledger::Admission<'a>,
+    permit: ledger::Ledger<'a>,
 }
 
 struct Idle<'a> {
     table: &'a mut dynamics::Table<mode::Direct>,
-    ledger: &'a mut ledger::Ledger,
+    ledger: &'a mut packed::Store<ledger::Id>,
     staged: &'a mut Option<Storage>,
     stream: u64,
     limit: u64,
@@ -156,8 +177,10 @@ impl<'a> Idle<'a> {
         dynamic: &'s mut Option<Dynamic<'a>>,
     ) -> Result<Option<&'s mut Dynamic<'a>>, encoder::Error> {
         if let Some(idle) = idle.take() {
-            let floor = idle.ledger.floor(idle.received);
-            if let Some(permit) = idle.ledger.admit(idle.stream, idle.limit, idle.received) {
+            let floor = ledger::floor(idle.ledger, idle.received);
+            if let Some(permit) =
+                ledger::Ledger::new(idle.ledger, idle.stream, idle.limit, idle.received)
+            {
                 *dynamic = Some(Dynamic {
                     delta: encoder::Delta::try_new(idle.table, floor, idle.staged)?,
                     permit,
@@ -242,19 +265,29 @@ impl<'a, C: Capture> Section<'a, C> {
             },
         }
     }
+}
 
-    fn try_encode<const TOTAL: bool, F: Origin>(
+impl<C: Capture> Lines for Section<'_, C> {
+    type Error = encoder::Error;
+
+    fn fits(&self, bytes: usize) -> bool {
+        self.identity.has_room(bytes)
+    }
+
+    fn admit<const FIT: bool, const RAW: bool>(
         &mut self,
-        source: F,
+        name: &[u8],
+        bytes: usize,
     ) -> Result<(), encoder::Error> {
-        let field = source.record();
-        self.identity
-            .check::<TOTAL>(field.name, field.value.len())?;
-        self.identity.try_field(field.name, field.value)?;
+        self.identity.check::<FIT, RAW>(name, bytes)
+    }
+
+    fn field<F: Origin>(&mut self, field: Entry<'_>) -> Result<(), encoder::Error> {
+        self.identity.try_field::<true>(field.name, field.value)?;
         if matches!(field.indexing, field::Indexing::Never) {
             return self.output.literal(field, self.encoding);
         }
-        if let Some(found) = statics::field::<F>(field) {
+        if let Some(found) = statics::Index::find::<F, true>(field.name, field.value) {
             return match found.exact {
                 Some(index) => self.output.use_static(index),
                 None => self
@@ -265,79 +298,23 @@ impl<'a, C: Capture> Section<'a, C> {
         let Some(Dynamic { delta, permit }) = Idle::open(&mut self.idle, &mut self.dynamic)? else {
             return self.output.literal(field, self.encoding);
         };
-        let base = delta.base();
-        let search = permit.search(delta.next);
-        let mut query = delta.query(field);
-        if let Some(mut search) = search {
-            if let Some(index) = query.exact(&mut search) {
-                query.protect(index);
-                return self.output.use_dynamic(index, base);
-            }
-            if let Some(index) = query.name(&mut search) {
-                query.protect(index);
-                return self
-                    .output
-                    .copy_dynamic(index, base, field.value, self.encoding);
-            }
-        }
-        self.output.literal(field, self.encoding)?;
-        query.try_insert()
-    }
-}
-
-struct Fields<'s, 'a, C, const TOTAL: bool>(&'s mut Section<'a, C>);
-
-impl<C: Capture> Section<'_, C> {
-    pub(super) fn emit<S: field::Source>(&mut self, source: S) -> Result<(), encoder::Error> {
-        if let Some(size) = const { S::EXACT_SECTION }
-            && self.identity.has_room(size.size())
-        {
-            source.emit(Fields::<_, true>(self))?;
-        } else {
-            source.emit(Fields::<_, false>(self))?;
-        }
-        Ok(())
-    }
-}
-
-impl<'field, C: Capture, const TOTAL: bool> field::Sink<'field> for Fields<'_, '_, C, TOTAL> {
-    type Error = encoder::Error;
-
-    fn entry(self, field: field::Entry<'field>) -> Result<Self, Self::Error> {
-        self.0.try_encode::<TOTAL, _>(field.as_record())?;
-        Ok(self)
+        delta
+            .query(field)
+            .encode(permit, &mut self.output, self.encoding)
     }
 
-    fn constant<F: field::Constant>(self) -> Result<Self, Self::Error> {
-        self.0.try_encode::<TOTAL, _>(PhantomData::<F>)?;
-        Ok(self)
-    }
-
-    fn encoded_with<E: field::Encode>(
-        self,
-        name: field::Lower<&'field [u8]>,
-        encoded: E,
-        indexing: field::Indexing,
-    ) -> Result<Self, Self::Error> {
-        self.0
-            .generated::<TOTAL, _>(name.get(), encoded, indexing)?;
-        Ok(self)
-    }
-}
-
-impl<C: Capture> Section<'_, C> {
-    fn generated<const TOTAL: bool, E: field::Encode>(
+    fn encoded<E: field::Encode>(
         &mut self,
-        name: &[u8],
+        name: field::Lower<&[u8]>,
         encoded: E,
+        len: usize,
         indexing: field::Indexing,
     ) -> Result<(), encoder::Error> {
-        let len = encoded.encoded_len();
-        self.identity.check::<TOTAL>(name, len)?;
+        let name = name.get();
         if matches!(indexing, field::Indexing::Never) {
             self.output.name(name, self.encoding, indexing)?;
-        } else if let Some(index) = statics::name(name) {
-            self.output.static_name(index)?;
+        } else if let Some(found) = statics::Index::find::<Entry<'_>, false>(name, &[]) {
+            self.output.static_name(found.name)?;
         } else {
             let indexed = match Idle::open(&mut self.idle, &mut self.dynamic)? {
                 Some(Dynamic { delta, permit }) => {
@@ -356,7 +333,7 @@ impl<C: Capture> Section<'_, C> {
             }
         }
         let value = self.output.encoded(encoded, len)?;
-        self.identity.try_field(name, value)?;
+        self.identity.try_field::<false>(name, value)?;
         Ok(())
     }
 }

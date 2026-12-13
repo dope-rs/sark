@@ -58,7 +58,7 @@ pub(super) fn build(
     let mut values = Vec::with_capacity(vars.len());
     let mut emits = Vec::with_capacity(vars.len());
     for (index, (ident, header)) in vars.iter().enumerate() {
-        let name = super::name(paths, header);
+        let (_, name) = super::name(paths, header);
         let index = syn::Index::from(index);
         values.push(quote::quote!(#value.#ident));
         emits.push(quote::quote! {
@@ -108,7 +108,6 @@ pub(super) fn build(
         impl #bounds #ns_http::field::Source<#ns_http::payload::response::headers::Application>
             for #source #args
         {
-            #[inline]
             fn emit<#lifetime, #out: #ns_http::field::Sink<#lifetime, #ns_http::payload::response::headers::Application>>(
                 &#lifetime self,
                 #sink: #out,
@@ -136,16 +135,16 @@ pub(super) fn declaration(
     let codec = quote::quote!(#ns_http::field::metadata::hpack::huffman::source);
     let mut wire = Vec::new();
     for (name, value) in fixed {
-        let key = super::name(paths, name);
-        let bytes = name.value().to_ascii_lowercase();
-        let value = syn::LitByteStr::new(value.value().as_bytes(), value.span());
+        let (lower, key) = super::name(paths, name);
+        let text = value.value();
+        wire.extend_from_slice(lower.as_bytes());
+        wire.extend_from_slice(b": ");
+        wire.extend_from_slice(text.as_bytes());
+        wire.extend_from_slice(b"\r\n");
+        let value = syn::LitByteStr::new(text.as_bytes(), value.span());
         let content = quote::quote_spanned! {value.span()=>
             #ns_http::literal!(#ns_http::field::Value::try_bytes(#value))
         };
-        wire.extend_from_slice(bytes.as_bytes());
-        wire.extend_from_slice(b": ");
-        wire.extend_from_slice(&value.value());
-        wire.extend_from_slice(b"\r\n");
         fields.push(quote::quote! {
             #ns_http::field::Entry::new(#key, #content)
         });

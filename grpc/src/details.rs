@@ -4,20 +4,21 @@ use dope::core::driver::schedule::clock;
 use o3::{
     buffer::{pool, storage, write::consume},
     depot::{
+        Bounds,
         arena::slab::{self, key},
         heap::{self, keyed},
-        queue::pool::Missing,
+        map::keyed::exact,
     },
     mem::Rejected,
 };
 use prost::encoding::{self, DecodeContext, int32};
-use sark_core::manifold::{client::event, schedule};
-use sark_h2::{conn, stream};
+use sark_core::manifold::client::event;
+use sark_h2::conn;
 use sark_http::{
     field::{
         base64,
         metadata::{lower::plain, map},
-        text::percent::{self, decoder},
+        text::percent,
     },
     payload::response::status,
 };
@@ -68,18 +69,18 @@ pub enum Diagnostic<'a> {
     Decode(&'a prost::DecodeError),
     Alloc(&'a storage::AllocError),
     Pool(&'a pool::CreateError),
-    Lane(&'a Missing),
+    Lane(&'a Bounds),
     Fields(&'a plain::Error),
     Pack(&'a map::Error),
     Connection(&'a conn::Error),
     Settle {
         terminal: &'a conn::Error,
-        stream: stream::Key,
+        stream: crate::Key,
     },
     Timeout(&'a timeout::Error),
     Clock(&'a clock::Range),
     DeadlineBook(&'a heap::Error),
-    Deadline(&'a keyed::Error<stream::Key>),
+    Deadline(&'a keyed::Error<crate::Key>),
     Reset(&'a event::Reset),
     TextInput {
         actual: usize,
@@ -88,8 +89,8 @@ pub enum Diagnostic<'a> {
         current: usize,
     },
     Insert {
-        cause: &'a schedule::Insert<stream::Key, ()>,
-        reset: &'a Result<(), stream::Key>,
+        cause: &'a exact::Refusal<crate::Key>,
+        reset: &'a Result<(), crate::Key>,
     },
     Wire {
         code: crate::Code,
@@ -160,7 +161,7 @@ impl<'a> From<&'a Status> for Diagnostic<'a> {
                 seal::Error::Fold(Failure::Capacity) => Self::SectionCapacity,
                 seal::Error::Fold(Failure::Timeout(error)) => Self::Timeout(error),
                 seal::Error::Fold(Failure::Message(error)) => match error {
-                    decoder::Error::Bounds {
+                    pool::RepairError::Bounds {
                         capacity,
                         source,
                         destination: dst,
@@ -194,8 +195,8 @@ impl<'a> From<&'a Status> for Diagnostic<'a> {
                 Self::TextEscape { current: *current }
             }
             Repr::Insert { cause, reset } => Self::Insert { cause, reset },
-            Repr::Wire(_) => Self::Wire {
-                code: status.code(),
+            Repr::Wire(code, _) => Self::Wire {
+                code: *code,
                 message: status.message(),
                 details: status.details(),
                 metadata: status.metadata(),

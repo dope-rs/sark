@@ -1,15 +1,11 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{FnArg, Pat};
+use syn::Pat;
 
 use std::mem;
 
 use crate::{
-    handler::{
-        function,
-        inputs::{Inputs, Request},
-        user_lifetimes,
-    },
+    handler::{function, inputs::Inputs, user_lifetimes},
     runtime::paths::Paths,
     types::Generics,
 };
@@ -17,7 +13,7 @@ use crate::{
 pub(super) fn expand(
     paths: &Paths,
     fun: &mut syn::ItemFn,
-    input: &Inputs,
+    input: &mut Inputs<'_>,
     generics: &Generics,
     name: &TokenStream,
     state: &syn::Type,
@@ -35,50 +31,50 @@ pub(super) fn expand(
     let bounds = &generics.predicates;
     let [inline, ranges] = generics.idents(["__SarkInline", "__SarkRanges"]);
     let [admitted, context, timer] = generics.idents(["__request", "__state", "__timer"]);
-    let [request, ctx_arg] = input.arguments(&admitted, &context);
-    let args = [request, ctx_arg, input.timer.then_some(&timer)];
-    let schema = matches!(input.request, Request::Argument)
-        .then(|| quote!(#inline: Copy + 'd, #ranges: Copy + 'd,));
+    let [request, ctx_arg, clock] = &mut input.typed;
+    let args = [
+        request.is_some().then_some(&admitted),
+        ctx_arg.is_some().then_some(&context),
+        clock.is_some().then_some(&timer),
+    ];
+    let schema = request.as_deref_mut().map(|arg| {
+        *arg.ty = syn::parse_quote!(<#req as #ns_core::route::Own<'d, #inline, #ranges>>::Ready);
+        quote!(#inline: Copy + 'd, #ranges: Copy + 'd,)
+    });
     fun.sig.generics = syn::parse_quote!(<'req, #(#call_lts,)* 'd, #(#params,)* #schema>);
     fun.sig.generics.where_clause = Some(syn::parse_quote!(where 'd: 'req, #(#bounds,)*));
-    input.bind(
-        fun,
-        syn::parse_quote!(<#req as #ns_core::route::Own<'d, #inline, #ranges>>::Ready),
-        syn::parse_quote!(&'req #state),
-    );
-    let captures = fun
-        .sig
-        .inputs
+    if let Some(arg) = ctx_arg {
+        *arg.ty = syn::parse_quote!(&'req #state);
+    }
+    let mut captures = [None; 3];
+    let simple = input
+        .typed
         .iter()
-        .map(|argument| match argument {
-            FnArg::Typed(argument) => match &*argument.pat {
-                Pat::Ident(pat) if pat.by_ref.is_none() && pat.subpat.is_none() => Some(&pat.ident),
-                _ => None,
-            },
-            FnArg::Receiver(_) => None,
-        })
-        .collect::<Option<Vec<_>>>();
-    let bindings = match captures {
-        Some(captures) => quote!(let _ = (#(&#captures,)*);),
-        None => {
-            let values = args.iter().flatten();
-            let patterns =
-                fun.sig
-                    .inputs
-                    .iter_mut()
-                    .zip(values.clone())
-                    .filter_map(|(argument, name)| {
-                        let FnArg::Typed(argument) = argument else {
-                            return None;
-                        };
-                        Some(mem::replace(&mut *argument.pat, syn::parse_quote!(#name)))
-                    });
-            quote!(let (#(#patterns,)*) = (#(#values,)*);)
-        }
+        .flatten()
+        .zip(&mut captures)
+        .all(|(arg, slot)| match &*arg.pat {
+            Pat::Ident(pat) if pat.by_ref.is_none() && pat.subpat.is_none() => {
+                *slot = Some(&pat.ident);
+                true
+            }
+            _ => false,
+        });
+    let bindings = if simple {
+        let captures = captures.into_iter().flatten();
+        quote!(let _ = (#(&#captures,)*);)
+    } else {
+        let values = args.iter().flatten();
+        let patterns = input
+            .typed
+            .iter_mut()
+            .flatten()
+            .zip(values.clone())
+            .map(|(arg, name)| mem::replace(&mut *arg.pat, syn::parse_quote!(#name)));
+        quote!(let (#(#patterns,)*) = (#(#values,)*);)
     };
     fun.sig.asyncness = None;
     fun.sig.output = syn::parse_quote!(-> impl
-        #ns_fiber::dope::core::executor::task::Fiber<'d, Output = #output> + 'req
+        #ns_fiber::dope_fiber::task::Fiber<'d, Output = #output> + 'req
     );
     let body = mem::take(&mut fun.block.stmts);
     *fun.block = syn::parse_quote!({
@@ -110,7 +106,7 @@ pub(super) fn expand(
                     <#req as #ns_core::route::Own<'d, #inline, #ranges>>::Ready,
                     &'req #state, #ns_fiber::driver::schedule::clock::timer::Timer<'d>,
                 ),
-            ) -> impl #ns_fiber::dope::core::executor::task::Fiber<'d, Output = Self::Output> + 'req
+            ) -> impl #ns_fiber::dope_fiber::task::Fiber<'d, Output = Self::Output> + 'req
             where 'd: 'req
             {
                 #call(#(#values,)*)

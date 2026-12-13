@@ -10,7 +10,10 @@ use crate::{
         self,
         event::{self, Event},
         io::{
-            ingress::{Receive, stream::drive},
+            ingress::{
+                Parts,
+                stream::{drive, table::Removal},
+            },
             write::feedback::Feedback,
         },
     },
@@ -74,55 +77,46 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
     }
 
     pub(crate) fn discard(self, id: Id) -> Result<Discard, conn::Error> {
-        self.clear(id, false)
+        let (parts, streams) = Parts::split(self.conn);
+        let selected = Removal::select(streams, &parts.ingress.segments, id, None)?;
+        Self::clear::<false>(parts, id, selected)
     }
 
     pub(crate) fn reject(self, id: Id, open: Option<event::Token>) -> Result<Discard, conn::Error> {
-        if let Some(token) = open
-            && self.conn.streams.token(id).is_none()
-        {
-            let _ = self
-                .conn
-                .streams
-                .receive(&self.conn.ingress.segments, id, Some(token))?;
-        }
-        let discard = Credit::new(self.conn).clear(id, true)?;
-        if self.conn.streams.barrier(id).is_rejected() {
-            Receive::new(self.conn).defer(id)?;
-        }
-        Ok(discard)
+        let (parts, streams) = Parts::split(self.conn);
+        let selected = Removal::select(streams, &parts.ingress.segments, id, open)?;
+        Self::clear::<true>(parts, id, selected)
     }
 
-    fn clear(self, id: Id, retain: bool) -> Result<Discard, conn::Error> {
-        if self.conn.streams.is_critical(id) {
-            return Err(conn::Error::ClosedCriticalStream(id.get()));
-        }
-        let cancel = if self.conn.settings.local_settings.table().get() != 0 {
-            let feedback = Feedback::new(
-                &mut self.conn.qpack.feedback,
-                &mut self.conn.queues.write_budget,
-            )
-            .try_cancel(id.get(), &self.conn.session)?;
+    fn clear<const RETAIN: bool>(
+        parts: Parts<'_, 'd, P, A, H>,
+        id: Id,
+        selected: Option<Removal<'_, 'd>>,
+    ) -> Result<Discard, conn::Error> {
+        let cancel = if parts.settings.local_settings.table().get() != 0 {
+            let feedback = Feedback::new(&mut parts.qpack.feedback, &mut parts.queues.write_budget)
+                .try_cancel(id.get(), parts.session)?;
             Some(feedback)
         } else {
             None
         };
-        let blocked = self.conn.qpack.blocked.removal(id);
-        let (token, mut bytes) = match self.conn.streams.clear(
-            id,
-            &mut self.conn.ingress.budget,
-            &mut self.conn.ingress.waiters,
-            retain,
-        )? {
-            Some((token, bytes)) => (Some(token), bytes),
-            None => (None, 0),
+        let (token, mut bytes, retained) = match selected {
+            Some(slot) => {
+                let (token, bytes, retained) = slot.clear(
+                    &mut parts.ingress.budget,
+                    &mut parts.ingress.waiters,
+                    RETAIN,
+                )?;
+                (Some(token), bytes, retained)
+            }
+            None => (None, 0, None),
         };
-        let mut scan = ring::raw::Scan::new(&mut self.conn.ingress.receive_credits);
+        let mut scan = ring::raw::Scan::new(&mut parts.ingress.receive_credits);
         while let Some(mut front) = scan.front() {
             let (receipt, more) = front.get_mut();
             if receipt.id() == id {
                 let released = *more;
-                front.discard();
+                drop(front.detach());
                 bytes = conn::try_add_credit(bytes, released)?;
             } else {
                 front.keep();
@@ -130,9 +124,10 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
         }
         if let Some(feedback) = cancel {
             feedback.commit();
+            parts.qpack.blocked.remove(id);
         }
-        if let Some(remove) = blocked {
-            remove.commit();
+        if let Some(entry) = retained {
+            entry.defer(&mut parts.ingress.waiters)?;
         }
         Ok(Discard { token, bytes })
     }
@@ -192,11 +187,14 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
     }
 
     pub(crate) fn has_work(self) -> bool {
-        let count = self.conn.qpack.qpack_decoder.insert_count();
         !self.conn.ingress.events.is_empty()
             || self.conn.ingress.waiters.has_ready()
             || !self.conn.ingress.receive_credits.is_empty()
-            || self.conn.qpack.blocked.has_ready(count)
+            || self
+                .conn
+                .qpack
+                .blocked
+                .has_ready(self.conn.qpack.qpack_decoder.insert_count())
             || self.feedback().is_some()
     }
 
@@ -277,6 +275,13 @@ impl<'connection, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
     }
 
     pub(in crate::conn::io) fn step(&mut self) -> Result<Progress, conn::Error> {
+        if self.conn.ingress.waiters.is_empty() && self.conn.qpack.blocked.is_empty() {
+            return Ok(Progress::Idle);
+        }
+        self.advance()
+    }
+
+    fn advance(&mut self) -> Result<Progress, conn::Error> {
         if self.conn.ingress.events.is_full() || self.conn.ingress.receive_credits.is_full() {
             return Ok(Progress::Idle);
         }

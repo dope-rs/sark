@@ -1,8 +1,8 @@
 use dynamic::{hash, insert, mode, plan, table};
-use o3::alloc;
+use o3::{alloc, depot::heap::packed};
 use sark_http::payload::compress::{dynamic, dynamic::Field};
 
-use crate::qpack::{self, ledger::Ledger};
+use crate::qpack::{self, ledger};
 
 pub(super) struct Table<M: mode::Kind = mode::Staged> {
     entries: table::Table<M>,
@@ -16,7 +16,7 @@ pub(super) struct Core {
 
 #[derive(Clone, Copy)]
 pub(super) struct View<'a, M: mode::Kind = mode::Staged> {
-    entries: &'a table::Table<M>,
+    entries: table::View<'a, M>,
     core: &'a Core,
 }
 
@@ -78,14 +78,14 @@ impl<M: mode::Kind> Table<M> {
     }
 
     pub(super) const fn view(&self) -> View<'_, M> {
-        self.core.view(&self.entries)
+        self.core.view(self.entries.view())
     }
 }
 
 impl Core {
     pub(super) const fn view<'a, M: mode::Kind>(
         &'a self,
-        entries: &'a table::Table<M>,
+        entries: table::View<'a, M>,
     ) -> View<'a, M> {
         View {
             entries,
@@ -120,7 +120,7 @@ impl Core {
 
     pub(super) fn duplicate(
         &mut self,
-        entries: &mut table::Table<mode::Staged>,
+        mut entries: table::Edit<'_, mode::Staged>,
         relative: u64,
     ) -> Result<(), Error> {
         let len = entries.entry_count();
@@ -128,7 +128,7 @@ impl Core {
             return Err(Error::Reference { relative, len });
         }
         let next = self.next()?;
-        entries.edit().duplicate(relative as usize)?;
+        entries.duplicate(relative as usize)?;
         self.commit(next);
         Ok(())
     }
@@ -162,14 +162,14 @@ impl Table<mode::Direct> {
     pub(super) fn check_floor(
         &self,
         capacity: usize,
-        ledger: &Ledger,
+        ledger: &packed::Store<ledger::Id>,
         received: u64,
     ) -> Result<(), Capacity> {
         self.core.check_limit(capacity, self.entries.capacity())?;
         if self.entries.current_size() <= capacity {
             return Ok(());
         }
-        let count = self.core.insert_count - ledger.floor(received);
+        let count = self.core.insert_count - ledger::floor(ledger, received);
         let minimum = self
             .entries
             .newest_size(count.try_into().unwrap_or(usize::MAX));

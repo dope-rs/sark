@@ -113,8 +113,8 @@ impl Decode {
                 project.clone()
             } else {
                 quote! {
-                    #ns_core::request::raw::Parsed<
-                        #ns_core::request::raw::Head<
+                    #ns_core::request::binding::Parsed<
+                        #ns_core::request::binding::Head<
                             #ns_http::field::metadata::section::storage::Bytes,
                             <#schema as #ns_core::route::Schema>::Frame,
                         >,
@@ -157,7 +157,6 @@ impl Decode {
             &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
         );
         let full = quote! {
-            #[inline(always)]
             fn try_prefixed<const #prefix: ::core::primitive::usize>(
                 &self,
                 #n_head: #ns_http::field::metadata::section::state::decode::Head<
@@ -173,7 +172,6 @@ impl Decode {
             type Cause = #cause;
             type Egress = #bound;
 
-            #[inline(always)]
             fn try_head(
                 &self,
                 #n_head: #ns_http::field::metadata::section::state::decode::Head<#plan>,

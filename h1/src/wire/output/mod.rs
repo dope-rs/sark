@@ -1,22 +1,35 @@
-use o3::buffer::storage;
+use crate::wire::Failure;
+use o3::buffer::{storage, write};
 use sark_core::life::response::{Capture, Record};
-use sark_http::payload::response::dispatch::route::{self, PolicyOf};
+use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
     h1::head::request::Coding,
     owner::evidence,
     payload::{
         compress::{self, Compression, Gzip},
+        fixed,
         response::{Encode, dispatch},
     },
 };
 
 mod error;
+mod grant;
 mod headers;
-pub mod raw;
 mod sealed;
 pub use error::Error;
+pub use grant::Grant;
 pub use headers::Headers;
 pub use sealed::encoder::Encoder;
+
+type Header<'a> = write::raw::Slice<'a, &'a mut usize>;
+
+pub enum Written<'d, I, N: Grant> {
+    Inline(N),
+    Fixed(N, fixed::Body<'d>),
+    External(N::Staged),
+    Stream(N, I),
+    Rejected(N, Failure),
+}
 
 fn external(base: usize, len: usize, body: impl Encode) -> Result<storage::Exact, Error> {
     use sark_http::payload::response::Encoded;
@@ -32,10 +45,10 @@ pub(crate) fn select_gzip<R: PolicyOf, const REQUIRED_ONLY: bool, C>(
     gzip: &mut C,
 ) -> Option<&mut C> {
     let enabled = const {
-        match R::POLICY.mode {
-            route::Mode::Plain => false,
-            route::Mode::Gzip => !REQUIRED_ONLY,
-            route::Mode::RequiredGzip => true,
+        if REQUIRED_ONLY {
+            R::POLICY.is_required()
+        } else {
+            R::POLICY.allows_gzip()
         }
     };
     (enabled && coding.allows_gzip()).then_some(gzip)

@@ -1,4 +1,4 @@
-use std::mem::MaybeUninit;
+use std::{mem::MaybeUninit, num::NonZero};
 
 use o3::buffer::{self, resident, segments::queue, storage};
 use sark_core::life::session;
@@ -59,33 +59,30 @@ where
         let (Some(id), value) = read(&mut fields)? else {
             continue;
         };
-        match id {
-            SettingId::EnablePush if Endpoint::of::<R>() == Endpoint::Client && value != 0 => {
-                return Err(conn::Error::Setting { id, value });
+        if id == SettingId::EnablePush && Endpoint::of::<R>() == Endpoint::Client && value != 0 {
+            return Err(conn::Error::Setting { id, value });
+        } else if id == SettingId::InitialWindowSize {
+            if value == next.initial_window_size {
+                continue;
             }
-            SettingId::InitialWindowSize if value == next.initial_window_size => continue,
-            SettingId::InitialWindowSize => {
-                if first.is_none() {
-                    first = Some(value);
-                } else {
-                    let offset = end - 6;
-                    middle.get_or_insert(offset..offset).end = offset;
-                }
+            if first.is_none() {
+                first = Some(value);
+            } else {
+                let offset = end - 6;
+                middle.get_or_insert(offset..offset).end = offset;
             }
-            SettingId::HeaderTableSize => {
-                minimum = Some(minimum.map_or(value, |minimum| minimum.min(value)));
-            }
-            _ => {}
+        } else if id == SettingId::HeaderTableSize {
+            minimum = Some(minimum.map_or(value, |minimum| minimum.min(value)));
         }
         next.apply(id, value)?;
     }
     if let Some(mut previous) = first
-        && state.active_streams.store.active_len() != 0
+        && let Some(active) = NonZero::new(state.active_streams.store.active_len())
     {
         let mut adjust = |from: u32, to: u32| {
             state
                 .active_streams
-                .adjust_send(to as i32 - from as i32)
+                .adjust_send(to as i32 - from as i32, active)
                 .map_err(conn::Error::Adjust)
         };
         adjust(state.peer.initial_window_size, previous)?;

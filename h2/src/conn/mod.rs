@@ -2,12 +2,18 @@ use core::mem;
 
 use crate::InlineData;
 
-use dope::core::Errno;
+use dope::core::{
+    Errno,
+    driver::schedule::ready::node::{self, owner},
+};
+use dope_fiber::task::storage::fixed::schedule::queue;
 use o3::{alloc, depot::capacity};
 use sark_core::manifold::schedule;
+use sark_http::field::metadata::hpack::decode::HeaderPhase;
 
 use crate::{
     Endpoint,
+    frame::numbers,
     stream::{Id, State},
 };
 
@@ -21,7 +27,6 @@ pub mod outputs;
 pub mod registry;
 
 pub use error::Error;
-use outputs::payloads;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Build {
@@ -42,6 +47,52 @@ pub enum Admission {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    Full,
+    Bound,
+    Held,
+    Outside,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Install {
+    Binding(Binding),
+    Quota,
+    Task(node::Error),
+    Owner(owner::Error),
+    Exhausted,
+}
+
+impl Binding {
+    pub(crate) const fn code(self) -> numbers::ErrorCode {
+        match self {
+            Self::Full => numbers::ErrorCode::RefusedStream,
+            Self::Bound | Self::Held | Self::Outside => numbers::ErrorCode::InternalError,
+        }
+    }
+}
+
+impl<T> From<queue::Error<T>> for Install {
+    fn from(error: queue::Error<T>) -> Self {
+        match error {
+            queue::Error::Task(error) => Self::Task(error),
+            queue::Error::IdentityExhausted => Self::Exhausted,
+            queue::Error::Owner(error) => Self::Owner(match error {
+                queue::OwnerError::Foreign { owner } => owner::Error::Foreign {
+                    lane: owner.lane(),
+                    generation: owner.generation(),
+                },
+                queue::OwnerError::Stale { owner, current } => owner::Error::Stale {
+                    lane: owner.lane(),
+                    generation: owner.generation(),
+                    current,
+                },
+            }),
+        }
+    }
+}
+
 /// Exact violation observed while sequencing a CONTINUATION chain.
 #[derive(PartialEq, Eq, Debug)]
 pub enum Continuation {
@@ -50,15 +101,6 @@ pub enum Continuation {
     Empty(Id),
     Unexpected(Id),
     Limit { actual: u32, limit: u32 },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum HeaderPhase {
-    Idle,
-    Active,
-    Failed,
-    Store,
-    Discard,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,11 +185,6 @@ impl schedule::Block for DataBlock {
         }
     }
 }
-
-/// Response-wide upper bound for body bytes materialized into the fixed H2
-/// ring instead of retaining one final-link owner record.
-#[doc(hidden)]
-pub const MAX_MATERIALIZED_RESPONSE_TAIL: usize = payloads::Ledger::<'_>::MAX_MATERIALIZED_TAIL;
 
 /// Connection security bound for peer-initiated stream resets.
 /// Cancellation-heavy callers must rotate before crossing it.

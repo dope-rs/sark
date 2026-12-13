@@ -1,4 +1,4 @@
-use o3::buffer::write::Staged;
+use o3::{alloc, buffer::write::Staged};
 use sark_http::{
     field,
     field::metadata::{integer, map::record::Entry, strings},
@@ -16,7 +16,13 @@ impl Output {
     }
 
     pub(crate) fn use_static(&mut self, index: statics::Index) -> Result<(), encoder::Error> {
-        self.index::<6>(0xc0, index.get())
+        let value = index.get();
+        if value < <integer::PrefixedInt<6> as integer::Width>::MAX_PREFIX {
+            alloc::raw::Vacant::try_one::<false>(&mut self.lines)?.insert(0xc0 | value as u8);
+            Ok(())
+        } else {
+            self.index::<6>(0xc0, value)
+        }
     }
 
     pub(crate) fn use_dynamic(

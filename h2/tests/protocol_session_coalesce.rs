@@ -11,6 +11,8 @@ use crate::common::headers::entry;
 pub mod common;
 
 use o3::buffer::storage;
+use o3::depot::arena::slab;
+use sark_h2::stream;
 use std::ops::ControlFlow;
 
 use sark_core::manifold::{client::io, stream::Boundary};
@@ -21,12 +23,13 @@ use sark_h2::{
         layout::Header,
         numbers::{ErrorCode, Type},
     },
-    stream,
 };
+
+type Key = slab::raw::Packed<stream::Id, stream::Issuer>;
 
 const SEND: usize = 16_384;
 
-fn open(conn: &mut Connection<'_, Plan>, streams: u32) -> Vec<stream::Key> {
+fn open(conn: &mut Connection<'_, Plan>, streams: u32) -> Vec<Key> {
     let block = Fields::new(&GET).try_encode().expect("request block");
     let mut keys = Vec::new();
     for index in 0..streams {
@@ -44,7 +47,7 @@ fn open(conn: &mut Connection<'_, Plan>, streams: u32) -> Vec<stream::Key> {
     keys
 }
 
-fn respond(conn: &mut Connection<'_, Plan>, key: stream::Key, body: usize) -> usize {
+fn respond(conn: &mut Connection<'_, Plan>, key: Key, body: usize) -> usize {
     conn.egress()
         .respond_key(key, [literal!(entry(b":status", b"200"))], Boundary::More)
         .expect("response head");
@@ -107,13 +110,120 @@ fn bodies_share_send() {
     let expected: Vec<_> = (0..4u32)
         .flat_map(|index| {
             let id = 2 * index + 1;
-            [
-                (Type::Headers, id, 1, false),
-                (Type::Data, id, 1_000, true),
-            ]
+            [(Type::Headers, id, 1, false), (Type::Data, id, 1_000, true)]
         })
         .collect();
     assert_eq!(seen, expected);
+}
+
+#[test]
+fn retries_inline_suffix() {
+    use common::protocol::conn::Controls;
+    use o3::buffer::write::Sink as _;
+    use sark_core::life::{mode::Disabled, owners};
+    use sark_h2::{conn::DataBlock, frame::numbers::SettingId, server::response::Pending};
+
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
+    let window = SettingId::InitialWindowSize as u16;
+    Session::new(&mut conn)
+        .assert_feed(Controls::new(frame::Ack::Required).try_settings(&[(window, 1)]));
+    Session::new(&mut conn).try_drain().expect("stream credit");
+    let key = open(&mut conn, 1)[0];
+    conn.egress()
+        .respond_key(key, [literal!(entry(b":status", b"200"))], Boundary::More)
+        .expect("response head");
+    conn.consume(usize::MAX);
+
+    let mut pending = Pending::default();
+    pending
+        .try_inline(3)
+        .expect("inline slot")
+        .frame(|mut slot| {
+            slot.write_slice(b"abc").expect("body fits");
+            slot.try_complete()
+        })
+        .expect("complete body");
+    let mut mode = Disabled(());
+    let mut owner = owners::Sink::new(&mut mode, ());
+    for (credit, written, left) in [(0, 1, 2), (0, 0, 2), (2, 2, 0)] {
+        if credit != 0 {
+            Session::new(&mut conn).assert_feed(Control::new(1).try_window(credit));
+        }
+        let mut writer = Writer::new(conn.egress(), key).expect("active stream");
+        let sent = writer
+            .send_pending::<false, _, _>(&mut pending, Boundary::End, &mut owner)
+            .expect("inline DATA");
+        assert_eq!((sent.bytes, pending.len()), (written, left));
+        assert_eq!(sent.blocked, (left != 0).then_some(DataBlock::StreamFlow));
+        writer.finish();
+    }
+    assert!(pending.is_empty());
+    let first = Frame::new(1, b"a")
+        .try_data(Boundary::More)
+        .expect("prefix");
+    let last = Frame::new(1, b"bc")
+        .try_data(Boundary::End)
+        .expect("suffix");
+    assert_eq!(drain(&mut conn).concat(), [first, last].concat());
+}
+
+#[test]
+fn gathers_cut_body() {
+    use o3::buffer::{pool, resident, segments, storage::NonEmpty};
+    use sark_core::life::{mode::Disabled, owners};
+    use sark_h2::server::response;
+
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
+    let key = open(&mut conn, 1)[0];
+    conn.egress()
+        .respond_key(key, [literal!(entry(b":status", b"200"))], Boundary::More)
+        .expect("response head");
+    conn.consume(usize::MAX);
+
+    let mut bytes = [b'x'; SEND + 1];
+    bytes[SEND] = b'y';
+    let pool = pool::Pool::try_new(1, bytes.len()).expect("pool");
+    let slot = NonEmpty::try_from((pool.acquire().expect("slot"), &bytes)).expect("body fits");
+    let held = NonEmpty::<storage::Shared>::from(slot);
+    let payload = NonEmpty::<storage::Shared<resident::State<'_>>>::from(held);
+    let mut pending = response::Pending::from(segments::raw::Data::from(payload));
+    let mut mode = Disabled(());
+    let mut owner = owners::Sink::new(&mut mode, ());
+    let mut writer = Writer::new(conn.egress(), key).expect("active stream");
+    for count in [SEND, 1] {
+        let sent = writer
+            .send_pending::<false, _, _>(&mut pending, Boundary::End, &mut owner)
+            .expect("retained DATA");
+        assert_eq!(sent.bytes, count);
+    }
+    writer.finish();
+    assert!(pending.is_empty());
+
+    let mut prefix = [0; SEND + 2 * frame::HEADER_LEN];
+    let io::Output::Split {
+        prefix_len: used,
+        body,
+    } = conn.take_write(&mut prefix).expect("gather")
+    else {
+        panic!("expected retained tail");
+    };
+    let (first, last) = prefix[..used].split_at(SEND + frame::HEADER_LEN);
+    assert_eq!(
+        first,
+        Frame::new(1, &bytes[..SEND])
+            .try_data(Boundary::More)
+            .expect("first DATA")
+    );
+    assert_eq!(
+        last,
+        Frame::try_header(1, Type::Data, 1, 1)
+            .expect("final DATA")
+            .wire_bytes()
+    );
+    assert_eq!(body.contiguous(), Some(&bytes[SEND..]));
+    assert_eq!(pool.available(), 0);
+    drop(body);
+    assert_eq!(pool.available(), 1);
 }
 
 #[test]
@@ -124,7 +234,11 @@ fn large_body_stays_split() {
     assert_eq!(respond(&mut conn, keys[1], 16_000), 16_000);
     assert_eq!(respond(&mut conn, keys[2], 1_000), 1_000);
     let sends = drain(&mut conn);
-    assert_eq!(sends.len(), 2, "one body exceeds the rest of the first send");
+    assert_eq!(
+        sends.len(),
+        2,
+        "one body exceeds the rest of the first send"
+    );
     assert_eq!(sends[0].len(), 10 + 1_009 + 10 + 16_009);
     assert_eq!(
         frames(&sends),
@@ -199,12 +313,7 @@ fn window_bounds_data() {
     assert_eq!(after.len(), 1);
     assert_eq!(
         frames(&after),
-        [(
-            Type::Data,
-            2 * index as u32 + 1,
-            sent,
-            sent == rest
-        )]
+        [(Type::Data, 2 * index as u32 + 1, sent, sent == rest)]
     );
 }
 
@@ -214,7 +323,11 @@ fn reset_drops_body() {
     let keys = open(&mut conn, 3);
     assert_eq!(respond(&mut conn, keys[0], 1_000), 1_000);
     conn.egress()
-        .respond_key(keys[1], [literal!(entry(b":status", b"200"))], Boundary::More)
+        .respond_key(
+            keys[1],
+            [literal!(entry(b":status", b"200"))],
+            Boundary::More,
+        )
         .expect("response head");
     let mut open = storage::Shared::try_copy(&[b'x'; 1_000]).expect("response owner");
     assert!(matches!(
@@ -242,6 +355,61 @@ fn reset_drops_body() {
         seen.iter()
             .any(|frame| frame.0 == Type::RstStream && frame.1 == 3)
     );
+}
+
+#[test]
+fn retires_after_reuse() {
+    use sark_core::life::mode::Disabled;
+    use sark_h2::conn::config::Config;
+
+    let block = Fields::new(&GET).try_encode().expect("request block");
+    for reset in [false, true] {
+        let mut conn = Connection::<Plan>::with_config(Config {
+            stream_capacity: 1,
+            ..Config::default()
+        })
+        .expect("one stream");
+        Session::new(&mut conn).try_prime().expect("preface");
+        let credit = conn.state().flow().send_window();
+        let old = open(&mut conn, 1)[0];
+        assert_eq!(respond(&mut conn, old, 1_000), 1_000);
+        Session::new(&mut conn)
+            .assert_feed(Frame::new(3, &block).try_headers(Boundary::More, frame::Block::End));
+        let Some(Event::Head { stream_id: key, .. }) =
+            Session::new(&mut conn).try_event().expect("reuse")
+        else {
+            panic!("expected successor");
+        };
+        let window = conn
+            .state()
+            .streams()
+            .record_at(key)
+            .expect("stream")
+            .send_window();
+        assert_eq!(respond(&mut conn, key, 512), 512);
+        if reset {
+            Session::new(&mut conn).assert_feed(Control::new(1).try_reset(ErrorCode::Cancel));
+            assert!(matches!(
+                Session::new(&mut conn).try_event().expect("late reset"),
+                Some(Event::EgressRetired { write })
+                    if write.stream_id == old && write.charge.logical == 1_000
+            ));
+            assert_eq!(
+                conn.state().flow().send_window().value(),
+                credit.value() - 512
+            );
+        }
+        conn.egress().clear((), &mut Disabled(()));
+        assert!(conn.state().flow().send_window() == credit);
+        assert!(
+            conn.state()
+                .streams()
+                .record_at(key)
+                .expect("successor")
+                .send_window()
+                == window
+        );
+    }
 }
 
 #[test]

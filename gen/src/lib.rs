@@ -30,7 +30,7 @@ pub fn field_index(
 pub fn header_name(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let value = syn::parse_macro_input!(input as syn::LitStr);
     emit(
-        |paths| Ok(response::name(paths, &value)),
+        |paths| Ok(response::name(paths, &value).1),
         runtime::Requirement::Http,
     )
 }

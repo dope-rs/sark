@@ -1,11 +1,8 @@
 use std::num::NonZero;
 
-use o3::depot::capacity;
+use sark_core::manifold::lane::limits::Bound;
 
-use crate::{
-    message,
-    server::config::error::{Error, Field},
-};
+use crate::{message, server::config::error::Field};
 
 const DEFAULT_WIRE_BYTES: usize = 64 << 20;
 
@@ -22,21 +19,10 @@ impl Output {
         wire_bytes: DEFAULT_WIRE_BYTES,
     };
 
-    pub fn try_new(messages: usize, bytes: usize) -> Result<Self, Error> {
-        let messages = NonZero::new(messages).ok_or(Error::ZeroCapacity(Field::OutputMessages))?;
-        if bytes < message::HEADER_LEN {
-            return Err(Error::MinimumCapacity {
-                field: Field::OutputWireBytes,
-                actual: bytes,
-                minimum: message::HEADER_LEN,
-            });
-        }
-        let messages =
-            capacity::Count::try_nonzero(messages).map_err(|error| Error::MaximumCapacity {
-                field: Field::OutputMessages,
-                maximum: u32::MAX as usize,
-                error,
-            })?;
+    pub fn try_new(messages: usize, bytes: usize) -> Result<Self, Bound<Field>> {
+        let messages = Bound::try_positive(Field::OutputMessages, messages)?;
+        Bound::try_minimum(Field::OutputWireBytes, bytes, message::HEADER_LEN)?;
+        let messages = Bound::try_narrow(Field::OutputMessages, messages)?;
         Ok(Self {
             messages,
             wire_bytes: bytes,

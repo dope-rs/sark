@@ -1,3 +1,5 @@
+use sark_core::route::fault::Full;
+
 use crate::{
     conn::{self, io::write::budget},
     qpack::{
@@ -92,11 +94,11 @@ impl<'a> Feedback<'a> {
                 state::Error::Capacity(capacity)
                     if usize::from(capacity.additional) > self.budget.wire_limit() =>
                 {
-                    conn::Error::BudgetWire {
-                        retained: self.budget.wire_len(),
-                        additional: usize::from(capacity.additional),
+                    conn::Error::BudgetWire(Full {
+                        used: self.budget.wire_len(),
+                        added: usize::from(capacity.additional),
                         limit: self.budget.wire_limit(),
-                    }
+                    })
                 }
                 error => error.into(),
             })?;

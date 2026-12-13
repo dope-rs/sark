@@ -8,7 +8,7 @@ use dope_quic::{
     },
     errors::Code,
     runtime::{
-        endpoint::Endpoint,
+        endpoint::{self, Bundle, Endpoint, Idle, owner},
         mux::{
             self,
             handler::{self, writable},
@@ -26,6 +26,8 @@ use std::{cell::Cell, pin::Pin};
 
 pub const CODE: Code = Code::from_u16(42);
 type Buffer<'d> = <Retained as Policy>::Buffer<'d>;
+type Peer<'d, const ID: u8, H> =
+    Endpoint<'d, ID, Bundle<H, Idle, owner::Owned, endpoint::Native<'d, ID, H, Buffer<'d>>>>;
 
 pub struct Receiver<'d, H: block::Initial> {
     pub session: Option<Session<'d, rules::RetainRaw, H>>,
@@ -150,8 +152,8 @@ impl<I, P, H: block::Initial> events::Certificate<I, P> for Pin<&mut Receiver<'_
 pub struct Native<'d> {
     #[pin]
     #[app(control)]
-    pub client: Endpoint<'d, 1, Receiver<'d, block::Response>, Buffer<'d>>,
+    pub client: Peer<'d, 1, Receiver<'d, block::Response>>,
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, 2, Receiver<'d, block::Plan>, Buffer<'d>>,
+    pub server: Peer<'d, 2, Receiver<'d, block::Plan>>,
 }

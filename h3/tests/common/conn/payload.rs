@@ -3,7 +3,7 @@ use std::mem::MaybeUninit;
 use dope_quic::stream::send::Buffer;
 use dope_quic::wire::varint::VarInt;
 use o3::{
-    alloc::{self, VecExt as _},
+    alloc,
     buffer::{hold, write::Sink},
 };
 use sark_h3::{
@@ -57,13 +57,12 @@ impl Write for output::Write<'_> {
             .header_len
             .checked_add(payload.as_ref().map_or(0, Buffer::len))
             .ok_or(alloc::Error::Overflow)?;
-        bytes = Vec::try_new(size)?;
+        bytes = alloc::Global.try_vec(size)?;
         header.encode(&mut bytes)?;
         if let Some(payload) = payload {
             match payload {
                 Buffer::Inline(payload) => bytes.write_slice(payload.as_ref())?,
                 Buffer::Owned(payload) => bytes.write_slice(&payload)?,
-                Buffer::Copied(payload) => bytes.write_slice(payload.as_slice())?,
                 Buffer::Allocated(payload) => bytes.write_slice(payload.as_ref())?,
                 Buffer::Complete(payload) => bytes.write_slice(payload.as_ref())?,
                 Buffer::Retained(payload) => {
@@ -77,8 +76,8 @@ impl Write for output::Write<'_> {
     }
     fn charge(&self) -> Option<hold::Charge> {
         let owned = |bytes: &Vec<u8>| hold::Charge {
-            logical_bytes: bytes.len(),
-            resident_bytes: bytes.capacity(),
+            logical: bytes.len(),
+            resident: bytes.capacity(),
             owners: usize::from(!bytes.is_empty() && bytes.capacity() != 0),
         };
         let (prefix, payload) = match &self.content {
@@ -102,8 +101,8 @@ impl Write for output::Write<'_> {
         };
         let body = payload.map_or(hold::Charge::default(), owned);
         Some(hold::Charge {
-            logical_bytes: prefix.logical_bytes + body.logical_bytes,
-            resident_bytes: prefix.resident_bytes + body.resident_bytes,
+            logical: prefix.logical + body.logical,
+            resident: prefix.resident + body.resident,
             owners: prefix.owners + body.owners,
         })
     }

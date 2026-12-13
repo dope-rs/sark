@@ -1,54 +1,60 @@
 use dope::{
-    core::driver::{route::Identity, schedule::ready},
+    core::driver::{
+        route::{Identity, KeyTag},
+        schedule::ready,
+    },
     manifold::client::conn,
 };
 use o3::{
-    alloc::{self, BoxSliceExt as _},
-    depot::{self, arena::linked::fifo::ends},
-    mem,
-};
-use sark_h2::stream;
-use std::{
-    cell::{Cell, UnsafeCell},
-    mem::MaybeUninit,
-    ptr::NonNull,
+    alloc,
+    depot::{arena::linked::fifo, map::keyed::exact::Index},
 };
 
-use crate::client::receive;
+use std::cell::Cell;
+
+use crate::client::{receive, state::calls::Target};
 
 pub(in crate::client::manifold) mod sealed;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    Unary(receive::UnaryKey),
-    Stream(receive::StreamKey),
-    Call(stream::Key),
+pub struct Key {
+    pub(in crate::client::manifold) stream: crate::Key,
+    pub(in crate::client::manifold) target: Option<Target>,
 }
 
-impl From<(stream::Key, receive::UnaryKey)> for Key {
-    fn from((_, key): (stream::Key, receive::UnaryKey)) -> Self {
-        Self::Unary(key)
+impl From<(crate::Key, receive::UnaryKey)> for Key {
+    fn from((stream, key): (crate::Key, receive::UnaryKey)) -> Self {
+        Self {
+            stream,
+            target: Some(Target::Unary(key)),
+        }
     }
 }
 
-impl From<(stream::Key, receive::StreamKey)> for Key {
-    fn from((_, key): (stream::Key, receive::StreamKey)) -> Self {
-        Self::Stream(key)
+impl From<(crate::Key, receive::StreamKey)> for Key {
+    fn from((stream, key): (crate::Key, receive::StreamKey)) -> Self {
+        Self {
+            stream,
+            target: Some(Target::Streaming(key)),
+        }
     }
 }
 
-impl From<(stream::Key, ())> for Key {
-    fn from((key, ()): (stream::Key, ())) -> Self {
-        Self::Call(key)
+impl From<(crate::Key, ())> for Key {
+    fn from((stream, ()): (crate::Key, ())) -> Self {
+        Self {
+            stream,
+            target: None,
+        }
     }
 }
 
 impl Key {
     fn index(self, offset: usize, claims: usize) -> usize {
-        match self {
-            Self::Unary(key) => key.slot().index(),
-            Self::Stream(key) => key.slot(offset).index(),
-            Self::Call(key) => claims + depot::raw::Key::index(key),
+        match self.target {
+            Some(Target::Unary(key)) => key.slot().index(),
+            Some(Target::Streaming(key)) => key.slot(offset).index(),
+            None => claims + self.stream.index(),
         }
     }
 }
@@ -56,11 +62,12 @@ impl Key {
 /// The native empty-front result, consumed before another queue operation.
 pub(in crate::client::manifold) struct Empty<'a, 'd, ID: Identity>(&'a Queue<'d, ID>);
 
+type Owner<'d, ID> = (conn::Id<'d, ID>, Key);
+
 pub(in crate::client::manifold) struct Queue<'d, ID: Identity> {
-    entries: Box<[Entry<'d, ID>]>,
+    entries: fifo::Residents<Owner<'d, ID>>,
     offset: usize,
     claims: usize,
-    ends: ends::Cell<Option<NonNull<Entry<'d, ID>>>>,
     pub(in crate::client::manifold) ready: Cell<Option<ready::Target<'d>>>,
 }
 
@@ -71,10 +78,11 @@ impl<'d, ID: Identity> Queue<'d, ID> {
         offset: usize,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            entries: Box::try_blank(claims.checked_add(calls).ok_or(alloc::Error::Overflow)?)?,
+            entries: fifo::Residents::try_new(
+                claims.checked_add(calls).ok_or(alloc::Error::Overflow)?,
+            )?,
             offset,
             claims,
-            ends: ends::Cell::empty(),
             ready: Cell::new(None),
         })
     }
@@ -84,19 +92,6 @@ impl<'d, ID: Identity> Queue<'d, ID> {
     }
 }
 
-struct Entry<'d, ID: Identity> {
-    owner: Cell<MaybeUninit<(conn::Id<'d, ID>, Key)>>,
-    stream: UnsafeCell<mem::raw::Storage<stream::Key>>,
-    next: Cell<Option<NonNull<Self>>>,
-}
-
-impl<ID: Identity> alloc::Blank for Entry<'_, ID> {
-    const BLANK: Self = Self {
-        owner: Cell::new(MaybeUninit::uninit()),
-        stream: UnsafeCell::new(mem::raw::Storage::new(())),
-        next: Cell::new(None),
-    };
-}
-
-const _: () =
-    assert!(std::mem::size_of::<Entry<'static, dope::core::driver::route::KeyTag<0>>>() <= 80);
+const _: () = {
+    assert!(fifo::Residents::<Owner<'static, KeyTag<0>>>::SLOT_SIZE <= 80);
+};

@@ -11,48 +11,43 @@ use sark_h2::{
 };
 
 #[test]
-fn server_starts_settings() {
-    let conn = Connection::<Plan>::try_new().expect("server fixture");
-    let out = conn.protocol().output().0;
-    let h = Header::parse(out).expect("valid protocol fixture must be accepted");
-    assert!((h.kind) == (frame::numbers::Type::Settings));
-    assert!(h.flags.0 == 0);
+fn starting_frames() {
+    let server = Connection::<Plan>::try_new().expect("server");
+    let mut client = Connection::<Response>::try_new().expect("client");
+    assert!(client.state().peer().enable_push == config::Push::Disabled);
+    let after = client
+        .protocol()
+        .output()
+        .0
+        .strip_prefix(CLIENT)
+        .expect("preface");
+    for wire in [server.protocol().output().0, after] {
+        let head = Header::parse(wire).expect("header");
+        assert_eq!(
+            (head.kind, head.flags.0),
+            (frame::numbers::Type::Settings, 0)
+        );
+    }
+    assert!(matches!(
+        Session::new(&mut client).try_event(),
+        Ok(Some(Event::PrefaceComplete))
+    ));
 }
 
 #[test]
-fn client_starts_frames() {
-    let conn = Connection::<Response>::try_new().expect("client fixture");
-    let out = conn.protocol().output().0;
-    assert!(out.len() >= CLIENT.len());
-    assert_eq!(&out[..CLIENT.len()], CLIENT);
-    let after = &out[CLIENT.len()..];
-    let h = Header::parse(after).expect("valid protocol fixture must be accepted");
-    assert!((h.kind) == (frame::numbers::Type::Settings));
-    assert!(h.flags.0 == 0);
-}
-
-#[test]
-fn client_starts_event() {
-    let mut conn = Connection::<Response>::try_new().expect("client fixture");
-    let ev = Session::new(&mut conn)
-        .try_event()
-        .expect("decode input")
-        .expect("valid protocol fixture must be accepted");
-    assert!(matches!(ev, Event::PrefaceComplete));
-}
-
-#[test]
-fn server_accepts_preface() {
-    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
-    let _ = conn
-        .ingress()
-        .ingest(CLIENT)
-        .expect("valid protocol fixture must be accepted");
-    let ev = Session::new(&mut conn)
-        .try_event()
-        .expect("decode input")
-        .expect("valid protocol fixture must be accepted");
-    assert!(matches!(ev, Event::PrefaceComplete));
+fn accepts_preface() {
+    for split in [0, 10, 23] {
+        let mut conn = Connection::<Plan>::try_new().expect("server");
+        if split != 0 {
+            let _ = conn.ingress().ingest(&CLIENT[..split]).expect("partial");
+            assert!(conn.next_event().is_none());
+        }
+        let _ = conn.ingress().ingest(&CLIENT[split..]).expect("preface");
+        assert!(matches!(
+            Session::new(&mut conn).try_event(),
+            Ok(Some(Event::PrefaceComplete))
+        ));
+    }
 }
 
 #[test]
@@ -76,65 +71,38 @@ fn server_rejects_preface() {
 }
 
 #[test]
-fn server_waits_for_preface() {
-    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
-    let partial = &CLIENT[..23];
-    let _ = conn
-        .ingress()
-        .ingest(partial)
-        .expect("valid protocol fixture must be accepted");
-    assert!(conn.next_event().is_none());
-}
-
-#[test]
-fn server_joins_preface() {
-    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&CLIENT[..10])
-        .expect("valid protocol fixture must be accepted");
-    assert!(conn.next_event().is_none());
-    let _ = conn
-        .ingress()
-        .ingest(&CLIENT[10..])
-        .expect("valid protocol fixture must be accepted");
+fn requires_settings() {
+    let mut server = Preface::try_start().expect("server preface");
+    let mut client = Connection::<Response>::try_new().expect("client");
     assert!(matches!(
-        Session::new(&mut conn).try_event().expect("decode input"),
-        Some(Event::PrefaceComplete)
+        Session::new(&mut client).try_event(),
+        Ok(Some(Event::PrefaceComplete))
     ));
-}
-
-#[test]
-fn server_blocks_early_ping() {
-    let mut conn = Preface::try_start().expect("server preface");
-
-    assert!(matches!(
-        conn.ingress().ingest(&Controls::new(Ack::Required).try_ping([1; 8]).expect("ping fixture")),
-        Err(Error::InitialSettings {
-            kind: 6,
-            ack: Ack::Required,
-            stream,
-        }) if stream == Id::CONNECTION
-    ));
-}
-
-#[test]
-fn client_blocks_early_ping() {
-    let mut conn = Connection::<Response>::try_new().expect("client fixture");
-    assert!(matches!(
-        Session::new(&mut conn).try_event().expect("decode input"),
-        Some(Event::PrefaceComplete)
-    ));
-    conn.consume(usize::MAX);
-
-    assert!(matches!(
-        conn.ingress().ingest(&Controls::new(Ack::Required).try_ping([1; 8]).expect("ping fixture")),
-        Err(Error::InitialSettings {
-            kind: 6,
-            ack: Ack::Required,
-            stream,
-        }) if stream == Id::CONNECTION
-    ));
+    client.consume(usize::MAX);
+    let ping = Controls::new(Ack::Required).try_ping([1; 8]).expect("ping");
+    let ack = Controls::new(Ack::Complete).try_settings(&[]).expect("ack");
+    for (error, kind, ack) in [
+        (server.ingress().ingest(&ping).err(), 6, Ack::Required),
+        (client.ingress().ingest(&ping).err(), 6, Ack::Required),
+        (
+            Preface::try_start()
+                .expect("preface")
+                .ingress()
+                .ingest(&ack)
+                .err(),
+            4,
+            Ack::Complete,
+        ),
+    ] {
+        assert_eq!(
+            error,
+            Some(Error::InitialSettings {
+                kind,
+                ack,
+                stream: Id::CONNECTION
+            })
+        );
+    }
 }
 
 #[test]
@@ -160,26 +128,6 @@ fn server_accepts_push_one() {
 }
 
 #[test]
-fn client_push_starts_off() {
-    let conn = Connection::<Response>::try_new().expect("client fixture");
-    assert!((conn.state().peer().enable_push) == (config::Push::Disabled));
-}
-
-#[test]
-fn rejects_initial_ack() {
-    let mut conn = Preface::try_start().expect("server preface");
-
-    assert!(matches!(
-        conn.ingress().ingest(&Controls::new(Ack::Complete).try_settings(&[]).expect("protocol fixture")),
-        Err(Error::InitialSettings {
-            kind: 4,
-            ack: Ack::Complete,
-            stream,
-        }) if stream == Id::CONNECTION
-    ));
-}
-
-#[test]
 fn rejects_initial_unknown() {
     let mut conn = Preface::try_start().expect("server preface");
 
@@ -191,73 +139,47 @@ fn rejects_initial_unknown() {
 }
 
 #[test]
-fn joins_initial_settings() {
-    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
-    conn.consume(usize::MAX);
+fn settings_progress() {
     let settings = Controls::new(Ack::Required)
         .try_settings(&[])
-        .expect("protocol fixture");
-    let mut first = CLIENT.to_vec();
-    first.extend_from_slice(&settings[..4]);
-    let _ = conn
-        .ingress()
-        .ingest(&first)
-        .expect("valid protocol fixture must be accepted");
-    assert!(matches!(
-        Session::new(&mut conn).try_event().expect("decode input"),
-        Some(Event::PrefaceComplete)
-    ));
-    assert!(conn.next_event().is_none());
-
-    let _ = conn
-        .ingress()
-        .ingest(&settings[4..])
-        .expect("valid protocol fixture must be accepted");
-    assert!(matches!(
-        Session::new(&mut conn).try_event().expect("decode input"),
-        Some(Event::SettingsApplied)
-    ));
-}
-
-#[test]
-fn parses_pipeline() {
-    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
-    conn.consume(usize::MAX);
-
-    let mut feed = Vec::new();
-    feed.extend_from_slice(CLIENT);
-    feed.extend_from_slice(
-        &Controls::new(Ack::Required)
-            .try_settings(&[])
-            .expect("protocol fixture"),
-    );
-    feed.extend_from_slice(
-        &Controls::new(Ack::Required)
-            .try_ping([3u8; 8])
-            .expect("ping fixture"),
-    );
-    let _ = conn
-        .ingress()
-        .ingest(&feed)
-        .expect("valid protocol fixture must be accepted");
-
-    assert!(matches!(
-        Session::new(&mut conn).try_event().expect("decode input"),
-        Some(Event::PrefaceComplete)
-    ));
-    assert!(matches!(
-        Session::new(&mut conn).try_event().expect("decode input"),
-        Some(Event::SettingsApplied)
-    ));
-    assert!(
-        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Ping { ack: Ack::Required, opaque }) if opaque == [3; 8])
-    );
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_none()
-    );
+        .expect("settings");
+    for split in [true, false] {
+        let mut conn = Connection::<Plan>::try_new().expect("server");
+        conn.consume(usize::MAX);
+        let mut feed = CLIENT.to_vec();
+        if split {
+            feed.extend_from_slice(&settings[..4]);
+        } else {
+            feed.extend_from_slice(&settings);
+            feed.extend_from_slice(&Controls::new(Ack::Required).try_ping([3; 8]).expect("ping"));
+        }
+        let _ = conn.ingress().ingest(&feed).expect("pipeline");
+        assert!(matches!(
+            Session::new(&mut conn).try_event(),
+            Ok(Some(Event::PrefaceComplete))
+        ));
+        if split {
+            assert!(conn.next_event().is_none());
+            let _ = conn
+                .ingress()
+                .ingest(&settings[4..])
+                .expect("settings tail");
+        }
+        assert!(matches!(
+            Session::new(&mut conn).try_event(),
+            Ok(Some(Event::SettingsApplied))
+        ));
+        if !split {
+            assert!(matches!(Session::new(&mut conn).try_event(),
+                Ok(Some(Event::Ping { ack: Ack::Required, opaque })) if opaque == [3; 8]));
+            assert!(
+                Session::new(&mut conn)
+                    .try_event()
+                    .expect("drain")
+                    .is_none()
+            );
+        }
+    }
 }
 
 #[test]

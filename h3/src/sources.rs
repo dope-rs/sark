@@ -1,7 +1,6 @@
-use std::{array, marker::PhantomData, ops::ControlFlow};
+use std::{array, marker::PhantomData};
 
 use dope_quic::wire::varint::{Error, VarInt, Width};
-use sark_http::field::metadata::integer;
 
 /// Cloneable physical traversal behind one logical byte source. Cloning is a
 /// cursor snapshot (indices and borrows only); it never retains payload
@@ -52,8 +51,11 @@ impl<'a, I: Chunks<'a>> Cursor<'a, I> {
         &self.current[..self.current.len().min(self.remaining)]
     }
 
-    pub(crate) fn peek(&mut self) -> Option<u8> {
-        self.front().first().copied()
+    pub(crate) fn octet(&mut self) -> Option<u8> {
+        let (&first, tail) = self.front().split_first()?;
+        self.current = tail;
+        self.remaining -= 1;
+        Some(first)
     }
 
     pub(crate) fn varint(&mut self) -> Result<VarInt, Error> {
@@ -144,34 +146,6 @@ impl<'a, I: Chunks<'a>> Cursor<'a, I> {
 
     pub(crate) fn span(self) -> Span<'a, I> {
         Span { cursor: self }
-    }
-
-    pub(crate) fn prefixed<const BITS: u8>(
-        &mut self,
-    ) -> Result<integer::PrefixedInt<BITS>, integer::Error>
-    where
-        integer::PrefixedInt<BITS>: integer::Width,
-    {
-        let Some(first) = self.peek() else {
-            return Err(integer::Error::NeedMore);
-        };
-        self.advance(1);
-        let max = <integer::PrefixedInt<BITS> as integer::Width>::MAX_PREFIX;
-        let prefix = u64::from(first & max as u8);
-        if prefix < max {
-            return Ok(integer::PrefixedInt::new(prefix));
-        }
-
-        let mut number = integer::Continuation::new(max);
-        loop {
-            let Some(byte) = self.peek() else {
-                return Err(integer::Error::NeedMore);
-            };
-            self.advance(1);
-            if let ControlFlow::Break(value) = number.try_push(byte)? {
-                return Ok(integer::PrefixedInt::new(value));
-            }
-        }
     }
 }
 

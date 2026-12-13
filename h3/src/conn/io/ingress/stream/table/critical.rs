@@ -4,11 +4,12 @@ use o3::depot::map::keyed::inline;
 use crate::{
     conn::{
         self, event,
+        io::Control,
         io::ingress::{
             receive::Recv,
             stream::{
                 push,
-                table::{Entry, State, Uni},
+                table::{Entry, Ring, State, Uni},
             },
         },
     },
@@ -16,71 +17,86 @@ use crate::{
 };
 
 pub(in crate::conn::io::ingress::stream) struct Unclassified<'a, 'd> {
-    pub(super) entry: inline::Occupied<'a, Entry<'d>>,
-    pub(super) critical: &'a mut CriticalSet<'d>,
-    pub(super) active: usize,
-    pub(super) limit: usize,
+    entry: inline::Occupied<'a, Entry<'d>>,
+    critical: &'a mut CriticalSet<'d>,
+    active: usize,
+    limit: usize,
 }
 
-impl<'d> Unclassified<'_, 'd> {
+impl<'a, 'd> Unclassified<'a, 'd> {
     pub(in crate::conn::io::ingress::stream) fn recv(&mut self) -> &mut Recv<'d> {
         &mut self.entry.get_mut().body.recv
+    }
+
+    pub(in crate::conn::io::ingress::stream) fn finish(self) -> Uni<'a, 'd> {
+        Uni::Local(&mut self.entry.detach().body)
     }
 
     pub(in crate::conn::io::ingress::stream) fn classify(
         self,
         kind: stream::UniType,
         role: event::Role,
-    ) -> Result<(), conn::Error> {
-        let id = self.entry.get().id;
+    ) -> Result<Uni<'a, 'd>, conn::Error> {
         if !kind.is_critical() && self.active > self.limit {
             return Err(conn::Error::StreamAdmission {
-                stream_id: id.get(),
+                stream_id: self.entry.get().id.get(),
                 active: self.active,
                 capacity: self.limit,
             });
         }
-        if matches!(kind, stream::UniType::Push)
-            && (role != event::Role::Client || id.kind() != Kind::ServerUni)
-        {
-            return Err(conn::Error::PushStream {
-                stream_id: id.get(),
-                role,
-            });
-        }
         let [control, encoder, decoder] = &mut self.critical.slots;
-        let slot = match kind {
-            stream::UniType::Control => control,
-            stream::UniType::QpackEncoder => encoder,
-            stream::UniType::QpackDecoder => decoder,
+        Ok(match kind {
+            stream::UniType::Control => Uni::Control(Self::try_install(control, self.entry, kind)?),
+            stream::UniType::QpackEncoder => {
+                Uni::QpackEncoder(Self::try_install(encoder, self.entry, kind)?)
+            }
+            stream::UniType::QpackDecoder => {
+                Uni::QpackDecoder(Self::try_install(decoder, self.entry, kind)?)
+            }
             stream::UniType::Push => {
-                self.entry.detach().body.state = State::Push(push::Push::default());
-                return Ok(());
+                let entry = self.entry.detach();
+                if role != event::Role::Client || entry.id.kind() != Kind::ServerUni {
+                    return Err(conn::Error::PushStream {
+                        stream_id: entry.id.get(),
+                        role,
+                    });
+                }
+                entry.body.state = State::Push(push::Push::default());
+                Uni::Local(&mut entry.body)
             }
             stream::UniType::Unknown(_) => {
-                self.entry.detach().body.state = State::Unknown;
-                return Ok(());
+                let body = &mut self.entry.detach().body;
+                body.state = State::Unknown;
+                Uni::Local(body)
             }
-        };
+        })
+    }
+
+    fn try_install(
+        slot: &'a mut Option<Slot<'d>>,
+        entry: inline::Occupied<'a, Entry<'d>>,
+        kind: stream::UniType,
+    ) -> Result<&'a mut Recv<'d>, conn::Error> {
         if let Some(existing) = slot {
             return Err(conn::Error::CriticalExists {
                 kind,
                 existing: existing.id.get(),
-                attempted: id.get(),
+                attempted: entry.get().id.get(),
             });
         }
-        let entry = self.entry.into_inner();
-        *slot = Some(Slot {
-            id,
-            recv: entry.body.recv,
-        });
-        Ok(())
+        let entry = entry.into_inner();
+        Ok(&mut slot
+            .insert(Slot {
+                id: entry.id,
+                recv: entry.body.recv,
+            })
+            .recv)
     }
 }
 
 #[derive(Default)]
 pub(super) struct CriticalSet<'d> {
-    slots: [Option<Slot<'d>>; 3],
+    slots: [Option<Slot<'d>>; <Control<'_, '_>>::STREAMS],
 }
 
 impl<'d> CriticalSet<'d> {
@@ -113,18 +129,35 @@ impl<'d> CriticalSet<'d> {
             .map(|slot| &mut slot.recv)
     }
 
-    pub(super) fn get_mut(&mut self, id: Id) -> Option<Uni<'_, 'd>> {
-        let [control, encoder, decoder] = &mut self.slots;
-        if let Some(slot) = control.as_mut().filter(|slot| slot.id == id) {
-            return Some(Uni::Control(&mut slot.recv));
-        }
-        if let Some(slot) = encoder.as_mut().filter(|slot| slot.id == id) {
-            return Some(Uni::QpackEncoder(&mut slot.recv));
-        }
-        decoder
-            .as_mut()
-            .filter(|slot| slot.id == id)
-            .map(|slot| Uni::QpackDecoder(&mut slot.recv))
+    pub(super) fn select<'a>(
+        &'a mut self,
+        id: Id,
+        entries: &'a mut Ring<'d>,
+        limit: usize,
+    ) -> Option<Uni<'a, 'd>> {
+        Some(match &self.slots {
+            [Some(slot), _, _] if slot.id == id => Uni::Control(&mut self.slots[0].as_mut()?.recv),
+            [_, Some(slot), _] if slot.id == id => {
+                Uni::QpackEncoder(&mut self.slots[1].as_mut()?.recv)
+            }
+            [_, _, Some(slot)] if slot.id == id => {
+                Uni::QpackDecoder(&mut self.slots[2].as_mut()?.recv)
+            }
+            _ => {
+                let active = entries.len();
+                let entry = entries.rest_mut().occupied(id)?;
+                if matches!(entry.get().body.state, State::Uni) {
+                    Uni::Unclassified(Unclassified {
+                        entry,
+                        critical: self,
+                        active,
+                        limit,
+                    })
+                } else {
+                    Uni::Local(&mut entry.detach().body)
+                }
+            }
+        })
     }
 }
 

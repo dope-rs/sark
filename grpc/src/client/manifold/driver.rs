@@ -268,12 +268,12 @@ impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd
                     driver,
                 );
             } else {
-                *pending = response::raw::Pending::default();
+                *pending = response::Pending::default();
             }
             return Ok(true);
         };
         self.reject(cause, id, close, driver);
-        *conn.direct() = response::raw::Pending::default();
+        *conn.direct() = response::Pending::default();
         Ok(false)
     }
 
@@ -286,7 +286,7 @@ impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd
         _: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        *conn.clear(&self.codec) = response::raw::Pending::default();
+        *conn.clear(&self.codec) = response::Pending::default();
         Ok(true)
     }
 }
@@ -341,8 +341,7 @@ impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> app::Requests<'port, 'd, 
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let shared = &self.port.shared;
-        let state = token.borrow_mut(&shared.state);
-        self.port.shared.drain(state);
+        let state = shared.get_mut(token);
         let _ = self.port.io.drain_ready(requests);
         state.drain(requests, &shared.completion_waiters);
     }
@@ -422,7 +421,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd> response::Resume<'d, Driver<'port, 'd,
     for Pending<'d>
 {
     fn resume<A: work::Admission>(
-        pending: response::raw::Ready<'_, Self>,
+        pending: response::Ready<'_, Self>,
         app: &mut Driver<'port, 'd, ID>,
         _: &mut (),
         id: conn::Id<'d, ID>,

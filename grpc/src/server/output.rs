@@ -1,12 +1,26 @@
 #[repr(u8)]
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Phase<P = ()> {
-    Head = 0,
-    Body = 1,
-    Partial(P) = 2,
+pub enum Phase {
+    Head,
+    Body,
+    Partial,
 }
 
-const _: () = assert!(
-    std::mem::size_of::<Phase>() == std::mem::size_of::<Phase<std::convert::Infallible>>()
-        && std::mem::align_of::<Phase>() == std::mem::align_of::<Phase<std::convert::Infallible>>()
-);
+#[repr(u8)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Headers {
+    Initial,
+    Trailers,
+    Rejected,
+    Unsupported,
+}
+
+impl Phase {
+    pub(super) fn headers(self) -> Option<Headers> {
+        match self {
+            Self::Head => Some(Headers::Initial),
+            Self::Body => Some(Headers::Trailers),
+            Self::Partial => None,
+        }
+    }
+}

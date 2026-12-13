@@ -1,4 +1,4 @@
-use std::{convert, num::NonZero, ops::Deref};
+use std::{convert, ops::Deref};
 
 use o3::{
     alloc,
@@ -15,6 +15,7 @@ use o3::{
 use sark_core::{
     life::{self, exchange, owners::Projection, session},
     manifold::stream::Boundary,
+    route::fault::Full,
 };
 use sark_http::{
     field::metadata::{
@@ -32,9 +33,9 @@ use crate::{
     stream,
 };
 
-mod sealed;
+mod buf;
 
-pub use sealed::buf::Buf;
+pub use buf::Buf;
 
 /// Smallest contiguous prefix owner that can always join one retained DATA
 /// body without first consuming protocol state.
@@ -70,22 +71,22 @@ pub enum Event<
         debug: DataPayload<'d>,
     },
     Head {
-        stream_id: stream::Key,
+        stream_id: crate::Key,
         head: Head<P, R>,
         boundary: Boundary,
     },
     Trailers {
-        stream_id: stream::Key,
+        stream_id: crate::Key,
         head: Head<P, ()>,
         boundary: Boundary,
     },
     Data {
-        stream_id: stream::Key,
+        stream_id: crate::Key,
         data: DataPayload<'d>,
         boundary: Boundary,
     },
     StreamReset {
-        stream_id: stream::Key,
+        stream_id: crate::Key,
         error: numbers::ErrorCode,
         /// Retained DATA canceled atomically by this peer reset.
         #[doc(hidden)]
@@ -100,7 +101,7 @@ pub enum Event<
     },
     PushPromise {
         stream_id: stream::Id,
-        promised_stream_id: stream::Key,
+        promised_stream_id: crate::Key,
         head: Head<P, ()>,
     },
 }
@@ -110,7 +111,7 @@ pub enum Event<
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retirement {
     /// Exact generational stream owner of the retained DATA range.
-    pub stream_id: stream::Key,
+    pub stream_id: crate::Key,
     /// Bytes projected from a retained owner. DATA headers and copied inline
     /// protocol prefixes carry no allocation owner and are excluded.
     pub charge: hold::Charge,
@@ -149,7 +150,7 @@ impl Evidence for Ignore {
 }
 
 impl Retirement {
-    pub fn release<C: Copy, M: life::Mode<C, stream::Key>>(
+    pub fn release<C: Copy, M: life::Mode<C, crate::Key>>(
         self,
         mode: &mut M,
         conn: C,
@@ -176,6 +177,12 @@ pub struct DataPayload<'d> {
     bytes: segments::raw::Retained<'d>,
     permit: Permit,
 }
+
+/// Cardinality admission for a DATA payload array: zero or one element.
+pub trait AtMostOne {}
+
+impl AtMostOne for [(); 0] {}
+impl AtMostOne for [(); 1] {}
 
 pub(in crate::conn) struct Payloads<'d> {
     permits: pool::Pool<state::Uninit, owners::Plain<pool::Width<1>>>,
@@ -211,19 +218,16 @@ impl<'d> Payloads<'d> {
         view: buffer::View<'_, S>,
         budget: &resident::Budget<'d, S::Payer>,
     ) -> Result<DataPayload<'d>, conn::Error> {
-        let choice = NonZero::new(view.len())
-            .is_some_and(|logical| crate::INGRESS_RETENTION.can_share(logical, &view));
         let permit = self.try_permit()?;
-        let bytes = self
-            .segments
-            .try_retain::<S, conn::Error>(view, *budget, choice)?;
+        let bytes =
+            self.segments
+                .try_retain::<S, conn::Error>(view, *budget, crate::INGRESS_RETENTION)?;
         Ok(DataPayload { bytes, permit })
     }
 
     fn try_permit(&self) -> Result<Permit, conn::Error> {
         let Some(permit) = self.permits.acquire() else {
-            let limit = self.permits.slots();
-            return Err(conn::Error::PayloadFull { used: limit, limit });
+            return Err(conn::Error::PayloadFull(Full::slots(self.permits.slots())));
         };
         Ok(permit.freeze())
     }
@@ -234,8 +238,12 @@ impl<'d> DataPayload<'d> {
         drop(self);
     }
 
+    pub(crate) fn take_source(&mut self) -> Option<Data<'d>> {
+        self.bytes.take()
+    }
+
     pub(crate) fn into_parts(mut self) -> (Option<Data<'d>>, Permit) {
-        (self.bytes.take(), self.permit)
+        (self.take_source(), self.permit)
     }
 
     pub fn copy_prefix<const CAP: usize, L: buffer::raw::Length>(

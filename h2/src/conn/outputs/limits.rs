@@ -2,10 +2,13 @@ use std::{marker, num};
 
 use crate::block;
 use o3::buffer::{bytes::window::reserve, storage::inline};
+use sark_core::manifold::lane::limits::Bound;
 use sark_http::preface::CLIENT;
 
 use crate::{
-    Endpoint, conn::config, flow,
+    Endpoint,
+    conn::config::{self, Field},
+    flow,
     frame::{self, numbers::Limit},
 };
 
@@ -38,9 +41,7 @@ impl Capacity {
     pub(crate) const BLOCK_SLACK: usize = 12;
 
     pub(crate) fn new(logical: usize) -> Result<Self, config::Error> {
-        let Some(logical) = num::NonZero::<usize>::new(logical) else {
-            return Err(config::Error::ZeroCapacity(config::Field::Outbound));
-        };
+        let logical = Bound::try_positive(Field::Outbound, logical)?;
         let Some(reset) = logical.checked_add(Self::RESET_SLACK) else {
             return Err(config::Error::OutboundCapacityOverflow {
                 logical,
@@ -84,7 +85,7 @@ impl Capacity {
 }
 
 impl Block {
-    pub(super) const fn list(self) -> usize {
+    pub(in crate::conn) const fn list(self) -> usize {
         self.list
     }
 }

@@ -1,5 +1,6 @@
 use o3::alloc;
 use sark_h2::{
+    conn::{event::Event, machine::Connection},
     frame::{
         Ack, controls,
         numbers::{ErrorCode, Increment},
@@ -7,9 +8,9 @@ use sark_h2::{
     },
     stream::Id,
 };
-use sark_http::field::metadata::section::rules::Push;
+use sark_http::field::metadata::{block::Plan, section::rules::Push};
 
-use crate::common::protocol::rules::Build;
+use crate::common::protocol::{Session, rules::Build};
 
 pub struct Authority;
 
@@ -25,6 +26,15 @@ pub struct Controls {
 impl Controls {
     pub const fn new(ack: Ack) -> Self {
         Self { ack }
+    }
+
+    #[track_caller]
+    pub fn assert_ack(server: &mut Connection<'_, Plan>) {
+        Session::new(server).assert_feed(Self::new(Ack::Complete).try_settings(&[]));
+        assert!(matches!(
+            Session::new(server).try_event(),
+            Ok(Some(Event::SettingsAck))
+        ));
     }
 
     pub fn try_settings(self, params: &[(u16, u32)]) -> Result<Vec<u8>, Build> {

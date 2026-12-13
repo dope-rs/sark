@@ -12,7 +12,7 @@ use crate::{
 
 mod chunk;
 mod input;
-pub(super) mod task;
+mod task;
 
 pub(super) fn build(
     paths: &Paths,
@@ -87,12 +87,11 @@ pub(super) fn build(
     let activity = if !plan.has_tasks(context.exec) {
         quote!(())
     } else {
-        let key =
-            quote!(#fiber::dope::core::executor::task::storage::fixed::Id<#brand, 'd, #identity>);
+        let key = quote!(#fiber::dope_fiber::task::storage::fixed::Id<#brand, 'd, #identity>);
         if plan.streaming {
-            let active = &plan.state.active;
-            let pending = task::pending_type(paths, context, plan);
-            quote!(#active<#key, #pending>)
+            let pending =
+                quote!(#fiber::dope::manifold::network::conn::egress::NonEmpty<#output, #bound>);
+            quote!(#h1::session::output::Active<#key, (#pending, #tag)>)
         } else {
             quote!(Option<#key>)
         }
@@ -146,12 +145,7 @@ pub(super) fn build(
         "disposition",
     ]);
     let [f_core, f_stamp, f_life, f_state] = ["core", "stamp", "lifecycle", "state"].map(local);
-    let request = &plan.state.name;
-    let initial = plan.connection(
-        paths,
-        quote!(#request::Empty),
-        quote!(::core::default::Default::default()),
-    );
+    let initial = plan.connection(paths, quote!(::core::default::Default::default()));
     let clockref = if enabled {
         quote!(&#date.0)
     } else {
@@ -180,20 +174,20 @@ pub(super) fn build(
     let blocked =
         enabled.then(|| quote!(<_ as #h1::switch::Engine<'d>>::is_blocked(&#state.transitions) ||));
     let methods = &dispatch.methods.method_mask;
-    let [exact, whole] = chunk::build(paths, context, plan, selected, direct, methods);
+    let [exact, whole, resume] = chunk::build(paths, context, plan, selected, direct, methods);
     let cancel = &plan.state.cancel;
     let request = names.ident("request");
     let req = names.ident("__request_state");
     let [out_lt, ctx_lt, ctx_wire] = names.lives(["__output", "__native", "__native_wire"]);
     let [turn, life, native_v, input] = names.idents(["turn", "lifecycle", "native", "input"]);
-    let turn_ty = quote!(#h1::session::raw::Turn<'_, 'd, #activity, #session, #switch,
+    let turn_ty = quote!(#h1::session::serve::Turn<'_, 'd, #activity, #session, #switch,
         <#mode as #core::life::sequence::Mode<#id_type>>::Response, #id_type>);
-    let out_raw = quote!(#h1::session::output::raw);
-    let loan = quote!(#out_raw::Loan<
+    let egress = quote!(#h1::session::output);
+    let loan = quote!(#egress::Loan<
         #out_lt, #work_lt, #ctx_lt, #ctx_wire, 'd, Self, #identity, #wire, #mode,
     >);
     let result = quote!(::core::ops::ControlFlow<
-        #out_raw::Done<#out_lt, #work_lt, 'd>, #out_raw::Proof<#out_lt, true>,
+        #egress::Done<#out_lt, #work_lt, 'd>, #egress::Proof<#out_lt, true>,
     >);
     let bindings = chunk::bindings(
         context,
@@ -204,32 +198,56 @@ pub(super) fn build(
         &bounds,
         [&turn_ty, &loan, &result],
     );
+    let selected = names.ident("__selected_input");
+    let (select, resume) = if resume.is_empty() {
+        (quote!(let #req = ();), quote!(match #selected {}))
+    } else {
+        let select = quote! {
+            let #req = match #req.0.edit() {
+                ::core::result::Result::Ok(#selected) =>
+                    return self.resume(#input, #selected, #turn, #life, #native_v),
+                ::core::result::Result::Err(empty) => empty,
+            };
+        };
+        (select, resume)
+    };
     let args = quote! {
-        #req: &mut #req_ty,
         #turn: &mut #turn_ty,
         #life: &mut #mode,
         #native_v: #loan,
     };
+    let cursor = quote!(#core::o3::buffer::bytes::window::Cursor<'_, '_, { #h1::wire::recv::BODY_CAPACITY }>);
     let routes = quote! {
         fn step<#out_lt, #work_lt, #ctx_lt, #ctx_wire>(
             self: ::core::pin::Pin<&mut Self>,
-            #input: &mut #h1::Cursor<'_, '_>,
+            #input: &mut #cursor,
+            #req: &mut Self::Request,
             #args
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
         {
-            let #req = ::core::ptr::from_mut(#req);
+            #select
             #exact
-            self.full(#input, unsafe { &mut *#req }, #turn, #life, #native_v)
+            self.full(#input, #req, #turn, #life, #native_v)
         }
 
         fn full<#out_lt, #work_lt, #ctx_lt, #ctx_wire>(
-            mut self: ::core::pin::Pin<&mut Self>,
-            #input: &mut #h1::Cursor<'_, '_>,
+            self: ::core::pin::Pin<&mut Self>,
+            #input: &mut #cursor,
+            #req: <Self::Request as #h1::session::Request>::Empty<'_>,
             #args
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
-        { let #req = ::core::ptr::from_mut(#req); #whole }
+        { #whole }
+
+        fn resume<#out_lt, #work_lt, #ctx_lt, #ctx_wire>(
+            mut self: ::core::pin::Pin<&mut Self>,
+            #input: &mut #cursor,
+            #selected: <Self::Request as #h1::session::Request>::Selected<'_>,
+            #args
+        ) -> #result
+        where 'd: #ctx_lt + #ctx_wire
+        { #resume }
     };
     let task_api = task::methods(paths, context, plan, direct, &task_ctx, &work_lt);
     let (recv_api, recv_def) =
@@ -252,6 +270,7 @@ pub(super) fn build(
         for #app_ty where #bounds 'd: #wire_lt,
         #state_ty: #h1::server::listener::failure::Policy<#wire>,
     );
+    let sent = quote!(&#work_lt mut #conn);
     quote! {
         #ctors
         #bindings
@@ -356,16 +375,18 @@ pub(super) fn build(
             #recv_api
         }
 
-        impl<#wire_lt, #app_defs> #events::Sent<#wire_lt, 'd, #identity, Self>
+        impl<#work_lt, #wire_lt, #app_defs> #events::Sent<#wire_lt, 'd, #identity, Self, #sent>
             #impl_for
         {
-            type Work = #h1::session::AfterSend<'d>;
+            type Work = (#sent, #h1::session::AfterSend<'d>);
 
-            fn select(#state: &#conn) -> Option<Self::Work> {
-                #state.after_send::<#identity, #mode>()
+            fn select(#state: #sent) -> Option<Self::Work> {
+                let #outcome = #state.after_send::<#identity, #mode>()?;
+                Some((#state, #outcome))
             }
 
-            fn resume(#outcome: Self::Work, #app: ::core::pin::Pin<&mut Self>, #state: &mut #conn,
+            fn resume(
+                (#state, #outcome): Self::Work, #app: ::core::pin::Pin<&mut Self>,
                 #ctx: #native, #driver: &mut #fiber::dope::core::driver::Local<'d>,
             ) {
                 #bind

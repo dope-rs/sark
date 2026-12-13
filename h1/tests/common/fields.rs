@@ -2,16 +2,18 @@ use std::cell::Cell;
 
 use sark_h1::wire::{output::Headers, response::Context};
 use sark_http::{
-    field::{self, storage::Lower},
+    field::{self, Lower},
     h1::head::line::Version,
     literal,
-    payload::response::headers::{self, Application},
+    payload::response::{
+        dispatch::route,
+        headers::{self, Application},
+    },
 };
 
 pub const DATE: &[u8; 29] = b"Mon, 01 Jan 2026 00:00:00 GMT";
 pub const RESPONSE: Context = Context::new(Version::Eleven);
 pub const HEADERS: Headers<'static, ()> = Headers::new(DATE, RESPONSE);
-pub const ENCODED_BODY: [u8; 256] = [b'x'; 256];
 
 pub const ENTRIES: [field::Entry<'static, Application>; 2] = [
     field::Entry::new(
@@ -24,26 +26,26 @@ pub const ENTRIES: [field::Entry<'static, Application>; 2] = [
     ),
 ];
 
-pub const IDENTITY: field::Entry<'static, Application> = field::Entry::new(
-    literal!(Lower::try_header(b"content-encoding")),
-    literal!(field::Value::try_bytes(b"identity")),
-);
+const ENCODING: Lower<&[u8], Application> = literal!(Lower::try_header(b"content-encoding"));
+pub const IDENTITY: field::Entry<'static, Application> =
+    field::Entry::new(ENCODING, literal!(field::Value::try_bytes(b"identity")));
+pub const GZIP: field::Entry<'static, Application> =
+    field::Entry::new(ENCODING, literal!(field::Value::try_bytes(b"gzip")));
 
 pub const GROUP_ENCODING: headers::Group<'static> = literal!(headers::Group::try_new(
     &[IDENTITY; 2],
     b"content-encoding: identity\r\ncontent-encoding: identity\r\n",
 ));
 
-pub struct Counted<'a> {
-    pub emissions: &'a Cell<usize>,
-}
+#[derive(Default)]
+pub struct Counted(pub Cell<usize>);
 
-impl field::Source<Application> for Counted<'_> {
+impl field::Source<Application> for Counted {
     fn emit<'field, Out: field::Sink<'field, Application>>(
         &'field self,
         sink: Out,
     ) -> Result<Out, Out::Error> {
-        self.emissions.set(self.emissions.get() + 1);
+        self.0.set(self.0.get() + 1);
         sink.entry(field::Entry::new(
             literal!(Lower::try_header(b"x-actual")),
             literal!(field::Value::try_bytes(b"present")),
@@ -51,21 +53,22 @@ impl field::Source<Application> for Counted<'_> {
     }
 }
 
-pub struct Generated<'a> {
-    pub name: Lower<&'a [u8], Application>,
-    pub value: field::Value<&'a [u8]>,
-}
+pub struct Generated;
 
-pub const GENERATED_IDENTITY: Generated<'static> = Generated {
-    name: literal!(Lower::try_header(b"content-encoding")),
-    value: literal!(field::Value::try_bytes(b"identity")),
-};
-
-impl field::Source<Application> for Generated<'_> {
+impl field::Source<Application> for Generated {
     fn emit<'field, Out: field::Sink<'field, Application>>(
         &'field self,
         sink: Out,
     ) -> Result<Out, Out::Error> {
-        sink.generated(self.name, self.value)
+        sink.generated(ENCODING, IDENTITY.value())
     }
 }
+
+pub struct Required;
+
+impl route::PolicyOf for Required {
+    type Stamp = <() as route::PolicyOf>::Stamp;
+    const POLICY: route::Policy = route::Policy::new(route::Mode::RequiredGzip);
+}
+
+pub const COMPRESSED: Headers<'static, Required> = Headers::new(DATE, RESPONSE);

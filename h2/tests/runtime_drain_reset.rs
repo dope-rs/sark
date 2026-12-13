@@ -5,7 +5,7 @@ use sark_http::field::metadata::block::Response;
 
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible, num::NonZero, time::Duration};
+use std::{cell::Cell, convert::Infallible, num::NonZero, slice, time::Duration};
 
 use common::{headers::Generated, recipe::Lexical, session};
 use dope::manifold::network::listener::handler;
@@ -94,9 +94,13 @@ fn reset_completes_drain() {
                     }
                 }
                 client.egress().cancel(stream, ErrorCode::Cancel);
+                assert_eq!(client.state().streams().active_len(), 0);
+                let reset = client.protocol().output().0;
+                let (last, prefix) = reset.split_last().expect("pending reset");
+                socket.write_all(prefix).expect("reset prefix");
                 socket
-                    .write_all(client.protocol().output().0)
-                    .expect("reset final request");
+                    .write_all(slice::from_ref(last))
+                    .expect("finish final reset");
                 assert_eq!(
                     socket.read(&mut [0; 1]).expect("EOF before drain timeout"),
                     0,

@@ -1,4 +1,5 @@
-use core::{fmt::Debug, iter, ptr};
+use crate::common::Key;
+use core::{fmt::Debug, iter};
 
 use o3::buffer::{resident, storage::Shared};
 use sark_core::{life::session::Storage, manifold::stream::Boundary};
@@ -11,7 +12,7 @@ use sark_h2::{
         machine::{Connection, ready},
     },
     frame::Block,
-    stream::{Id, Key},
+    stream::Id,
 };
 use sark_http::field::metadata::block::{Initial, Plan, Response};
 use sark_http::{
@@ -74,7 +75,7 @@ where
         std::assert_matches!(self.try_feed(frame), Ok(()));
     }
 
-    pub fn try_next(self) -> Next<ready::raw::Incoming<'a, 'd, R, P, C, A, event::Retirement>> {
+    pub fn try_next(self) -> Next<ready::Incoming<'a, 'd, R, P, C, A, event::Retirement>> {
         while !self.conn.has_event() {
             if self.conn.ingress().resume()?.is_pending() {
                 return Ok(None);
@@ -84,40 +85,7 @@ where
     }
 
     pub fn try_event(self) -> Next<Event<'d, R, P>> {
-        let Some(mut incoming) = self.try_next()? else {
-            return Ok(None);
-        };
-        // SAFETY: move the initialized event once; finish only clears its old cell.
-        let value = unsafe { ptr::read(incoming.get_mut()) };
-        match (Endpoint::of::<R>(), &value) {
-            (Endpoint::Server, Event::StreamReset { stream_id: sid, .. }) => {
-                unsafe { incoming.finish::<true>(Some(*sid)) };
-            }
-            (
-                Endpoint::Server,
-                Event::Head {
-                    stream_id: sid,
-                    boundary: Boundary::End,
-                    ..
-                }
-                | Event::Trailers {
-                    stream_id: sid,
-                    boundary: Boundary::End,
-                    ..
-                }
-                | Event::Data {
-                    stream_id: sid,
-                    boundary: Boundary::End,
-                    ..
-                },
-            ) => {
-                unsafe { incoming.finish::<false>(Some(*sid)) };
-            }
-            _ => {
-                unsafe { incoming.finish::<false>(None) };
-            }
-        }
-        Ok(Some(value))
+        Ok(self.try_next()?.map(ready::Incoming::take))
     }
 
     #[track_caller]

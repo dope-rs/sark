@@ -3,8 +3,8 @@ mod events;
 pub mod ingress;
 mod prepared;
 pub use prepared::Prepared;
-pub(crate) mod sealed;
 pub mod replies;
+pub(crate) mod sealed;
 mod send;
 pub(crate) mod write;
 
@@ -29,7 +29,7 @@ pub enum Step<T> {
 pub use control::Control;
 use dope_quic::wire::stream::Id;
 pub use events::Events;
-pub use ingress::Receive;
+pub use ingress::receive::Receive;
 use o3::buffer::{hold, storage};
 use sark_core::manifold::stream::Boundary;
 use sark_http::{
@@ -40,7 +40,7 @@ pub use send::Send;
 
 use crate::{conn, stream};
 
-type Batch<T, const N: usize> = [(stream::Target, T); N];
+type Heads<T, const N: usize> = [(stream::Target, T); N];
 
 /// One checked stream retained together with its exclusive connection loan.
 pub struct Stream<

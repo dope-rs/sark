@@ -89,10 +89,7 @@ fn qpack_cancel_stops_send() {
                     .expect("each complete DATA write fits the native limit"),
                 Flush::Blocked
             ));
-            assert_eq!(
-                h3.h3().retained(id).expect("staged owner").resident_bytes,
-                1024
-            );
+            assert_eq!(h3.h3().retained(id).expect("staged owner").resident, 1024);
             assert!(server.view().try_buffered(id).expect("response sender") > 0);
         }
 
@@ -351,6 +348,15 @@ fn stop_keeps_final_headers() {
 
 #[test]
 fn reset_drains_last_credit() {
+    reset_credit(false);
+}
+
+#[test]
+fn reset_full() {
+    reset_credit(true);
+}
+
+fn reset_credit(full: bool) {
     let Pair {
         mut server,
         mut client,
@@ -359,15 +365,20 @@ fn reset_drains_last_credit() {
     let mut response = [literal!(entry(b":status", b"200"))]
         .try_headers()
         .expect("response headers");
+    let mut config = options::Config::default();
+    let (ignored, data, debt) = if full {
+        config.ingress.event_capacity = 1;
+        (33, &[7; 68][..], 5)
+    } else {
+        (31, &[7; 64][..], 3)
+    };
     let mut healthy = response.clone();
-    Payload::encode(frame::TYPE_DATA, &[7; 64], &mut healthy).expect("DATA frame");
-    let quantum = 32;
-    for _ in 1..quantum {
+    Payload::encode(frame::TYPE_DATA, data, &mut healthy).expect("DATA frame");
+    for _ in 0..ignored {
         Payload::encode(VarInt::from_u8(0x21), &[], &mut response).expect("ignorable frame");
     }
     Payload::encode(frame::TYPE_DATA, &[7], &mut response)
         .expect("last DATA retains queued credit");
-    let mut config = options::Config::default();
     config.ingress.retained_bytes = healthy.len();
     let mut h3 = Session::<_, block::Response>::with_config(config).expect("H3 client");
     let code = Code::from_u16(42);
@@ -401,23 +412,7 @@ fn reset_drains_last_credit() {
         now = server.view().send_at(now + Duration::from_millis(1));
         Pair::try_send(&mut space, &mut server, &mut client, now).expect("response transfer");
         Pair::try_receive(&mut h3, &mut client).expect("queue response");
-        if reset {
-            client.access(|scope| {
-                let handle = scope.registry().handle(id).expect("resident");
-                assert!(scope.registry().try_recv_eof(handle).expect("native FIN"));
-            });
-            server.access(|mut scope| {
-                let send = scope.registry().resolve_send(id).expect("response stream");
-                scope
-                    .sender()
-                    .reset(send, code, &mut ())
-                    .expect("peer reset");
-            });
-            now = server.view().send_at(now + Duration::from_millis(1));
-            Pair::try_send(&mut space, &mut server, &mut client, now).expect("reset transfer");
-            Pair::try_receive(&mut h3, &mut client)
-                .expect("replace queued terminal with peer reset");
-        } else {
+        if !reset || full {
             client.access(|mut scope| {
                 assert!(matches!(
                     h3.ingress()
@@ -431,6 +426,31 @@ fn reset_drains_last_credit() {
                 ));
             });
         }
+        if reset {
+            client.access(|mut scope| {
+                let handle = scope.registry().handle(id).expect("resident");
+                assert!(scope.registry().try_recv_eof(handle).expect("native FIN"));
+                if full {
+                    assert!(matches!(
+                        h3.ingress()
+                            .consume(&mut scope, Event::stream_id)
+                            .expect("deferred DATA"),
+                        Step::More
+                    ));
+                }
+            });
+            server.access(|mut scope| {
+                let send = scope.registry().resolve_send(id).expect("response stream");
+                scope
+                    .sender()
+                    .reset(send, code, &mut ())
+                    .expect("peer reset");
+            });
+            now = server.view().send_at(now + Duration::from_millis(1));
+            Pair::try_send(&mut space, &mut server, &mut client, now).expect("reset transfer");
+            Pair::try_receive(&mut h3, &mut client)
+                .expect("replace queued terminal with peer reset");
+        }
         client.access(|mut scope| {
             assert!(matches!(
                 h3.ingress()
@@ -440,10 +460,10 @@ fn reset_drains_last_credit() {
                             Event::Reset {
                                 stream_id: stream,
                                 error_code: error,
-                                released: 3,
+                                released,
                                 ..
                             },
-                        ) => *stream == id && *error == code,
+                        ) => *stream == id && *error == code && *released == debt,
                         (false, Event::Data { message, .. }) =>
                             message.stream_id() == id && message.boundary() == Boundary::End,
                         _ => false,

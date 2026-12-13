@@ -4,12 +4,12 @@ use crate::block::Initial;
 use o3::{
     alloc,
     buffer::{
-        hold, pool, resident,
+        self, hold, pool, resident,
         segments::{self, queue},
         storage,
         write::consume::Consume as _,
     },
-    mem,
+    mem::{self, slot},
 };
 use sark_core::life::session;
 use sark_http::{field::metadata::section::Policy, preface};
@@ -56,7 +56,7 @@ pub(crate) enum Frame<'a, C: session::Storage> {
 
 pub(crate) struct Data<'a, 'd, P: Policy, C: session::Storage, E: event::Evidence, K: Initial> {
     pub(crate) frame: Frame<'a, C>,
-    pub(crate) event: mem::raw::Vacant<'a, event::Event<'d, K, P, E>>,
+    pub(crate) event: slot::Vacant<'a, event::Event<'d, K, P, E>, (), slot::Tagged>,
     pub(crate) payload: event::DataPayload<'d>,
 }
 
@@ -151,7 +151,7 @@ pub(crate) trait Source<'d, C: session::Storage> {
 
     fn prepare_data<'a, P: Policy, E: event::Evidence, K: Initial>(
         &'a mut self,
-        event: mem::raw::Vacant<'a, event::Event<'d, K, P, E>>,
+        event: slot::Vacant<'a, event::Event<'d, K, P, E>, (), slot::Tagged>,
         start: usize,
         len: usize,
         total: usize,
@@ -345,27 +345,19 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
 impl<'d> FrameInput<'d, storage::Shared<resident::State<'d>>> {
     pub(crate) fn borrowed<'a, R: hold::raw::Retain<'d>>(
         &'a self,
-        source: &'a R,
+        source: &'a buffer::View<'a, R>,
         budget: &'a resident::Budget<'d, R::Payer>,
-        offset: usize,
+        bytes: &'a [u8],
         consumed: &'a mut usize,
-    ) -> Result<payloads::Borrowed<'a, 'd, R>, conn::Error> {
-        let bytes = source
-            .as_ref()
-            .get(offset..)
-            .ok_or(conn::Error::InputRange {
-                offset,
-                need: 0,
-                have: source.as_ref().len(),
-            })?;
-        Ok(payloads::Borrowed {
+    ) -> payloads::Borrowed<'a, 'd, R> {
+        payloads::Borrowed {
             source,
             budget,
             bytes,
-            offset,
+            offset: *consumed,
             consumed,
             payloads: &self.payloads,
-        })
+        }
     }
 }
 

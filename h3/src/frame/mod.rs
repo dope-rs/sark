@@ -11,10 +11,7 @@ use o3::{
     },
 };
 
-use sark_core::{
-    body::{self, credit},
-    route,
-};
+use sark_core::route::fault;
 
 use crate::{conn, qpack::encoder, sources};
 
@@ -131,42 +128,20 @@ pub enum ErrorCode {
     QpackDecoderStream = 0x0202,
 }
 impl ErrorCode {
+    pub const CODES: fault::Codes<Self> = fault::Codes {
+        message: Self::Message,
+        internal: Self::Internal,
+        refused: Self::RequestRejected,
+        calm: Self::ExcessiveLoad,
+        overflow: Self::ExcessiveLoad,
+    };
+
     pub const fn wire_code(self) -> u16 {
         self as u16
     }
 
     pub const fn wire_value(self) -> u64 {
         self.wire_code() as u64
-    }
-}
-impl From<&body::Error> for ErrorCode {
-    fn from(error: &body::Error) -> Self {
-        match error {
-            body::Error::TooLarge { .. }
-            | body::Error::Overflow { .. }
-            | body::Error::Credit(
-                credit::Error::ByteOverflow { .. }
-                | credit::Error::ChunkOverflow { .. }
-                | credit::Error::ByteLimit { .. }
-                | credit::Error::ChunkLimit { .. },
-            ) => Self::ExcessiveLoad,
-            body::Error::LengthMismatch { .. } | body::Error::InputFinished => Self::Message,
-            body::Error::SegmentMismatch
-            | body::Error::Credit(
-                credit::Error::ByteUnderflow { .. } | credit::Error::ChunkUnderflow { .. },
-            ) => Self::Internal,
-        }
-    }
-}
-
-impl From<route::Reject> for ErrorCode {
-    fn from(error: route::Reject) -> Self {
-        match error {
-            route::Reject::BadRequest => Self::Message,
-            route::Reject::Internal => Self::Internal,
-            route::Reject::Unavailable => Self::RequestRejected,
-            route::Reject::PayloadTooLarge => Self::ExcessiveLoad,
-        }
     }
 }
 

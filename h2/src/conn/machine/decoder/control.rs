@@ -10,8 +10,8 @@ use crate::{
         self,
         ingress::{headers, input, input::Refill},
         machine::{decoder::settings, ops::state},
-        outputs, registry,
-        registry::history,
+        outputs,
+        registry::{history, states},
     },
     frame::{self, controls::Priority, layout, numbers, payload},
 };
@@ -137,10 +137,8 @@ where
         .active_streams
         .add_send(&state.stream_history, stream, update.increment)?
     {
-        registry::raw::Update::Applied | registry::raw::Update::Past(history::Past::Closed) => {
-            Ok(())
-        }
-        registry::raw::Update::Past(history::Past::Idle) => {
+        states::Update::Applied | states::Update::Past(history::Past::Closed) => Ok(()),
+        states::Update::Past(history::Past::Idle) => {
             Err(conn::Error::Protocol(conn::Protocol::Idle(stream.get())))
         }
     }

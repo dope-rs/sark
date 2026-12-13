@@ -82,7 +82,7 @@ pub(super) fn expr(
             {
                 loop {
                     #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
-                    #ns_json::o3::alloc::VecExt::try_vacant::<true>(&mut #v_vec)
+                    #ns_json::o3::alloc::raw::Vacant::try_one::<true>(&mut #v_vec)
                         .map_err(#ns_json::Error::Allocation)?.insert(#value);
                     #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
                     if #ns_json::input::Input::take_byte(#v_raw, &mut #v_idx, b',')
@@ -141,11 +141,9 @@ pub(super) fn expr(
         scalar::Scalar::Bytes => quote::quote!(#ns_json::Source::frame(#v_raw, &mut #v_idx)?),
         scalar::Scalar::Token => {
             if mode.plain && !mode.raw {
-                quote::quote!(#ns_json::Source::inline_plain(#v_raw, &mut #v_idx)?)
+                quote::quote!(#ns_json::Token::plain((#v_raw, &mut #v_idx))?)
             } else {
-                quote::quote!(#ns_json::Source::inline_depth(
-                    #v_raw, &mut #v_idx, #v_depth,
-                )?)
+                quote::quote!(#ns_json::Token::raw((#v_raw, &mut #v_idx, #v_depth))?)
             }
         }
     };

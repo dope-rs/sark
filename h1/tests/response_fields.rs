@@ -1,61 +1,96 @@
 pub mod common;
 
-use std::cell::Cell;
-
 use common::{
     GROUP,
-    fields::{Counted, ENCODED_BODY, ENTRIES, GENERATED_IDENTITY, GROUP_ENCODING, HEADERS, IDENTITY},
+    fields::{
+        self, COMPRESSED, Counted, ENTRIES, GROUP_ENCODING, GZIP, Generated, HEADERS, IDENTITY,
+    },
 };
 use o3::buffer::write::{self, Sink as _};
+use sark_h1::wire::output::{self, Headers};
 use sark_h1::wire::response::{
-    Error, Writer,
+    Count, Error, Writer,
     framing::{Framing as _, Length},
 };
 use sark_http::{
     field,
-    payload::response::{headers, status::Code},
+    payload::{
+        compress::{Compression as _, Gzip},
+        response::{
+            Method,
+            dispatch::route::{Mounted, PolicyOf},
+            headers,
+            status::Code,
+        },
+    },
 };
+use std::fmt::Debug;
 
 #[test]
-fn head_emits_once() {
-    let count = Cell::new(0);
-    let fields = Counted { emissions: &count };
-    let mut bytes = [0; 512];
-    let mut out = write::raw::Slice::new(&mut bytes);
-    HEADERS
-        .head::<_, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &fields, 4)
-        .expect("response head");
-    assert_eq!(count.get(), 1);
-    assert!(
-        out.into_mut()
-            .windows(b"x-actual: present\r\n".len())
-            .any(|field| field == b"x-actual: present\r\n")
+fn phase_error() {
+    assert_eq!(
+        HEADERS.content(Code::EARLY_HINTS),
+        Err(output::Error::Informational(Code::EARLY_HINTS))
     );
+    let headers =
+        Headers::<Mounted<(), { Method::Connect as u8 }>>::new(fields::DATE, fields::RESPONSE);
+    for status in [Code::OK, Code::NO_CONTENT] {
+        assert_eq!(headers.content(status), Err(output::Error::Tunnel(status)));
+    }
+}
+
+fn head<P: PolicyOf>(
+    headers: &Headers<'_, P>,
+    fields: &impl field::Source<headers::Application>,
+    len: usize,
+    bytes: &mut [u8],
+) -> Result<usize, output::Error> {
+    let mut out = write::raw::Slice::new(bytes);
+    headers.head::<_, ()>(&mut Writer::exact(out.reborrow()), Code::OK, fields, len)?;
+    Ok(out.len())
+}
+
+fn compressed(bytes: &mut [u8], length: &Length) -> Result<usize, output::Error> {
+    let mut out = write::raw::Slice::new(bytes);
+    let mut writer = Writer::exact(out.reborrow());
+    COMPRESSED.fields::<usize, _>(&mut writer, Code::OK, &ENTRIES)?;
+    COMPRESSED.compressed(&mut writer, length)?;
+    Ok(writer.written())
 }
 
 #[test]
-fn grouped_capacity() {
-    let mut expected = [0xa5; 256];
-    let mut out = write::raw::Slice::new(&mut expected);
-    let fields = ENTRIES.iter();
-    HEADERS
-        .head::<_, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &fields, 4)
-        .expect("complete scalar head");
-    let length = out.len();
-    let copied = fields.copied();
-
-    for capacity in 0..=length {
-        let mut scalar = [0xa5; 256];
-        let mut grouped = scalar;
-        let mut left = write::raw::Slice::new(&mut scalar[..capacity]);
-        let mut right = write::raw::Slice::new(&mut grouped[..capacity]);
-        let first =
-            HEADERS.head::<_, ()>(&mut Writer::exact(left.reborrow()), Code::OK, &copied, 4);
-        let second =
-            HEADERS.head::<_, ()>(&mut Writer::exact(right.reborrow()), Code::OK, &GROUP, 4);
-        assert_eq!(second, first, "capacity {capacity}");
-        assert_eq!(second.is_ok(), capacity == length);
-        assert_eq!(grouped, scalar, "capacity {capacity}");
+fn scalar_capacity() {
+    let mut codec = Gzip::try_new().expect("gzip fixture");
+    let len = codec
+        .try_encode(&[b'x'; 512])
+        .expect("compressed fixture")
+        .len();
+    let fields = [ENTRIES[0], ENTRIES[1], GZIP];
+    let scalar = ENTRIES.iter();
+    let mut scratch = [0xa5; 256];
+    let plain = head(&HEADERS, &scalar, 4, &mut scratch).expect("scalar head");
+    let gzip = head(&COMPRESSED, &fields, len, &mut scratch).expect("gzip head");
+    let copied = scalar.copied();
+    for (size, length) in [(plain, None), (gzip, Some(Length::new(len as u64)))] {
+        for capacity in 0..=size {
+            let mut expected = [0xa5; 256];
+            let mut actual = expected;
+            let scalar = &mut expected[..capacity];
+            let bytes = &mut actual[..capacity];
+            let (wanted, got) = match &length {
+                None => (
+                    head(&HEADERS, &copied, 4, scalar),
+                    head(&HEADERS, &GROUP, 4, bytes),
+                ),
+                Some(length) => (
+                    head(&COMPRESSED, &fields, len, scalar),
+                    compressed(bytes, length),
+                ),
+            };
+            assert_eq!(got, wanted, "capacity {capacity}");
+            assert_eq!(got.is_ok(), capacity == size);
+            assert_eq!(actual, expected, "capacity {capacity}");
+        }
     }
 }
 
@@ -79,26 +114,30 @@ fn length_prefix() {
 
 #[test]
 fn encoding() {
-    recognize([IDENTITY], 1);
-    recognize(GROUP_ENCODING, 2);
-    recognize(GENERATED_IDENTITY, 1);
+    let fields = Counted::default();
+    emitted(&fields, 4, (), b"x-actual: present\r\n");
+    assert_eq!(fields.0.get(), 1);
+    let line = b"content-encoding: identity\r\n";
+    emitted(&[IDENTITY], 256, 1usize, line);
+    emitted(&GROUP_ENCODING, 256, 2usize, line);
+    emitted(&Generated, 256, 1usize, line);
 }
 
-fn recognize(fields: impl field::Source<headers::Application>, count: usize) {
+fn emitted<C: Count + Debug + PartialEq>(
+    fields: &impl field::Source<headers::Application>,
+    len: usize,
+    count: C,
+    line: &[u8],
+) {
     let mut bytes = [0; 512];
     let mut out = write::raw::Slice::new(&mut bytes);
     let encoded = HEADERS
-        .head::<_, usize>(
-            &mut Writer::exact(out.reborrow()),
-            Code::OK,
-            &fields,
-            ENCODED_BODY.len(),
-        )
+        .head::<_, C>(&mut Writer::exact(out.reborrow()), Code::OK, fields, len)
         .expect("encoded head");
     assert_eq!(encoded, count);
     assert!(
         out.into_mut()
-            .windows(b"content-encoding: identity\r\n".len())
-            .any(|field| field == b"content-encoding: identity\r\n")
+            .windows(line.len())
+            .any(|field| field == line)
     );
 }

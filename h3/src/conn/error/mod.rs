@@ -3,10 +3,11 @@ use std::collections;
 use decoder::{ingress::error, state};
 use dope_quic::wire::varint;
 use o3::{
-    buffer::{hold, segments, storage, write::consume},
-    depot::queue::group,
+    buffer::{segments, storage, write::consume},
+    depot::queue::{group, ring},
     mem::rc,
 };
+use sark_core::route::fault::{Full, Overflow};
 use sark_http::{
     field::metadata::block,
     payload::{
@@ -39,9 +40,8 @@ pub enum Error {
         additional: u64,
     },
     Encode(encoder::Error),
-    Request(owned::Error),
     Response(owned::Error),
-    Retention(hold::Overflow),
+    Retention(Overflow),
     Retain(rc::Error),
     Build(storage::BuildError<consume::Error>),
     Size(exact::Overflow),
@@ -83,11 +83,7 @@ pub enum Error {
     UnboundHold,
     QpackEncoderStream(error::Error),
     QpackDecoderStream(stream::Error),
-    ReceiveCapacity {
-        retained: usize,
-        additional: usize,
-        limit: usize,
-    },
+    ReceiveCapacity(Full),
     ReceiveRelease {
         retained: usize,
         released: usize,
@@ -124,31 +120,12 @@ pub enum Error {
         left: usize,
         right: usize,
     },
-    QueueRegular {
-        queued: usize,
-        additional: usize,
-        limit: usize,
-    },
-    BudgetWire {
-        retained: usize,
-        additional: usize,
-        limit: usize,
-    },
-    BudgetResident {
-        retained: usize,
-        additional: usize,
-        limit: usize,
-    },
-    BudgetRegularWire {
-        retained: usize,
-        additional: usize,
-        limit: usize,
-    },
-    BudgetRegularResident {
-        retained: usize,
-        additional: usize,
-        limit: usize,
-    },
+    QueueRegular(Full),
+    QueueEncoder(ring::Full),
+    BudgetWire(Full),
+    BudgetResident(Full),
+    BudgetRegularWire(Full),
+    BudgetRegularResident(Full),
     Egress(group::Error<2>),
     EventCapacity {
         len: usize,
@@ -192,10 +169,6 @@ pub enum Error {
     },
     ControlMissing,
     EncoderMissing,
-    ResponseLength {
-        expected: usize,
-        actual: usize,
-    },
     ReceiveRange {
         start: usize,
         end: usize,
@@ -323,17 +296,6 @@ impl Error {
             ) => ErrorCode::ExcessiveLoad,
             Self::Encode(encoder::Error::ConnectDisabled) => ErrorCode::Message,
             Self::Encode(_) => ErrorCode::Internal,
-            Self::Retention(
-                hold::Overflow::Logical { left, right }
-                | hold::Overflow::Resident { left, right }
-                | hold::Overflow::Owners { left, right },
-            ) => {
-                if left.checked_add(*right).is_none() {
-                    ErrorCode::ExcessiveLoad
-                } else {
-                    ErrorCode::Internal
-                }
-            }
             Self::FrameUnexpected(_) | Self::Parse(frame::ParseError::ReservedFrame { .. }) => {
                 Self::input_code::<RESPONSE>(ErrorCode::FrameUnexpected)
             }
@@ -355,7 +317,7 @@ impl Error {
             Self::QpackDecoderStream(_) => {
                 Self::input_code::<RESPONSE>(ErrorCode::QpackDecoderStream)
             }
-            Self::ReceiveCapacity { .. } => Self::input_code::<RESPONSE>(ErrorCode::ExcessiveLoad),
+            Self::ReceiveCapacity(_) => Self::input_code::<RESPONSE>(ErrorCode::ExcessiveLoad),
             Self::Build(storage::BuildError::Build(_) | storage::BuildError::Length(_))
             | Self::Target(_)
             | Self::Informational(_)
@@ -371,7 +333,6 @@ impl Error {
             | Self::ControlMissing
             | Self::EncoderMissing
             | Self::Reply(replies::Error::Empty)
-            | Self::ResponseLength { .. }
             | Self::ReceiveRange { .. }
             | Self::TokenMismatch { .. }
             | Self::ReceiveState { .. }
@@ -385,8 +346,8 @@ impl Error {
             | Self::StreamMissing { .. }
             | Self::StreamResidual { .. } => ErrorCode::Internal,
             Self::SegmentPush(error) | Self::SegmentTake(error) => match error {
-                segments::Error::SegmentCapacity(_)
-                | segments::Error::ChainCapacity(_)
+                segments::Error::SegmentCap(_)
+                | segments::Error::ChainCap(_)
                 | segments::Error::Retain(_)
                 | segments::Error::Count(_)
                 | segments::Error::Logical(_)
@@ -398,10 +359,10 @@ impl Error {
             Self::Wait(
                 wait::Error::Slot(_) | wait::Error::Missing { .. } | wait::Error::Mismatch { .. },
             ) => ErrorCode::Internal,
-            Self::Build(storage::BuildError::Capacity(_) | storage::BuildError::Exhausted(_))
+            Self::Build(storage::BuildError::Storage(_))
             | Self::Egress(_)
             | Self::Feedback(_)
-            | Self::Request(_)
+            | Self::Retention(_)
             | Self::Response(_)
             | Self::Retain(_)
             | Self::Size(_)
@@ -410,11 +371,12 @@ impl Error {
             | Self::Reply(replies::Error::Output(_))
             | Self::BatchRegularWire { .. }
             | Self::BatchRegularResident { .. }
-            | Self::QueueRegular { .. }
-            | Self::BudgetWire { .. }
-            | Self::BudgetResident { .. }
-            | Self::BudgetRegularWire { .. }
-            | Self::BudgetRegularResident { .. }
+            | Self::QueueRegular(_)
+            | Self::QueueEncoder(_)
+            | Self::BudgetWire(_)
+            | Self::BudgetResident(_)
+            | Self::BudgetRegularWire(_)
+            | Self::BudgetRegularResident(_)
             | Self::EventCapacity { .. }
             | Self::CreditCapacity { .. }
             | Self::StreamCapacity { .. }

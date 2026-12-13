@@ -1,6 +1,7 @@
 use crate::block;
 use crate::{
-    conn::{config, ingress::PrefacePhase, machine::ops::Drain},
+    Key,
+    conn::{Error, config, ingress::PrefacePhase, machine::ops::Drain},
     server::{
         Plan,
         app::{self, Capacity},
@@ -10,11 +11,25 @@ use crate::{
 };
 use dope::{
     core::driver::route::Identity,
-    manifold::{app::receive::limits::Budget, network::conn::Stated},
+    manifold::{
+        app::receive::limits::Budget,
+        network::{
+            conn::{Cause, Stated},
+            listener::conn::Id,
+        },
+    },
 };
 use o3::buffer::resident;
-use sark_core::manifold::schedule;
+use sark_core::{
+    deadline::control::State as _,
+    life::{
+        Mode,
+        session::report::{Close, Event, Sink},
+    },
+    manifold::schedule,
+};
 use sark_http::payload::compress::dynamic::hash;
+use std::{convert::Infallible, pin::Pin};
 
 pub struct State<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> {
     pub(in crate::server) carrier: Carrier<'d, ID, A>,
@@ -47,14 +62,60 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> State<'
         })
     }
 
-    pub(super) fn activity(app: &A::State, carrier: &Carrier<'d, ID, A>) -> schedule::Quiescence {
-        if carrier.state().streams().active_len() == 0
-            && matches!(A::activity(app), schedule::Quiescence::Quiet)
+    pub(super) fn close(
+        &mut self,
+        app: Pin<&mut A>,
+        id: Id<'d, ID>,
+        reason: Cause,
+        mode: &mut impl Mode<Id<'d, ID>, Key>,
+        sink: Option<&mut impl Sink<Id<'d, ID>, Key, Error>>,
+    ) {
+        let Some(sink) = sink else {
+            return app.closing(&mut self.app, &mut self.carrier, id, mode, None);
+        };
+        let mut report = Close {
+            reason,
+            exchanges: 0,
+            credit: 0,
+            owners: Default::default(),
+        };
+        app.closing(
+            &mut self.app,
+            &mut self.carrier,
+            id,
+            mode,
+            Some(&mut report),
+        );
+        report.owners = self.carrier.protocol().staged();
+        sink.report::<Infallible>(Event::Closed(id, report));
+    }
+
+    fn activity(
+        app: &A::State,
+        carrier: &Carrier<'d, ID, A>,
+        egress: schedule::Egress,
+    ) -> schedule::Quiescence {
+        if carrier.state().streams().active_len() != 0
+            || (egress == schedule::Egress::Released
+                && (carrier.has_event()
+                    || carrier.is_blocked()
+                    || carrier.protocol().queued() != 0
+                    || carrier.state().lifecycle().is_draining()))
         {
-            schedule::Quiescence::Quiet
-        } else {
-            schedule::Quiescence::Busy
+            return schedule::Quiescence::Busy;
         }
+        A::activity(app, egress)
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        Self::activity(&self.app, &self.carrier, schedule::Egress::Released)
+            == schedule::Quiescence::Busy
+            || (D::ENABLED && self.deadlines.deadline().is_some())
+    }
+
+    pub(super) fn begin(&mut self) -> Drain {
+        let activity = Self::activity(&self.app, &self.carrier, schedule::Egress::Unchanged);
+        Drain::begin(self.carrier.egress(), activity)
     }
 
     pub(super) fn settle(app: &A::State, carrier: &mut Carrier<'d, ID, A>) -> End {
@@ -65,7 +126,7 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> State<'
         if !phase.is_draining() {
             return End::Keep;
         }
-        let activity = Self::activity(app, carrier);
+        let activity = Self::activity(app, carrier, schedule::Egress::Unchanged);
         match Drain::finish(carrier.egress(), activity) {
             Drain::Complete => End::Close(Stated::Drain),
             Drain::Pending => End::Keep,

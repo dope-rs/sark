@@ -16,6 +16,7 @@ use error::{Error, Overflow};
 use stages::{Borrowed, View};
 
 type Phase = stages::Owner<Ready, strings::Cursor, Value>;
+type Idle<'a> = stages::Idle<'a, Ready, strings::Cursor, Value>;
 type Loan<'a, S> = stages::Loan<'a, S, Ready, strings::Cursor, Value>;
 
 const _: [(); 5 * size_of::<usize>()] = [(); size_of::<Phase>()];
@@ -70,46 +71,19 @@ impl State {
         }
     }
 
-    fn byte<T>(
-        owner: T,
-        input: &[u8],
-        read: impl FnOnce(T, u8) -> Result<(), Error>,
-    ) -> Result<Step, Error> {
-        match input.first() {
-            Some(&first) => {
-                read(owner, first)?;
-                Ok(Step::Consumed(1))
-            }
-            None => Ok(Step::Empty),
-        }
-    }
-
-    fn commit<T>(
-        owner: T,
-        feedback: &mut state::State,
-        limit: usize,
-        apply: impl FnOnce(T) -> Result<(), Error>,
-    ) -> Result<Step, Error> {
-        let update = match Self::try_notify(feedback, limit)? {
-            Notify::Ready(update) => update,
-            Notify::Blocked(capacity) => return Ok(Step::Blocked(capacity)),
-        };
-        apply(owner)?;
-        Ok(Step::Committed(update.commit()))
-    }
-
     fn partial(&mut self, input: &[u8]) -> Option<Result<strings::Progress, Error>> {
         match self.phase.writing() {
-            View::Name((string, mut owner)) if string.remaining() > input.len() => Some(
-                Self::feed(string, input, owner.writer(), Error::NameEncoding),
-            ),
-            View::Value((Value::Literal(string), mut owner))
-                if string.remaining() > input.len() =>
-            {
+            View::Name((string, window)) if string.remaining() > input.len() => Some(Self::feed(
+                string,
+                input,
+                window.writer(),
+                Error::NameEncoding,
+            )),
+            View::Value((Value::Literal(string), window)) if string.remaining() > input.len() => {
                 Some(Self::feed(
                     string,
                     input,
-                    owner.writer(),
+                    window.writer(),
                     Error::ValueEncoding,
                 ))
             }
@@ -170,35 +144,45 @@ impl State {
             }
             let core = &mut self.core;
             let step = match self.phase.view() {
-                Borrowed::Ready(Ready::Commit(relative), table) => {
-                    Self::commit(table, feedback, limit, |mut table| {
-                        core.duplicate(table.table_mut(), relative)
-                            .map_err(Error::from)?;
-                        table.pending(Ready::Instruction);
-                        Ok(())
-                    })
+                Borrowed::Ready(Ready::Commit(relative), mut table) => {
+                    match Self::try_notify(feedback, limit)? {
+                        Notify::Ready(update) => {
+                            core.duplicate(table.edit(), relative)
+                                .map_err(Error::from)?;
+                            table.pending(Ready::Instruction);
+                            Ok(Step::Committed(update.commit()))
+                        }
+                        Notify::Blocked(capacity) => Ok(Step::Blocked(capacity)),
+                    }
                 }
-                Borrowed::Value(Value::Commit, table) => {
-                    Self::commit(table, feedback, limit, |table| {
+                Borrowed::Value(Value::Commit, table) => match Self::try_notify(feedback, limit)? {
+                    Notify::Ready(update) => {
                         let next = core.next().map_err(Error::from)?;
                         table.commit(Ready::Instruction);
                         core.commit(next);
-                        Ok(())
-                    })
-                }
+                        Ok(Step::Committed(update.commit()))
+                    }
+                    Notify::Blocked(capacity) => Ok(Step::Blocked(capacity)),
+                },
                 Borrowed::Ready(Ready::Instruction, table) => {
-                    Self::byte(table, tail, |table, first| {
-                        Self::dispatch(core, table, first)
-                    })
+                    let Some(&first) = tail.first() else {
+                        break;
+                    };
+                    Self::dispatch(core, table, first)?;
+                    Ok(Step::Consumed(1))
                 }
-                Borrowed::Value(Value::Header, table) => Self::byte(table, tail, |table, first| {
+                Borrowed::Value(Value::Header, table) => {
+                    let Some(&first) = tail.first() else {
+                        break;
+                    };
                     let encoding = if first & 0x80 == 0 {
                         strings::Encoding::Plain
                     } else {
                         strings::Encoding::Huffman
                     };
-                    Self::read(core, first, 0x7f, Action::LiteralValue { table, encoding })
-                }),
+                    Self::read(core, first, 0x7f, Action::LiteralValue { table, encoding })?;
+                    Ok(Step::Consumed(1))
+                }
                 Borrowed::Ready(Ready::SetCapacity(number), table) => {
                     Self::push(core, number, Action::SetCapacity(table), tail, position)
                 }
@@ -306,11 +290,7 @@ impl State {
         })
     }
 
-    fn dispatch(
-        core: &dynamics::Core,
-        table: Loan<'_, stages::Ready>,
-        first: u8,
-    ) -> Result<(), Error> {
+    fn dispatch(core: &dynamics::Core, table: Idle<'_>, first: u8) -> Result<(), Error> {
         if first & 0x80 != 0 {
             return Self::read(
                 core,
@@ -385,7 +365,7 @@ impl State {
                 let capacity = value as usize;
                 core.check_limit(capacity, table.table().capacity())
                     .map_err(Error::from)?;
-                table.table_mut().edit().set_limit(capacity);
+                table.edit().set_limit(capacity);
                 table.pending(Ready::Instruction);
                 Ok(())
             }

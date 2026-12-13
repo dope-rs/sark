@@ -1,7 +1,6 @@
 use std::{marker, num::NonZero};
 
-use dope::core::driver::Seed;
-use sark_core::life::session;
+use sark_core::{life::session, manifold::lane::limits::Bound};
 
 use dynamic::plan;
 use o3::{
@@ -24,7 +23,7 @@ use crate::{
         ingress::{self, input},
         machine::{self, ops::state},
         outputs::{self, limits},
-        registry,
+        registry::states,
     },
     flow,
     frame::numbers,
@@ -65,10 +64,10 @@ const _: () = {
 };
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub struct Settings {
+pub struct Settings<S = Option<u32>> {
     pub header_table_size: u32,
     pub enable_push: Push,
-    pub max_concurrent_streams: Option<u32>,
+    pub max_concurrent_streams: S,
     pub initial_window_size: u32,
     pub max_frame_size: numbers::Limit,
     pub max_header_list_size: Option<u32>,
@@ -121,7 +120,9 @@ impl Settings {
         }
         Ok(())
     }
+}
 
+impl Settings<Count> {
     fn wire<R: block::Initial>(&self) -> inline::Bytes<42> {
         let mut bytes = inline::Bytes::from([0; 42]);
         let params = [
@@ -139,8 +140,10 @@ impl Settings {
                 )),
                 Endpoint::Server => None,
             },
-            self.max_concurrent_streams
-                .map(|value| Self::param(numbers::SettingId::MaxConcurrentStreams, value)),
+            Some(Self::param(
+                numbers::SettingId::MaxConcurrentStreams,
+                self.max_concurrent_streams.raw(),
+            )),
             Some(Self::param(
                 numbers::SettingId::InitialWindowSize,
                 self.initial_window_size,
@@ -187,9 +190,9 @@ impl Default for Settings {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub struct Config {
+pub struct Config<H = capacity::Encoder> {
     pub local_settings: Settings,
-    pub hpack_encoder: capacity::Encoder,
+    pub hpack_encoder: H,
     pub recv_window_target: u32,
     pub stream_capacity: usize,
     pub payload_capacity: capacity::Payload,
@@ -214,9 +217,65 @@ impl Default for Config {
     }
 }
 
+pub struct Header {
+    table: u32,
+    block: limits::Block,
+    wire: limits::Wire,
+}
+
+impl Header {
+    pub(crate) fn new(encoder: capacity::Encoder) -> Result<Self, Error> {
+        let (block, wire) = limits::Capacity::wire(encoder.header_list)?;
+        Ok(Self {
+            table: encoder.table,
+            block,
+            wire,
+        })
+    }
+
+    pub(crate) fn outbound(&self, base: usize, data_gap: usize) -> Result<usize, Error> {
+        let extra = data_gap.max(self.wire.bytes());
+        base.checked_add(extra)
+            .ok_or(Error::OutboundHeadroom { base, extra })
+    }
+}
+
+impl<H> Config<H> {
+    fn check(&self, list: usize) -> Result<(map::Plan, flow::Target, limits::Capacity), Error> {
+        Bound::try_required([
+            (Field::Stream, self.stream_capacity),
+            (Field::Hpack, list),
+            (Field::Inbound, self.inbound_capacity),
+        ])?;
+        let egress = limits::Capacity::new(self.outbound_capacity)?;
+        let streams = Bound::try_map(Field::Stream, self.stream_capacity)?;
+        let max = flow::Window::MAX as u32;
+        let actual = self.local_settings.initial_window_size;
+        if actual > max {
+            return Err(Error::InitialWindowOverflow { actual, max });
+        }
+        let actual = self.recv_window_target;
+        let recv = flow::Target::new(actual).ok_or(Error::ReceiveWindowOverflow { actual, max })?;
+        Ok((streams, recv, egress))
+    }
+}
+
+impl Config<Header> {
+    pub fn validate<R: block::Initial>(self) -> Result<Validated<R>, Error> {
+        let bounds = self.check(self.hpack_encoder.block.list())?;
+        Validated::finish(
+            self.local_settings,
+            self.payload_capacity,
+            self.inbound_capacity,
+            self.hpack_encoder,
+            bounds,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Validated<R: block::Initial> {
-    pub(super) local: Settings,
+    pub(super) local: Settings<Count>,
     pub(super) recv_window_target: flow::Target,
     pub(super) streams: map::Plan,
     pub(super) egress: limits::Initial<R>,
@@ -245,8 +304,7 @@ impl<R: block::Initial> Validated<R> {
         A: rules::Push,
         E: event::Evidence,
     {
-        let seed = Seed::acquire().map_err(conn::Build::Entropy)?;
-        self.open_seeded(hash::Seed::new(&seed))
+        self.open_seeded(hash::Seed::try_acquire().map_err(conn::Build::Entropy)?)
     }
 
     pub fn open_seeded<'d, F, C, A, E, P>(
@@ -284,7 +342,7 @@ impl<R: block::Initial> Validated<R> {
             buffers,
             marker: _,
         } = *self;
-        let streams = registry::raw::Streams::try_new(streams).map_err(Build::Streams)?;
+        let streams = states::Streams::try_new(streams).map_err(Build::Streams)?;
         Ok(machine::Connection {
             ingress: ingress::Ingress::try_new(ingress::Config {
                 capacity: buffers.ingress,
@@ -315,73 +373,60 @@ impl<R: block::Initial> Validated<R> {
     }
 
     pub fn new(config: Config) -> Result<Self, Error> {
-        let Config {
-            local_settings: local,
-            hpack_encoder: encoder,
-            recv_window_target: recv,
-            stream_capacity: stream,
-            payload_capacity: payload,
-            inbound_capacity: inbound,
-            outbound_capacity: outbound,
-        } = config;
-        let capacity::Encoder {
-            table: hpack,
-            header_list: list,
-        } = encoder;
+        let bounds = config.check(config.hpack_encoder.header_list)?;
+        Self::finish(
+            config.local_settings,
+            config.payload_capacity,
+            config.inbound_capacity,
+            Header::new(config.hpack_encoder)?,
+            bounds,
+        )
+    }
+
+    fn finish(
+        local: Settings,
+        payload: capacity::Payload,
+        inbound: usize,
+        Header { table, block, wire }: Header,
+        (streams, recv, egress): (map::Plan, flow::Target, limits::Capacity),
+    ) -> Result<Self, Error> {
         let data = payload.data();
         let headers = payload.headers();
-        for (field, cap) in [
-            (Field::Stream, stream),
-            (Field::Hpack, list),
-            (Field::Inbound, inbound),
-        ] {
-            if cap == 0 {
-                return Err(Error::ZeroCapacity(field));
-            }
-        }
-        let egress = limits::Capacity::new(outbound)?;
-        let streams = map::Plan::new(stream).map_err(Error::StreamCapacity)?;
         let count = streams.capacity();
-        if local.initial_window_size > flow::Window::MAX as u32 {
-            return Err(Error::InitialWindowOverflow {
-                actual: local.initial_window_size,
-                max: flow::Window::MAX as u32,
-            });
-        }
-        let recv = flow::Target::new(recv).ok_or(Error::ReceiveWindowOverflow {
-            actual: recv,
-            max: flow::Window::MAX as u32,
-        })?;
-        let mut local = local;
-        match crate::Endpoint::of::<R>() {
-            Endpoint::Server => local.enable_push = Push::Disabled,
-            Endpoint::Client => {}
-        }
-        local.max_concurrent_streams = Some(match local.max_concurrent_streams {
-            Some(limit) => limit.min(count.raw()),
-            None => count.raw(),
-        });
         let recv_cap = match local.max_header_list_size {
             Some(limit) => limit as usize,
             None => DEFAULT_MAX_HEADER_LIST_SIZE as usize,
         };
-        let (block, wire) = limits::Capacity::wire(list)?;
+        let local = Settings {
+            header_table_size: local.header_table_size,
+            enable_push: match Endpoint::of::<R>() {
+                Endpoint::Server => Push::Disabled,
+                Endpoint::Client => local.enable_push,
+            },
+            max_concurrent_streams: match local.max_concurrent_streams {
+                Some(limit) => Count::new(limit).min(count),
+                None => count,
+            },
+            initial_window_size: local.initial_window_size,
+            max_frame_size: local.max_frame_size,
+            max_header_list_size: Some(recv_cap as u32),
+            enable_connect_protocol: local.enable_connect_protocol,
+        };
         let slots = egress.slots(wire);
         let wire = pool::Layout::new(slots, wire.bytes())?;
-        local.max_header_list_size = Some(recv_cap as u32);
         let egress = limits::Initial::new(egress, local.wire::<R>(), recv)?;
         let decoder = local
             .header_table_size
             .max(Settings::DEFAULT.header_table_size);
-        let hpack = plan::Plans::new(hpack as usize, decoder as usize).map_err(Error::HpackPlan)?;
+        let hpack = plan::Plans::new(table as usize, decoder as usize).map_err(Error::HpackPlan)?;
         let permits = pool::Width::<1>::new(data)?;
         let fields = pool::Layout::new(headers, recv_cap)?;
         let chunks = data + headers + 1;
         let ingress = queue::Capacity::new(
-            Count::try_from(inbound).map_err(Error::IngressCount)?,
-            Count::try_from(chunks).map_err(Error::IngressCount)?,
+            Bound::try_count(Field::Inbound, inbound)?,
+            Bound::try_count(Field::Chunks, chunks)?,
         );
-        let retained = Count::try_from(payload.segments()).map_err(Error::RetentionCount)?;
+        let retained = Bound::try_count(Field::Retention, payload.segments())?;
         Ok(Self {
             local,
             recv_window_target: recv,

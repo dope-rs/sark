@@ -19,9 +19,9 @@ use std::num::NonZero;
 use dope_quic::wire::stream::Id;
 use o3::buffer::hold::evidence::On;
 use o3::buffer::write::Sink as _;
-use o3::depot::{capacity, queue::group};
-use o3::mem::slot;
-use sark_core::manifold::stream::Boundary;
+use o3::depot::queue::group;
+use o3::mem::{credit, slot};
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -38,36 +38,54 @@ use std::mem::MaybeUninit;
 const NEXT_STREAM: Id = Id::new(4).expect("stream id");
 
 #[test]
-fn headers_wait_for_section() {
-    let mut conn = Setup::try_dynamic(2, usize::MAX).expect("dynamic QPACK sender");
-    conn.control()
-        .open(Id::new(7).expect("control stream"))
-        .expect("one total slot remains");
-    let queued = conn.wire_len();
-    for _ in 0..128 {
+fn batch_needs_two_slots() {
+    for push in [false, true] {
+        let mut conn = Setup::try_dynamic(2, usize::MAX).expect("dynamic sender");
+        conn.control()
+            .open(Id::new(7).expect("stream"))
+            .expect("control prefix");
+        if push {
+            conn.allow_push(Role::Server, 7).expect("push grant");
+        }
+        let queued = conn.wire_len();
+        for _ in 0..if push { 1 } else { 128 } {
+            let send = Send::new(&mut conn);
+            let result = if push {
+                send.promise(
+                    Id::ZERO,
+                    7,
+                    [literal!(entry(b"x-push", b"must-not-survive"))],
+                )
+            } else {
+                send.headers(
+                    Id::ZERO,
+                    [literal!(entry(b"x-failed", b"must-not-survive"))],
+                    Boundary::More,
+                )
+            };
+            assert!(matches!(result,
+                Err(Error::Egress(group::Error::Entries(credit::Error { requested, available: 1 })))
+                if requested == NonZero::<usize>::MIN.saturating_add(1)
+            ));
+            assert_eq!(conn.wire_len(), queued);
+        }
+        if push {
+            assert!(matches!(
+                Send::new(&mut conn).cancel(7),
+                Err(Error::Push(push::Error::Unknown { push_id: 7 }))
+            ));
+        }
+        let control = conn
+            .events()
+            .poll_write()
+            .expect("write")
+            .expect("control prefix");
+        assert_eq!(control.stream_id().get(), 7);
         assert!(matches!(
-            Send::new(&mut conn).headers(
-                Id::ZERO,
-                [literal!(entry(b"x-failed", b"must-not-survive"))],
-                Boundary::More,
-            ),
-            Err(Error::Egress(group::Error::Entries(capacity::Shortage {
-                requested: need,
-                available: 1,
-            }))) if need == NonZero::<usize>::MIN.saturating_add(1)
+            Setup::try_recover(conn, NEXT_STREAM).expect("static recovery").content,
+            Content::Wire { prefix, .. } if Header::parse(&prefix).expect("prefix").kind == TYPE_HEADERS
         ));
-        assert_eq!(conn.wire_len(), queued, "failed batch publishes no bytes");
     }
-    let control = conn
-        .events()
-        .poll_write()
-        .expect("write queue")
-        .expect("only control prefix queued");
-    assert_eq!(control.stream_id().get(), 7);
-    assert!(matches!(
-        Setup::try_recover(conn, NEXT_STREAM).expect("static recovery").content,
-        Content::Wire { prefix, .. } if Header::parse(&prefix).expect("HEADERS prefix").kind == TYPE_HEADERS
-    ));
 }
 
 #[test]
@@ -79,39 +97,12 @@ fn byte_credit_is_atomic() {
             [literal!(entry(b"x-over-byte-budget", b"never-committed"))],
             Boundary::More,
         ),
-        Err(Error::BudgetWire {
-            retained: 0,
-            additional,
+        Err(Error::BudgetWire(Full {
+            used: 0,
+            added: additional,
             limit: 8,
-        }) if additional > 8
+        })) if additional > 8
     ));
-    Setup::try_recover(conn, NEXT_STREAM).expect("static recovery");
-}
-
-#[test]
-fn push_batch_is_atomic() {
-    let mut conn = Setup::try_dynamic(2, usize::MAX).expect("dynamic QPACK sender");
-    conn.control()
-        .open(Id::new(7).expect("control stream"))
-        .expect("one total slot remains");
-    conn.allow_push(Role::Server, 7).expect("push grant");
-    assert!(matches!(
-        Send::new(&mut conn).promise(Id::ZERO, 7, [literal!(entry(b"x-push", b"must-not-survive"))]),
-        Err(Error::Egress(group::Error::Entries(capacity::Shortage {
-            requested: need,
-            available: 1,
-        }))) if need == NonZero::<usize>::MIN.saturating_add(1)
-    ));
-    assert!(matches!(
-        Send::new(&mut conn).cancel(7),
-        Err(Error::Push(push::Error::Unknown { push_id: 7 }))
-    ));
-    let control = conn
-        .events()
-        .poll_write()
-        .expect("write queue")
-        .expect("only control prefix queued");
-    assert_eq!(control.stream_id().get(), 7);
     Setup::try_recover(conn, NEXT_STREAM).expect("static recovery");
 }
 

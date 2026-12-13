@@ -68,7 +68,7 @@ pub(super) fn build<'source, 'spec>(
     exec: &serve::Execution<'source, 'spec>,
     h1: Option<&H1Plan<'source, 'spec>>,
     entry: Option<&Serving>,
-) -> syn::Result<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
     let context = Context::new(paths, plan, exec);
     let dispatch = dispatch::Dispatch::build(paths, &context);
     let head = plan::build(
@@ -80,10 +80,10 @@ pub(super) fn build<'source, 'spec>(
     );
     let body = body::build(paths, &context);
     let (app, direct, h2_queue, h3_queue, entry) = app::build(&context, h1, &dispatch.shape, entry);
-    let neutral = task::build(&context, &dispatch, &head, &body, &h2_queue, &h3_queue)?;
+    let neutral = task::build(&context, &dispatch, &head, &body, &h2_queue, &h3_queue);
     let duplex = plan.duplex.definitions(paths, h1.is_some());
     let h1 = h1.map(|plan| h1::build(paths, &context, plan, &dispatch, &head.names, &direct));
-    Ok((
+    (
         quote::quote! {
             #app
             #duplex
@@ -91,5 +91,5 @@ pub(super) fn build<'source, 'spec>(
             #h1
         },
         entry,
-    ))
+    )
 }

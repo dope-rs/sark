@@ -1,9 +1,7 @@
 use std::num;
 
-use o3::{
-    buffer::{bytes::window::reserve, hold::limits, pool},
-    depot::capacity,
-};
+use o3::buffer::{bytes::window::reserve, hold::limits, pool};
+use sark_core::manifold::lane::limits::Bound;
 use sark_http::payload::compress::dynamic::plan;
 
 use crate::{
@@ -16,11 +14,8 @@ use crate::{
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
-    ZeroCapacity(Field),
-    StreamCapacity(capacity::Error),
-    HpackPlan(plan::Error),
-    IngressCount(capacity::Error),
-    RetentionCount(capacity::Error),
+    Limit(Bound<Field>),
+    HpackPlan(plan::Pair),
     PayloadCapacity(payload::Error),
     IngressCapacityOverflow {
         permits: usize,
@@ -59,6 +54,12 @@ pub enum Error {
     },
     Pool(pool::LayoutError),
     Build(conn::Build),
+}
+
+impl From<Bound<Field>> for Error {
+    fn from(error: Bound<Field>) -> Self {
+        Self::Limit(error)
+    }
 }
 
 impl From<pool::LayoutError> for Error {

@@ -7,7 +7,7 @@ use sark_h3::{
         io::{Receive, Step},
         options::{Config, Ingress},
     },
-    qpack::stream,
+    qpack::{decoder, stream},
 };
 use sark_http::field::metadata::block;
 
@@ -55,4 +55,20 @@ fn cancel_rejects_large_id() {
             dope_quic::wire::varint::Error::TooLarge { value: 1 << 62 }
         )))
     );
+}
+
+#[test]
+fn lead_counts() {
+    let mut fields = decoder::Decoder::try_new(256).expect("field decoder");
+    assert!(matches!(
+        fields.decode(&[0, 0, 0x27, 0x80]),
+        Err(decoder::Error::Incomplete { available: 2 })
+    ));
+    assert!(matches!(
+        fields.decode(&[0, 0, 0x27, 1, b'x']),
+        Err(decoder::Error::LiteralLength {
+            encoded: 8,
+            available: 1
+        })
+    ));
 }

@@ -86,7 +86,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Egress<'session, 'd, P, 
     }
 
     /// Settles all scheduled writes, reporting only the flush state.
-    /// Request queues use [`Self::flush_with`] to account for pending releases.
+    /// Request queues use `Self::flush_with` to account for pending releases.
     pub fn settle_scope<const ID: u8, B, const TRACKED: usize>(
         &mut self,
         quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,

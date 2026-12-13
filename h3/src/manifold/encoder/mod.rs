@@ -6,13 +6,16 @@ use crate::{
     conn::{
         self,
         io::{
-            sealed,
             replies::{self, Frame, Pending},
+            sealed,
         },
     },
     frame::ErrorCode,
     manifold::{Dispatched, Staged},
     stream::Target,
+};
+use core::{
+    convert::Infallible, fmt::NumBuffer, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow,
 };
 use dope_quic::stream::{
     release,
@@ -32,7 +35,7 @@ use sark_core::{
         task::response::{self, StreamSlot},
     },
     request,
-    route::{Project, Schema, guard},
+    route::{Schema, guard},
 };
 use sark_http::{
     field::{
@@ -55,10 +58,7 @@ use sark_http::{
     },
     request::Id,
 };
-use std::{
-    convert::Infallible, fmt::NumBuffer, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow,
-    time::Instant,
-};
+use std::time::Instant;
 
 type Output<'s, 'd, M, S> = Result<(Staged<'s, 'd, M>, S), conn::Error>;
 type Parsed<Q> = <request::Wire as request::Projection<Q>>::Data<Bytes>;
@@ -147,7 +147,7 @@ impl<'out, 'd, P: rules::Policy, M: release::Mode, A, R: PolicyOf, const METHOD:
         Ok((output, storage.insert(source)))
     }
 
-    fn encode_body<const EXACT: bool, S, V: encoded::raw::Prepared>(
+    fn encode_body<const EXACT: bool, S, V: encoded::Prepared>(
         self,
         fields: impl field::Source,
         body: V,
@@ -155,15 +155,20 @@ impl<'out, 'd, P: rules::Policy, M: release::Mode, A, R: PolicyOf, const METHOD:
     where
         A: StreamSlot<S>,
     {
-
-        let mut frame = inline::Bytes::new();
-        let body = match sealed::data::<EXACT, _>(body, &mut frame).map_err(conn::Error::Build)? {
-            ControlFlow::Break(bytes) => {
-                return self.stage_body::<S>(fields, bytes, Some(&frame));
-            }
-            ControlFlow::Continue(body) => body,
-        };
         let (limit, body) = body.into_parts();
+        if const { EXACT && matches!(V::EXACT_MAX, Some(max) if max.get() <= inline::CAPACITY - 2) }
+            && limit != 0
+        {
+            const { assert!(inline::CAPACITY < 64) }
+            let mut frame = inline::Bytes::from([0, limit as u8]);
+            if let Ok(mut out) = frame.try_reserve(limit) {
+                Encoded::<true>
+                    .write(body, write::raw::Slice::new(out.as_mut()))
+                    .map_err(conn::Error::Build)?;
+                out.commit();
+                return self.stage_body::<S>(fields, limit, Some(&frame));
+            }
+        }
         let payload = encode::<EXACT, _>(body, limit).map_err(conn::Error::Build)?;
         let bytes = payload.len();
         self.stage_body::<S>(fields, bytes, (bytes != 0).then_some(payload))
@@ -178,7 +183,6 @@ impl<'out, 'd, P: rules::Policy, M: release::Mode, A, R: PolicyOf, const METHOD:
     where
         A: StreamSlot<S>,
     {
-
         let mut prepared = MaybeUninit::uninit();
         let prepared =
             self.conn
@@ -269,29 +273,14 @@ impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode, const METHOD: u8>
         Storage: StreamSlot<R::Stream<'d>>,
     {
         let writer = self.bind::<R, _>(storage);
-        let result = {
-            let view = <<R::Request as Schema>::Head as request::Projection<R::Request>>::borrow::<
-                Bytes,
-            >(&head);
-            let request =
-                match <R::Request as Project<'d, B, Infallible>>::try_view::<&[u8]>(&view, body) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        drop(writer);
-                        drop(error);
-                        return Err(Ok(ErrorCode::Internal));
-                    }
-                };
-            let result = <_ as dispatch::Emit<'_, 'd, R, Infallible>>::consume(
-                <R as Invoke<'d, A, B, Infallible>>::invoke::<&[u8]>(request, app),
-                writer,
-            );
-            drop(view);
-            result
-        };
-        let result = result.map_err(Err)?;
-        drop(head);
-        Ok(result)
+        match <R as Invoke<'d, A, B, Infallible>>::serve::<Bytes, _>(&head, body, app, writer) {
+            Ok(done) => done.map_err(Err),
+            Err((error, writer)) => {
+                drop(writer);
+                drop(error);
+                Err(Ok(ErrorCode::Internal))
+            }
+        }
     }
 
     pub fn admit<Q, G, A>(
@@ -306,7 +295,7 @@ impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode, const METHOD: u8>
     {
         let result = 'guard: {
             {
-                let head = raw.owner().borrow();
+                let head = raw.owner();
                 let check = guard::Head::from_parts(
                     method,
                     head.form(),
@@ -444,11 +433,8 @@ where
         let content = self.content(status)?;
         let bytes = body.owner().len();
         let mut digits = NumBuffer::new();
-        let known = S::remaining(&mut S::Count::default()).is_some();
-        let length = Length::new(
-            (known && content.has_length(status)).then_some(bytes as u64),
-            &mut digits,
-        );
+        let known = content.is_counted::<S, Kind>(status);
+        let length = Length::new(known.then_some(bytes as u64), &mut digits);
         let fields = (fields, length);
         if !content.allows_data() {
             return self.empty::<S>(fields);

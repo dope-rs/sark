@@ -18,7 +18,10 @@ use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{DataBlock, Error, config::Config, machine::Connection},
     frame,
-    frame::{Ack, numbers::SettingId},
+    frame::{
+        Ack,
+        numbers::{ErrorCode, SettingId},
+    },
     stream,
     stream::Id,
 };
@@ -190,46 +193,21 @@ fn settings_adjust_window() {
     let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    Session::new(&mut conn)
-        .assert_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End));
+    for id in [1, 3, 5] {
+        Session::new(&mut conn)
+            .assert_feed(Frame::new(id, &block).try_headers(Boundary::More, frame::Block::End));
+        Session::new(&mut conn).assert_event();
+    }
+    Session::new(&mut conn).assert_feed(Control::new(3).try_reset(ErrorCode::Cancel));
     Session::new(&mut conn).assert_event();
-    Session::new(&mut conn)
-        .assert_feed(Frame::new(3, &block).try_headers(Boundary::More, frame::Block::End));
-    Session::new(&mut conn).assert_event();
-
-    let streams = conn.state().streams();
-    let s1_old = streams
-        .get(Id::FIRST_CLIENT)
-        .map(|(_, value)| value.send_window())
-        .expect("protocol scenario precondition")
-        .value();
-    let s3_old = streams
-        .get(Id::new(3).expect("fixture domain"))
-        .map(|(_, value)| value.send_window())
-        .expect("protocol scenario precondition")
-        .value();
-
+    Session::new(&mut conn).assert_feed(Control::new(5).try_window(1));
+    let window = SettingId::InitialWindowSize as u16;
     Session::new(&mut conn).assert_feed(
-        Controls::new(Ack::Required)
-            .try_settings(&[(SettingId::InitialWindowSize as u16, 100_000)]),
+        Controls::new(Ack::Required).try_settings(&[(window, 50_000), (window, 100_000)]),
     );
-
-    let delta = 100_000i32 - 65_535;
-    let streams = conn.state().streams();
-    assert_eq!(
-        streams
-            .get(Id::FIRST_CLIENT)
-            .map(|(_, value)| value.send_window())
-            .expect("protocol scenario precondition")
-            .value(),
-        s1_old + delta
-    );
-    assert_eq!(
-        streams
-            .get(Id::new(3).expect("fixture domain"))
-            .map(|(_, value)| value.send_window())
-            .expect("protocol scenario precondition")
-            .value(),
-        s3_old + delta
-    );
+    for (id, expected) in [(1, 100_000), (5, 100_001)] {
+        let id = Id::new(id).expect("fixture domain");
+        let (_, stream) = conn.state().streams().get(id).expect("surviving stream");
+        assert_eq!(stream.send_window().value(), expected);
+    }
 }

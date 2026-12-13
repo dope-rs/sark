@@ -5,7 +5,7 @@ use conn::{
     config, event, ingress,
     outputs::{self, transfer},
 };
-use o3::buffer::{resident, segments, storage};
+use o3::buffer::{hold, resident, segments, storage};
 use sark_core::{
     life::session,
     manifold::{client::io, schedule},
@@ -16,7 +16,6 @@ use crate::{
     conn,
     frame::{self, numbers, payload},
     hpack::encode,
-    stream,
 };
 
 pub mod decoder;
@@ -88,8 +87,8 @@ where
             .map_err(config::Error::Build)
     }
 
-    pub fn ingress(&mut self) -> decoder::raw::Ingress<'_, 'd, R, F, C, A, E, P> {
-        decoder::raw::Ingress { conn: self }
+    pub fn ingress(&mut self) -> decoder::Ingress<'_, 'd, R, F, C, A, E, P> {
+        decoder::Ingress { conn: self }
     }
 
     pub fn egress(&mut self) -> streams::Egress<'_, 'd, R> {
@@ -102,7 +101,7 @@ where
         &self.protocol.state
     }
 
-    pub fn poll_wake(&mut self) -> Option<schedule::Wake<stream::Key>> {
+    pub fn poll_wake(&mut self) -> Option<schedule::Wake<crate::Key>> {
         self.protocol.state.poll_wake()
     }
 
@@ -143,8 +142,10 @@ where
         self.protocol.shutdown(error, ops::Shutdown::Immediate);
     }
 
-    pub fn next_event(&mut self) -> Option<ready::raw::Incoming<'_, 'd, R, F, C, A, E, P>> {
-        ready::raw::Incoming::new(self)
+    pub fn next_event(&mut self) -> Option<ready::Incoming<'_, 'd, R, F, C, A, E, P>> {
+        Some(ready::Incoming {
+            event: ready::Incoming::loan(self).ok()?,
+        })
     }
 
     pub fn has_event(&self) -> bool {
@@ -161,7 +162,7 @@ where
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
 {
-    pub fn cancel(&mut self, stream: stream::Key, reason: numbers::ErrorCode) {
+    pub fn cancel(&mut self, stream: crate::Key, reason: numbers::ErrorCode) {
         self.egress().cancel(stream, reason);
         self.ingress().discard(stream);
     }
@@ -172,7 +173,7 @@ impl<R: Initial> Protocol<'_, R> {
         self.egress.headers.hpack()
     }
 
-    pub(crate) fn is_idle(&self) -> bool {
+    pub fn is_idle(&self) -> bool {
         self.egress.headers.is_idle()
     }
 
@@ -191,6 +192,10 @@ impl<R: Initial> Protocol<'_, R> {
         let wire = payload::GoAway::terminal(self.state.stream_history.last_peer_id(), error);
         self.egress.outbound.bytes.finish(&wire);
         self.state.lifecycle.mark_goaway(shutdown);
+    }
+
+    pub(crate) fn staged(&self) -> hold::Charge {
+        self.egress.outbound.payloads.staged()
     }
 
     pub fn queued(&self) -> usize {

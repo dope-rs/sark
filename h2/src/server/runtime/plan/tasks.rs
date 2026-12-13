@@ -2,28 +2,23 @@ use dope::core::driver::{
     self,
     route::{Identity, KeyTag},
 };
-use dope::manifold::app::creation;
-use dope::manifold::network::listener::handler;
+use dope::manifold::app::{creation, env::quota};
 use dope::manifold::network::{
     conn::{egress::exec, pool::change},
-    listener,
+    listener::topology::Prepared,
     wire::Spec,
 };
-use dope::net::link::egress::data;
+use dope::net::{Listen, link::egress::data};
 use dope::runtime::random::HashState;
 use o3::base::cell::region;
-use sark_core::life::{mode, session};
+use sark_core::life::mode;
 use std::mem;
 
 use crate::server::{self, runtime::Plan};
 
-type Preparation<'w, 'd, ID, W, B, E, K, X, M, P> = Result<
-    (
-        Tasks<server::Plan, M, P>,
-        listener::Prepared<'w, 'd, ID, super::Network<W>, B, E, K, X>,
-    ),
-    creation::Error,
->;
+type Setup<M, P, N> = (Tasks<server::Plan, M, P>, N);
+type Preparation<'w, 'd, ID, T, W, B, E, K, X, M, P> =
+    Result<Setup<M, P, Prepared<'w, 'd, ID, super::Network<T, W>, B, E, K, X>>, creation::Error>;
 
 #[must_use]
 pub struct Tasks<C, M = mode::Disabled, P = ()> {
@@ -33,8 +28,8 @@ pub struct Tasks<C, M = mode::Disabled, P = ()> {
     fault: P,
 }
 
-impl<ID: Identity> Tasks<Plan<ID>> {
-    pub(in crate::server) const fn new(plan: Plan<ID>, task_cap: usize) -> Self {
+impl<C> Tasks<C> {
+    pub(super) const fn new(plan: C, task_cap: usize) -> Self {
         Self {
             plan,
             task_cap,
@@ -66,18 +61,11 @@ impl<C, M> Tasks<C, M> {
     }
 }
 
-impl<ID: Identity, M, P> Tasks<Plan<ID>, M, P> {
-    pub fn with_age(mut self, config: session::Config) -> Self {
-        self.plan = self
-            .plan
-            .with_life(handler::Lifetime::graceful(config.age(), config.drain()));
-        self
-    }
-
+impl<ID: Identity, T: Listen<Prepared: quota::Family>, M, P> Tasks<Plan<ID, T>, M, P> {
     pub fn into_install<'w, W: Spec, B>(
         self,
         wire: B,
-    ) -> (Tasks<server::Plan, M, P>, super::Install<'w, ID, W, B>) {
+    ) -> Setup<M, P, super::Install<'w, ID, T, W, B>> {
         let (install, plan) = self.plan.into_install(wire);
         (
             Tasks {
@@ -96,12 +84,12 @@ impl<ID: Identity, M, P> Tasks<Plan<ID>, M, P> {
         hash: HashState<'d>,
         driver: &mut driver::Local<'d>,
         seed: region::Seed<'d, ID::Path>,
-    ) -> Preparation<'w, 'd, ID, W, B, E, K, X, M, P>
+    ) -> Preparation<'w, 'd, ID, T, W, B, E, K, X, M, P>
     where
         ID: 'd,
         W: Spec + 'd,
         B: change::Prepare<'w, 'd, ID, W>,
-        E: data::raw::Payload<'d> + 'd,
+        E: data::Payload<'d> + 'd,
     {
         let (tasks, install) = self.into_install(wire);
         Ok((tasks, install.prepare(hash, driver, seed)?))

@@ -1,4 +1,5 @@
 use dope_quic::wire::stream::Id;
+use o3::mem::slot;
 use sark_core::manifold::stream::Boundary;
 use sark_http::field::metadata::{block, section::rules};
 
@@ -12,6 +13,8 @@ use crate::{
     frame::Prefix,
 };
 
+type TokenEvent<'d, P, H> = event::Event<'d, event::Token, P, H>;
+
 #[repr(transparent)]
 pub struct Events<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> {
     conn: &'a mut conn::Connection<'d, P, A, H>,
@@ -21,29 +24,44 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Events<'a, 'd,
     pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
-}
 
-impl<'d, P, A, H> Events<'_, 'd, P, A, H>
-where
-    P: rules::Policy,
-    A: rules::Push,
-    H: block::Initial,
-{
-    pub fn poll_token(self) -> Result<Step<event::Event<'d, event::Token, P, H>>, conn::Error> {
+    pub fn poll_token(self) -> Result<Step<TokenEvent<'d, P, H>>, conn::Error> {
+        Ok(match self.poll_held()? {
+            Step::Item(held) => Step::Item(held.into_inner()),
+            Step::More => Step::More,
+            Step::Idle => Step::Idle,
+        })
+    }
+
+    pub(crate) fn poll_held(
+        self,
+    ) -> Result<Step<slot::Occupied<'a, TokenEvent<'d, P, H>>>, conn::Error> {
         let conn = self.conn;
-        if let Some(event) = Events::new(conn).pop()? {
-            return Ok(Step::Item(event));
-        }
-        let progress = schedule::Schedule::new(conn).step()?;
-        if let Some(event) = Events::new(conn).pop()? {
-            Ok(Step::Item(event))
-        } else if matches!(progress, schedule::Progress::Moved)
-            || schedule::Status::new(conn).has_work()
+        if conn.ingress.events.is_empty()
+            && schedule::Schedule::new(conn).step()? == schedule::Progress::Idle
         {
-            Ok(Step::More)
-        } else {
-            Ok(Step::Idle)
+            return Ok(if conn.ingress.receive_credits.is_empty() {
+                Step::Idle
+            } else {
+                Step::More
+            });
         }
+        let Some(front) = conn.ingress.events.front_entry() else {
+            return Ok(Step::More);
+        };
+        if matches!(conn.ingress.data_credit, conn::CreditMode::Open) {
+            let bytes = match front.get() {
+                event::Event::Data { data, .. } | event::Event::PushData { data, .. } => {
+                    data.as_ref().map_or(0, |data| data.len().get())
+                }
+                _ => 0,
+            };
+            conn.ingress.budget.release(bytes)?;
+        }
+        if matches!(front.get(), event::Event::QpackCancelled { .. }) {
+            conn.ingress.cancellations -= 1;
+        }
+        Ok(Step::Item(front.detach()))
     }
 
     pub(crate) fn claim_cancel(self, stream: Id) -> Option<event::Cancellation> {
@@ -59,27 +77,6 @@ where
                 }
                 _ => None,
             })
-    }
-
-    fn pop(self) -> Result<Option<event::Event<'d, event::Token, P, H>>, conn::Error> {
-        let conn = self.conn;
-        let Some(front) = conn.ingress.events.front_entry() else {
-            return Ok(None);
-        };
-        if matches!(conn.ingress.data_credit, conn::CreditMode::Open) {
-            let bytes = match front.get() {
-                event::Event::Data { data, .. } | event::Event::PushData { data, .. } => {
-                    data.as_ref().map_or(0, |data| data.len().get())
-                }
-                _ => 0,
-            };
-            conn.ingress.budget.release(bytes)?;
-        }
-        let event = front.remove();
-        if matches!(event, event::Event::QpackCancelled { .. }) {
-            conn.ingress.cancellations -= 1;
-        }
-        Ok(Some(event))
     }
 
     pub fn poll_write(self) -> Result<Option<output::Write<'d>>, conn::Error> {

@@ -18,25 +18,27 @@ fn reports_write_failure() {
     pair.check(
         move |context, listener| {
             let reports = Cell::new(0);
-            let observed = Cell::new(None);
+            let closed = Cell::new(None);
+            let expected = conn::Error::HeaderEncode(fields::Error::List {
+                used: 0,
+                name: 7,
+                value: 3,
+                limit: 1,
+            });
             let report = On(Diagnostic {
                 reports: &reports,
-                expected: |cause: &conn::Error| {
-                    matches!(
-                        cause,
-                        conn::Error::HeaderEncode(fields::Error::List {
-                            used: 0,
-                            name: 7,
-                            value: 3,
-                            limit: 1
-                        })
-                    )
-                },
-                observed: &observed,
+                expected: &expected,
+                closed: &closed,
             });
             settings.try_serve(context, listener, report)?;
             assert_eq!(reports.get(), 2);
-            assert_eq!(observed.take(), Some(true));
+            let close = closed
+                .take()
+                .expect("close report")
+                .expect("server construction");
+            assert_eq!(close.exchanges, 1);
+            assert_eq!(close.credit, 0);
+            assert!(close.owners.is_empty());
             Ok::<_, Error>(())
         },
         |address| {

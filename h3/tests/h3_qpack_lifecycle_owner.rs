@@ -13,7 +13,7 @@ pub mod common;
 use std::{collections::VecDeque, num::NonZero};
 
 use dope_quic::wire::stream::Id;
-use sark_core::manifold::stream::Boundary;
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -31,8 +31,8 @@ fn quantum_preserves_owner() {
     let mut receiver =
         Connection::<_, _, block::Plan>::new().expect("fixed H3 transport scenario must succeed");
     let mut link = Held::default();
-    link.try_push(stream.get(), vec![0x21])
-        .expect("retained input");
+    link.try_push(stream.get(), vec![0x40])
+        .expect("partial stream type");
     for _ in 0..33 {
         link.try_push(stream.get(), vec![0xaa])
             .expect("retained input");
@@ -42,6 +42,7 @@ fn quantum_preserves_owner() {
         .event(stream)
         .expect("fixed H3 transport scenario must succeed");
     assert_eq!(link.incoming.get(&stream.get()).map(VecDeque::len), Some(2));
+    assert_eq!(link.receipts, 31);
     assert!(sark_h3::conn::io::Receive::new(&mut receiver).is_blocked(stream));
 
     assert!(matches!(
@@ -58,12 +59,11 @@ fn quantum_preserves_owner() {
     assert_eq!(link.incoming.get(&stream.get()).map(VecDeque::len), Some(0));
     assert!(!sark_h3::conn::io::Receive::new(&mut receiver).is_blocked(stream));
     assert_eq!(link.accepted.len(), 34);
+    assert_eq!(link.receipts, 32);
     assert!(link.rejected.is_empty());
-    assert_eq!(link.released.len(), 34);
-    assert_eq!(
-        link.released.iter().map(|(_, bytes)| bytes).sum::<usize>(),
-        34
-    );
+    let mut releases = [(stream.get(), 1); 33];
+    releases[0].1 = 2;
+    assert_eq!(link.released, releases);
 }
 
 #[test]
@@ -86,6 +86,7 @@ fn retains_pending_credit() {
         .event(next)
         .expect("second stream receive");
     assert_eq!(link.accepted.len(), 65);
+    assert_eq!(link.receipts, 32 + 1 + 32 / 2);
     assert_eq!(link.released.len(), 63);
 
     let (id, bytes, resume) = receiver
@@ -209,20 +210,80 @@ fn error_keeps_handoff() {
     let wire_len = wire.len();
     let mut receiver =
         Connection::<_, _, block::Plan>::new().expect("fixed H3 transport scenario must succeed");
+    let refusal = Error::CreditCapacity {
+        len: 1,
+        capacity: 1,
+    };
+    let mut link = Held {
+        refusal: Some(refusal.clone()),
+        ..Held::default()
+    };
+    link.try_push(0, wire).expect("retained input");
+    assert_eq!(
+        Pump::new(&mut link, &mut receiver).event(Id::ZERO),
+        Err(Error::FrameUnexpected(Violation::Receive(Frame {
+            stream_id: 0,
+            kind: TYPE_DATA.get(),
+            role: Role::Server,
+            site: Site::Request(Phase::Idle),
+        })))
+    );
+
+    let mut receiver = Connection::<_, _, block::Plan>::new().expect("fresh connection");
+    let stream = Id::new(2).expect("stream id");
+    link.try_push(stream.get(), vec![0x21])
+        .expect("stream type");
+    assert_eq!(
+        Pump::new(&mut link, &mut receiver).event(stream),
+        Err(refusal)
+    );
+    assert_eq!(link.receipts, 1);
+    assert!(link.accepted.is_empty());
+    assert_eq!(link.rejected, [(0, wire_len)]);
+    assert!(link.released.is_empty());
+}
+
+#[test]
+fn pump_rejects_state() {
+    let mut block = Vec::new();
+    Encoder::new()
+        .encode(
+            0,
+            [
+                literal!(entry(b":method", b"POST")),
+                literal!(entry(b":scheme", b"https")),
+                literal!(entry(b":authority", b"example.test")),
+                literal!(entry(b":path", b"/retained")),
+            ],
+            &mut block,
+        )
+        .expect("fixed H3 transport scenario must succeed");
+    let mut wire = block.try_frame(TYPE_HEADERS).expect("HEADERS frame");
+    Payload::encode(TYPE_DATA, b"xx", &mut wire).expect("fixed H3 transport scenario must succeed");
+    let wire_len = wire.len();
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        ingress: Ingress {
+            retained_bytes: 1,
+            ..Ingress::default()
+        },
+        ..Config::default()
+    })
+    .expect("fixed H3 transport scenario must succeed");
     let mut link = Held::default();
     link.try_push(0, wire).expect("retained input");
-
-    assert!(
-        Pump::new(&mut link, &mut receiver).event(Id::ZERO)
-            == Err(Error::FrameUnexpected(Violation::Receive(Frame {
-                stream_id: 0,
-                kind: TYPE_DATA.get(),
-                role: Role::Server,
-                site: Site::Request(Phase::Idle),
-            })))
+    link.finished.insert(0);
+    assert_eq!(
+        Pump::new(&mut link, &mut receiver).event(Id::ZERO),
+        Err(Error::ReceiveCapacity(Full {
+            used: 0,
+            added: wire_len,
+            limit: 1,
+        }))
     );
-    assert_eq!(link.accepted, [(0, wire_len)]);
-    assert!(link.rejected.is_empty());
+    assert_eq!(link.receipts, 0);
+    assert!(link.accepted.is_empty());
+    assert_eq!(link.rejected, [(0, wire_len)]);
+    assert!(link.released.is_empty());
 }
 
 #[test]

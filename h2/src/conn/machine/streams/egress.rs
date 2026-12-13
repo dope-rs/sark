@@ -2,8 +2,9 @@ use crate::block::{Initial, Plan, Response};
 use crate::{
     conn::{
         self, event, machine,
-        machine::streams::{Limit, Writer},
-        outputs, registry,
+        machine::streams::{Idle, Limit, Writer, writer},
+        outputs,
+        registry::states,
     },
     frame::numbers,
     stream,
@@ -31,7 +32,7 @@ impl<'d, R: Initial> Egress<'_, 'd, R> {
         self.conn
     }
 
-    pub fn clear<C: Copy, M: life::Mode<C, stream::Key>>(&mut self, owner: C, mode: &mut M) {
+    pub fn clear<C: Copy, M: life::Mode<C, crate::Key>>(&mut self, owner: C, mode: &mut M) {
         if !self.conn.egress.headers.is_idle() {
             self.conn.egress.headers.abandon();
         }
@@ -45,14 +46,17 @@ impl<'d, R: Initial> Egress<'_, 'd, R> {
     /// Schedules a reset, returning an inactive key to its caller.
     pub fn try_cancel(
         &mut self,
-        key: stream::Key,
+        key: crate::Key,
         error: numbers::ErrorCode,
-    ) -> Result<(), stream::Key> {
-        reset::<event::Ignore, R>(self.borrow(), key, error).map(drop)
+    ) -> Result<(), crate::Key> {
+        match reset::<event::Ignore, R>(self.borrow(), key, error, &mut None) {
+            states::Begin::Started => Ok(()),
+            states::Begin::Inactive => Err(key),
+        }
     }
 
-    pub fn cancel(&mut self, key: stream::Key, error: numbers::ErrorCode) {
-        let _ = self.try_cancel(key, error);
+    pub fn cancel(&mut self, key: crate::Key, error: numbers::ErrorCode) {
+        reset::<event::Ignore, R>(self.borrow(), key, error, &mut None);
     }
 
     pub fn try_send(
@@ -77,7 +81,7 @@ impl<'d, R: Initial> Egress<'_, 'd, R> {
 
     pub fn try_to(
         &mut self,
-        key: stream::Key,
+        key: crate::Key,
         first: &[u8],
         second: &[u8],
         boundary: Boundary,
@@ -100,13 +104,13 @@ impl<'d, R: Initial> Egress<'_, 'd, R> {
         send_headers(by_header(self.borrow(), id)?, source, Boundary::End)
     }
 
-    pub fn discard(&mut self, key: stream::Key) -> ControlFlow<()> {
+    pub fn discard(&mut self, key: crate::Key) -> ControlFlow<()> {
         self.conn.egress.headers.discard(key)
     }
 
     pub fn try_commit(
         &mut self,
-        key: stream::Key,
+        key: crate::Key,
     ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
         Writer::waiting(self.borrow(), key)?.complete::<false>()
     }
@@ -118,14 +122,14 @@ impl Egress<'_, '_, Response> {
         source: S,
         boundary: Boundary,
     ) -> Result<stream::Id, conn::Error> {
-        self.request_key(source, boundary).map(stream::Key::id)
+        self.request_key(source, boundary).map(crate::Key::id)
     }
 
     pub fn request_key<S: field::Source>(
         &mut self,
         source: S,
         boundary: Boundary,
-    ) -> Result<stream::Key, conn::Error> {
+    ) -> Result<crate::Key, conn::Error> {
         if self.conn.state.lifecycle.goaway().is_some() || self.conn.state.lifecycle.is_goaway() {
             return Err(conn::Error::StreamGoneAway);
         }
@@ -165,56 +169,58 @@ impl Egress<'_, '_, Plan> {
 
     pub fn respond_key<S: field::Source>(
         &mut self,
-        stream: stream::Key,
+        stream: crate::Key,
         source: S,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        let writer = Writer::try_from((self.borrow(), stream))?;
+        let writer = Idle::acquire(self.borrow())
+            .ok_or(conn::Error::HeaderBusy)?
+            .writer(stream)?;
         send_headers(writer, source, boundary)
     }
 
     pub fn retire(
         &mut self,
-        key: stream::Key,
+        key: crate::Key,
         error: numbers::ErrorCode,
     ) -> Option<event::Retirement> {
-        reset::<event::Retirement, Plan>(self.borrow(), key, error)
-            .ok()
-            .flatten()
+        let mut retired = None;
+        reset::<event::Retirement, Plan>(self.borrow(), key, error, &mut retired);
+        retired
     }
 }
 
 fn reset<V: event::Evidence, R: Initial>(
     out: Egress<'_, '_, R>,
-    key: stream::Key,
+    key: crate::Key,
     error: numbers::ErrorCode,
-) -> Result<Option<V::Retired>, stream::Key> {
-    match out.conn.state.active_streams.begin_reset(key, error) {
-        registry::raw::Begin::Started => {
-            let mut retired = None;
-            out.conn
-                .state
-                .retire_reset::<V>(&mut out.conn.egress, key, &mut retired);
-            Ok(retired)
-        }
-        registry::raw::Begin::Inactive => Err(key),
+    retired: &mut Option<V::Retired>,
+) -> states::Begin {
+    let begin = out.conn.state.active_streams.begin_reset(key, error);
+    if begin == states::Begin::Started {
+        out.conn
+            .state
+            .retire_reset::<V>(&mut out.conn.egress, key, retired);
     }
+    begin
 }
 
 fn by_id<'a, 'd, R: Initial>(out: Egress<'a, 'd, R>, id: stream::Id) -> Option<Writer<'a, 'd, R>> {
-    let key = out.conn.state.active_streams.store.key(id.nonzero()?)?;
-    Writer::new(out, key).ok()
+    let id = id.nonzero()?;
+    writer::select(out.conn, |store| states::Transition::named(store, id))
 }
 
 fn by_header<'a, 'd, R: Initial>(
     out: Egress<'a, 'd, R>,
     id: stream::Id,
-) -> Result<Writer<'a, 'd, R>, conn::Error> {
+) -> Result<Idle<Writer<'a, 'd, R>>, conn::Error> {
     let writer = by_id(out, id).ok_or(conn::Error::UnknownStream(id))?;
-    if !writer.conn.egress.headers.is_idle() {
-        return Err(conn::Error::HeaderBusy);
-    }
-    Ok(writer)
+    writer
+        .egress
+        .headers
+        .is_idle()
+        .then_some(Idle(writer))
+        .ok_or(conn::Error::HeaderBusy)
 }
 
 fn write<'d, R: Initial>(
@@ -232,7 +238,7 @@ fn write<'d, R: Initial>(
 }
 
 fn send_headers<R: Initial, S: field::Source>(
-    writer: Writer<'_, '_, R>,
+    writer: Idle<Writer<'_, '_, R>>,
     source: S,
     boundary: Boundary,
 ) -> Result<(), conn::Error> {

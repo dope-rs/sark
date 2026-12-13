@@ -31,13 +31,14 @@ pub(super) struct Machine {
 }
 
 impl Machine {
-    pub(super) fn build(plan: &route::Plan) -> Self {
+    pub(super) fn build(plan: &super::Plan) -> Self {
         let mut asterisk = collections::BTreeMap::<route::Method, Vec<usize>>::new();
         let mut keys = collections::BTreeMap::<StateKey<'_>, usize>::new();
         let mut queue = collections::VecDeque::<StateKey<'_>>::new();
         let mut paths = collections::BTreeMap::<route::Method, Vec<Path<'_>>>::new();
         for (index, entry) in plan.routes.iter().enumerate() {
             match entry.target.path() {
+                Some(_) if entry.params.is_empty() => continue,
                 Some(segments) => paths
                     .entry(entry.method)
                     .or_default()

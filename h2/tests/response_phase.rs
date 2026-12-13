@@ -3,9 +3,10 @@ pub mod common;
 use std::num::NonZero;
 
 use common::{
+    INITIAL_SETTINGS,
     capacity::Fragments,
     hpack::Fields,
-    protocol::{Session, conn::Controls, session::Frame},
+    protocol::{Session, conn::Controls, preface::Preface, session::Frame},
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -16,23 +17,21 @@ use sark_h2::{
 use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::map::record::Entry;
 
+const HINTS: Entry<'static> = Entry::new(b":status", b"103");
+const PHASE: Entry<'static> = Entry::new(b"x-phase", b"retained");
+
 #[test]
 fn keeps_initial_phase() {
     for chunk in [NonZero::<usize>::MAX, NonZero::<usize>::MIN] {
         let mut conn = Connection::<Response>::try_new().expect("client");
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .expect("initial preface event");
-        Session::new(&mut conn).try_prime().expect("peer preface");
+        Preface::new(INITIAL_SETTINGS)
+            .try_client(&mut conn)
+            .expect("peer preface");
         let stream = Session::new(&mut conn).try_open().expect("request");
         let mut encoder = Encoder::try_new(4096).expect("peer encoder");
-        let interim = Fields::new(&[
-            Entry::new(b":status", b"103"),
-            Entry::new(b"x-phase", b"retained"),
-        ])
-        .try_with(&mut encoder)
-        .expect("informational block");
+        let interim = Fields::new(&[HINTS, PHASE])
+            .try_with(&mut encoder)
+            .expect("informational block");
         for wire in Fragments::new(stream, Boundary::More, &interim)
             .try_split(chunk)
             .expect("informational frames")
@@ -42,7 +41,7 @@ fn keeps_initial_phase() {
         let block = Fields::new(&[
             Entry::new(b":status", b"200"),
             Entry::new(b"content-length", b"4"),
-            Entry::new(b"x-phase", b"retained"),
+            PHASE,
         ])
         .try_with(&mut encoder)
         .expect("final block using the same HPACK table");
@@ -89,17 +88,13 @@ fn keeps_initial_phase() {
 #[test]
 fn informational_cannot_end() {
     for chunk in [NonZero::<usize>::MAX, NonZero::<usize>::MIN] {
-        let mut conn = Connection::<Response>::try_new().expect("client");
-        Session::new(&mut conn).try_prime().expect("peer preface");
+        let mut conn = Session::<Response>::try_connect().expect("client");
         let mut encoder = Encoder::try_new(4096).expect("peer encoder");
         for status in [b"103", b"200"] {
             let stream = Session::new(&mut conn).try_open().expect("request");
-            let block = Fields::new(&[
-                Entry::new(b":status", status),
-                Entry::new(b"x-phase", b"retained"),
-            ])
-            .try_with(&mut encoder)
-            .expect("response block");
+            let block = Fields::new(&[Entry::new(b":status", status), PHASE])
+                .try_with(&mut encoder)
+                .expect("response block");
             for wire in Fragments::new(stream, Boundary::End, &block)
                 .try_split(chunk)
                 .expect("response frames")
@@ -139,14 +134,12 @@ fn informational_cannot_end() {
 fn data_needs_final() {
     for interim in [false, true] {
         let mut conn = Connection::<Response>::try_new().expect("client");
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .expect("initial preface event");
-        Session::new(&mut conn).try_prime().expect("peer preface");
+        Preface::new(INITIAL_SETTINGS)
+            .try_client(&mut conn)
+            .expect("peer preface");
         let stream = Session::new(&mut conn).try_open().expect("request");
         if interim {
-            let block = Fields::new(&[Entry::new(b":status", b"103")])
+            let block = Fields::new(&[HINTS])
                 .try_encode()
                 .expect("informational block");
             let wire = Frame::new(stream.into_u32(), &block)

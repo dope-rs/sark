@@ -264,3 +264,69 @@ fn rejects_peer_parity() {
         })) if actual == Id::FIRST_SERVER && last == stream::Id::CONNECTION
     ));
 }
+
+#[test]
+fn sparse_drain() {
+    use sark_core::manifold::schedule::Quiescence;
+    use sark_h2::conn::{event::Event, machine::ops::Drain};
+
+    let mut conn = Connection::<Plan>::with_config(Config {
+        stream_capacity: 4,
+        ..Config::default()
+    })
+    .expect("four stream slots");
+    Session::new(&mut conn).try_prime().expect("preface");
+    let block = Fields::new(&GET).try_encode().expect("request headers");
+    let [front, overflow, shifted] = [1, 2_049, 18_433].map(|raw| {
+        Session::new(&mut conn)
+            .assert_feed(Frame::new(raw, &block).try_headers(Boundary::More, frame::Block::End));
+        let Some(Event::Head {
+            stream_id: sid,
+            boundary: Boundary::More,
+            ..
+        }) = Session::new(&mut conn).try_event().expect("request head")
+        else {
+            panic!("missing request head");
+        };
+        assert_eq!(sid.id().into_u32(), raw);
+        sid
+    });
+    assert!(matches!(
+        Drain::begin(conn.egress(), Quiescence::Busy),
+        Drain::Pending
+    ));
+    assert!(matches!(
+        frame::payload::Payload::parse(conn.protocol().output().0),
+        Ok((frame::payload::Payload::GoAway(go), _))
+            if go.last().into_u32() == 18_433 && go.error() == ErrorCode::NoError
+    ));
+    conn.consume(usize::MAX);
+    Session::new(&mut conn)
+        .assert_feed(Frame::new(18_435, &block).try_headers(Boundary::End, frame::Block::End));
+    Wire::new(conn.protocol().output().0).assert_reset(
+        Id::new(18_435).expect("next stream"),
+        ErrorCode::RefusedStream,
+    );
+
+    conn.consume(usize::MAX);
+    let order = [overflow, front, shifted];
+    for key in order {
+        Session::new(&mut conn)
+            .assert_feed(Frame::new(key.id().into_u32(), b"x").try_data(Boundary::End));
+        assert!(matches!(
+            Session::new(&mut conn).try_event().expect("final DATA"),
+            Some(Event::Data { stream_id: sid, boundary: Boundary::End, .. }) if sid == key
+        ));
+        conn.egress()
+            .respond_key(key, [literal!(entry(b":status", b"200"))], Boundary::End)
+            .expect("admitted response");
+    }
+    for key in order {
+        let reply = Header::parse(conn.protocol().output().0).expect("drained response");
+        assert_eq!(reply.stream_id, key.id());
+        assert!(reply.kind == frame::numbers::Type::Headers);
+        assert!(reply.flags.contains(frame::numbers::Flags::END_STREAM));
+        conn.consume(frame::HEADER_LEN + reply.length.into_usize());
+    }
+    assert_eq!(conn.state().streams().active_len(), 0);
+}

@@ -7,7 +7,10 @@ use crate::{
             self,
             handle::{
                 self, head,
-                task::body::{self, Body, Phase, Stage},
+                task::{
+                    body::{Body, Phase, Stage},
+                    route,
+                },
             },
         },
         spec,
@@ -96,7 +99,6 @@ fn h3_entry(
     let method = item.entry.method.http_token(paths);
     let [
         root,
-        input,
         ledger,
         buffers,
         native,
@@ -110,7 +112,6 @@ fn h3_entry(
         code,
     ] = names.idents([
         "__root",
-        "__input",
         "__ledger",
         "__buffers",
         "__native",
@@ -128,7 +129,7 @@ fn h3_entry(
         let buffer = if item.kind == spec::Kind::Fiber {
             quote!(<<#schema as #core::route::Own<
                 'd, (), ::core::convert::Infallible,
-            >>::Codec as #core::body::flow::raw::Codec<'d>>::Buffer)
+            >>::Codec as #core::body::flow::Codec<'d>>::Buffer)
         } else {
             quote!(<#schema as #core::route::Schema>::Body)
         };
@@ -173,7 +174,7 @@ fn h3_entry(
         serve::Mode::Duplex { family } if !item.entry.mode.is_upgrade() => {
             let family = family.index();
             quote! {
-                #h3::manifold::server::raw::Duplex::open::<#route, #state, #schema, _, #family, _, _>(
+                #h3::manifold::server::run::Duplex::open::<#route, #state, #schema, _, #family, _, _>(
                     #root, #head, #length, #boundary, #this, #native, #buffers,
                 )
             }
@@ -185,33 +186,19 @@ fn h3_entry(
                 #native,
             )
         },
-        _ if item.kind == spec::Kind::Fiber => {
-            let raw = Body::raw(spec);
-            let open = body::tag(&Stage::Receiving(Phase::Open).name(item));
-            let finished = body::tag(&Stage::Receiving(Phase::Finished).name(item));
+        serve::Mode::Fiber { .. } => {
+            let incoming = Body::name(spec);
+            let open = Stage::Receiving(Phase::Open).name(item);
+            let finished = Stage::Receiving(Phase::Finished).name(item);
             let [f_core, f_ids] = ["core", "ids"].map(tokens::local);
-            let [vacant, id, fields, owner, error, built, result] = names.idents([
-                "__vacant",
-                "__id",
-                "__fields",
-                "__owner",
-                "__error",
-                "__initialized",
-                "__result",
-            ]);
-            let layout = Stage::Receiving(Phase::Open)
-                .product(paths, spec, item)
-                .layout;
+            let [id, fields, error] = names.idents(["__id", "__fields", "__error"]);
             let own = quote!(<#schema as #core::route::Own<'d, (), ::core::convert::Infallible>>);
             quote! {
-                const { <Self::Incoming>::__LAYOUT };
-                let (#root, #input) = #root.body(#ledger);
-                let mut #vacant = #input.into_vacant();
                 let #id = match self.#f_core.#f_ids.try_next() {
                     ::core::result::Result::Ok(#id) => #id,
                     ::core::result::Result::Err(_) => {
                         drop(#head);
-                        let mut #root = #root.vacant(#vacant);
+                        let mut #root = #root.vacant();
                         #root.reserve();
                         return #root.reject_input(#h3::frame::ErrorCode::ExcessiveLoad, #native);
                     }
@@ -222,52 +209,23 @@ fn h3_entry(
                 ) {
                     ::core::result::Result::Ok(#fields) => #fields,
                     ::core::result::Result::Err(#error) => {
-                        return #root.vacant(#vacant).status(#own::reject(#error).status(), #native);
+                        return #root.vacant().status(#own::reject(#error).status(), #native);
                     }
                 };
-                let #built = {
-                    let #result = unsafe { <#layout>::initialize(
-                        &mut #vacant, #fields, #id, #start, [#raw::#open, #raw::#finished],
-                    ) };
-                    match #result {
-                        ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(#owner)) => {
-                            #owner.into_uninit();
-                            ::core::result::Result::Ok(())
-                        }
-                        ::core::result::Result::Ok(::core::ops::ControlFlow::Break(#owner)) => {
-                            #owner.into_uninit();
-                            ::core::result::Result::Ok(())
-                        }
-                        ::core::result::Result::Err(#error) => ::core::result::Result::Err(#error),
-                    }
-                };
-                if let ::core::result::Result::Err(#error) = #built {
-                    return #root.vacant(#vacant).status(#error.status(), #native);
-                }
-                let #input = unsafe { #vacant.assume_init() };
-                let _ = #root.wait::<true>(
-                    #input, #h3::manifold::server::task::ingress::head::InputWork::PollRequired,
-                );
+                #root.open_task::<#own::Codec, _>(
+                    #start, #fields, #id, #incoming::#open, #incoming::#finished, #ledger,
+                )
             }
         }
-        _ => {
-            let raw = Body::raw(spec);
+        serve::Mode::Sync | serve::Mode::Stream { .. } => {
+            let incoming = Body::name(spec);
             let method = item.entry.method.response(paths);
-            let open = body::tag(&Stage::Buffered(Phase::Open).name(item));
-            let stream = item.kind == spec::Kind::Stream;
-            let ready = if item.kind == spec::Kind::Stream {
-                body::tag(&Stage::Ready.name(item))
-            } else {
-                open.clone()
-            };
+            let open = Stage::Buffered(Phase::Open).name(item);
+            let ready = route::ready(spec, item, &incoming);
             quote! {
-                const { <Self::Incoming>::__LAYOUT };
-                unsafe {
-                    #root.open_buffer::<#stream, #route, #state, #schema, _, { #method as ::core::primitive::u8 }>(
-                        #start, #head, [#raw::#open, #raw::#ready],
-                        #this, #ledger, #native,
-                    )
-                }
+                #root.open_buffer::<#route, #state, #schema, { #method as ::core::primitive::u8 }>(
+                    #start, #head, #incoming::#open, #ready, (#this, #ledger, #native),
+                )
             }
         }
     };

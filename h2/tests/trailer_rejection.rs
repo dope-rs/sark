@@ -24,123 +24,64 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn rejects_complete() {
-    let mut conn = Settings::try_trailers().expect("bounded server connection");
-    let mut enc = Encoder::try_new(4096).expect("HPACK encoder");
-    enc.set_mode(Mode::Plain);
-
-    Session::new(&mut conn)
-        .try_feed(
+fn rejects_open_trailers() {
+    for split in [false, true] {
+        let mut conn = Settings::try_trailers().expect("bounded server");
+        let mut enc = Encoder::try_new(4096).expect("encoder");
+        enc.set_mode(Mode::Plain);
+        Session::new(&mut conn).assert_feed(
             capacity::Fields::new(Id::FIRST_CLIENT, &trailers::REQUEST)
                 .try_headers(&mut enc, Boundary::More),
-        )
-        .expect("initial request");
-    {
+        );
         let held = Session::new(&mut conn)
             .try_event()
-            .expect("decode input")
-            .expect("request event");
+            .expect("decode")
+            .expect("request");
         assert!(matches!(&held, Event::Head { .. }));
-
         let block = Fields::new(&trailers::FIELDS)
             .try_with(&mut enc)
-            .expect("trailer block");
-        let wire = Frame::new(1, &block)
-            .try_headers(Boundary::More, Block::End)
-            .expect("invalid trailers");
-        let pool = Pool::try_new(1, wire.len()).expect("receive pool");
-        let mut lease = pool.acquire().expect("receive owner");
-        lease.try_append(&wire).expect("receive bytes").commit();
-        let retained = lease.freeze().into_shared();
-        Tracker::no_alloc(|| {
-            let _ = conn
-                .ingress()
-                .ingest(retained)
-                .expect("decode-only trailer rejection");
-        });
-        assert!(pool.acquire().is_some(), "invalid trailer owner returned");
-        assert!(
-            matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset {
-                stream_id: id,
-                error: ErrorCode::ProtocolError,
-                ..
-            }) if id == Id::FIRST_CLIENT)
-        );
-        assert_eq!(
-            Wire::new(conn.protocol().output().0)
-                .try_reset()
-                .expect("server reset"),
-            Some((Id::FIRST_CLIENT, ErrorCode::ProtocolError)),
-        );
+            .expect("trailer");
+        if split {
+            let (first, tail) = block.split_at(block.len() / 2);
+            assert!(!first.is_empty() && !tail.is_empty());
+            Session::new(&mut conn)
+                .assert_feed(Frame::new(1, first).try_headers(Boundary::More, Block::More));
+            assert!(conn.next_event().is_none());
+            Session::new(&mut conn).assert_feed(Frame::new(1, tail).try_continue(Block::End));
+        } else {
+            let wire = Frame::new(1, &block)
+                .try_headers(Boundary::More, Block::End)
+                .expect("trailers");
+            let pool = Pool::try_new(1, wire.len()).expect("pool");
+            let mut lease = pool.acquire().expect("owner");
+            lease.try_append(&wire).expect("bytes").commit();
+            let retained = lease.freeze().into_shared();
+            Tracker::no_alloc(|| {
+                let _ = conn.ingress().ingest(retained).expect("decode only");
+            });
+            assert!(pool.acquire().is_some());
+        }
+        assert!(matches!(Session::new(&mut conn).try_event(),
+            Ok(Some(Event::StreamReset { stream_id: id, error: ErrorCode::ProtocolError, .. }))
+                if id == Id::FIRST_CLIENT));
+        if split {
+            continue;
+        }
+        Wire::new(conn.protocol().output().0)
+            .assert_reset(Id::FIRST_CLIENT, ErrorCode::ProtocolError);
+        drop(held);
+        conn.consume(usize::MAX);
+        let mut next = Fields::new(&trailers::REQUEST)
+            .try_with(&mut enc)
+            .expect("request");
+        let indexed = Fields::new(&trailers::FIELDS)
+            .try_with(&mut enc)
+            .expect("indexed");
+        assert_eq!(indexed.len(), 1);
+        next.extend_from_slice(&indexed);
+        Session::new(&mut conn)
+            .assert_feed(Frame::new(3, &next).try_headers(Boundary::End, Block::End));
+        assert!(matches!(Session::new(&mut conn).try_event(),
+            Ok(Some(Event::Head { stream_id: id, .. })) if id.id().into_u32() == 3));
     }
-    conn.consume(usize::MAX);
-    let mut block = Fields::new(&trailers::REQUEST)
-        .try_with(&mut enc)
-        .expect("follow-up request block");
-    let indexed = Fields::new(&trailers::FIELDS)
-        .try_with(&mut enc)
-        .expect("indexed trailer block");
-    assert_eq!(
-        indexed.len(),
-        1,
-        "follow-up field must use the dynamic table"
-    );
-    block.extend_from_slice(&indexed);
-    let next = Frame::new(3, &block)
-        .try_headers(Boundary::End, Block::End)
-        .expect("dynamic follow-up request");
-    let _ = conn
-        .ingress()
-        .ingest(&next)
-        .expect("HPACK state remains synchronized");
-    assert!(
-        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Head { stream_id: id, .. }) if id == Id::new(3).expect("next stream"))
-    );
-}
-
-#[test]
-fn rejects_fragments() {
-    let mut conn = Settings::try_trailers().expect("bounded server connection");
-    let mut enc = Encoder::try_new(4096).expect("HPACK encoder");
-    enc.set_mode(Mode::Plain);
-    Session::new(&mut conn)
-        .try_feed(
-            capacity::Fields::new(Id::FIRST_CLIENT, &trailers::REQUEST)
-                .try_headers(&mut enc, Boundary::More),
-        )
-        .expect("initial request");
-    let held = Session::new(&mut conn)
-        .try_event()
-        .expect("decode input")
-        .expect("request event");
-    assert!(matches!(&held, Event::Head { .. }));
-
-    let block = Fields::new(&trailers::FIELDS)
-        .try_with(&mut enc)
-        .expect("trailer block");
-    let split = block.len() / 2;
-    assert!(split != 0 && split != block.len());
-    let first = Frame::new(1, &block[..split])
-        .try_headers(Boundary::More, Block::More)
-        .expect("fragmented invalid trailers");
-    let _ = conn
-        .ingress()
-        .ingest(&first)
-        .expect("begin decode-only trailer block");
-    assert!(conn.next_event().is_none());
-
-    let tail = Frame::new(1, &block[split..])
-        .try_continue(Block::End)
-        .expect("final continuation");
-    let _ = conn
-        .ingress()
-        .ingest(&tail)
-        .expect("finish decode-only trailer block");
-    assert!(
-        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset {
-            stream_id: id,
-            error: ErrorCode::ProtocolError,
-            ..
-        }) if id == Id::FIRST_CLIENT)
-    );
 }

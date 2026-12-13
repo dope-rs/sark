@@ -171,6 +171,49 @@ fn slots_survive_reuse() {
 }
 
 #[test]
+fn repairs_floor_on_reuse() {
+    let a = literal!(entry(b"x-a", b"a"));
+    let b = literal!(entry(b"x-b", b"b"));
+    let c = literal!(entry(b"x-c", b"c"));
+    let d = literal!(entry(b"x-d", b"d"));
+    let mut encoder = Encoder::try_dynamic(108, 3, 3).expect("QPACK encoder");
+    encoder
+        .encode_for(60, [a, b, c])
+        .expect("three 36-byte inserts");
+    assert!(!encoder.take_wire().is_empty());
+    for (stream, field) in [(4, b), (0, a), (8, c)] {
+        assert!(encoder.try_field(stream, field).expect("dynamic reference"));
+    }
+    encoder
+        .try_feedback(Instruction::SectionAcknowledgment { stream_id: 0 })
+        .expect("remove the oldest reference");
+    assert!(
+        !encoder
+            .try_field(12, d)
+            .expect("replace the released entry")
+    );
+    assert_eq!(&encoder.take_wire()[..], b"\x43x-d\x01d");
+    assert!(encoder.try_field(12, d).expect("reuse the freed section"));
+    encoder
+        .try_feedback(Instruction::StreamCancellation { stream_id: 8 })
+        .expect("cancel the moved section");
+    encoder
+        .try_feedback(Instruction::InsertCountIncrement {
+            increment: NonZero::new(3).expect("remaining inserts"),
+        })
+        .expect("all insertions received");
+    encoder
+        .encode_for(16, [a])
+        .expect("oldest entry still protected");
+    assert!(encoder.take_wire().is_empty());
+    encoder
+        .try_feedback(Instruction::StreamCancellation { stream_id: 4 })
+        .expect("release the new minimum");
+    encoder.encode_for(20, [a]).expect("oldest entry released");
+    assert_eq!(&encoder.take_wire()[..], b"\x43x-a\x01a");
+}
+
+#[test]
 fn ledger_churn_is_stable() {
     let (mut encoder, (allocs, _)) = Tracker::usage(|| {
         Encoder::try_bounded(256, 1024).expect("QPACK allocation bounds must be valid")

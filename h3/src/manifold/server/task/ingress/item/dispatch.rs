@@ -12,8 +12,11 @@ use sark_http::field::metadata::block;
 use crate::{
     conn::{
         self,
-        event::{self, Event, Origin},
-        io::ingress::schedule::{Credit, Status},
+        event::{Event, Origin},
+        io::{
+            Step,
+            ingress::schedule::{Credit, Status},
+        },
     },
     frame::ErrorCode,
     manifold::{
@@ -21,126 +24,104 @@ use crate::{
         flow::Ingress,
         requests::Identity,
         server::{
-            self, failure,
+            failure,
             lane::Plan,
-            rotation,
-            task::ingress::{head::Head, item::Item},
+            rotation, run,
+            task::ingress::{head, item::Item},
         },
     },
 };
 
 pub(super) fn run<'scope, 'd, X, L, const ID: u8>(
     item: &mut Item<'_, 'scope, 'd, X, L, ID>,
-    event: Event<'d, event::Token, <X::App as Spec<'d>>::Plan, block::Plan>,
     received: Option<&Handle<'scope>>,
-) where
+) -> Result<(), manifold::Error>
+where
     X: Plan<'d, ID>,
     L: rotation::Policy<'d>,
     X::Recv: stream::Retain<'d>,
 {
-    let (resident, boundary) = 'resident: {
-        let (token, boundary) = match &event {
-            Event::Headers { message, .. }
-            | Event::Trailers { message, .. }
-            | Event::Data { message, .. }
-            | Event::PushPromise { message, .. }
-            | Event::PushHeaders { message, .. }
-            | Event::PushTrailers { message, .. }
-            | Event::PushData { message, .. } => (message.stream_id(), message.boundary()),
-            Event::Finished { stream_id: id }
-            | Event::Reset {
-                stream_id: id,
-                origin: Origin::Transport,
-                ..
-            } => (*id, Boundary::End),
-            Event::Rejected { stream_id: id, .. }
-            | Event::Stopped {
-                stream_id: id,
-                origin: Origin::Transport,
-                ..
-            } => (*id, Boundary::More),
-            Event::Reset {
-                stream_id: id,
-                origin: Origin::Wire,
-                ..
-            } => {
-                if Id::new(id.raw()).is_none() {
-                    item.failed(conn::Error::Identity { raw: id.raw() }.into());
-                }
-                return;
+    let mut native = head::bind::<X, ID, _>(
+        &mut item.state.h3,
+        &mut item.state.deadline,
+        &item.state.clock,
+        item.life,
+        item.conn,
+        item.handle,
+        item.now,
+    );
+    let mut held = match native.h3.ingress().poll(native.conn)? {
+        Step::Item(held) => held,
+        Step::More | Step::Idle => return Ok(()),
+    };
+    let (token, boundary) = match &*held.get_mut() {
+        Event::Headers { message, .. }
+        | Event::Trailers { message, .. }
+        | Event::Data { message, .. }
+        | Event::PushPromise { message, .. }
+        | Event::PushHeaders { message, .. }
+        | Event::PushTrailers { message, .. }
+        | Event::PushData { message, .. } => (message.stream_id(), message.boundary()),
+        Event::Finished { stream_id: id }
+        | Event::Reset {
+            stream_id: id,
+            origin: Origin::Transport,
+            ..
+        } => (*id, Boundary::End),
+        Event::Rejected { stream_id: id, .. }
+        | Event::Stopped {
+            stream_id: id,
+            origin: Origin::Transport,
+            ..
+        } => (*id, Boundary::More),
+        Event::Reset {
+            stream_id: id,
+            origin: Origin::Wire,
+            ..
+        } => {
+            Id::new(id.raw()).ok_or(conn::Error::Identity { raw: id.raw() })?;
+            return Ok(());
+        }
+        Event::Stopped {
+            stream_id: id,
+            origin: Origin::Wire,
+            ..
+        } => {
+            let id = Id::new(id.raw()).ok_or(conn::Error::Identity { raw: id.raw() })?;
+            drop(held);
+            if !Status::new(native.h3.h3()).is_rejected(id)
+                && matches!(id.direction(), Direction::Bidi)
+            {
+                native.close(ErrorCode::Internal);
             }
-            Event::Stopped {
-                stream_id: id,
-                origin: Origin::Wire,
-                ..
-            } => {
-                let Some(id) = Id::new(id.raw()) else {
-                    item.failed(conn::Error::Identity { raw: id.raw() }.into());
-                    return;
-                };
-                if !Status::new(item.state.h3.h3()).is_rejected(id)
-                    && matches!(id.direction(), Direction::Bidi)
-                {
-                    manifold::close_connection_scoped(item.conn, ErrorCode::Internal);
-                }
-                return;
-            }
-            Event::QpackCancelled { cancel } => {
-                match item
-                    .state
+            return Ok(());
+        }
+        Event::QpackCancelled { cancel } => {
+            let cancel = *cancel;
+            drop(held);
+            if let Some(resident) =
+                native
                     .h3
                     .ingress()
-                    .cancel(item.conn, *cancel, item.life, item.handle)
-                {
-                    Ok(Some(resident)) => break 'resident (resident, Boundary::More),
-                    Ok(None) => return,
-                    Err(error) => {
-                        item.failed(error);
-                        return;
-                    }
-                }
+                    .cancel(native.conn, cancel, native.life, native.handle)?
+            {
+                item.stopped(resident, Identity::new(resident.local()), Some(cancel));
             }
-            Event::CancelPush { .. } => {
-                manifold::close_connection_scoped(item.conn, ErrorCode::Id);
-                return;
-            }
-            Event::Settings(_) | Event::GoAway { .. } => return,
-        };
-        if let Some(handle) = received
-            && handle.local().key().raw().get() == token.raw()
-        {
-            break 'resident (*handle, boundary);
+            return Ok(());
         }
-        match Ingress::<<X::App as Spec<'d>>::Plan, block::Plan>::identity(item.conn, token) {
-            Ok(handle) => (handle, boundary),
-            Err(error) => {
-                drop(event);
-                item.failed(error);
-                return;
-            }
+        Event::CancelPush { .. } => {
+            drop(held);
+            native.close(ErrorCode::Id);
+            return Ok(());
         }
+        Event::Settings(_) | Event::GoAway { .. } => return Ok(()),
     };
-    if let Event::Reset { released, .. } = &event
-        && let Err(error) =
-            item.state
-                .h3
-                .ingress()
-                .reconcile(item.conn, resident.id(), *released, 0)
-    {
-        item.failed(error);
-        return;
-    }
+    let resident = match received {
+        Some(handle) if handle.local().key().raw().get() == token.raw() => *handle,
+        _ => Ingress::<<X::App as Spec<'d>>::Plan, block::Plan>::identity(native.conn, token)?,
+    };
     let owner = Identity::new(resident.local());
-    let mut native = Head::<X, ID> {
-        h3: &mut item.state.h3,
-        deadline: &mut item.state.deadline,
-        clock: &item.state.clock,
-        life: item.life,
-        conn: item.conn,
-        handle: item.handle,
-        now: item.now,
-    };
-    match event {
+    match held.into_inner() {
         Event::Headers { head, .. } => {
             item.state.requests.begin(
                 owner,
@@ -153,20 +134,26 @@ pub(super) fn run<'scope, 'd, X, L, const ID: u8>(
         }
         Event::Trailers { head, .. } => {
             if boundary == Boundary::End {
-                server::raw::finish_input(
+                run::finish_input(
                     &mut item.state.requests,
                     owner,
+                    None,
                     item.app.as_ref().get_ref(),
                     &mut native,
                 );
-            } else if item.resolve(owner, boundary).is_none() {
-                failure::unbound(item.life, item.conn, owner);
+            } else if item
+                .state
+                .requests
+                .account
+                .enter(|entries, _ledger| entries.resolve(owner, false).is_none())
+            {
+                failure::unbound(native.life, native.conn, owner);
             }
             drop(head);
         }
         Event::Data { data, .. } => {
             Credit::new(native.h3.h3_mut()).delivered(resident.id());
-            server::raw::push_input(
+            run::push_input(
                 &mut item.state.requests,
                 owner,
                 item.app.as_ref().get_ref(),
@@ -175,52 +162,37 @@ pub(super) fn run<'scope, 'd, X, L, const ID: u8>(
                 &mut native,
             );
         }
-        Event::Finished { .. } => {
-            if item.terminal(resident, owner, boundary).is_break() {
-                return;
-            }
-            server::raw::finish_input(
-                &mut item.state.requests,
-                owner,
-                item.app.as_ref().get_ref(),
-                &mut Head::<X, ID> {
-                    h3: &mut item.state.h3,
-                    deadline: &mut item.state.deadline,
-                    clock: &item.state.clock,
-                    life: item.life,
-                    conn: item.conn,
-                    handle: item.handle,
-                    now: item.now,
-                },
-            );
-        }
-        Event::Reset { .. } => {
-            if item.terminal(resident, owner, boundary).is_break() {
-                return;
-            }
-            if let Some(id) = item.resolve(owner, Boundary::End) {
-                item.state.requests.retire(
-                    id,
+        Event::Finished { .. } => run::finish_input(
+            &mut item.state.requests,
+            owner,
+            Some(resident),
+            item.app.as_ref().get_ref(),
+            &mut native,
+        ),
+        Event::Reset { released, .. } => {
+            native
+                .h3
+                .ingress()
+                .reconcile(native.conn, resident.id(), released, 0)?;
+            item.state.requests.account.enter(|entries, mut ledger| {
+                let Some(selected) = entries.resolve(owner, true) else {
+                    return failure::release(native.conn, resident);
+                };
+                run::Book::retire(
+                    selected,
+                    &mut ledger,
                     item.app.as_mut(),
                     life::Outcome::Cancelled,
-                    &mut Head::<X, ID> {
-                        h3: &mut item.state.h3,
-                        deadline: &mut item.state.deadline,
-                        clock: &item.state.clock,
-                        life: item.life,
-                        conn: item.conn,
-                        handle: item.handle,
-                        now: item.now,
-                    },
+                    &mut native,
                 );
-            }
+            });
         }
         Event::Rejected { error, .. } => item.rejected(resident, owner, error),
-        Event::Stopped { .. } => item.stopped(resident, owner, boundary, None),
-        Event::QpackCancelled { cancel } => item.stopped(resident, owner, boundary, Some(cancel)),
-        _ => {
-            drop(event);
-            manifold::close_connection_scoped(item.conn, ErrorCode::FrameUnexpected);
+        Event::Stopped { .. } => item.stopped(resident, owner, None),
+        other => {
+            drop(other);
+            native.close(ErrorCode::FrameUnexpected);
         }
     }
+    Ok(())
 }

@@ -1,4 +1,4 @@
-use std::num::NonZero;
+use std::{convert::Infallible, num::NonZero};
 
 use dope::core::driver::settings;
 use dope::manifold::app::receive::limits::Budget;
@@ -8,11 +8,9 @@ use o3::{
     mem::slot,
 };
 use sark_core::{
-    body::{
-        self,
-        credit::{self, Limits},
-    },
-    request, route,
+    body::{self, admit, credit::Limits, flow},
+    request::{self, binding},
+    route,
 };
 use sark_http::field::metadata::section::rules::RejectPush;
 use sark_http::field::metadata::{block, section::storage};
@@ -20,8 +18,11 @@ use sark_http::field::metadata::{block, section::storage};
 pub use target::Target;
 
 use crate::{
-    conn::{config, event, machine, outputs::limits},
-    frame, stream,
+    conn::{
+        config, event,
+        machine::{self, ready},
+    },
+    frame,
 };
 
 pub mod app;
@@ -34,29 +35,24 @@ pub mod runtime;
 pub mod service;
 mod target;
 pub mod task;
+use task::run;
 
 type Connection<'d, F, E = event::Retirement> =
     machine::Connection<'d, block::Plan, F, Shared<resident::State<'d>>, RejectPush, E>;
-type Selected<'row, 'value, I, O, const N: usize> =
-    credit::raw::Loan<slot::Occupied<'value, entry::raw::Slot<'row, stream::Key, I, N, phase::Occupied>>, O>;
+type Incoming<'a, 'd, F, E> =
+    ready::Incoming<'a, 'd, block::Plan, F, Shared<resident::State<'d>>, RejectPush, E>;
+type Selected<'row, I, const N: usize = { task::WORK_LANES }> =
+    entry::raw::Slot<'row, crate::Key, I, N, phase::Occupied>;
+type Vacant<'row, I, const N: usize = { task::WORK_LANES }> =
+    entry::raw::Slot<'row, crate::Key, I, N, phase::Vacant>;
+type Buffered<'d, H, C, Phase = admit::Open> =
+    slot::Product<(), (), H, flow::Receiver<'d, C, Infallible, Infallible, Phase>>;
 
-type SelectedInput<
-    'a,
-    'account,
-    'row,
-    'value,
-    'meta,
-    'work,
-    'd,
-    I,
-    O,
-    X,
-    const N: usize,
-> = task::raw::Input<'a, 'account, 'meta, 'work, 'd, Selected<'row, 'value, I, O, N>, O, X>;
+type RoutedInput<'a, 'account, 'row, 'meta, 'work, 'd, I, O, X, const N: usize> =
+    run::Input<'a, 'account, 'meta, 'work, 'd, Selected<'row, I, N>, O, X>;
 
 type RequestHead<Q> = <<Q as route::Schema>::Head as request::Projection<Q>>::Data<storage::Bytes>;
-type ParsedHead<Q> =
-    request::raw::Parsed<request::raw::Head<storage::Bytes, <Q as route::Schema>::Frame>, Q>;
+type ParsedHead<Q> = binding::Parsed<binding::Head<storage::Bytes, <Q as route::Schema>::Frame>, Q>;
 
 /// HTTP/2 request, connection, and outbound bounds.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,37 +134,38 @@ impl Plan {
             * self.receive.buffer_len().into_nonzero().get() as usize
     }
 
-    pub fn build(&self) -> Result<config::Config, config::Error> {
+    pub fn build(&self) -> Result<config::Config<config::Header>, config::Error> {
         self.build_for(self.protocol.stream_capacity)
     }
 
-    pub fn build_for(&self, streams: usize) -> Result<config::Config, config::Error> {
-        let mut machine = config::Config {
-            stream_capacity: streams,
-            ..self.protocol
-        };
-        let extra = self.config.max_connection_body_chunks;
-        machine.payload_capacity = machine
+    pub fn build_for(
+        &self,
+        streams: usize,
+    ) -> Result<config::Config<config::Header>, config::Error> {
+        let payload = self
+            .protocol
             .payload_capacity
-            .extend(extra)
+            .extend(self.config.max_connection_body_chunks)
             .map_err(config::Error::PayloadCapacity)?;
         let buffer = self.receive.buffer_len().into_nonzero();
-        let frame = machine.local_settings.max_frame_size;
-        let data_gap = frame::HEADER_LEN + frame.into_usize();
-        machine.inbound_capacity = buffer.get() as usize + data_gap - 1;
-        let (_, wire) = limits::Capacity::wire(machine.hpack_encoder.header_list)?;
-        let head_gap = wire.bytes();
-        let headroom = data_gap.max(head_gap);
-        machine.outbound_capacity = self.config.max_outbound_bytes.checked_add(headroom).ok_or(
-            config::Error::OutboundHeadroom {
-                base: self.config.max_outbound_bytes,
-                extra: headroom,
-            },
-        )?;
-        Ok(machine)
+        let local = self.protocol.local_settings;
+        let data_gap = frame::HEADER_LEN + local.max_frame_size.into_usize();
+        let header = config::Header::new(self.protocol.hpack_encoder)?;
+        Ok(config::Config {
+            local_settings: local,
+            recv_window_target: self.protocol.recv_window_target,
+            stream_capacity: streams,
+            payload_capacity: payload,
+            inbound_capacity: buffer.get() as usize + data_gap - 1,
+            outbound_capacity: header.outbound(self.config.max_outbound_bytes, data_gap)?,
+            hpack_encoder: header,
+        })
     }
 
-    pub fn admit(self, bytes: usize) -> Result<Plan<Budget>, config::Error> {
+    pub fn admit(
+        self,
+        bytes: usize,
+    ) -> Result<Plan<Budget, Config, config::Config<config::Header>>, config::Error> {
         let protocol = self.build()?;
         let per = crate::INGRESS_RETENTION
             .try_limit(bytes)
@@ -181,7 +178,7 @@ impl Plan {
     }
 }
 
-impl Plan<Budget> {
+impl Plan<Budget, Config, config::Config<config::Header>> {
     pub fn try_connect<const CONNECT: bool>(
         mut self,
     ) -> Result<Plan<Budget, Config, config::Validated<block::Plan>>, config::Error> {
@@ -193,7 +190,7 @@ impl Plan<Budget> {
         Ok(Plan {
             config: self.config,
             receive: self.receive,
-            protocol: config::Validated::new(self.protocol)?,
+            protocol: self.protocol.validate()?,
         })
     }
 }

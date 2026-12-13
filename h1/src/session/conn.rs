@@ -1,8 +1,8 @@
 use crate::session::output::Polling;
 use crate::{
-    pump,
+    Content, pump,
     server::deadline,
-    session::{self, AfterSend, Dispatch, Request, Run, output, upgrade},
+    session::{self, AfterSend, Dispatch, Request, Run, output, serve::Receive, upgrade},
     switch::{self, Engine},
     wire::{head::Connection, recv::BODY_CAPACITY},
 };
@@ -31,7 +31,6 @@ use o3::buffer::{resident, segments, storage, write::consume::Consume as _};
 use sark_core::{
     duplex::{self, machine},
     life::{self, audit::Snapshot, sequence},
-    manifold::Content,
 };
 use sark_http::preface::Prefix;
 use std::{mem, pin::Pin};
@@ -39,9 +38,9 @@ use std::{mem, pin::Pin};
 pub struct Conn<'d, R, A, S, T> {
     pub recv: window::Snapshot<BODY_CAPACITY>,
     pub prefix: Prefix,
-    pub receive: session::raw::Receive,
+    pub receive: Receive,
     pub state: R,
-    pub response: output::raw::Response<'d, A, S>,
+    pub response: output::Response<'d, A, S>,
     pub transitions: T,
 }
 
@@ -229,7 +228,7 @@ where
                                     return Ok(Outcome::Failed(Failure::Contract));
                                 }
                             };
-                            if let Err(error) = upgrade::raw::retain(slot, &head, None) {
+                            if let Err(error) = pump::retain(slot, head.view(), *head.budget()) {
                                 return Ok(Outcome::Failed(Failure::Hold(error)));
                             }
                             break 'receive upgrade::flush(raw, &mut ctx, driver, buffer);
@@ -242,13 +241,11 @@ where
                 };
                 let bytes = head.input().as_ref();
                 let mut tail = pump::Tail::Empty;
-                let flow = self.read(worker, &mut ctx, bytes, driver, &mut tail, mode);
-                match (flow, tail) {
-                    (Outcome::CloseAfter, _) => Outcome::CloseAfter,
-                    (_, pump::Tail::Empty) => Outcome::Continue,
-                    (_, pump::Tail::Handoff { range, .. }) => {
-                        upgrade::handoff(&mut self.transitions, &head, range)
+                match self.read(worker, &mut ctx, bytes, driver, &mut tail, mode) {
+                    Outcome::Continue => {
+                        tail.handoff(&mut self.transitions, head.input(), head.budget())
                     }
+                    end @ (Outcome::CloseAfter | Outcome::Failed(_)) => end,
                 }
             };
             match outcome {
@@ -280,7 +277,7 @@ where
         scratch: [&mut Vec<u8>; N],
     ) where
         'd: 'w,
-        B: data::raw::Payload<'d>,
+        B: data::Payload<'d>,
         X: conn::Spec<'d, Body = Content<'d, B>, Tag: Default + 'd>,
         for<'mode> reserve::Capacity<HEADER_CAPACITY>:
             TryFrom<&'mode <X::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
@@ -314,7 +311,7 @@ where
     ) -> Drain
     where
         'd: 'w,
-        B: data::raw::Payload<'d>,
+        B: data::Payload<'d>,
         X: conn::Spec<'d, Body = Content<'d, B>, Tag: Default + 'd>,
         for<'mode> reserve::Capacity<HEADER_CAPACITY>:
             TryFrom<&'mode <X::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
@@ -344,8 +341,13 @@ where
             return Drain::Pending;
         }
         if let Ok(raw) = self.transitions.staged_mut() {
-            let _ = raw.finish();
-            return Drain::Pending;
+            match raw.finish() {
+                Ok(()) | Err(machine::FinishError::Finished) => return Drain::Pending,
+                Err(machine::FinishError::Closed) if ctx.pending() == Pending::Present => {
+                    return Drain::Pending;
+                }
+                Err(machine::FinishError::Closed) => {}
+            }
         }
         if self.response.reason.is_some() || self.response.active.is_active() {
             Drain::Pending
@@ -400,7 +402,6 @@ where
         }
         D::cancel_input(&mut self.state, life);
         app.cancel(&mut self.response, life, id);
-        self.state.clear();
         self.recv = Default::default();
         self.receive.discard = 0;
         self.response.reason = None;

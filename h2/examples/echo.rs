@@ -1,4 +1,4 @@
-use clap::{Command, arg, value_parser};
+use clap::{Arg, Command, value_parser};
 use dope::core::dope_sys::io::reactor::event::Report;
 use std::{
     convert::Infallible,
@@ -36,7 +36,7 @@ use sark_h2::server::{
 use sark_http::field::date::Omit;
 use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
 use sark_http::{
-    field::{self, storage::Lower},
+    field::{self, Lower},
     literal,
     payload::response::{self, Static, dispatch, headers::Application, status::Code},
     request,
@@ -191,11 +191,10 @@ struct Output {
     error: Option<io::Error>,
 }
 
-use dope::core::dope_sys::table::token::host;
-use dope::core::driver::retained::flight::Arena;
+use dope::core::ring::{Engine, Spec};
 
 impl Report for Output {
-    type Event = <Arena as host::raw::Drain>::Reported;
+    type Event = <Engine as Spec>::Reported;
 
     fn report(&mut self, event: Self::Event) {
         self.write(format_args!("reclaimed completion: {event:?}"));
@@ -216,18 +215,21 @@ fn write(message: fmt::Arguments<'_>) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    let mut args = Command::new("echo")
+    let Some(port) = Command::new("echo")
         .arg(
-            arg!(--port <PORT>)
+            Arg::new("port")
+                .long("port")
+                .value_name("PORT")
                 .env("PORT")
-                .default_value("18080")
-                .value_parser(value_parser!(u16)),
+                .value_parser(value_parser!(u16))
+                .default_value("18080"),
         )
-        .get_matches();
-    match args.remove_one("port") {
-        Some(port) => run(port).unwrap_or(ExitCode::FAILURE),
-        None => ExitCode::FAILURE,
-    }
+        .get_matches()
+        .remove_one::<u16>("port")
+    else {
+        unreachable!("port")
+    };
+    run(port).unwrap_or(ExitCode::FAILURE)
 }
 
 fn run(port: u16) -> io::Result<ExitCode> {

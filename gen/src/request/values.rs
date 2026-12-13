@@ -1,18 +1,19 @@
 use crate::{
     macros::tokens::local,
+    request::fields,
     runtime::paths::Paths,
     types::{self, lengths},
 };
 
 pub(crate) fn emit_query(
     paths: &Paths,
-    kind: types::ValueKind,
+    kind: Option<types::ValueKind>,
     field: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let ns_core = &paths.core;
     let [input, span, cause] = ["field", "span", "cause"].map(local);
     match kind {
-        types::ValueKind::Bytes => {
+        Some(types::ValueKind::Bytes) => {
             let entry = local("entry");
             quote::quote! {{
                 let #entry = #input.read();
@@ -25,7 +26,7 @@ pub(crate) fn emit_query(
             }}
         }
         _ => {
-            let check = matches!(kind, types::ValueKind::Query);
+            let check = kind.is_none();
             quote::quote! {{
                 ::core::option::Option::Some(
                     #ns_core::request::field::Value::take_query::<#check, _, _, _>(#input)
@@ -39,37 +40,34 @@ pub(crate) fn emit_query(
     }
 }
 
-pub(super) struct FieldSpec {
+pub(super) struct FieldSpec<K = types::ValueKind> {
     pub(super) slot: u16,
     pub(super) variant: proc_macro2::Ident,
     pub(super) ident: proc_macro2::Ident,
     pub(super) bytes: Vec<u8>,
     pub(super) span: proc_macro2::Span,
-    pub(super) kind: types::ValueKind,
+    pub(super) kind: K,
 }
 
-pub(crate) struct FieldPlan {
-    entries: Vec<FieldSpec>,
+pub(super) struct FieldPlan<K = types::ValueKind> {
+    entries: Vec<FieldSpec<K>>,
 }
 
-impl FieldPlan {
-    pub(crate) fn collect<'a>(
-        entries: impl IntoIterator<Item = (&'a proc_macro2::Ident, &'a syn::LitStr, types::ValueKind)>,
-    ) -> syn::Result<Self> {
-        let entries = entries
-            .into_iter()
+impl<K> FieldPlan<K> {
+    pub(super) fn collect(fields: &[fields::Field], kinds: Vec<K>) -> syn::Result<Self> {
+        let entries = fields
+            .iter()
+            .zip(kinds)
             .enumerate()
-            .map(|(idx, (ident, name, kind))| {
-                let slot = match u16::try_from(idx) {
-                    Ok(slot) => slot,
-                    Err(error) => return Err(syn::Error::new_spanned(ident, error)),
-                };
+            .map(|(idx, (field, kind))| {
+                let slot = u16::try_from(idx)
+                    .map_err(|error| syn::Error::new_spanned(&field.ident, error))?;
                 Ok(FieldSpec {
                     slot,
                     variant: quote::format_ident!("S{}", idx),
-                    ident: ident.clone(),
-                    bytes: name.value().into_bytes(),
-                    span: name.span(),
+                    ident: field.ident.clone(),
+                    bytes: field.name.value().into_bytes(),
+                    span: field.name.span(),
                     kind,
                 })
             })
@@ -77,11 +75,13 @@ impl FieldPlan {
         Ok(Self { entries })
     }
 
-    pub(super) fn entries(&self) -> &[FieldSpec] {
+    pub(super) fn entries(&self) -> &[FieldSpec<K>] {
         &self.entries
     }
+}
 
-    pub(crate) fn slots(
+impl FieldPlan {
+    pub(super) fn slots(
         &self,
         paths: &Paths,
         vis: &syn::Visibility,
@@ -193,7 +193,6 @@ impl FieldPlan {
                                 })?
                         }
                     }
-                    types::ValueKind::Query => unreachable!("query"),
                 };
                 quote::quote! { #kind::#slot => {
                     if #v_heads.#ident.is_none() {

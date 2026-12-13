@@ -3,7 +3,7 @@ use core::{iter, mem::MaybeUninit, ops::ControlFlow, task::Poll};
 use crate::block::Initial;
 use o3::{
     buffer::{self, hold, resident, storage},
-    mem::{self, slot},
+    mem::slot,
 };
 use sark_http::field::metadata::section::rules;
 
@@ -24,10 +24,12 @@ mod complete;
 mod control;
 mod frames;
 mod fresh;
-pub mod raw;
+mod ingress;
 mod settings;
 
-type Slot<'a, 'd, R, F, E> = mem::raw::Vacant<'a, event::Event<'d, R, F, E>>;
+pub use ingress::Ingress;
+
+type Slot<'a, 'd, R, F, E> = slot::Vacant<'a, event::Event<'d, R, F, E>, (), slot::Tagged>;
 type Progress<'a, 'd, R, F, E> = Result<ControlFlow<Slot<'a, 'd, R, F, E>>, conn::Error>;
 
 struct Complete;
@@ -38,7 +40,7 @@ impl From<Complete> for frame::Block {
     }
 }
 
-pub(in crate::conn::machine) fn scope<'a, 'd, R, F, A, E, S>(
+fn scope<'a, 'd, R, F, A, E, S>(
     input: &mut input::FrameInput<'d, storage::Shared<resident::State<'d>>>,
     headers: &mut headers::Blocks<F, R>,
     state: &mut state::State<R>,
@@ -54,15 +56,16 @@ where
     E: event::Evidence,
     S: hold::raw::Retain<'d>,
 {
+    let view = buffer::View::new(source);
+    let mut bytes = view.as_slice();
     loop {
-        let bytes = &source.as_ref()[*consumed..];
         let max = state.local.max_frame_size;
         if input.is_ready()
             && input.bytes.is_empty()
             && headers.pending().is_none()
             && let Some((wire, payload)) = bytes.split_first_chunk::<{ frame::HEADER_LEN }>()
         {
-            if let Some((header, payload, _)) = layout::Header::plain_block(wire, payload, max) {
+            if let Some((header, payload, tail)) = layout::Header::plain_block(wire, payload, max) {
                 let stream = header.try_stream().map_err(conn::Error::ParseError)?;
                 event = match admit::handle::<R, F, storage::Shared<resident::State<'d>>, A, E>(
                     header::Input::Borrowed(payload, consumed),
@@ -76,6 +79,7 @@ where
                     ControlFlow::Continue(()) => return Ok(Poll::Ready(())),
                     ControlFlow::Break(event) => event,
                 };
+                bytes = tail;
                 continue;
             } else if wire[3] == numbers::Type::Data as u8 {
                 let header = layout::Header::read(wire).map_err(|error| {
@@ -83,7 +87,7 @@ where
                 })?;
                 let total = frame::HEADER_LEN + header.length.into_usize();
                 if header.length.into_u32() <= max.into_u32() && bytes.len() >= total {
-                    let mut source = input.borrowed(source, budget, *consumed, consumed)?;
+                    let mut source = input.borrowed(&view, budget, bytes, consumed);
                     return state
                         .receive(header, &mut source, event, egress)
                         .map(|()| Poll::Ready(()));
@@ -117,16 +121,15 @@ where
         }
         let count = input.wire_prefix(bytes, max)?;
         let end = *consumed + count.get();
-        let view = buffer::View::new(source)
-            .try_get(*consumed..end)
-            .map_err(hold::Error::from)?;
+        let prefix = view.try_get(*consumed..end).map_err(hold::Error::from)?;
         let mut storage = MaybeUninit::uninit();
         let place = slot::Vacant::new(&mut storage);
-        let owner = view.try_hold(*budget, crate::INGRESS_RETENTION, place)?;
+        let owner = prefix.try_hold(*budget, crate::INGRESS_RETENTION, place)?;
         input
             .push(owner.into_inner())
             .map_err(input::Full::reject)?;
         *consumed = end;
+        bytes = &bytes[count.get()..];
     }
 }
 

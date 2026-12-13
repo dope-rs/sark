@@ -6,8 +6,9 @@ use crate::{
         encoder::{Encoder, pending::Initial},
         requests,
         server::{
-            self, failure,
+            failure,
             lane::Plan,
+            run,
             session::{Timers, retire},
         },
     },
@@ -41,19 +42,12 @@ use sark_http::{
     },
     payload::response::{Method, status},
 };
-use std::{borrow::BorrowMut, convert::Infallible, ops::ControlFlow};
+use std::{borrow::BorrowMut, convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 
-type Buffered<'d, C> = flow::raw::Receiver<
-    'd,
-    C,
-    (),
-    Infallible,
-    admit::Buffered,
-    <C as flow::raw::Buffer<'d>>::Parts,
->;
-type Request<'body, 'd, Q> = (
+type Buffered<'d, C> = flow::Receiver<'d, C, (), Infallible, admit::Buffered>;
+type Request<'d, Q> = (
     <<Q as route::Schema>::Head as request::Projection<Q>>::Data<Bytes>,
-    slot::Occupied<'body, Buffered<'d, <Q as route::Schema>::Body>>,
+    Buffered<'d, <Q as route::Schema>::Body>,
 );
 
 #[derive(Clone, Copy, Debug)]
@@ -62,15 +56,54 @@ pub enum InputWork {
     PollRequired,
 }
 
-pub struct Head<'a, 'scope, 'd, X: Plan<'d, ID>, const ID: u8> {
+pub(in crate::manifold) enum Retirement {
+    Retained,
+    Removed { discard: bool },
+}
+
+pub struct Head<'a, 'scope, 'd, X: Plan<'d, ID>, const ID: u8, Z = ()> {
     pub(in crate::manifold) h3:
         &'a mut manifold::Session<'d, <X::App as Spec<'d>>::Plan, block::Plan>,
-    pub(in crate::manifold) deadline: &'a mut Timers<X::Timers>,
-    pub(in crate::manifold) clock: &'a date::Sampled,
+    pub(in crate::manifold) deadline: &'a mut Timers<'d, X::Timers>,
+    clock: &'a date::Sampled,
     pub(in crate::manifold) life: &'a mut X::Mode,
-    pub(in crate::manifold) conn: &'a mut scope::Access<'scope, 'd, ID, X::Recv>,
+    pub(in crate::manifold) conn: &'a mut scope::Access<'scope, 'd, ID, X::Recv, 1, Z>,
     pub(in crate::manifold) handle: X::Conn,
     pub(in crate::manifold) now: clock::Moment<'d>,
+}
+
+pub(in crate::manifold::server) fn bind<'a, 'scope, 'd, X: Plan<'d, ID>, const ID: u8, Z>(
+    h3: &'a mut manifold::Session<'d, <X::App as Spec<'d>>::Plan, block::Plan>,
+    deadline: &'a mut Timers<'d, X::Timers>,
+    clock: &'a date::Sampled,
+    life: &'a mut X::Mode,
+    conn: &'a mut scope::Access<'scope, 'd, ID, X::Recv, 1, Z>,
+    handle: X::Conn,
+    now: clock::Moment<'d>,
+) -> Head<'a, 'scope, 'd, X::Scoped<'scope, Z>, ID, Z> {
+    Head {
+        h3,
+        deadline,
+        clock,
+        life,
+        conn,
+        handle,
+        now,
+    }
+}
+
+pub(in crate::manifold) fn abort<'d, X: Plan<'d, ID>, const ID: u8>(
+    native: &mut Head<'_, '_, 'd, X, ID>,
+    id: requests::Id,
+    error: Result<ErrorCode, crate::conn::Error>,
+) -> (ErrorCode, life::Outcome) {
+    match error {
+        Ok(code) => (code, Rejected),
+        Err(ref cause) => (
+            failure::response(native.life, native.handle, id, cause),
+            life::Outcome::Cancelled,
+        ),
+    }
 }
 
 impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
@@ -106,7 +139,7 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
 
     pub fn admitted<G>(
         &mut self,
-        input: &server::raw::Input<'_, 'd, X, G, ID, true>,
+        input: &run::Input<'_, 'd, X, G, ID, true>,
         boundary: Boundary,
     ) -> Result<(), ErrorCode>
     where
@@ -130,33 +163,28 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
         Ok(())
     }
 
-    pub fn start<C: flow::raw::Buffer<'d>, G: credit::Origin>(
+    pub fn start<C: flow::Buffer<'d>, G: credit::Origin>(
         &mut self,
-        input: &server::raw::Input<'_, 'd, X, G, ID, true>,
+        input: &run::Input<'_, 'd, X, G, ID, true>,
         length: Option<usize>,
         max: usize,
-        buffers: &server::raw::Buffers<'d>,
+        buffers: &run::Buffers<'d>,
         boundary: Boundary,
     ) -> Result<admit::Start, ErrorCode> {
-        let plan = admit::Plan::new(
-            C::INTAKE.retention(),
-            max,
-            admit::Length::from_option(length),
-        );
-        match plan.try_start(buffers.request.bytes, boundary) {
+        match admit::Plan::try_framed::<C>(length, max, buffers.request.bytes, boundary) {
             Ok(start) => Ok(start),
             Err(error) => {
                 if boundary == Boundary::End {
                     self.input_end(input);
                 }
-                Err(ErrorCode::from(&error))
+                Err(ErrorCode::CODES.body(&error))
             }
         }
     }
 
     pub fn fail_start<'input, const CLOSE: bool, G: credit::Origin>(
         &mut self,
-        root: server::raw::Input<'input, 'd, X, G, ID, true>,
+        root: run::Input<'input, 'd, X, G, ID, true>,
         code: ErrorCode,
     ) {
         let mut root = root.vacant();
@@ -168,7 +196,7 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
         }
     }
 
-    pub fn input_end<G>(&mut self, input: &server::raw::Input<'_, 'd, X, G, ID, true>)
+    pub fn input_end<G>(&mut self, input: &run::Input<'_, 'd, X, G, ID, true>)
     where
         G: credit::Origin,
     {
@@ -207,11 +235,11 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
         )
     }
 
-    pub(in crate::manifold) fn dispatch<'body, 'out, R, S, Q, Storage, const METHOD: u8>(
+    pub(in crate::manifold) fn dispatch<'out, R, S, Q, Storage, const METHOD: u8>(
         &mut self,
         id: requests::Id,
         method: Method,
-        (head, body): Request<'body, 'd, Q>,
+        (head, body): Request<'d, Q>,
         app: &S,
         storage: Storage,
         output: slot::Vacant<'out, Pending<'d, Initial<X::Retention>>>,
@@ -221,52 +249,52 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
             + for<'value> Invoke<
                 'd,
                 S,
-                &'value mut <Q::Body as flow::raw::Codec<'d>>::Output<(), Infallible>,
+                &'value mut <Q::Body as flow::Codec<'d>>::Output<(), Infallible>,
                 Infallible,
             >,
         Storage: StreamSlot<R::Stream<'d>>,
         Q: route::Schema,
-        'd: 'body,
-        Q::Body: flow::raw::Buffer<'d> + 'body,
+        Q::Body: flow::Buffer<'d>,
     {
-        match self
+        if self
             .deadline
             .stage(id.entry(), Transition::ResponseReady, self.now)
+            .is_err()
         {
-            Err(_) => {
-                self.close(ErrorCode::Internal);
+            self.close(ErrorCode::Internal);
+            drop(head);
+            drop(body);
+            return Err(Ok(ErrorCode::Internal));
+        }
+        let mut place = MaybeUninit::uninit();
+        let body = slot::Vacant::new(&mut place).insert(body);
+        match flow::Receiver::complete(body) {
+            Ok(mut value) => {
+                let response = Encoder::<_, _, (), (), METHOD>::new(
+                    self.h3.h3_mut(),
+                    self.conn.send_limit(),
+                    id.target(),
+                    method,
+                    output,
+                    response::State::Complete(life::Outcome::Completed),
+                    (self.clock, self.now.into()),
+                )
+                .dispatch::<R, S, _, Storage>(
+                    head,
+                    BorrowMut::borrow_mut(&mut value),
+                    app,
+                    storage,
+                );
+                drop(value);
+                response
+            }
+            Err(failed) => {
+                let (body, _error) = failed.into_parts();
+                let code = ErrorCode::CODES.reject(Reject::Unavailable);
                 drop(head);
                 drop(body);
-                Err(Ok(ErrorCode::Internal))
+                Err(Ok(code))
             }
-            Ok(_) => match flow::raw::Receiver::complete(body) {
-                Ok(mut value) => {
-                    let response = Encoder::<_, _, (), (), METHOD>::new(
-                        self.h3.h3_mut(),
-                        self.conn.send_limit(),
-                        id.target(),
-                        method,
-                        output,
-                        response::State::Complete(life::Outcome::Completed),
-                        (self.clock, self.now.into()),
-                    )
-                    .dispatch::<R, S, _, Storage>(
-                        head,
-                        BorrowMut::borrow_mut(&mut value),
-                        app,
-                        storage,
-                    );
-                    drop(value);
-                    response
-                }
-                Err(failed) => {
-                    let (body, _error) = failed.into_parts();
-                    let code = ErrorCode::from(Reject::Unavailable);
-                    drop(head);
-                    drop(body);
-                    Err(Ok(code))
-                }
-            },
         }
     }
 
@@ -316,39 +344,46 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
         id: requests::Id,
         resident: Handle<'scope>,
         code: ErrorCode,
+        outcome: life::Outcome,
     ) {
         use crate::manifold::owners::Projection;
 
         Projection::new(self.life, self.handle).reset_bound(self.conn, resident, code);
-        self.retired(id, false);
+        self.retired(id, Retirement::Removed { discard: false }, outcome);
     }
 
-    pub(in crate::manifold) fn retired(&mut self, id: requests::Id, retained: bool) {
+    pub(in crate::manifold) fn retired(
+        &mut self,
+        id: requests::Id,
+        fate: Retirement,
+        outcome: life::Outcome,
+    ) {
         use sark_core::life::exchange::Id;
 
-        let retired = if retained {
-            retire::retained(self.deadline, id, self.now)
-        } else {
-            retire::removed(self.h3, self.deadline, self.now, self.conn, id, false)
+        let retired = match fate {
+            Retirement::Retained => retire::retained(self.deadline, id, self.now),
+            Retirement::Removed { discard } => {
+                retire::removed(self.h3, self.deadline, self.now, self.conn, id, discard)
+            }
         };
-        Id::new(self.handle, id.stream_id()).retire(self.life, Rejected);
+        Id::new(self.handle, id.stream_id()).retire(self.life, outcome);
         if let Err(code) = retired {
             self.close(code);
         }
     }
 
-    pub(in crate::manifold) fn send<'pending>(
+    pub(in crate::manifold) fn send(
         &mut self,
-        owner: Staged<'pending, 'd, X::Retention>,
+        owner: &mut Pending<'d, Initial<X::Retention>>,
         id: requests::Id,
-    ) -> Result<ControlFlow<Staged<'pending, 'd, X::Retention>, response::State>, ErrorCode> {
+    ) -> Result<ControlFlow<(), response::State>, ErrorCode> {
         use life::exchange::Id;
         let flow = Id::new(self.handle, id.stream_id());
         let sent = sealed::send::<X::Retention, _>(owner, self.h3.h3_mut(), id.target())
             .map_err(|error| failure::response(self.life, self.handle, id, &error))?;
         use sealed::Admission;
         let (initial, charge) = match sent {
-            Admission::Held(owner) => return Ok(ControlFlow::Break(owner)),
+            Admission::Held => return Ok(ControlFlow::Break(())),
             Admission::Written(initial, charge) => (initial, charge),
             Admission::Cancelled => {
                 return Ok(ControlFlow::Continue(response::State::Complete(
@@ -356,7 +391,7 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
                 )));
             }
         };
-        let state = initial.into_inner().committed(charge, self.life, flow);
+        let state = initial.committed(charge, self.life, flow);
         if matches!(state, response::State::Streaming) {
             self.deadline
                 .stage(id.entry(), Transition::ResponseCommitted, self.now)

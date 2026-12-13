@@ -1,13 +1,13 @@
 use std::{cell::Cell, task::Poll};
 
 use dope::core::driver::route::KeyTag;
-use dope::core::executor::task::context::wake::RootWaker;
-use dope::core::executor::task::{self, context};
 use dope::core::io::transfer::Length as _;
 use dope::manifold::network::conn::pool::send;
 use dope::manifold::network::listener::conn;
 use dope::manifold::network::wire::{Identity, terminal};
 use dope_fiber::net::{self, server};
+use dope_fiber::task::context::wake::RootWaker;
+use dope_fiber::task::{self, context};
 use o3::buffer::write::consume::Consume as _;
 use sark_grpc::client::manifold;
 use sark_h2::frame::{Ack, controls::Settings, numbers::ParseError, payload::Payload};
@@ -140,6 +140,20 @@ impl<'scope, 'w, 'd> Peer<'scope, 'w, 'd> {
             }
         })
     }
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Payload,
+    Http,
+    Media,
+    Trailers,
+    Override,
+    Status,
+    Flag,
+    Partial,
+    Reset,
+    Compression,
 }
 
 #[derive(Clone, Copy, Debug)]

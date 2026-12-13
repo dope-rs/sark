@@ -12,7 +12,6 @@ pub(super) const fn is_pressure(error: &decoder::Error) -> bool {
             | decoder::Error::PoolEmpty
             | decoder::Error::Lower(
                 lower::Error::Plain(_)
-                    | lower::Error::Layout(_)
                     | lower::Error::Prefix(_, _)
                     | lower::Error::Capacity { .. }
                     | lower::Error::Scratch(_)

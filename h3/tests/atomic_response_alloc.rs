@@ -49,14 +49,7 @@ fn stop_allocates_nothing() {
         );
         let released = Receive::new(&mut conn)
             .stop(target, None, Code::from_u16(0x10))
-            .map_err(|(error, charge)| {
-                (
-                    error,
-                    charge.logical_bytes,
-                    charge.resident_bytes,
-                    charge.owners,
-                )
-            })
+            .map_err(|(error, charge)| (error, charge.logical, charge.resident, charge.owners))
             .expect("peer stop must release indexed target writes");
         assert_eq!(released.owners, 4);
     });

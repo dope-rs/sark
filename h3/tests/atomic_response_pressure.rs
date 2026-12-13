@@ -1,5 +1,10 @@
-use crate::common::{atomic::Setup, conn::bridge::Pair};
-use sark_http::field::metadata::block;
+use crate::common::{
+    atomic::Setup,
+    conn::{bridge::Pair, build::Fields as _, next_event},
+    field::entry,
+    message::promise::Authority,
+};
+use sark_http::{field::metadata::block, literal};
 
 pub mod common;
 
@@ -7,9 +12,14 @@ use dope_quic::conn::life::options::{Config, Options};
 
 use dope_quic::{conn::stream::SendOutcome, errors::Code, stream::send, wire::stream::Id};
 use o3::buffer::hold;
-use sark_core::manifold::stream::Boundary;
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::{
-    conn::{Error, io::Send, options},
+    conn::{
+        Connection, Error,
+        event::Event,
+        io::{Receive, Send},
+        options,
+    },
     link::Flush,
     manifold::Session,
 };
@@ -26,11 +36,11 @@ fn reserves_critical_slot() {
     }
     assert_eq!(
         Send::new(&mut conn).owned(Id::ZERO, vec![0x42], Boundary::More),
-        Err(Error::QueueRegular {
-            queued: 15,
-            additional: 1,
+        Err(Error::QueueRegular(Full {
+            used: 15,
+            added: 1,
             limit: 15,
-        }),
+        })),
         "regular output must not consume the critical slot"
     );
 
@@ -87,6 +97,55 @@ fn critical_bypasses_block() {
 }
 
 #[test]
+fn reply_after_reuse() {
+    let mut config = options::Config::default();
+    config.streams.capacity = 1;
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("server");
+    let id = Id::ZERO;
+    Receive::new(&mut conn)
+        .append(id, Authority.try_headers().expect("request"), Boundary::End)
+        .expect("complete request");
+    assert!(matches!(
+        next_event(&mut conn).expect("request HEADERS"),
+        Some(Event::Headers { message, .. }) if message.boundary() == Boundary::End
+    ));
+    let head = Send::new(&mut conn)
+        .headers(id, [literal!(entry(b":status", b"200"))], Boundary::More)
+        .expect("response HEADERS");
+    let next = Id::new(4096).expect("same ordinal slot");
+    Receive::new(&mut conn)
+        .append(next, &[], Boundary::More)
+        .expect("ingress capacity reused before reply drains");
+    Send::new(&mut conn)
+        .owned(id, b"body".to_vec(), Boundary::End)
+        .expect("later DATA");
+    let charge = head
+        .try_add(hold::Charge::from_owner(4, 4))
+        .expect("charge");
+    assert_eq!(conn.retained(id), Ok(charge));
+    assert!(conn.retained(next).expect("independent owner").is_empty());
+    let control = Id::new(3).expect("control stream");
+    conn.control().open(control).expect("critical lane");
+    assert_eq!(
+        Receive::new(&mut conn).stop(id, None, Code::ZERO),
+        Ok(charge)
+    );
+    assert!(conn.retained(id).expect("released reply").is_empty());
+    let write = conn
+        .events()
+        .poll_write()
+        .expect("output")
+        .expect("control");
+    assert_eq!(write.stream_id(), control);
+    assert!(
+        conn.events()
+            .poll_write()
+            .expect("discarded reply")
+            .is_none()
+    );
+}
+
+#[test]
 fn blocked_keeps_owner() {
     let mut options = Config::from(Pair::try_config().expect("QUIC configuration"));
     options.streams.max_send_resident = 4;
@@ -131,11 +190,11 @@ fn blocked_keeps_owner() {
         assert!(h3.h3().retained(other).expect("retained charge").is_empty());
         assert_eq!(
             h3.send().owned(other, b"x".to_vec(), Boundary::More),
-            Err(Error::BudgetWire {
-                retained: 6,
-                additional: 3,
+            Err(Error::BudgetWire(Full {
+                used: 6,
+                added: 3,
                 limit: 7
-            }),
+            })),
             "a popped but unaccepted owner must remain charged"
         );
         scope

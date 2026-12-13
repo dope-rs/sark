@@ -33,7 +33,7 @@ impl<M: release::Mode> Initial<M> {
     }
 
     pub(in crate::manifold) fn committed<C: Copy, O>(
-        self,
+        &self,
         charge: M::Projection,
         life: &mut O,
         flow: exchange::Id<C, stream::Id>,
@@ -52,7 +52,10 @@ impl<M: release::Mode> Initial<M> {
                 linked: self.linked.into(),
             });
         }
-        self.state
+        match self.state {
+            response::State::Complete(outcome) => response::State::Complete(outcome),
+            response::State::Streaming => response::State::Streaming,
+        }
     }
 }
 

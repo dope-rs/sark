@@ -9,7 +9,7 @@ use crate::common::{
     field::entry,
     message::promise::Authority,
     qpack,
-    qpack::{Generated, Wire as _},
+    qpack::{Generated, wire::Wire},
 };
 pub mod common;
 
@@ -78,6 +78,27 @@ fn split_static_group() {
     let field = Entry::new(name, value);
     let exact = encoder.encode_for(4, [field]).expect("indexed field");
     assert_eq!(exact.lines(), [0xff, 12]);
+    let last = literal!(entry(b"x-xss-protection", b"1; mode=block"));
+    let first = literal!(entry(b":status", b"100"));
+    let short = encoder.encode_for(8, [last]).expect("short static index");
+    let long = encoder.encode_for(12, [first]).expect("saturated prefix");
+    assert_eq!(short.lines(), [0xfe]);
+    assert_eq!(long.lines(), [0xff, 0]);
+}
+
+#[test]
+fn static_growth_retry() {
+    let mut encoder = Encoder::new();
+    let field = literal!(entry(b":status", b"200"));
+    let mut output = Vec::with_capacity(6);
+    output.extend_from_slice(b"prefix");
+    assert_eq!(
+        Tracker::fail_after(0, || encoder.encode(0, [field], &mut output)),
+        Err(encoder::Error::Allocation(o3::alloc::Error::Exhausted))
+    );
+    assert_eq!(output, b"prefix");
+    encoder.encode(0, [field], &mut output).expect("retry");
+    assert_eq!(output, b"prefix\x00\x00\xd9");
 }
 
 #[test]
@@ -395,9 +416,7 @@ fn reserved_frames() {
 #[test]
 fn discarded_value_grammar() {
     for encoding in [Encoding::Plain, Encoding::Huffman] {
-        let block = encoding.bad_literal().expect("invalid literal fixture");
-        let mut wire = Vec::new();
-        Payload::encode(frame::TYPE_HEADERS, &block, &mut wire).expect("headers");
+        let Wire(wire) = Wire::try_bad(encoding).expect("invalid literal fixture");
         let mut conn: Connection<'_, rules::Discard, rules::RejectPush, block::Plan> =
             plan::Config::new(Default::default())
                 .expect("plan")

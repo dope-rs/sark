@@ -91,18 +91,27 @@ pub(super) fn extras<'source, 'spec>(
     let fn_types = (!declared).then(|| quote!(#(#decls,)*));
     let fn_drv = (!(declared && matches!(spec.driver, Driver::Present))).then(|| quote!('d,));
     let routes = &source.schema.routes;
-    let (futures, makers) = exec.producers();
-    let makers = makers.collect::<Vec<_>>();
-    let (out_ty, bound_ty): (Vec<_>, Vec<_>) = exec
-        .outputs()
-        .map(|inline| (&inline.output, &inline.bound))
-        .unzip();
-    let prod_p = infer.then(|| {
-        quote!(
-            #(#futures,)* #(#makers,)* #(#out_ty, #bound_ty,)*
+    let active = !exec.fibers().is_empty();
+    let (prod_p, prod_arg, out_mark) = if infer {
+        let (futures, makers) = exec.producers();
+        let arg = active.then(|| {
+            let makers = makers.clone();
+            quote!(#v_makers: (#(#makers,)*),)
+        });
+        let (out_ty, bound_ty): (Vec<_>, Vec<_>) = exec
+            .outputs()
+            .map(|inline| (&inline.output, &inline.bound))
+            .unzip();
+        let params = quote!(#(#futures,)* #(#makers,)* #(#out_ty, #bound_ty,)*);
+        (
+            Some(params),
+            arg,
+            quote!(fn() -> (#(#out_ty,)* #(#bound_ty,)*),),
         )
-    });
-    let prod_arg = (infer && !makers.is_empty()).then(|| quote!(#v_makers: (#(#makers,)*),));
+    } else {
+        let inferred = iter::repeat_n(quote!(_, _), exec.outputs().count());
+        (None, None, quote!(fn() -> (#(#inferred,)*),))
+    };
     let branded = plan.has_tasks(exec);
     let brand = branded.then(|| {
         quote!(
@@ -116,9 +125,9 @@ pub(super) fn extras<'source, 'spec>(
                 #v_config.capacity().min(u32::MAX as usize) as u32,
             );
             #counts
-            let #v_tasks = #ns_fiber::dope::core::executor::task::storage::fixed::Slab::try_with(#v_tasks)
+            let #v_tasks = #ns_fiber::dope_fiber::task::storage::fixed::Slab::try_with(#v_tasks)
                 .map_err(#ns_h1::server::listener::bind::Error::Allocation)?;
-            let #v_tasks = #ns_fiber::dope::core::executor::task::storage::Scope::new(#v_tasks, #v_brand);
+            let #v_tasks = #ns_fiber::dope_fiber::task::storage::Scope::new(#v_tasks, #v_brand);
         }
     });
     let duplex = plan.source.duplex.state();
@@ -219,13 +228,7 @@ pub(super) fn extras<'source, 'spec>(
         #g_d: #ns_h1::server::deadline::policies::Policy<'d,#g_id>,
         #mode_b
     };
-    let time_i = (!exec.fibers().is_empty()).then(|| quote!(#f_time: #n_bind.timer(),));
-    let out_mark = if infer {
-        quote!(fn() -> (#(#out_ty,)* #(#bound_ty,)*),)
-    } else {
-        let inferred = iter::repeat_n(quote!(_, _), out_ty.len());
-        quote!(fn() -> (#(#inferred,)*),)
-    };
+    let time_i = active.then(|| quote!(#f_time: #n_bind.timer(),));
     let create = quote! {
         #schema
         #unpack

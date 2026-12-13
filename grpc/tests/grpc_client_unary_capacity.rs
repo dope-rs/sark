@@ -1,3 +1,4 @@
+use crate::common::Probe as _;
 pub mod common;
 
 use common::{
@@ -7,9 +8,9 @@ use common::{
         native::{DEFAULT_SETTINGS, Peer},
     },
 };
-use dope::core::{executor::task::Task, io::socket::Listener};
-use dope_test::fibers::TEST;
-use prost::bytes::Buf as _;
+use dope::core::io::socket::Listener;
+use dope_fiber::task::Task;
+use dope_test::turn::TEST;
 use sark_grpc::{
     client::config::{Input, Limits},
     encode::Bytes,
@@ -40,12 +41,8 @@ fn consumed_payload_blocks() {
                 assert!(TEST.poll_once(finish.as_mut()).await.is_none());
                 while !peer.next(|frame| matches!(frame, Payload::Headers(head) if head.stream_id().into_u32() == 3)).await {}
                 peer.write(b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x0a\0\0\0\0\0\x01\0\0\0\0\x05first\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010").await;
-                let held = first.recv_raw().await.expect("first completion").into_payload().expect("first payload");
-                {
-                    let mut cursor = held.cursor();
-                    assert_eq!(cursor.remaining(), 5);
-                    for byte in b"first" { assert_eq!(cursor.get_u8(), *byte); }
-                }
+                let held = first.recv_raw().await.expect("first completion").into_decoded(&mut Bytes).expect("first payload");
+                assert!(held.matches(b"first"));
                 peer.write(b"\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x0b\0\0\0\0\0\x03\0\0\0\0\x06second\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010").await;
                 drop(peer);
                 assert!(TEST.poll_once(finish.as_mut()).await.is_none());

@@ -1,7 +1,11 @@
-use std::{convert::Infallible, fmt, pin};
+use std::{fmt, pin};
 
 use crate::{
-    conn::{Error, outputs::transfer::listener},
+    Key,
+    conn::{
+        Error,
+        outputs::{self, transfer::listener},
+    },
     frame::numbers,
     server::{
         app::{self, link},
@@ -12,9 +16,8 @@ use crate::{
             input,
             output::{self, End},
         },
-        task::{self, Transport, response::Deadline, timers},
+        task::{Transport, response::Deadline, run, timers},
     },
-    stream::{self, Key},
 };
 use dope::{
     core::driver::{self, route::Identity, schedule::clock},
@@ -31,7 +34,6 @@ use dope::{
     },
     net::link::egress::data,
 };
-use o3::{buffer::segments, mem};
 use sark_core::{
     deadline::control::{self, State as _},
     life::session::report::{Report, Scope},
@@ -79,8 +81,7 @@ where
     M: Transport<'d, ID>,
     D: timers::Policy<'d>,
     'd: 'w,
-    B: data::raw::Payload<'d>,
-    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<B>,
+    B: data::Payload<'d> + outputs::Carry<'d>,
 {
     let end = match error {
         Some((code, cause)) => {
@@ -117,8 +118,7 @@ fn fail<'d, 'w, ID, A, W, P, M, D, B>(
     M: Transport<'d, ID>,
     D: timers::Policy<'d>,
     'd: 'w,
-    B: data::raw::Payload<'d>,
-    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<B>,
+    B: data::Payload<'d> + outputs::Carry<'d>,
 {
     let this = host.project();
     let close = match error.connection() {
@@ -152,7 +152,7 @@ pub(super) fn turn<'s, 'w, 'd, const TIMEOUT: bool, ID, A, W, P, M, D, B>(
     state: &mut State<'d, ID, A, D>,
     conn: &mut Context<'_, 'w, 'd, ID, A, W, B, M>,
     driver: &mut driver::Local<'d>,
-    mut source: Option<&mut input::raw::Source<'s, 'w, 'd, W, ID::Path>>,
+    mut source: Option<&mut input::Source<'s, 'w, 'd, W, ID::Path>>,
     mut egress: schedule::Egress,
 ) -> handler::Timeout<'d>
 where
@@ -164,8 +164,7 @@ where
     M: Transport<'d, ID>,
     D: timers::Policy<'d, State: control::State<'d, Key, Due: Into<A::Due>>>,
     'd: 'w,
-    B: data::raw::Payload<'d>,
-    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<B>,
+    B: data::Payload<'d> + outputs::Carry<'d>,
 {
     if TIMEOUT && !D::ENABLED && !A::TIMING {
         return handler::Timeout::Discard;
@@ -192,16 +191,16 @@ where
     let mut drive = |router: pin::Pin<&mut A>,
                      app: &mut A::State,
                      native: &mut Carrier<'d, ID, A>,
-                     source: Option<&mut input::raw::Source<'s, 'w, 'd, W, ID::Path>>,
+                     source: Option<&mut input::Source<'s, 'w, 'd, W, ID::Path>>,
                      driver: &mut driver::Local<'d>,
-                     view: &mut control::Project<'_, 'd, M, D::State, stream::Key>,
+                     view: &mut control::Project<'_, 'd, M, D::State, crate::Key>,
                      fault: &mut P,
                      egress| {
         router.drive::<W, Timed<'_, 'd, ID, A, P, M, D>>(
             app,
-            input::raw::Ingress::new((native, source)),
+            input::Ingress::new((native, source)),
             this.execution,
-            task::raw::Turn {
+            run::Turn {
                 owner: id,
                 work,
                 now,
@@ -234,7 +233,7 @@ where
         ),
         _ => Ok(drain::Progress::default()),
     };
-    if source.as_deref().is_some_and(input::raw::Source::is_failed) {
+    if source.as_deref().is_some_and(input::Source::is_failed) {
         return handler::Timeout::Discard;
     }
     if let Err(error) = &result
@@ -354,7 +353,7 @@ where
     } else {
         None
     };
-    if matches!(expiry, Deadline::Expired | Deadline::Wake) {
+    if matches!(expiry, Deadline::Expired | Deadline::Wake) && !resume {
         wake.wake();
     }
     if !A::ARM_AFTER_FLUSH

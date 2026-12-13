@@ -1,5 +1,6 @@
 use common::protocol::{
     Session,
+    conn::{Control, Controls},
     session::{Frame, Wire},
 };
 use sark_h2::{conn::event::Event, frame::numbers::Limit};
@@ -65,6 +66,20 @@ fn padding_resets_stream() {
     .expect("open GET stream");
     Session::new(&mut conn).assert_event();
     conn.consume(usize::MAX);
+    let before = conn.state().flow().recv_window().value();
+    Session::new(&mut conn).assert_feed(Frame::new(1, b"x").try_padded(Boundary::More, 2));
+    assert!(matches!(
+        Session::new(&mut conn).try_event(),
+        Ok(Some(Event::Data { data, boundary: Boundary::More, .. }))
+            if data.chunks().flatten().eq(b"x".iter())
+    ));
+    assert_eq!(conn.state().flow().recv_window().value(), before - 4);
+    assert_eq!(
+        conn.protocol().output().0,
+        Control::new(1).try_window(4).expect("stream refund")
+    );
+    conn.consume(usize::MAX);
+    Controls::assert_ack(&mut conn);
     let conn_old = conn.state().flow().recv_window().value();
     Session::new(&mut conn).assert_feed(Frame::new(1, b"x").try_padded(Boundary::More, 2));
 

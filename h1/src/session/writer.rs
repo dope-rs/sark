@@ -1,20 +1,14 @@
 use crate::{
     Egress,
-    session::{BodySlot, Completion, Flow, Slot, output},
-    wire::{head::Connection, parsing},
+    session::{BodySlot, Slot, output},
+    wire::{self, head::Connection, parsing},
 };
 use core::ops::ControlFlow;
-use dope::manifold::network::conn::setup::Native;
-use dope::{
-    core::driver::route::Identity,
-    manifold::network::{
-        conn::egress::{self, exec},
-        listener::conn::{self, write},
-        wire,
-    },
-    net::link::egress::data,
+use dope::manifold::network::{
+    conn::egress,
+    listener::conn::{self, write},
 };
-use o3::{buffer::hold, mem};
+use o3::buffer::{hold, resident::bound};
 use sark_core::life::{
     self, exchange,
     response::{Capture, Record},
@@ -29,20 +23,27 @@ pub(super) fn reject<'d, C: Copy, L: sequence::Mode<C>, const HEAD: bool>(
     life: &mut L,
     exchange: exchange::Id<C, u64>,
     reason: parsing::Rejection<'d>,
-    deferred: &mut Option<fixed::Body<'d>>,
-) {
+) -> parsing::Reason<'d> {
+    let result = match reason {
+        parsing::Rejection::Close(reason) => Ok(reason),
+        parsing::Rejection::Decode(cause) => {
+            life.observe(life::Event::InputFailed { exchange, cause });
+            Ok(wire::Failure::Route(cause).reason())
+        }
+        parsing::Rejection::Failed(cause) => Err(cause),
+    };
     if HEAD {
         life.reject(exchange);
     } else {
         exchange.retire(life, life::Outcome::Rejected);
     }
-    *deferred = Some(match reason {
-        parsing::Rejection::Close(reason) => reason,
-        parsing::Rejection::Failed(cause) => {
+    match result {
+        Ok(reason) => reason,
+        Err(cause) => {
             life.diagnostic(&cause);
-            cause.body()
+            cause.reason()
         }
-    });
+    }
 }
 
 pub(super) fn copied<C: Copy, L: sequence::Mode<C>>(
@@ -88,30 +89,20 @@ pub(super) fn commit_bytes<C: Copy, L: sequence::Mode<C>>(
     }
 }
 
-pub(super) fn publish<'turn, 'd, ID, W, B, M, const MEASURED: bool, L>(
-    native: BodySlot<
-        '_,
-        'turn,
-        '_,
-        '_,
-        'd,
-        conn::Bundle<'d, ID, W, B, L::TransportTag, M, impl Native<'d>>,
-        MEASURED,
-    >,
+pub(super) fn publish<'turn, 'd, X, G, L, const COUNT: usize>(
+    native: BodySlot<'_, 'turn, '_, '_, 'd, X, G, COUNT>,
     life: &mut L,
     session: &mut L::Session,
-    id: conn::Id<'d, ID>,
+    id: conn::Id<'d, X::Id>,
     connect: Connection,
 ) -> Result<(), egress::Failure>
 where
-    ID: Identity,
-    W: wire::Spec + 'd,
-    B: data::raw::Payload<'d>,
-    M: exec::Mode,
-    L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
+    X: conn::Spec<'d, Tag: Default + 'd>,
+    G: bound::Bound,
+    L: sequence::Mode<conn::Id<'d, X::Id>, TransportTag = X::Tag>,
 {
     let sent = life.staged_tag(session, id);
-    let result = write::raw::Staged::try_publish(native, sent.unwrap_or_default(), connect.into());
+    let result = write::Staged::try_publish(native, sent.unwrap_or_default(), connect.into());
     if let Some(tag) = sent
         && let Some((exchange, charge)) = life.transport(id, tag)
     {
@@ -135,7 +126,7 @@ pub(super) fn retire<K: Copy, L: sequence::Mode<K>, S>(
 }
 
 pub struct Writer<'a, 'd, A, S, C> {
-    pub output: &'a mut output::raw::Response<'d, A, S>,
+    pub output: &'a mut output::Response<'d, A, S>,
     pub capture: C,
     pub connection: Connection,
     pub checkpoint: usize,
@@ -143,17 +134,10 @@ pub struct Writer<'a, 'd, A, S, C> {
 }
 
 impl<'d, A, S, C> Writer<'_, 'd, A, S, C> {
-    pub fn batch_step<'turn, 'a, 'w, ID, W, B, K, M>(
+    pub fn batch_step<X: conn::Spec<'d>, G: bound::Bound>(
         &mut self,
-        output: &Egress<'turn, 'a, 'w, 'd, ID, W, B, K, M, impl Native<'d>>,
-    ) -> ControlFlow<()>
-    where
-        ID: Identity,
-        W: wire::Spec + 'd,
-        B: data::raw::Payload<'d>,
-        K: Copy,
-        M: exec::Mode,
-    {
+        output: &Egress<'_, '_, '_, 'd, X, G>,
+    ) -> ControlFlow<()> {
         let written = output.written().into_usize();
         if self.remaining == 0
             || self.connection == Connection::Close
@@ -165,45 +149,36 @@ impl<'d, A, S, C> Writer<'_, 'd, A, S, C> {
         ControlFlow::Continue(())
     }
 
-    pub(super) fn rewind<'turn, ID, W, B, K, M>(
+    pub(super) fn rewind<X: conn::Spec<'d>, G: bound::Bound>(
         &mut self,
-        native: &mut Egress<'turn, '_, '_, 'd, ID, W, B, K, M, impl Native<'d>>,
+        native: &mut Egress<'_, '_, '_, 'd, X, G>,
     ) where
-        ID: Identity,
-        W: wire::Spec + 'd,
-        B: data::raw::Payload<'d>,
-        K: Copy,
-        M: exec::Mode,
         C: Default,
     {
         native.truncate(self.checkpoint);
         self.capture = C::default();
     }
 
-    pub(super) fn finish_fixed<'turn, ID, W, B, M, L>(
+    pub(super) fn finish_fixed<'turn, X, G, L>(
         &mut self,
-        native: Slot<'_, 'turn, '_, '_, 'd, ID, W, B, L::TransportTag, M, impl Native<'d>>,
+        native: Slot<'_, 'turn, '_, '_, 'd, X, G>,
         body: fixed::Body<'d>,
         life: &mut L,
-        id: conn::Id<'d, ID>,
-    ) -> Completion<'turn, 'd>
+        id: conn::Id<'d, X::Id>,
+        end: Connection,
+    ) -> Result<(), egress::Failure>
     where
-        ID: Identity,
-        W: wire::Spec + 'd,
-        B: data::raw::Payload<'d>,
-        fixed::Body<'d>: mem::raw::Convert<B>,
-        M: exec::Mode,
-        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
+        X: conn::Spec<'d, Tag: Default + 'd>,
+        G: bound::Bound,
+        &'d [u8]: Into<X::Body>,
+        L: sequence::Mode<conn::Id<'d, X::Id>, Session = S, Response = C, TransportTag = X::Tag>,
     {
         if body.is_empty() {
-            drop(write::raw::Turn::finish(native, self.connection.into()));
-            Ok(Ok(Flow::Continue))
+            drop(write::Turn::finish(native, end.into()));
+            Ok(())
         } else {
-            let native = write::raw::Turn::stage(native, body);
-            Ok(
-                publish(native, life, &mut self.output.session, id, self.connection)
-                    .map(|()| Flow::Continue),
-            )
+            let native = write::Turn::stage(native, body.as_slice());
+            publish(native, life, &mut self.output.session, id, end)
         }
     }
 }

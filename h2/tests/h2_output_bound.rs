@@ -20,49 +20,12 @@ use common::{
 };
 
 #[test]
-fn rejects_oversized_owner() {
-    let pair = Pair::bind().expect("H2 output-bound harness");
-    let bind = pair.addr();
-    pair.run(
-        move |context, listener| {
-            let calls = Cell::new(0);
-            session::try_serve(
-                body::try_plan(body::LIMITS, bind).expect("H2 server plan"),
-                service::Route::<_, bound::AtMost<0>>::new(Oversized(&calls)),
-                context,
-                listener,
-            )
-            .expect("H2 server resources");
-            assert_eq!(calls.get(), 1);
-            Ok::<(), Infallible>(())
-        },
-        |address| {
-            let mut socket = address
-                .try_connect(Duration::from_secs(3))
-                .expect("H2 peer connection");
-            let mut client = Connection::<Response>::try_new().expect("H2 client");
-            client
-                .try_request(b"/bound", b"0", Boundary::End)
-                .expect("request oversized response");
-            client.try_flush(&mut socket).expect("H2 peer flush");
-            let mut response = Vec::new();
-            socket
-                .read_to_end(&mut response)
-                .expect("rejected connection closes");
-            let _ = client
-                .ingress()
-                .ingest(&response)
-                .expect("response ingress");
-            while let Some(event) = Session::new(&mut client).try_event().expect("decode input") {
-                assert!(!matches!(&event, Event::Data { .. }), "rejected owner data");
-            }
-        },
-    )
-    .expect("rejected output-bound E2E");
+fn output_admission() {
+    check_output::<0>();
+    check_output::<LENGTH>();
 }
 
-#[test]
-fn accepts_bounded_owner() {
+fn check_output<const N: usize>() {
     let pair = Pair::bind().expect("H2 output-bound harness");
     let bind = pair.addr();
     pair.run(
@@ -70,7 +33,7 @@ fn accepts_bounded_owner() {
             let calls = Cell::new(0);
             session::try_serve(
                 body::try_plan(body::LIMITS, bind).expect("H2 server plan"),
-                service::Route::<_, bound::AtMost<LENGTH>>::new(Oversized(&calls)),
+                service::Route::<_, bound::AtMost<N>>::new(Oversized(&calls)),
                 context,
                 listener,
             )
@@ -87,15 +50,29 @@ fn accepts_bounded_owner() {
                 .try_request(b"/bound", b"0", Boundary::End)
                 .expect("request bounded response");
             client.try_flush(&mut socket).expect("H2 peer flush");
-            assert_eq!(
-                client
-                    .try_read(&mut socket, stream)
-                    .expect("H2 response body"),
-                vec![b'x'; LENGTH]
-            );
+            if N == LENGTH {
+                assert_eq!(
+                    client
+                        .try_read(&mut socket, stream)
+                        .expect("H2 response body"),
+                    vec![b'x'; LENGTH]
+                );
+                return;
+            }
+            let mut response = Vec::new();
+            socket
+                .read_to_end(&mut response)
+                .expect("rejected connection closes");
+            let _ = client
+                .ingress()
+                .ingest(&response)
+                .expect("response ingress");
+            while let Some(event) = Session::new(&mut client).try_event().expect("decode input") {
+                assert!(!matches!(&event, Event::Data { .. }), "rejected owner data");
+            }
         },
     )
-    .expect("accepted output-bound E2E");
+    .expect("H2 output bound");
 }
 
 #[test]

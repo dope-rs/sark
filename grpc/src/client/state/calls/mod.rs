@@ -1,9 +1,15 @@
 use dope::core::driver::schedule::ready::wake::table;
-use std::ops::ControlFlow;
+use std::{cell::Cell, ops::ControlFlow};
 
 use o3::{
     buffer::storage,
-    depot::{self, arena::linked::fifo, map::keyed::exact::phase, queue::indexed::lanes::entry},
+    depot::{
+        map::keyed::exact::{self, phase},
+        queue::{
+            indexed::lanes::{self, entry},
+            pool,
+        },
+    },
 };
 use sark_core::manifold::{
     schedule::{self, LANES},
@@ -12,7 +18,6 @@ use sark_core::manifold::{
 use sark_h2::{
     conn::{self, machine::streams},
     frame::numbers::ErrorCode,
-    stream,
 };
 
 use crate::{
@@ -28,6 +33,8 @@ use sark_http::payload::response::status;
 mod sealed;
 pub(in crate::client) use sealed::Record;
 
+type Requests = pool::Lanes<Pending>;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(in crate::client) enum ResponseMode {
     Unary,
@@ -35,7 +42,7 @@ pub(in crate::client) enum ResponseMode {
 }
 
 /// The sole destination for a call's response lifetime.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::client) enum Target {
     Unary(receive::UnaryKey),
     Streaming(receive::StreamKey),
@@ -65,39 +72,43 @@ pub(in crate::client) struct Response<'d> {
 }
 
 pub(in crate::client) fn cancel<'d>(
-    entry: entry::raw::Slot<'_, stream::Key, Record<'d>, LANES, phase::Occupied>,
-    requests: &depot::raw::Arena<Pending>,
+    entry: entry::raw::Slot<'_, crate::Key, Record<'d>, LANES, phase::Occupied>,
+    requests: lanes::Position<'_, Requests>,
     conn: &mut Connection<'d>,
 ) -> Option<Response<'d>> {
-    conn.cancel(entry.key(), ErrorCode::Cancel);
-    let mut record = entry.remove();
-    sealed::clear(&mut record, requests);
+    let key = entry.key();
+    conn.cancel(key, ErrorCode::Cancel);
+    let pending = entry.lane().is_some();
+    let record = entry.remove();
+    if pending {
+        requests.lane().clear();
+    }
     record.response
 }
 
 pub(in crate::client) fn finish<'d>(
-    mut entry: entry::raw::Slot<'_, stream::Key, Record<'d>, LANES, phase::Occupied>,
+    mut entry: entry::raw::Slot<'_, crate::Key, Record<'d>, LANES, phase::Occupied>,
 ) -> Option<Response<'d>> {
     let record = entry.get_mut();
     let reply = record.response.take()?;
-    if matches!(record.boundary, Boundary::End) && record.requests.is_empty() {
+    if matches!(record.boundary, Boundary::End) && entry.lane().is_none() {
         entry.retire();
     }
     Some(reply)
 }
 
 pub(in crate::client) struct Store<'d> {
-    pub(in crate::client) records: schedule::Runtime<stream::Key, Record<'d>, conn::DataBlock>,
-    pub(in crate::client) requests: depot::raw::Arena<Pending>,
+    pub(in crate::client) records:
+        schedule::Runtime<crate::Key, Record<'d>, conn::DataBlock, LANES, (), Requests>,
     pub(in crate::client) max_message_len: usize,
 }
 
 impl<'d> Store<'d> {
     pub(in crate::client) fn insert(
         &mut self,
-        stream: stream::Key,
+        stream: crate::Key,
         target: Target,
-    ) -> Result<(), schedule::Insert<stream::Key, ()>> {
+    ) -> Result<(), exact::Refusal<crate::Key>> {
         let slot = self.records.try_vacant(stream)?;
         slot.insert(Record {
             response: Some(Response {
@@ -108,7 +119,6 @@ impl<'d> Store<'d> {
                 deframer: message::Deframer::new(self.max_message_len),
                 message: None,
             }),
-            requests: fifo::Fifo::new(),
             boundary: Boundary::More,
         });
         Ok(())
@@ -136,18 +146,19 @@ impl<'d> Store<'d> {
         let mut report = schedule::Report::default();
         let mut left = self.records.len();
         while left != 0 {
-            let Some(mut current) = self.records.front_data() else {
+            let Some((mut current, requests)) = self.records.paired_data() else {
                 break;
             };
             left -= 1;
             let key = current.key();
             let record = current.get_mut();
-            let turn = match sealed::queue(record, &self.requests).front_entry() {
+            let mut lane = requests.lane();
+            let turn = match lane.front_mut() {
                 None => Ok(ControlFlow::Continue(true)),
                 Some(mut front) => match front.get_mut().turn(conn, key) {
                     Ok(ControlFlow::Continue(true)) => {
-                        front.discard();
-                        Ok(ControlFlow::Continue(record.requests.is_empty()))
+                        drop(front.into_payload());
+                        Ok(ControlFlow::Continue(lane.is_empty()))
                     }
                     result => result,
                 },
@@ -170,7 +181,7 @@ impl<'d> Store<'d> {
                     current.activate(schedule::Activation::data(Some(block)));
                 }
                 Err(terminal) => {
-                    sealed::clear(record, &self.requests);
+                    lane.clear();
                     let failure = match conn.egress().try_cancel(key, ErrorCode::InternalError) {
                         Ok(()) => {
                             let record = current.into_inner().remove();
@@ -196,23 +207,27 @@ impl<'d> Store<'d> {
         &mut self,
         conn: &mut Connection<'d>,
         input: &mut Assembler<'d>,
-        stream: stream::Key,
+        stream: crate::Key,
         waiters: &table::Table<'d>,
     ) -> Result<(), crate::Status> {
-        let mut entry = self
+        let (mut entry, requests) = self
             .records
-            .entry(stream)
+            .paired_entry(stream)
             .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::RequestUnknown))?;
         let record = entry.get_mut();
         if matches!(record.boundary, Boundary::End) {
-            if record.response.is_none() && record.requests.is_empty() {
-                entry.discard();
+            if record.response.is_none() {
+                let slot = entry.into_inner();
+                if slot.lane().is_none() {
+                    slot.retire();
+                }
             }
             return Ok(());
         }
-        if let Some(back) = sealed::back(record, &mut self.requests) {
+        let mut lane = requests.lane();
+        if let Some(back) = pool::View::from(&lane).back() {
             if let Pending::Message { boundary, .. } = back {
-                *boundary = Boundary::End;
+                boundary.set(Boundary::End);
             }
             record.boundary = Boundary::End;
             entry.activate(schedule::Activation::data(None));
@@ -227,8 +242,7 @@ impl<'d> Store<'d> {
                 }
             }
             ControlFlow::Break(block) => {
-                let permit = sealed::try_permit(&mut self.requests)?;
-                sealed::append(record, permit.claim(Pending::End));
+                sealed::vacant(&mut lane)?.append(Pending::End);
                 record.boundary = Boundary::End;
                 entry.activate(schedule::Activation::data(Some(block)));
             }
@@ -240,7 +254,7 @@ impl<'d> Store<'d> {
         &mut self,
         conn: &mut Connection<'d>,
         input: &mut Assembler<'d>,
-        stream: stream::Key,
+        stream: crate::Key,
         mut body: storage::Shared,
         boundary: Boundary,
         waiters: &table::Table<'d>,
@@ -254,10 +268,11 @@ impl<'d> Store<'d> {
         }
         let header = message::Frame::header(message::Compression::Plain, len as u32);
         let total = header.len() + len;
-        let force = self.records.has_work();
-        let mut entry = self
+        let pending = self.records.side();
+        let queued = pending.available() != pending.capacity();
+        let (mut entry, requests) = self
             .records
-            .entry(stream)
+            .paired_entry(stream)
             .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::RequestUnknown))?;
         let record = entry.get_mut();
         if matches!(record.boundary, Boundary::End) {
@@ -266,7 +281,6 @@ impl<'d> Store<'d> {
                 Reason::RequestClosed,
             ));
         }
-        let queued = !record.requests.is_empty() || force;
         let (used, wait) = if queued {
             (0, None)
         } else {
@@ -284,17 +298,14 @@ impl<'d> Store<'d> {
                 Err(error) => return Err(error.into()),
             }
         };
-        let permit = sealed::try_permit(&mut self.requests)?;
-        sealed::append(
-            record,
-            permit.claim(Pending::Message {
-                header,
-                body,
-                total,
-                pos: used,
-                boundary,
-            }),
-        );
+        let mut lane = requests.lane();
+        sealed::vacant(&mut lane)?.append(Pending::Message {
+            header,
+            body,
+            total,
+            pos: used,
+            boundary: Cell::new(boundary),
+        });
         record.boundary = boundary;
         entry.activate(schedule::Activation::data(wait));
         if queued {
@@ -322,7 +333,7 @@ pub(in crate::client) enum Pending {
         body: storage::Shared,
         total: usize,
         pos: usize,
-        boundary: Boundary,
+        boundary: Cell<Boundary>,
     },
     End,
 }
@@ -330,7 +341,7 @@ pub(in crate::client) enum Pending {
 impl Pending {
     fn end<'d>(
         conn: &mut Connection<'d>,
-        key: stream::Key,
+        key: crate::Key,
     ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
         let mut writer = streams::Writer::new(conn.egress(), key)?;
         let sent = writer.send_parts(&[], &[], Boundary::End, streams::Limit::QUANTUM)?;
@@ -343,7 +354,7 @@ impl Pending {
     pub(in crate::client::state) fn turn<'d>(
         &mut self,
         conn: &mut Connection<'d>,
-        key: stream::Key,
+        key: crate::Key,
     ) -> Result<ControlFlow<conn::DataBlock, bool>, conn::Error> {
         let sent = match self {
             Self::Message {
@@ -357,7 +368,14 @@ impl Pending {
                     Some(prefix) => (prefix, 0),
                     None => (&[][..], *pos - header.len()),
                 };
-                streams::Writer::try_parts(conn.egress(), key, prefix, body, offset, *boundary)?
+                streams::Writer::try_parts(
+                    conn.egress(),
+                    key,
+                    prefix,
+                    body,
+                    offset,
+                    boundary.get(),
+                )?
             }
             Self::End => Self::end(conn, key)?,
         };

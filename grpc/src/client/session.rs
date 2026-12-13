@@ -6,10 +6,9 @@ use dope::{core::driver::route::Identity, manifold::client::app::request};
 use o3::{
     alloc,
     buffer::{pool, storage::Shared},
-    depot,
 };
 use sark_core::manifold::{client::io::Reject, schedule, stream::Boundary};
-use sark_h2::{conn, frame::numbers::ErrorCode, stream};
+use sark_h2::{conn, frame::numbers::ErrorCode};
 
 use crate::client::{
     Connection, Requests,
@@ -77,14 +76,15 @@ impl<'d> State<'d> {
         conn: Connection<'d>,
     ) -> Result<Self, Create> {
         let limits = plan.limits;
+        let records = schedule::Runtime::try_bounded(plan.calls, ())
+            .map_err(Create::CallDomain)?
+            .try_lanes(limits.output().owner_count())
+            .map_err(Create::CallRequests)?;
         Ok(Self {
             scheme: plan.scheme,
             connection: conn,
             calls: calls::Store {
-                records: schedule::Runtime::try_bounded(plan.calls, plan.calls.capacity())
-                    .map_err(Create::CallDomain)?,
-                requests: depot::raw::Arena::try_new(limits.output().owner_count().get())
-                    .map_err(Create::CallRequests)?,
+                records,
                 max_message_len: limits.bytes(),
             },
             egress: pool::Pool::try_from(limits.layout()).map_err(Create::Output)?,
@@ -97,7 +97,7 @@ impl<'d> State<'d> {
         path: &[u8],
         peer: Option<&[u8]>,
         metadata: &metadata::Metadata,
-    ) -> Result<(stream::Key, T), crate::Status>
+    ) -> Result<(crate::Key, T), crate::Status>
     where
         T: Ticket<'d>,
     {
@@ -150,18 +150,18 @@ impl<'d> State<'d> {
     pub(in crate::client) fn cancel(
         &mut self,
         input: &mut Assembler<'d>,
-        stream: stream::Key,
+        stream: crate::Key,
         waiters: &table::Table<'d>,
     ) -> Option<calls::Target> {
         input.discard(stream);
-        let entry = self.calls.records.entry(stream)?.into_inner();
-        input.cancel(entry, &self.calls.requests, &mut self.connection, waiters)
+        let (entry, requests) = self.calls.records.paired_entry(stream)?;
+        input.cancel(entry.into_inner(), requests, &mut self.connection, waiters)
     }
 
     pub(in crate::client) fn send(
         &mut self,
         input: &mut Assembler<'d>,
-        stream: stream::Key,
+        stream: crate::Key,
         payload: Shared,
         boundary: Boundary,
         waiters: &table::Table<'d>,
@@ -183,7 +183,7 @@ impl<'d> State<'d> {
     pub(in crate::client) fn finish(
         &mut self,
         input: &mut Assembler<'d>,
-        stream: stream::Key,
+        stream: crate::Key,
         waiters: &table::Table<'d>,
     ) -> Result<(), crate::Status> {
         let result = self.calls.end(&mut self.connection, input, stream, waiters);

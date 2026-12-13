@@ -2,9 +2,13 @@
 
 use std::mem;
 
-use dope::core::driver::schedule::ready::task::owner;
+use dope::core::driver::schedule::ready::node::owner;
+use dope_fiber::task::storage::fixed::schedule::entry;
 use dope_quic::{conn::id, wire::stream::Id};
-use o3::depot::capacity;
+use o3::{
+    depot::capacity,
+    mem::{Lease, lease},
+};
 use sark_core::body;
 
 use crate::{conn::options, manifold::requests};
@@ -12,8 +16,8 @@ use crate::{conn::options, manifold::requests};
 pub mod failure;
 mod handler;
 pub mod lane;
-pub mod raw;
 pub mod rotation;
+pub mod run;
 mod session;
 pub mod startup;
 /// Server task typestates and runtime contracts.
@@ -22,9 +26,19 @@ pub mod task;
 pub use handler::{Handler, mode::Mode, tasks::Tasks};
 pub use session::Session;
 
+type Selected<'a, 'd, Q, const ID: u8> =
+    Lease<entry::Record<'a, 'd, Q, Handle<'d, ID>, Handle<'d, ID>, true>, lease::Open>;
+
 const DEFAULT_MAX_CONNECTION_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// One request may retain at most a quarter of the default connection budget.
 const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = DEFAULT_MAX_CONNECTION_BODY_BYTES / 4;
+
+/// Regular queue records needed for the first atomic response publication.
+#[derive(Clone, Copy, Debug)]
+pub enum Writes {
+    Headers,
+    WithData,
+}
 
 /// Resource bounds for the built-in HTTP/3 manifold adapter.
 #[derive(Clone)]
@@ -35,6 +49,7 @@ pub struct Config {
     pub max_connection_body_bytes: usize,
     pub max_connection_body_chunks: usize,
     pub protocol: options::Config,
+    pub writes: Writes,
 }
 
 impl Default for Config {
@@ -45,6 +60,7 @@ impl Default for Config {
             max_connection_body_bytes: DEFAULT_MAX_CONNECTION_BODY_BYTES,
             max_connection_body_chunks: body::DEFAULT_MAX_CONNECTION_CHUNKS,
             protocol: options::Config::default(),
+            writes: Writes::WithData,
         }
     }
 }
@@ -53,7 +69,6 @@ impl Default for Config {
 pub enum ConfigError {
     Protocol(options::Error),
     Chunks(capacity::Error),
-    Rows(capacity::Error),
 }
 
 /// Exact connection/stream capability retained by one multiplexed H3 task.

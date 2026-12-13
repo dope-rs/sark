@@ -5,8 +5,8 @@ use crate::{
     app::{
         inputs::Body,
         serve::{
-            Mode, duplex,
-            handle::{self, h1::route, task::body::Stage},
+            Mode, duplex, flat,
+            handle::{self, h1::plan::Wait, h1::route},
         },
     },
     macros::tokens::local,
@@ -98,8 +98,7 @@ pub(super) fn receive(
     };
     let h2c = plan.cleartext.map(|h2| {
         let prefix = names.ident("prefix");
-        let request = &plan.state.name;
-        let initial = plan.connection(paths, quote!(#request::Empty), quote!(#prefix));
+        let initial = plan.connection(paths, quote!(#prefix));
         quote! {
             impl<#wire_lt, #defs> #h2::server::runtime::app::Http1<
                 #wire_lt, 'd, #identity,
@@ -135,87 +134,67 @@ pub(super) fn audit(
 ) -> TokenStream {
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
-    let fiber = &paths.fiber;
-    let state = &plan.state.name;
-    let [r_state, running, head, bytes, ingress, pending] = names.idents([
-        "state_value",
-        "active_value",
-        "head",
-        "bytes",
-        "ingress",
-        "pending",
-    ]);
-    let mut arms = TokenStream::new();
-    let mut empty = TokenStream::new();
-    for (index, item) in plan.heads() {
-        let upgrade = item.entry.mode.is_upgrade();
-        let request = &item.schema;
-        let project = route::projection(paths, request, upgrade);
-        if upgrade {
+    let selected = names.ident("__selected_input");
+    let [r_state, running, head, bytes, ingress] =
+        names.idents(["state_value", "active_value", "head", "bytes", "ingress"]);
+    let mut arms = Vec::new();
+    for (_, item, row) in plan.heads() {
+        if item.entry.mode.is_upgrade() {
             continue;
         }
         let task = match &item.mode {
             Mode::Fiber { fiber, .. } => Some(fiber.body),
             _ => None,
         };
-        let field = task
-            .is_none()
-            .then(|| quote!(request: #core::decode::raw::Buffered { head: #head, .. },));
-        let mut open = TokenStream::new();
-        for (phase, stage, _) in Stage::h1(&item.mode, item.is_bodyless()) {
-            let variant = quote::format_ident!("{phase}{index:04}");
-            if stage.is_h1_done() || matches!(task, Some(Body::Discarded)) {
-                empty.extend(quote!(| #state::#variant { .. }));
-            } else {
-                open.extend(quote!(| #state::#variant { #field ingress: #ingress, .. }));
-            }
-        }
-        if open.is_empty() {
-            continue;
-        }
-        let codec = &plan.state.inputs[index].codec;
-        let buffer = quote!(<#codec as #core::body::flow::raw::Codec<'d>>::Buffer);
-        let audit = quote!(#core::body::flow::raw::Ingress::<'d, #buffer>);
+        let codec = &row.codec;
+        let buffer = quote!(<#codec as #core::body::flow::Codec<'d>>::Buffer);
+        let audit = quote!(#core::body::flow::Ingress::<'d, #buffer>);
         let retained = quote!(#audit::retained_len(#ingress));
         let parts = quote!(#audit::audit_chunks(#ingress));
         let total = if task.is_some() {
             quote!((1, #retained, #parts))
         } else {
+            let request = &item.schema;
+            let project = route::projection(paths, request, false);
             quote!({
+                let #head = &#selected.head.head;
                 let #bytes = <#project as #core::request::Projection<#request>>::retained(#head);
                 (1, #bytes + #retained, usize::from(#bytes != 0) + #parts)
             })
         };
-        arms.extend(quote!(#open => #total,));
+        for wait in row.waits.into_iter().flatten() {
+            if matches!(wait, Wait::Finish(_)) || matches!(task, Some(Body::Discarded)) {
+                arms.push(quote!((1, 0, 0)));
+            } else {
+                arms.push(quote! {
+                    let #selected = #selected.get();
+                    let #ingress = &#selected.body.0;
+                    #total
+                });
+            }
+        }
     }
-    if !empty.is_empty() {
-        arms.extend(quote!(#empty => (1, 0, 0),));
-    }
+    let input = if arms.is_empty() {
+        quote!((0, 0, 0))
+    } else {
+        let dispatch = flat::dispatch(&quote!(#core::o3::base::Either), &selected, &arms);
+        quote! {
+            match #r_state.0.read() {
+                ::core::option::Option::None => (0, 0, 0),
+                ::core::option::Option::Some(#selected) => { #dispatch }
+            }
+        }
+    };
     let active = if !plan.has_tasks(context.exec) {
         quote!((0, 0))
     } else if plan.streaming {
-        let active = &plan.state.active;
-        quote! {
-            match #running {
-                #active::Idle => (0, 0),
-                #active::Task { .. } => (1, 0),
-                #active::Pending { value: #pending, .. } => (
-                    1,
-                    #fiber::dope::core::io::transfer::Len::from_nonzero(
-                        #pending.0.geometry().wire(),
-                    ).into_raw(),
-                ),
-            }
-        }
+        quote!(#running.audit())
     } else {
         quote!((usize::from(#running.is_some()), 0))
     };
     quote! {
         fn audit_input(#r_state: &Self::Request) -> (usize, usize, usize) {
-            match #r_state {
-                #state::Empty => (0, 0, 0),
-                #arms
-            }
+            #input
         }
         fn audit_active(#running: &Self::Activity) -> (usize, usize) {
             #active

@@ -5,6 +5,7 @@ use std::{fmt, marker, pin};
 
 use crate::block::Plan;
 use crate::{
+    Key,
     conn::{Error, config, ingress::PrefacePhase, machine::ops},
     server::{
         self,
@@ -15,7 +16,6 @@ use crate::{
         runtime::{self, input},
         task::{Transport, timers},
     },
-    stream::Key,
 };
 use dope::core::{
     driver,
@@ -35,7 +35,7 @@ use dope::manifold::network::{
 };
 use handler::{Application, events, failures};
 use o3::{
-    buffer::{bytes, segments},
+    buffer::{bytes, segments::scatter},
     mem::slot,
 };
 use sark_core::{
@@ -122,8 +122,7 @@ where
     pub fn plain(app: A, plan: server::Plan, fault: P) -> Result<Self, config::Error> {
         let layout = app.layout(&());
         let minimum = plan.resident_len();
-        let machine = plan.build_for(layout.streams())?;
-        let protocol = config::Validated::new(machine)?;
+        let protocol = plan.build_for(layout.streams())?.validate()?;
         let per = crate::INGRESS_RETENTION
             .try_limit(layout.bytes())
             .map_err(config::Error::IngressBudgetOverflow)?;
@@ -147,7 +146,7 @@ where
     A: app::Spec<'d, ID, Config = server::Config>,
 {
     pub fn try_sync(app: A, plan: server::Plan, fault: P) -> Result<Self, config::Error> {
-        let protocol = config::Validated::new(plan.build()?)?;
+        let protocol = plan.build()?.validate()?;
         let minimum = plan.resident_len();
         let config = plan.config();
         let layout = app.layout(&config);
@@ -257,7 +256,7 @@ where
     type WireFailure = Self;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
-    type Egress = segments::raw::Data<'d, (), Infallible>;
+    type Egress = scatter::raw::Retained<'d, (), Infallible>;
     type EgressTag = M::Tag;
     type EgressMode = exec::Guaranteed<A::Egress>;
     type Input = receive::Delivery<receive::Scoped, true, true>;
@@ -344,8 +343,7 @@ where
         mut conn: Link<'e, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
     ) -> handler::Drain {
-        let activity = State::<'d, ID, A, D>::activity(&state.app, &state.carrier);
-        let drain = ops::Drain::begin(state.carrier.egress(), activity);
+        let drain = state.begin();
         let complete =
             matches!(drain, ops::Drain::Complete) || state.carrier.state().lifecycle().is_closing();
         let this = self.project();
@@ -377,7 +375,7 @@ where
     where
         'w: 's,
     {
-        let mut source = input::raw::Source::new(chunk);
+        let mut source = input::Source::new(chunk);
         flow::turn::<false, _, _, _, _, _, _, _>(
             self,
             state,
@@ -430,8 +428,8 @@ where
     ) {
         let egress = match reason {
             events::Wake::Activate => schedule::Egress::Unchanged,
-            events::Wake::Sent => schedule::Egress::Released,
-            events::Wake::Eof(_) | events::Wake::Discarded => return,
+            events::Wake::Sent if state.is_busy() => schedule::Egress::Released,
+            events::Wake::Sent | events::Wake::Eof(_) | events::Wake::Discarded => return,
         };
         flow::turn::<false, _, _, _, _, _, _, _>(self, state, &mut conn, driver, None, egress);
     }
@@ -452,14 +450,12 @@ where
         state: &mut State<'d, ID, A, D>,
         end: events::End<'_, 'd, ID>,
     ) {
+        let this = self.project();
         match end {
-            events::End::Closing { id, .. } => {
-                let this = self.project();
-                this.app
-                    .closing(&mut state.app, &mut state.carrier, id, this.mode);
+            events::End::Closing { id, cause } => {
+                state.close(this.app, id, cause, this.mode, this.fault.sink());
             }
             events::End::Retired(conn) => {
-                let this = self.project();
                 this.app
                     .as_ref()
                     .retired(&state.app, &state.carrier, conn.id(), this.mode);

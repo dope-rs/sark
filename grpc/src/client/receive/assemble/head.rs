@@ -6,7 +6,7 @@ use crate::client::receive::assemble::{Admission, Assembler, Pending, unknown_ev
 use crate::{
     Retained,
     client::{Connection, state::calls},
-    protocol::{response, section::Valid},
+    protocol::response,
 };
 
 pub(super) fn ingest<'d, const TRAILING: bool>(
@@ -55,7 +55,7 @@ pub(super) fn ingest<'d, const TRAILING: bool>(
         }
         return Ok(false);
     }
-    let head = match response::Head::from_owner(fields) {
+    let (head, status, grpc) = match response::Head::from_owner(fields) {
         Ok(head) => head,
         Err(status) if !ready => {
             input.pending = Some(Pending::Reset { stream, status });
@@ -66,12 +66,11 @@ pub(super) fn ingest<'d, const TRAILING: bool>(
             return Ok(false);
         }
     };
-    let status = Valid::http(&head);
     if status.is_info() {
         return Ok(false);
     }
     response.http_status = Some(status);
-    response.grpc = head.is_grpc();
+    response.grpc = grpc;
     let metadata = head.into_inner();
     match response.target {
         calls::Target::Unary(_) => {

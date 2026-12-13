@@ -1,19 +1,17 @@
+use crate::common::Key;
 use o3::buffer::{hold, pool::Pool, storage::Shared};
-use sark_core::{
-    life::{self, audit},
-    manifold::stream::Boundary,
-};
+use sark_core::life::{self, audit};
 use sark_h2::{
     conn::{
         self, config,
         event::{self, Event},
         machine::Connection,
     },
-    stream::{Id, Key},
+    stream::Id,
 };
 use sark_http::field::metadata::block::Plan;
 use sark_http::owner;
-use std::{fmt, ops::ControlFlow, ptr};
+use std::{fmt, ops::ControlFlow};
 
 use crate::common::protocol::Session;
 
@@ -78,20 +76,10 @@ impl<'d> Ingress<'d> for Connection<'d, Plan> {
     }
 
     fn try_data(&mut self) -> Result<Option<event::DataPayload<'d>>, conn::Error> {
-        while let Some(mut event) = Session::new(&mut *self).try_next()? {
-            if let Event::Data {
-                stream_id: id,
-                data,
-                boundary,
-            } = unsafe { event.get_mut() }
-            {
-                let key = matches!(boundary, Boundary::End).then_some(*id);
-                // SAFETY: move the DATA owner once and finish its event before borrowing the connection again.
-                let data = unsafe { ptr::read(data) };
-                unsafe { event.finish::<false>(key) };
+        while let Some(event) = Session::new(&mut *self).try_event()? {
+            if let Event::Data { data, .. } = event {
                 return Ok(Some(data));
             }
-            event.discard();
         }
         Ok(None)
     }

@@ -25,7 +25,7 @@ pub trait Frames {
         mode: message::Compression,
         payload: &[u8],
     ) -> Result<(), message::Error>;
-    fn try_messages(&self) -> Result<Vec<Vec<u8>>, Parse>;
+    fn try_messages(&self) -> Result<Vec<&[u8]>, Parse>;
 }
 
 impl Frames for Vec<u8> {
@@ -39,7 +39,7 @@ impl Frames for Vec<u8> {
         Ok(())
     }
 
-    fn try_messages(&self) -> Result<Vec<Vec<u8>>, Parse> {
+    fn try_messages(&self) -> Result<Vec<&[u8]>, Parse> {
         let mut bytes = self.as_slice();
         let mut messages = Vec::new();
         while !bytes.is_empty() {
@@ -54,7 +54,7 @@ impl Frames for Vec<u8> {
                 expected: len,
                 remaining: tail.len(),
             })?;
-            messages.push(payload.to_vec());
+            messages.push(payload);
             bytes = tail;
         }
         Ok(messages)

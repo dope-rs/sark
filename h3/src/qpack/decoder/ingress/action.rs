@@ -1,9 +1,6 @@
-use sark_http::{
-    field::metadata::{block, integer, strings},
-    payload::compress::dynamic::insert::stages,
-};
+use sark_http::field::metadata::{block, integer, strings};
 
-use crate::qpack::decoder::ingress::Loan;
+use crate::qpack::decoder::ingress::{Idle, Loan};
 
 #[derive(Clone, Copy)]
 pub(super) enum Ready {
@@ -27,14 +24,14 @@ pub(super) enum Value {
 }
 
 pub(super) enum Action<'a> {
-    SetCapacity(Loan<'a, stages::Ready>),
-    Duplicate(Loan<'a, stages::Ready>),
+    SetCapacity(Idle<'a>),
+    Duplicate(Idle<'a>),
     NameReference {
-        table: Loan<'a, stages::Ready>,
+        table: Idle<'a>,
         location: Location,
     },
     LiteralName {
-        table: Loan<'a, stages::Ready>,
+        table: Idle<'a>,
         encoding: strings::Encoding,
     },
     LiteralValue {

@@ -1,11 +1,14 @@
 use core::num;
 
 use decoder::state;
+use dope_quic::wire::varint;
 use o3::{
     alloc,
     buffer::{pool, write::Sink},
 };
 use sark_http::{field::metadata::integer, payload::compress::dynamic::plan};
+
+use crate::frame;
 
 pub mod decoder;
 pub mod dynamics;
@@ -130,6 +133,25 @@ pub struct Section {
     field_lines: Vec<u8>,
 }
 
+pub(crate) enum Prefix<'a> {
+    Pair([u8; 2]),
+    Wide(&'a Section, usize),
+}
+
+impl frame::Wire for (&frame::Header, Option<varint::VarInt>, Prefix<'_>) {
+    fn encode<W: Sink>(&self, output: &mut W) -> Result<(), W::Error> {
+        let (header, lead, prefix) = self;
+        header.encode(output)?;
+        if let Some(value) = lead {
+            output.write_slice(value.pack().as_ref())?;
+        }
+        match prefix {
+            Prefix::Pair(bytes) => output.write_slice(bytes),
+            Prefix::Wide(section, _) => section.try_prefix(output),
+        }
+    }
+}
+
 impl Section {
     pub(crate) fn new(encoded: u64, required: u64, base: u64, lines: Vec<u8>) -> Self {
         use sark_http::field::metadata::integer::PrefixedInt;
@@ -143,6 +165,16 @@ impl Section {
             delta_base: PrefixedInt::new(delta),
             delta_base_sign: sign,
             field_lines: lines,
+        }
+    }
+
+    pub(crate) fn prefix(&self) -> Prefix<'_> {
+        match self.prefix_len() {
+            2 => Prefix::Pair([
+                self.encoded_required_insert_count.get() as u8,
+                self.sign() | self.delta_base.get() as u8,
+            ]),
+            len => Prefix::Wide(self, len),
         }
     }
 

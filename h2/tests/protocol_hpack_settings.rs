@@ -1,7 +1,7 @@
 use crate::common::capacity::POST;
 pub mod common;
 
-use std::{num::NonZero};
+use std::num::NonZero;
 
 use common::{
     capacity, hpack,
@@ -155,12 +155,10 @@ fn ack_requires_update() {
         let ack = Controls::new(Ack::Complete).try_settings(&[]).expect("ack");
         let owner = storage::Shared::try_copy(&ack).expect("ACK owner");
         let mut consumed = 0;
-        let _ = unsafe {
-            server
-                .ingress()
-                .borrow_scope(&owner, &budget.any(), &mut consumed)
-        }
-        .expect("acknowledgement");
+        let _ = server
+            .ingress()
+            .borrow_scope(&owner, &mut consumed)
+            .expect("acknowledgement");
         assert_eq!(consumed, ack.len());
         assert!(matches!(
             Session::new(&mut server).try_event().expect("decode input"),

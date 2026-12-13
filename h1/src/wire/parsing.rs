@@ -1,12 +1,44 @@
 use crate::wire::{Failure, InputError};
 use core::convert::Infallible;
+use dope::manifold::network::conn::Stated;
+use sark_core::route;
 use sark_http::{
     h1::{codec::canned, field::syntax, head::Error},
     payload::fixed,
 };
 
+#[derive(Clone, Copy)]
+pub struct Reason<'d> {
+    pub body: fixed::Body<'d>,
+    pub cause: Stated,
+}
+
+impl<'d> Reason<'d> {
+    pub const fn protocol(body: fixed::Body<'d>) -> Self {
+        Self {
+            body,
+            cause: Stated::Protocol,
+        }
+    }
+
+    pub const fn capacity(body: fixed::Body<'d>) -> Self {
+        Self {
+            body,
+            cause: Stated::Capacity,
+        }
+    }
+
+    pub(crate) const fn application(body: fixed::Body<'d>) -> Self {
+        Self {
+            body,
+            cause: Stated::Application,
+        }
+    }
+}
+
 pub enum Rejection<'d> {
-    Close(fixed::Body<'d>),
+    Close(Reason<'d>),
+    Decode(route::Reject),
     Failed(Failure),
 }
 
@@ -17,8 +49,7 @@ impl Rejection<'_> {
                 syntax::Error::TooLarge | syntax::Error::TooMany | syntax::Error::TooLong,
             )
             | Error::Length { .. }
-            | Error::Fields { .. } => Self::Close(canned::PAYLOAD_TOO_LARGE),
-            Error::UnsupportedTransferEncoding => Self::Close(canned::BAD_REQUEST),
+            | Error::Fields { .. } => Self::Close(Reason::protocol(canned::PAYLOAD_TOO_LARGE)),
             error => error.into(),
         }
     }
@@ -32,8 +63,10 @@ where
         match error {
             Error::Storage(cause) => Self::Failed(Failure::Input(InputError::Storage(cause))),
             Error::Admission(cause) => Self::Failed(cause.into()),
-            Error::UnsupportedTransferEncoding => Self::Close(canned::NOT_IMPLEMENTED),
-            _ => Self::Close(canned::BAD_REQUEST),
+            Error::UnsupportedTransferEncoding => {
+                Self::Close(Reason::protocol(canned::NOT_IMPLEMENTED))
+            }
+            _ => Self::Close(Reason::protocol(canned::BAD_REQUEST)),
         }
     }
 }
@@ -50,8 +83,8 @@ impl From<Infallible> for Rejection<'_> {
     }
 }
 
-impl<'d> From<fixed::Body<'d>> for Rejection<'d> {
-    fn from(body: fixed::Body<'d>) -> Self {
-        Self::Close(body)
+impl<'d> From<Reason<'d>> for Rejection<'d> {
+    fn from(reason: Reason<'d>) -> Self {
+        Self::Close(reason)
     }
 }

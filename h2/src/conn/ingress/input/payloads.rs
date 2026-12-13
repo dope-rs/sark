@@ -6,7 +6,7 @@ use crate::conn::{
 };
 
 pub(crate) struct Borrowed<'a, 'd, R: hold::raw::Retain<'d>> {
-    pub(super) source: &'a R,
+    pub(super) source: &'a buffer::View<'a, R>,
     pub(super) budget: &'a resident::Budget<'d, R::Payer>,
     pub(super) bytes: &'a [u8],
     pub(super) offset: usize,
@@ -40,7 +40,8 @@ impl<'d, R: hold::raw::Retain<'d>> Source<'d, storage::Shared<resident::State<'d
                 need: len,
                 have: self.bytes.len(),
             })?;
-        let source = buffer::View::new(self.source)
+        let source = self
+            .source
             .try_get(self.offset + start..self.offset + end)
             .map_err(hold::Error::from)?;
         self.payloads.try_scoped(source, self.budget)

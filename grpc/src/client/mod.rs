@@ -1,6 +1,6 @@
 use crate::FieldPlan;
 use dope::manifold::client::app::request;
-use dope::manifold::network::conn::egress::pair;
+use dope::net::link::egress::data::pair;
 use o3::base::Either;
 use o3::buffer::{pool, resident, segments, storage::Shared};
 use sark_h2::conn::machine;

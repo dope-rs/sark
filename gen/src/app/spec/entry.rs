@@ -69,14 +69,7 @@ impl Inline {
         let bound = &self.bound;
         let request = &self.request;
         let target = quote!(#marker<#bound>);
-        let metadata = configs::build(
-            paths,
-            &target,
-            &quote!(<#bound>),
-            None,
-            false,
-            &self.attrs,
-        );
+        let metadata = configs::build(paths, &target, &quote!(<#bound>), None, false, &self.attrs);
         quote! {
             struct #marker<#bound>(::core::marker::PhantomData<#bound>);
             impl<__State, #bound: #core::o3::buffer::resident::bound::Bound + 'static>
@@ -207,10 +200,8 @@ impl Entry {
             }
         });
         let path = if self.request.path {
-            let captures = spec.route_plan.capture_type(paths, index);
-            quote! {
-                <#schema as #core::route::Schema>::RawParams: #core::route::Params<Captures = #captures>,
-            }
+            let captures = spec.route_plan.capture_type(paths, index, schema);
+            quote! { #schema: #core::route::Schema<RawParams = #captures>, }
         } else {
             quote! { #schema: #core::route::Schema<RawParams = ()>, }
         };
@@ -249,7 +240,7 @@ fn task_bound(paths: &Paths, entry: &Entry, state: &syn::Type) -> proc_macro2::T
         let stream = (entry.method != route::Method::Head).then(|| {
             quote::quote! {
                 <#route as #core::manifold::Route<#state>>::Stream<'d>:
-                    #fiber::dope::core::executor::task::Stream<
+                    #fiber::dope_fiber::task::Stream<
                         'd,
                         Item: ::core::convert::TryInto<
                             #dispatch::chunk::Chunk<'d>,

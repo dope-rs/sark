@@ -1,5 +1,5 @@
-use dynamic::insert::{self, write};
-use sark_http::payload::compress::dynamic;
+use o3::depot::map::ledger;
+use sark_http::payload::compress::dynamic::insert;
 
 use crate::qpack::{dynamics, statics, stream};
 
@@ -40,11 +40,11 @@ pub enum Error {
         current: u64,
     },
     Capacity(dynamics::Capacity),
-    TableCapacity(insert::Capacity),
+    TableCapacity(ledger::Capacity),
     TableInsert(insert::Error),
     NameEncoding,
     ValueEncoding,
-    LiteralWrite(write::Error),
+    LiteralWrite(ledger::WriteError),
     FeedbackBlocked(stream::Capacity),
     FeedbackIncrement {
         pending: u64,

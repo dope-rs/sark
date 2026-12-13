@@ -1,9 +1,10 @@
+dope_fiber::probe!(dope_fiber);
+
 pub mod codec;
 pub mod grpc;
 pub mod headers;
 pub mod messages;
 
-use dope::core::dope_sys::table::token::host;
-use dope::core::driver::retained::flight::Arena;
+use dope::core::ring::{Engine, Spec};
 
-type Reported = <Arena as host::raw::Drain>::Reported;
+type Reported = <Engine as Spec>::Reported;

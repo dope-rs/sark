@@ -1,9 +1,10 @@
 use dope_quic::wire::stream::Id;
 use o3::{
     alloc,
+    depot::capacity::Full,
     depot::map::{
         self, Entry,
-        keyed::{Full, Hashed, Ranked, linked},
+        keyed::{Hashed, Ranked, linked, pool::Owner as _},
     },
 };
 
@@ -20,11 +21,6 @@ pub(super) struct Blocked {
     waits: linked::Table<Waits, Cells>,
 }
 
-#[must_use = "a blocked-stream removal must be committed after feedback is prepared"]
-pub(super) struct Removal<'a> {
-    entry: linked::Occupied<'a, Waits, Cells>,
-}
-
 fn hashed(id: Id) -> Hashed<Id> {
     Hashed {
         key: id,
@@ -39,8 +35,12 @@ impl Blocked {
         })
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.waits.pool().is_empty()
+    }
+
     pub(super) fn contains(&self, id: Id) -> bool {
-        self.waits.get(hashed(id)).is_some()
+        !self.is_empty() && self.waits.get(hashed(id)).is_some()
     }
 
     pub(super) fn block(&mut self, id: Id, needed: qpack::Reference) -> Result<(), decoder::Error> {
@@ -77,15 +77,11 @@ impl Blocked {
             .is_some_and(|entry| entry.rank().is_received(count))
     }
 
-    pub(super) fn removal(&mut self, id: Id) -> Option<Removal<'_>> {
-        self.waits
-            .occupied(hashed(id))
-            .map(|entry| Removal { entry })
-    }
-}
-
-impl Removal<'_> {
-    pub(super) fn commit(self) {
-        self.entry.into_inner();
+    pub(super) fn remove(&mut self, id: Id) {
+        if !self.is_empty()
+            && let Some(entry) = self.waits.occupied(hashed(id))
+        {
+            entry.into_inner();
+        }
     }
 }

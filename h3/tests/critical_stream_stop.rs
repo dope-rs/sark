@@ -85,6 +85,35 @@ fn critical_headroom() {
 }
 
 #[test]
+fn partial_uni() {
+    let mut config = options::Config::default();
+    config.streams.capacity = 1;
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
+    let streams = [(2, 0), (6, 2), (10, 3), (14, 0x21)]
+        .map(|(raw, kind)| (Id::new(raw).expect("peer stream"), kind));
+    for (id, _) in streams {
+        Receive::new(&mut conn)
+            .append(id, &[0x40], Boundary::More)
+            .expect("partial stream type");
+    }
+    let next = Id::new(18).expect("next stream");
+    for (index, (id, kind)) in streams.into_iter().enumerate() {
+        let active = streams.len() - index;
+        assert_eq!(
+            Receive::new(&mut conn).append(next, &[0x40], Boundary::More),
+            Err(Error::StreamAdmission {
+                stream_id: next.get(),
+                active,
+                capacity: active,
+            })
+        );
+        Receive::new(&mut conn)
+            .append(id, &[kind], Boundary::More)
+            .expect("complete stream type");
+    }
+}
+
+#[test]
 fn token_rollback() {
     let mut config = options::Config::default();
     config.streams.capacity = 1;

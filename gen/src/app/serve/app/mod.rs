@@ -212,7 +212,7 @@ pub(super) fn build<'source, 'spec>(
     } else {
         quote! {
             type #identity<#g_brand, 'd, __TASK_ID> =
-                #ns_fiber::dope::core::executor::task::storage::fixed::Id<#g_brand, 'd, __TASK_ID>;
+                #ns_fiber::dope_fiber::task::storage::fixed::Id<#g_brand, 'd, __TASK_ID>;
         }
     };
     let fdef = if !queued_b {
@@ -229,7 +229,7 @@ pub(super) fn build<'source, 'spec>(
     } else {
         quote! {
             type #fiber<#g_brand, 'd, __TASK_ID> =
-                #ns_fiber::dope::core::executor::task::storage::fixed::Id<#g_brand, 'd, __TASK_ID, #ns_fiber::o3::depot::arena::slab::external::Key<#ns_fiber::o3::base::num::Epoch>>;
+                #ns_fiber::dope_fiber::task::storage::fixed::Id<#g_brand, 'd, __TASK_ID, #ns_fiber::o3::depot::arena::slab::external::Key<#ns_fiber::o3::base::num::Epoch>>;
         }
     };
     let extras = match surface {
@@ -255,10 +255,10 @@ pub(super) fn build<'source, 'spec>(
                 #v_config.capacity().min(u32::MAX as usize) as u32,
             );
             #counts
-            let #v_tasks = #ns_fiber::dope::core::executor::task::storage::fixed::schedule::Pool::<
+            let #v_tasks = #ns_fiber::dope_fiber::task::storage::fixed::schedule::Pool::<
                 'd, #queued, #id, #target, #target,
             >::try_owned(#v_tasks, #n_bind.owners())#mapped?;
-            let #v_tasks = #ns_fiber::dope::core::executor::task::storage::Scope::new(#v_tasks, #v_brand);
+            let #v_tasks = #ns_fiber::dope_fiber::task::storage::Scope::new(#v_tasks, #v_brand);
             }
         })
     };
@@ -361,10 +361,14 @@ pub(super) fn build<'source, 'spec>(
         let id = quote!(#ns_fiber::dope::core::driver::route::KeyTag<#h3_id>);
         let target = quote!(#h3::manifold::server::Handle<'d, #h3_id>);
         let unit = quote!(());
-        let core = prepare(&id, &quote!(#ns_fiber::dope::manifold::network::wire::Identity), &target, &unit);
+        let core = prepare(
+            &id,
+            &quote!(#ns_fiber::dope::manifold::network::wire::Identity),
+            &target,
+            &unit,
+        );
         let bind = bind(&h3flat.inferred, &id, &target, None);
         quote! {
-            #[inline(always)]
             #vis fn try_h3<
                 #g_brand: #l_env,
                 #l_env,
@@ -376,8 +380,8 @@ pub(super) fn build<'source, 'spec>(
                 #v_config: #ns_fiber::Config,
                 #n_bind: #ns_fiber::dope::core::driver::Binding<'d>,
             ) -> ::core::result::Result<
-                impl #h3::manifold::server::raw::Application<'d, #h3_id> + #l_env,
-                #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::PrepareError,
+                impl #h3::manifold::server::run::Application<'d, #h3_id> + #l_env,
+                #ns_fiber::dope_fiber::task::storage::fixed::schedule::queue::PrepareError,
             >
             where
                 'd: #l_env, #( #lives: #l_env, )*
@@ -401,7 +405,7 @@ pub(super) fn build<'source, 'spec>(
         #h3def
         #id_def
         #fdef
-        #[#ns_fiber::pin_project::pin_project(!Unpin)]
+        #[::pin_project::pin_project(!Unpin)]
         struct #core_id #core_def
         where
             #store_b
@@ -417,7 +421,7 @@ pub(super) fn build<'source, 'spec>(
             >,
         }
 
-        #[#ns_fiber::pin_project::pin_project]
+        #[::pin_project::pin_project]
         struct #name<#g_part, #g_mode, #g_stamp> {
             #[pin]
             #f_core: #g_part,

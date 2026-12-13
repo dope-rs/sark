@@ -15,16 +15,34 @@ use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::hpack::decode;
 
 #[test]
-fn bad_index_zero() {
-    let mut conn = Session::<Plan>::try_connect().expect("connection");
-    let frame = Frame::new(1, &[0x80])
-        .try_headers(Boundary::End, Block::End)
-        .expect("HEADERS");
-    assert!(matches!(
-        conn.ingress().ingest(&frame),
-        Err(Error::Hpack(decode::Error::BadIndex))
-    ));
-    assert!(conn.next_event().is_none());
+fn malformed_blocks() {
+    let mut large = [0xff; 14];
+    large[13] = 0x7f;
+    for wire in [
+        b"\x80".as_slice(),
+        &large,
+        b"\x40\x0acustom",
+        b"\xff",
+        b"\x40",
+        b"\x40\x03a",
+        b"\x40\x01a",
+        b"\x40\x01a\x03b",
+        b"\x40\x01a\x81",
+    ] {
+        let mut conn = Session::<Plan>::try_connect().expect("connection");
+        let frame = Frame::new(1, wire)
+            .try_headers(Boundary::End, Block::End)
+            .expect("headers");
+        let Err(Error::Hpack(error)) = conn.ingress().ingest(&frame) else {
+            panic!("hpack");
+        };
+        match wire {
+            b"\x80" => assert_eq!(error, decode::Error::BadIndex),
+            _ if wire == large => std::assert_matches!(error, decode::Error::BadInteger(_)),
+            _ => assert_eq!(error, decode::Error::NeedMore),
+        }
+        assert!(conn.next_event().is_none());
+    }
 }
 
 #[test]
@@ -53,35 +71,6 @@ fn rejects_large_update() {
             actual: 4096,
             limit: 256
         }))
-    ));
-    assert!(conn.next_event().is_none());
-}
-
-#[test]
-fn rejects_truncated_string() {
-    let mut conn = Session::<Plan>::try_connect().expect("connection");
-    let bytes = &[0x40, 0x0a, b'c', b'u', b's', b't', b'o', b'm'];
-    let frame = Frame::new(1, bytes)
-        .try_headers(Boundary::End, Block::End)
-        .expect("HEADERS");
-    assert!(matches!(
-        conn.ingress().ingest(&frame),
-        Err(Error::Hpack(decode::Error::NeedMore))
-    ));
-    assert!(conn.next_event().is_none());
-}
-
-#[test]
-fn rejects_integer_overflow() {
-    let mut conn = Session::<Plan>::try_connect().expect("connection");
-    let mut bytes = vec![0xff; 13];
-    bytes.push(0x7f);
-    let frame = Frame::new(1, &bytes)
-        .try_headers(Boundary::End, Block::End)
-        .expect("HEADERS");
-    assert!(matches!(
-        conn.ingress().ingest(&frame),
-        Err(Error::Hpack(decode::Error::BadInteger(_)))
     ));
     assert!(conn.next_event().is_none());
 }

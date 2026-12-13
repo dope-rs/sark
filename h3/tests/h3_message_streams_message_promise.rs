@@ -8,10 +8,7 @@ use crate::common::{
         next_event,
     },
     field::entry,
-    message::{
-        Frame as _,
-        promise::{Authority, Push as _},
-    },
+    message::promise::{Authority, Push as _},
     stream::Stream as _,
 };
 
@@ -26,14 +23,11 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
-        event::{Event, Frame, Phase, Role, Site, Violation},
+        event::{Completion, Event, Frame, Phase, Role, Site, Violation},
         io::Receive,
         output::Content,
     },
-    frame::{
-        Payload, STREAM_TYPE_CONTROL, TYPE_CANCEL_PUSH, TYPE_HEADERS, TYPE_PUSH_PROMISE,
-        TYPE_SETTINGS,
-    },
+    frame::{Payload, STREAM_TYPE_CONTROL, TYPE_CANCEL_PUSH, TYPE_PUSH_PROMISE, TYPE_SETTINGS},
 };
 
 const CANCEL_PUSH_17: [u8; 3] = [0x03, 1, 17];
@@ -80,76 +74,55 @@ fn assert_cancelled(
 
 #[test]
 fn promise_requires_request() {
-    let promise = VarInt::from_u8(17)
-        .try_promise(&Authority.try_block().expect("message fixture"))
-        .expect("push fixture");
+    let block = Authority.try_block().expect("promised request");
+    let promise = VarInt::from_u8(17).try_promise(&block).expect("promise");
     let invalid = VarInt::from_u8(9).try_stream(&promise).expect("push wire");
-    let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
-        .expect("client push authority configuration must be valid");
-    conn.allow_push(Role::Client, 17).expect("push grant");
-    Send::new(&mut conn)
-        .headers(Id::ZERO, Authority, Boundary::End)
-        .expect("originating request");
-    Receive::new(&mut conn)
-        .append(Id::ZERO, promise, Boundary::More)
-        .expect("request-stream push promise must be valid");
-    assert!(
-        matches!(next_event(&mut conn).expect("push promise must poll"), Some(Event::PushPromise {
-            message,
-            push_id: 17,
-            ..
-        }) if message.stream_id() == Id::ZERO.into())
-    );
-
-    let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
-        .expect("client push authority configuration must be valid");
-    conn.allow_push(Role::Client, 17).expect("push grant");
-    Send::new(&mut conn)
-        .headers(Id::ZERO, Authority, Boundary::End)
-        .expect("originating request");
-    Receive::new(&mut conn)
-        .append(
-            Id::ZERO,
-            VarInt::from_u8(9)
-                .try_promise(&Authority.try_block().expect("message fixture"))
-                .expect("push fixture"),
-            Boundary::More,
-        )
-        .expect("promise for the inspected push");
-    assert!(matches!(
-        next_event(&mut conn).expect("push promise"),
-        Some(Event::PushPromise { push_id: 9, .. })
-    ));
-    assert!(
-        Receive::new(&mut conn).append(Id::new(3).expect("stream id"), invalid, Boundary::More)
-            == Err(Error::FrameUnexpected(Violation::Receive(Frame {
-                stream_id: 3,
-                kind: TYPE_PUSH_PROMISE.get(),
-                role: Role::Client,
-                site: Site::Push(Phase::Idle),
-            })))
-    );
+    for (id, wire, nested) in [
+        (17, promise, None),
+        (
+            9,
+            VarInt::from_u8(9).try_promise(&block).expect("promise"),
+            Some(invalid),
+        ),
+    ] {
+        let mut conn = Authority::try_request(17).expect("request");
+        Receive::new(&mut conn)
+            .append(Id::ZERO, wire, Boundary::More)
+            .expect("request stream promise");
+        assert!(matches!(
+            next_event(&mut conn).expect("promise"),
+            Some(Event::PushPromise { message, push_id, .. })
+                if push_id == id && message.stream_id() == Id::ZERO.into()
+        ));
+        if let Some(invalid) = nested {
+            assert_eq!(
+                Receive::new(&mut conn).append(
+                    Id::new(3).expect("stream id"),
+                    invalid,
+                    Boundary::More
+                ),
+                Err(Error::FrameUnexpected(Violation::Receive(Frame {
+                    stream_id: 3,
+                    kind: TYPE_PUSH_PROMISE.get(),
+                    role: Role::Client,
+                    site: Site::Push(Phase::Idle),
+                })))
+            );
+        }
+    }
 }
 
 #[test]
 fn final_promise_owns_fin() {
     let mut wire = [literal!(entry(b":status", b"200"))]
-        .try_block()
-        .expect("message fixture")
-        .try_frame(TYPE_HEADERS)
-        .expect("message fixture");
+        .try_headers()
+        .expect("response headers");
     wire.extend(
         VarInt::from_u8(17)
-            .try_promise(&Authority.try_block().expect("message fixture"))
+            .try_promise(&Authority.try_block().expect("promised request"))
             .expect("push fixture"),
     );
-    let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
-        .expect("client push authority configuration must be valid");
-    conn.allow_push(Role::Client, 17).expect("push grant");
-    Send::new(&mut conn)
-        .headers(Id::ZERO, Authority, Boundary::End)
-        .expect("originating request");
-
+    let mut conn = Authority::try_request(17).expect("request");
     Receive::new(&mut conn)
         .append(Id::ZERO, wire, Boundary::End)
         .expect("final push promise request stream must be valid");
@@ -185,13 +158,7 @@ fn reset_keeps_promise() {
         .try_promise(&Authority.try_block().expect("promised request"))
         .expect("promise frame");
     for boundary in [Boundary::More, Boundary::End] {
-        let mut conn =
-            Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");
-        conn.allow_push(Role::Client, push.get())
-            .expect("push grant");
-        Send::new(&mut conn)
-            .headers(Id::ZERO, Authority, Boundary::End)
-            .expect("originating request");
+        let mut conn = Authority::try_request(push.get()).expect("request");
         Receive::new(&mut conn)
             .append(Id::ZERO, response.clone(), Boundary::More)
             .expect("response headers");
@@ -230,49 +197,67 @@ fn reset_keeps_promise() {
 }
 
 #[test]
-fn missing_policy_cancels() {
-    let conn = Connection::<_, _, block::Response>::new()
-        .expect("default H3 client configuration must be valid");
-    assert_cancelled(conn, &Authority.try_block().expect("message fixture"));
+fn push_fin_after_headers() {
+    let mut conn = Authority::try_request(0).expect("request");
+    let promise = VarInt::ZERO
+        .try_promise(&Authority.try_block().expect("promised request"))
+        .expect("promise");
+    Receive::new(&mut conn)
+        .append(Id::ZERO, promise, Boundary::More)
+        .expect("promise before push stream");
+    assert!(matches!(
+        next_event(&mut conn).expect("promise event"),
+        Some(Event::PushPromise { push_id: 0, .. })
+    ));
+    let id = Id::new(3).expect("push stream");
+    let headers = [literal!(entry(b":status", b"200"))]
+        .try_headers()
+        .expect("headers");
+    Receive::new(&mut conn)
+        .append(
+            id,
+            VarInt::ZERO.try_stream(&headers).expect("push wire"),
+            Boundary::More,
+        )
+        .expect("push headers");
+    assert!(matches!(
+        next_event(&mut conn).expect("headers"),
+        Some(Event::PushHeaders { push_id: 0, .. })
+    ));
+    Receive::new(&mut conn)
+        .append(id, &[], Boundary::End)
+        .expect("push fin");
+    let finished = next_event(&mut conn)
+        .expect("completion")
+        .expect("finished");
+    assert!(matches!(finished.completion(), Completion::End(stream) if stream == id.into()));
 }
 
 #[test]
-fn invalid_origin_cancels() {
-    for host in [None, Some(&b""[..]), Some(&b"foreign.example"[..])] {
-        let mut fields = vec![
-            literal!(entry(b":method", b"GET")),
-            literal!(entry(b":scheme", b"https")),
-            literal!(entry(b":path", b"/asset")),
-        ];
-        if let Some(host) = host {
-            fields.push(entry(b":authority", host).expect("field fixture"));
-        }
-        let conn = Connection::<_, _, block::Response>::with_push::<Authority>()
-            .expect("client push authority configuration must be valid");
-        assert_cancelled(conn, &fields.try_block().expect("message fixture"));
-    }
-}
+fn cancels_denied_promises() {
+    let conn = Connection::<_, _, block::Response>::new().expect("default client");
+    assert_cancelled(conn, &Authority.try_block().expect("valid request"));
 
-#[test]
-fn unsafe_promise_cancels() {
+    let [get, scheme, path, host] = Authority::FIELDS;
+    let post = literal!(entry(b":method", b"POST"));
+    let body = literal!(entry(b"content-length", b"1"));
+    let empty = literal!(entry(b":authority", b""));
+    let foreign = literal!(entry(b":authority", b"foreign.example"));
     for fields in [
-        vec![
-            literal!(entry(b":method", b"POST")),
-            literal!(entry(b":scheme", b"https")),
-            literal!(entry(b":path", b"/unsafe")),
-            literal!(entry(b":authority", b"example.test")),
-        ],
-        vec![
-            literal!(entry(b":method", b"GET")),
-            literal!(entry(b":scheme", b"https")),
+        &[get, scheme, path][..],
+        &[get, scheme, path, empty],
+        &[get, scheme, path, foreign],
+        &[post, scheme, literal!(entry(b":path", b"/unsafe")), host],
+        &[
+            get,
+            scheme,
             literal!(entry(b":path", b"/content")),
-            literal!(entry(b":authority", b"example.test")),
-            literal!(entry(b"content-length", b"1")),
+            host,
+            body,
         ],
     ] {
-        let conn = Connection::<_, _, block::Response>::with_push::<Authority>()
-            .expect("client push authority configuration must be valid");
-        assert_cancelled(conn, &fields.try_block().expect("message fixture"));
+        let conn = Connection::with_push::<Authority>().expect("push policy");
+        assert_cancelled(conn, &fields.try_block().expect("promise fields"));
     }
 }
 
@@ -321,15 +306,13 @@ fn settings_are_unique() {
 
 #[test]
 fn cancellation_ids() {
+    let mut wire = build::try_settings(&[]).expect("settings");
+    wire.extend_from_slice(&CANCEL_PUSH_17);
     let mut conn = Connection::<_, _, block::Response>::new()
         .expect("default H3 client configuration must be valid");
     conn.allow_push(Role::Client, 17).expect("push grant");
     Receive::new(&mut conn)
-        .append(
-            Id::new(3).expect("stream id"),
-            VarInt::from_u8(17).try_control().expect("push fixture"),
-            Boundary::More,
-        )
+        .append(Id::new(3).expect("stream id"), wire, Boundary::More)
         .expect("client control stream frames must parse through settings");
     assert!(matches!(
         next_event(&mut conn).expect("client settings must poll"),
@@ -347,7 +330,7 @@ fn cancellation_ids() {
     Receive::new(&mut conn)
         .append(
             Id::new(2).expect("stream id"),
-            VarInt::from_u8(17).try_cancel().expect("push fixture"),
+            CANCEL_PUSH_17.to_vec(),
             Boundary::More,
         )
         .expect("server cancel-push control stream must be valid");

@@ -2,8 +2,8 @@
 use sark_http::field::{
     Origin,
     metadata::{
-        block::table,
-        map::record::{self, Entry},
+        block::{encode::Fixed, table},
+        map::record,
     },
 };
 use sark_http::literal;
@@ -11,29 +11,31 @@ use sark_http::literal;
 /// Names and value validity are admitted once by the shared HTTP table owner.
 pub(crate) const STATIC: Table<'_> = Table(DATA.0);
 
-pub(super) fn field<F: Origin>(field: Entry<'_>) -> Option<record::Match<Index, Index>> {
-    let found = match const { STATIC.0.declared::<F>() } {
-        Some(found) => found?,
-        None => {
-            let group = group(field.name)?;
-            record::Match {
-                name: group.first(),
-                exact: group.exact(field.value),
-            }
-        }
-    };
-    Some(record::Match {
-        name: Index::from_usize(found.name),
-        exact: found.exact.map(Index::from_usize),
-    })
-}
-
 pub(crate) struct Table<'a>(table::Table<'a, 99, false>);
+
+impl Fixed<99, false, 2> for Table<'_> {
+    const TABLE: &'static table::Table<'static, 99, false> = &STATIC.0;
+
+    fn group(name: &[u8]) -> Option<&table::Group<'_, 2>> {
+        group(name)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Index(u64);
 
 impl Index {
+    pub(super) fn find<F: Origin, const EXACT: bool>(
+        name: &[u8],
+        value: &[u8],
+    ) -> Option<record::Match<Self, Self>> {
+        let found = Table::find::<F, EXACT>(name, value)?;
+        Some(record::Match {
+            name: Self::from_usize(found.name),
+            exact: found.exact.map(Self::from_usize),
+        })
+    }
+
     fn from_usize(index: usize) -> Self {
         Self(index as u64)
     }
@@ -171,10 +173,6 @@ impl<'a> Table<'a> {
 
 #[sark_gen::field_index(group)]
 const GROUPS: [table::Group<'static, 2>; 52] = DATA.1;
-
-pub(super) fn name(name: &[u8]) -> Option<Index> {
-    Some(Index::from_usize(group(name)?.first()))
-}
 
 const _: () =
     assert!(core::mem::size_of::<table::Entry<'_, '_>>() <= 2 * core::mem::size_of::<usize>());

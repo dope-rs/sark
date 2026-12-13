@@ -121,15 +121,7 @@ pub trait Peer<'d> {
         socket: &mut TcpStream,
         input: &mut [u8],
     ) -> Result<
-        ready::raw::Incoming<
-            'a,
-            'd,
-            block::Response,
-            RetainRaw,
-            Shared,
-            RejectPush,
-            event::Retirement,
-        >,
+        ready::Incoming<'a, 'd, block::Response, RetainRaw, Shared, RejectPush, event::Retirement>,
         ReadError,
     >;
     fn try_ping(&mut self, socket: &mut TcpStream) -> Result<(), ReadError>;
@@ -198,15 +190,7 @@ impl<'d> Peer<'d> for Connection<'d, block::Response> {
         socket: &mut TcpStream,
         input: &mut [u8],
     ) -> Result<
-        ready::raw::Incoming<
-            'a,
-            'd,
-            block::Response,
-            RetainRaw,
-            Shared,
-            RejectPush,
-            event::Retirement,
-        >,
+        ready::Incoming<'a, 'd, block::Response, RetainRaw, Shared, RejectPush, event::Retirement>,
         ReadError,
     > {
         while !self.has_event() {
@@ -222,8 +206,7 @@ impl<'d> Peer<'d> for Connection<'d, block::Response> {
                 result => result,
             };
             match result {
-                Err(Error::HeaderDecodeFull { .. } | Error::PayloadFull { .. })
-                    if self.has_event() => {}
+                Err(Error::HeaderDecodeFull(_) | Error::PayloadFull(_)) if self.has_event() => {}
                 result => {
                     let _ = result.map_err(ReadError::Protocol)?;
                 }

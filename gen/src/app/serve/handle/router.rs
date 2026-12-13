@@ -92,7 +92,6 @@ pub(in crate::app) fn build(
                 where
                     #bounds
                 {
-                    #[inline(always)]
                     #vis const fn new(#v_state: &#l_state #state_ty) -> Self {
                         #checks
                         Self { #f_state: #v_state }

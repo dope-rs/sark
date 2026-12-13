@@ -6,7 +6,7 @@ use o3::buffer::{
 };
 use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
-    field::{self, date::Value, storage::Lower},
+    field::{self, Lower, date::Value},
     h1::head::line::Version,
     payload::response::{headers, status::Code},
 };
@@ -129,13 +129,6 @@ impl<'a> StatusLine<'a> {
                 reason: Some((digits, code.reason().unwrap_or_default().as_bytes())),
             }
         }
-    }
-
-    pub(in crate::wire) fn len(&self) -> usize {
-        self.prefix.len()
-            + self
-                .reason
-                .map_or(0, |parts| Self::suffix_len(parts.1.len()))
     }
 
     const fn suffix_len(reason: usize) -> usize {

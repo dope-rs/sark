@@ -75,20 +75,21 @@ impl Task<'_> {
                 quote::quote!(#ns_json::segment::Decoder<'d,
                     <#ty as #ns_json::segment::IntoRequest>::Request<'d>,
                     #ns_http::request::Id<'d>>),
-                quote::quote!(#ns_core::body::flow::raw::Failure::reject(&#error)),
+                quote::quote!(#ns_core::body::flow::Failure::reject(&#error)),
             ),
             Source::AsciiU64(_) => return None,
         };
-        let length = self
-            .body
-            .length
-            .is_some()
-            .then(|| quote::quote!(let #len = #owner.len();));
+        let closed = quote::quote!(#ns_core::body::flow::Receiver<
+            'd, Self::Codec, #inline, #ranges, #ns_core::body::admit::Finished, #account,
+        >);
+        let length = self.body.length.is_some().then(
+            || quote::quote!(let #len = ::core::borrow::Borrow::<#closed>::borrow(&#owner).len();),
+        );
         let finish = if matches!(source, Source::Discarded) {
             quote::quote!(drop(#owner);)
         } else {
             quote::quote! {
-                let #value = <Self::Codec as #ns_core::body::flow::raw::Codec<'d>>::finish::<
+                let #value = <Self::Codec as #ns_core::body::flow::Codec<'d>>::finish::<
                     #inline, #ranges, #account,
                 >(#owner, #part);
             }
@@ -105,7 +106,7 @@ impl Task<'_> {
             }
             | Source::Json(_) => quote::quote!(
                 #request<'d, #ns_http::request::Bytes<'d>,
-                    <#codec as #ns_core::body::flow::raw::Codec<'d>>::Output<#inline, #ranges>>
+                    <#codec as #ns_core::body::flow::Codec<'d>>::Output<#inline, #ranges>>
             ),
             Source::AsciiU64(_) => return None,
         };
@@ -136,10 +137,8 @@ impl Task<'_> {
 
                 fn finish<#account: Copy>(
                     #parts: Self::Fields,
-                    #owner: #ns_http::o3::mem::slot::Occupied<'_,
-                        #ns_core::body::flow::raw::Receiver<'d, Self::Codec, #inline, #ranges,
-                            #ns_core::body::admit::Finished, #account>>,
-                    #part: <Self::Codec as #ns_core::body::flow::raw::Codec<'d>>::Part,
+                    #owner: impl ::core::borrow::Borrow<#closed> + ::core::convert::Into<#closed>,
+                    #part: <Self::Codec as #ns_core::body::flow::Codec<'d>>::Part,
                     #id: #ns_http::request::Id<'d>,
                 ) -> Self::Ready {
                     #length

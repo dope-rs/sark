@@ -1,3 +1,4 @@
+use o3::depot::capacity::Count;
 use sark_core::manifold::stream::Boundary;
 use sark_http::{
     field::metadata::{
@@ -10,72 +11,38 @@ use sark_http::{
 
 use crate::{
     Endpoint, conn,
-    conn::{config, event, machine::ops::state, outputs, registry, registry::history},
+    conn::{
+        config, event,
+        machine::ops::state,
+        outputs,
+        registry::{self, states},
+    },
     frame::numbers,
     stream,
 };
 
 use crate::conn::machine::decoder::complete;
 
-pub(super) fn fresh<'d, R: block::Initial, F: rules::Policy, E: event::Evidence>(
+pub(super) fn open<R: block::Initial>(
     vacant: registry::Vacant<'_, R>,
-    opening: history::Peer<'_, R>,
-    decoded: (Final<F, R>, Admission),
-    slot: super::Slot<'_, 'd, R, F, E>,
-    (peer, local): (&config::Settings, &config::Settings),
+    framing: block::Framing,
+    (peer, local): (&config::Settings, &config::Settings<Count>),
     boundary: Boundary,
-    outbound: &mut outputs::Outbound<'d>,
-) -> Result<(), conn::Error> {
-    let open = |framing: block::Framing| {
-        let (content, left) = complete::content(framing, Method::Other, boundary)?;
-        Ok(vacant.insert(
-            stream::Lifecycle::open_remote(boundary, framing.method(), content),
-            peer.initial_window_size,
-            local.initial_window_size,
-            left,
-            matches!(boundary, Boundary::End),
-        ))
-    };
-    let cause = 'open: {
-        match decoded {
-            (Final::Initial(head, framing), Admission::Admitted) => {
-                let key = match open(framing) {
-                    Ok(key) => key,
-                    Err(cause) => break 'open cause,
-                };
-                opening.commit();
-                slot.insert(event::Event::Head {
-                    stream_id: key,
-                    head,
-                    boundary,
-                });
-            }
-            (Final::Other(head, framing), Admission::Admitted) => {
-                let key = match open(framing) {
-                    Ok(key) => key,
-                    Err(cause) => break 'open cause,
-                };
-                opening.commit();
-                slot.insert(event::Event::Trailers {
-                    stream_id: key,
-                    head,
-                    boundary,
-                });
-            }
-            (head, _) => {
-                drop(head);
-                break 'open numbers::ErrorCode::ProtocolError;
-            }
-        }
-        return Ok(());
-    };
-    outbound.reset(opening.commit(), cause)
+) -> Result<crate::Key, numbers::ErrorCode> {
+    let (content, left) = complete::content(framing, Method::Other, boundary)?;
+    Ok(vacant.insert(
+        stream::Lifecycle::open_remote(boundary, framing.method(), content),
+        peer.initial_window_size,
+        local.initial_window_size,
+        left,
+        matches!(boundary, Boundary::End),
+    ))
 }
 
 pub(super) fn commit_push<'d, R: block::Initial, F: rules::Policy, E: event::Evidence>(
     stream: stream::Nonzero,
     promised: stream::Nonzero,
-    _: registry::raw::Association,
+    _: states::Association,
     outbound: &mut outputs::Outbound<'d>,
     state: &mut state::State<R>,
     decoded: (Final<F, R>, Admission),
@@ -92,15 +59,11 @@ pub(super) fn commit_push<'d, R: block::Initial, F: rules::Policy, E: event::Evi
     let goaway = life.is_goaway();
     let id = stream.get();
     let target = promised.get();
-    let limit = match local.max_concurrent_streams {
-        Some(limit) => limit as usize,
-        None => usize::MAX,
-    };
     let (vacant, opening) = match registry::Admission::new(
         &mut streams.store,
         seen,
         promised,
-        limit,
+        local.max_concurrent_streams.get(),
     ) {
         registry::Admission::Active(_) | registry::Admission::Past(_) => {
             drop(decoded);

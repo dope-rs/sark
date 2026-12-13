@@ -32,7 +32,6 @@ pub(super) fn build(
     let name = st.ident.clone();
     let vis = st.vis.clone();
     let slot = format_ident!("{}HeaderSlot", name);
-    let raw_path = format_ident!("{}ParamsRaw", name);
     let headers = format_ident!("{}Headers", name);
     let raw_head = format_ident!("{}HeadersRaw", name);
     let params = format_ident!("{}Params", name);
@@ -73,31 +72,9 @@ pub(super) fn build(
     let fields = fields::Fields::collect(&body_id, named, body)?;
 
     let has_peer = fields.peer.is_some();
-    let frame = match has_peer {
-        true => quote!(#ns_core::request::frame::proof::Peer),
-        false => quote!(#ns_core::request::frame::proof::Maybe),
-    };
-    let ref_peer = if has_peer {
-        Some(quote! {
-            use #ns_core::request::frame::raw::Bound;
-            let #v_auth = Bound::<#ns_core::request::raw::Parsed<
-                #ns_core::request::raw::Head<&'req [::core::primitive::u8], #frame>, Self,
-            >>::required(#v_req).get();
-        })
-    } else {
-        None
-    };
-    let own_peer = if has_peer {
-        Some(quote! {
-            use #ns_core::request::frame::raw::Bound;
-            let #v_auth = Bound::<#ns_core::request::raw::Parsed<
-                #ns_core::request::Parts<'d, #frame>, Self,
-            >>::required(&#v_rqst).try_get()
-                .map_err(#ns_core::route::Input::Retain)?;
-        })
-    } else {
-        None
-    };
+    let ref_peer = has_peer.then(|| quote!(let #v_auth = #v_req.peer();));
+    let own_peer = has_peer
+        .then(|| quote!(let #v_auth = #v_rqst.peer().map_err(#ns_core::route::Input::Retain)?;));
     let peer_ty = fields.peer.as_ref().map(|(ident, ty)| {
         views.push(quote!(#ident: #v_auth));
         types::retained(ty, paths)
@@ -110,24 +87,29 @@ pub(super) fn build(
     };
     let binding::Binding {
         declaration: headdecl,
-        code: headcode,
+        width,
+        mut layout,
         view: head_v,
-        kinds,
-        projection: project,
+        headers: hkinds,
+        queries: qkinds,
         scalar,
-        wire,
         capture,
     } = binding::build(&decl, &headers, &raw_head, &fields, ordered, &mut views)?;
-    let head_ref = wire.then(|| {
-        quote! {
-            let #v_req = &#v_req.borrow();
-        }
-    });
-    let (head_raw, own_head) = if kinds.is_empty() {
+    let count = fields.paths.len();
+    let fixed = count + usize::from(has_peer);
+    let proof = quote!(#ns_core::request::frame::proof);
+    if has_peer {
+        layout
+            .get_or_insert_with(|| quote!(()))
+            .extend(quote!(, #proof::Peer));
+    }
+    let frame = quote!(#proof::Plan<#width, #fixed, #count, #layout>);
+    let no_slots = hkinds.is_empty() && qkinds.is_empty();
+    let (head_raw, own_head) = if no_slots {
         (quote!(()), quote!(()))
     } else {
-        imports.extend([raw_head.clone(), headers.clone()]);
-        (quote!(#raw_head), quote!(#headers<'d>))
+        imports.push(raw_head.clone());
+        (quote!(#raw_head), quote!(super::#headers<'d>))
     };
     let fields::Fields {
         headers: head,
@@ -148,25 +130,15 @@ pub(super) fn build(
             }),
     );
 
-    let (hkinds, qkinds) = kinds.split_at(head.len());
-    let headplan = FieldPlan::collect(
-        head.iter()
-            .zip(hkinds)
-            .map(|(field, kind)| (&field.ident, &field.name, *kind)),
-    )?;
+    let headplan = FieldPlan::collect(&head, hkinds)?;
     let admitted = head.iter().map(|field| {
         let name = syn::LitByteStr::new(field.name.value().as_bytes(), field.name.span());
         quote::quote_spanned! {name.span()=>
-            const _: #ns_http::field::Name<&'static [::core::primitive::u8]> =
+            const _: #ns_http::field::Name<&'static ::core::primitive::str> =
                 #ns_http::literal!(#ns_http::field::Name::try_bytes(#name));
         }
     });
-    let qplan = FieldPlan::collect(
-        queries
-            .iter()
-            .zip(qkinds)
-            .map(|(field, kind)| (&field.ident, &field.name, *kind)),
-    )?;
+    let qplan = FieldPlan::collect(&queries, qkinds)?;
     let captures = captures
         .iter()
         .map(|field| Ok((field, types::View::new(&field.ty).kind()?)))
@@ -204,12 +176,16 @@ pub(super) fn build(
         )
     };
 
-    let (hkind, slot_dec, slot_def, himpl) = if head.is_empty() {
+    let (slot_dec, himpl) = if head.is_empty() {
         (
-            quote!(#ns_http::request::Discard),
             proc_macro2::TokenStream::new(),
-            proc_macro2::TokenStream::new(),
-            scan::discard(paths),
+            quote! {
+                impl #ns_http::request::Unselected for #name<'static> {
+                    type Storage = #head_raw;
+                    type Failure = #error;
+                    const RETAIN: ::core::primitive::bool = #full;
+                }
+            },
         )
     } else {
         imports.push(slot.clone());
@@ -217,13 +193,19 @@ pub(super) fn build(
         let prefix = prefixes::build(paths, &headplan, &slot)?;
         let methods = scan::build(paths, &get, &spans);
         (
-            quote!(#slot),
             decl,
-            def,
             quote! {
-                #prefix
-                #methods
-                #set
+                #def
+                impl #ns_http::request::Fields for #name<'static> {
+                    type Header = #slot;
+                    type RawHeaders = #head_raw;
+                    type Error = #error;
+                    const FULL: ::core::primitive::bool = #full;
+
+                    #prefix
+                    #methods
+                    #set
+                }
             },
         )
     };
@@ -235,19 +217,28 @@ pub(super) fn build(
     } else {
         let qwire = symbols.ident("__WIRE");
         let entries = local("entries");
-        let bytes = local("bytes");
         let syntax = symbols.ident("__QuerySyntax");
         let cursor = quote!(#ns_http::request::query);
         let qsource = symbols.ident("__Source");
+        let names = qplan.entries().iter().map(|field| {
+            let slot = field.slot;
+            let name = syn::LitByteStr::new(&field.bytes, field.span);
+            quote! {
+                impl #cursor::Name<#slot> for #raw_head {
+                    const BYTES: &'static [::core::primitive::u8] = #name;
+                }
+            }
+        });
         let parse = if ordered {
             use query::try_ordered;
-            try_ordered(paths, &qplan, &identity, &symbols, &syntax)?
+            try_ordered(paths, &qplan, &identity, &symbols)?
         } else {
-            query::unordered(paths, &qplan, &identity, &syntax)
+            query::unordered(paths, &qplan, &identity)
         };
         (
             quote!(#raw_head),
             quote! {
+                #(#names)*
                 impl #ns_core::route::field::query::Fields<#name<'static>> for #raw_head {
                     type Input<L, V> = L;
 
@@ -264,7 +255,7 @@ pub(super) fn build(
                         #v_heads: &mut Self,
                         #entries: &mut #cursor::Entries<'_, #qwire, #syntax>,
                     ) -> ::core::result::Result<(), #error> {
-                        while let ::core::option::Option::Some(#bytes) = #entries.remaining() {
+                        while #entries.remaining().is_some() {
                             #parse
                         }
                         ::core::result::Result::Ok(())
@@ -273,12 +264,12 @@ pub(super) fn build(
             },
         )
     };
-    let expand = params::Expansion::try_new(&decl, &captures, &params, &raw_path, &mut views)?;
+    let expand = params::Expansion::try_new(&decl, &captures, &params, &mut views)?;
     if !captures.is_empty() {
-        imports.extend([params.clone(), raw_path.clone()]);
+        imports.push(params.clone());
     }
     let paramdef = &expand.declaration;
-    let paramsrc = &expand.code;
+    let raw_ty = &expand.schema;
     let path_err = &expand.error;
     let p_reject = &expand.reject;
     let ref_p = &expand.view;
@@ -341,25 +332,36 @@ pub(super) fn build(
     );
     let body_ty = body.task(paths);
 
-    let (raw_ty, own_path) = if captures.is_empty() {
-        (quote!(()), quote!(()))
+    let own_path = if captures.is_empty() {
+        quote!(())
     } else {
-        (quote!(#raw_path), quote!(#params<'d>))
+        quote!(#params<'d>)
     };
     let pstart = &expand.start;
-    let owned = if wire {
-        quote! {
-            let #v_rqst = #v_rqst.with_id(#v_id);
-            #pstart
-            let #v_heads: #own_head = #capture;
-            #own_peer
-        }
+    let (project, owned) = if let Some(capture) = capture {
+        (
+            quote!(Wire),
+            quote! {
+                let #v_rqst = #v_rqst.with_id(#v_id);
+                #pstart
+                let #v_heads: #own_head = #capture;
+                #own_peer
+            },
+        )
     } else {
         let v_params = local("params");
-        quote! {
-            let #v_params = ();
-            let #v_heads: #own_head = #v_rqst;
-        }
+        let project = if no_slots {
+            quote!(Values<()>)
+        } else {
+            quote!(Values<#headers<'static>>)
+        };
+        (
+            project,
+            quote! {
+                let #v_params = ();
+                let #v_heads: #own_head = #v_rqst;
+            },
+        )
     };
     let task = task::Task {
         request: &name,
@@ -396,29 +398,11 @@ pub(super) fn build(
         #slot_dec
         #id_def
 
-        mod #module {
-        use super::{ #( #imports, )* };
-
-        #headcode
-        #paramsrc
-        #slot_def
-        #qimpl
-
-        impl #ns_http::request::Fields for #name<'static> {
-            type Header = #hkind;
-            type RawHeaders = #head_raw;
-            type Error = #error;
-
-            const FULL: ::core::primitive::bool = #full;
-
-            #himpl
-        }
-
         impl #ns_core::route::Schema for #name<'static> {
             type Head = #ns_core::request::#project;
             const SCALAR_QUERY: ::core::primitive::bool = #scalar;
             type Query = #qkind;
-            type RawParams = #raw_ty;
+            #raw_ty
             type Body = #body_ty;
             type Frame = #frame;
             type View<'req, 'd, #src_id: #ns_http::request::Source + 'req, #body_id> =
@@ -426,6 +410,12 @@ pub(super) fn build(
 
             const AUTHORITY: ::core::primitive::bool = #has_peer;
         }
+
+        mod #module {
+        use super::{ #( #imports, )* };
+
+        #himpl
+        #qimpl
         #proof
         impl<'d, #params_t #range_id: Copy + 'd>
             #ns_core::route::Project<'d, #input_t, #range_id> for #name<'static>
@@ -450,7 +440,6 @@ pub(super) fn build(
             >
             where 'd: 'body, #input_t: 'body,
             {
-                #head_ref
                 #ref_p
                 #head_v
                 #ref_peer

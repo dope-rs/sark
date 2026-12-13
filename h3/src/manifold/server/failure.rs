@@ -5,7 +5,7 @@ use dope::{
     manifold::network::datagram::RejectCause,
 };
 use dope_quic::{
-    conn::{id, scope},
+    conn::{id, scope, stream::resident::Handle},
     errors::{self, detail::Diagnostic},
     rustls,
     stream::Recv,
@@ -46,7 +46,6 @@ pub enum Endpoint<'a> {
     Submit(SubmitError),
 }
 
-#[cold]
 pub(in crate::manifold) fn response<C>(
     life: &mut impl Report<C, Id, conn::Error>,
     handle: C,
@@ -58,6 +57,16 @@ pub(in crate::manifold) fn response<C>(
         cause,
     );
     cause.code::<true>()
+}
+
+pub(in crate::manifold::server) fn release<'scope, B: Recv, const ID: u8>(
+    conn: &mut scope::Access<'scope, '_, ID, B>,
+    resident: Handle<'scope>,
+) {
+    if let Err(fault) = resident.try_release(conn) {
+        let error: manifold::Error = fault.into();
+        manifold::close_connection_scoped(conn, error.code());
+    }
 }
 
 pub(in crate::manifold::server) fn unbound<'d, O, B, const ID: u8>(

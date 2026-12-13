@@ -1,3 +1,4 @@
+use crate::common::Key;
 use o3::{alloc, buffer::segments};
 use sark_core::life::session::report::{Cause, Event, Scope, Sink};
 use sark_core::manifold::{Invoke, Route};
@@ -33,12 +34,7 @@ use sark_h2::{
     conn::{self, Error::HeaderEncode},
     frame,
     hpack::encode::fields::Error::List,
-    server::{
-        app::link,
-        runtime,
-        service::Request,
-    },
-    stream::Key,
+    server::{app::link, runtime, service::Request},
 };
 use sark_http::payload::{
     fixed::Body,
@@ -265,8 +261,7 @@ impl<'d> Sink<Id<'d, KeyTag<0>>, Key, conn::Error> for Diagnostic<'_> {
     }
 }
 
-impl<'d>
-    link::Wire<'d, Tls<rustls::ServerConnection>, KeyTag<0>, runtime::Build<alloc::Error>>
+impl<'d> link::Wire<'d, Tls<rustls::ServerConnection>, KeyTag<0>, runtime::Build<alloc::Error>>
     for Diagnostic<'_>
 {
     fn open<'w>(&mut self, _: open::Error<'w, Tls<rustls::ServerConnection>>)

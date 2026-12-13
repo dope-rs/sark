@@ -25,6 +25,7 @@ use crate::{
         push,
     },
     frame,
+    link::Status,
     qpack::{decoder::inputs::Prefix, identity::Identity},
 };
 
@@ -89,14 +90,14 @@ pub(in crate::conn::io::ingress) fn ingest<
     push_id: u64,
     boundary: Boundary,
     released: &mut usize,
-) -> Result<Option<Id>, conn::Error> {
+) -> Result<(Status, Option<Id>), conn::Error> {
     let role = event::Role::for_head::<H>();
     if state.data_barrier == Barrier::Discarding {
         if parts.ingress.events.is_full()
             || recv.has_credit() && parts.ingress.receive_credits.is_full()
         {
             parts.park(stream, recv)?;
-            return Ok(None);
+            return Ok((Status::Suspended, None));
         }
         *released = conn::try_add_credit(*released, recv.clear(&mut parts.ingress.budget)?)?;
         if matches!(boundary, Boundary::End) {
@@ -104,7 +105,7 @@ pub(in crate::conn::io::ingress) fn ingest<
                 stream_id: recv.token,
             });
         }
-        return Ok(None);
+        return Ok((Status::Open, None));
     }
     let mut emitted = Boundary::More;
     let mut wake = None;
@@ -113,7 +114,7 @@ pub(in crate::conn::io::ingress) fn ingest<
             || recv.has_credit() && parts.ingress.receive_credits.is_full()
         {
             parts.park(stream, recv)?;
-            return Ok(None);
+            return Ok((Status::Suspended, None));
         }
         let token = recv.token;
         let total = crate::Source::len(&recv.buf);
@@ -125,7 +126,7 @@ pub(in crate::conn::io::ingress) fn ingest<
             Ok(frame) => frame,
             Err(cause) => {
                 recv.frame_error(stream, total, cause)?;
-                return Ok(None);
+                return Ok((Status::Open, None));
             }
         };
         let edge = if n == total { boundary } else { Boundary::More };
@@ -175,7 +176,7 @@ pub(in crate::conn::io::ingress) fn ingest<
                     recv.consume(n, released, &mut parts.ingress.budget)?;
                     recv.decoder = frame::Decoder::consumed(fragment);
                     state.phase = event::Phase::Data;
-                    return Ok(None);
+                    return Ok((Status::Open, None));
                 }
                 let vacancy = ingress::try_event(&mut parts.ingress.events)?;
                 state.phase = event::Phase::Data;
@@ -198,12 +199,13 @@ pub(in crate::conn::io::ingress) fn ingest<
                     && matches!(edge, Boundary::More)
                 {
                     state.data_barrier = Barrier::Queued;
-                    return Ok(None);
+                    return Ok((Status::Suspended, None));
                 }
                 if !recv.buf.is_empty() {
                     parts.park(stream, recv)?;
+                    return Ok((Status::Suspended, None));
                 }
-                return Ok(None);
+                return Ok((Status::Open, None));
             }
             frame::Decoded::Unknown { .. } => ControlFlow::Continue((None, emitted)),
             frame::Decoded::PushPromise {
@@ -240,7 +242,7 @@ pub(in crate::conn::io::ingress) fn ingest<
                 if matches!(wait, decoder::Wait::Feedback) {
                     parts.defer(stream, recv)?;
                 }
-                return Ok(None);
+                return Ok((Status::Suspended, None));
             }
         }
         recv.consume(n, released, &mut parts.ingress.budget)?;
@@ -249,7 +251,7 @@ pub(in crate::conn::io::ingress) fn ingest<
     }
     if !recv.buf.is_empty() {
         parts.park(stream, recv)?;
-        return Ok(wake);
+        return Ok((Status::Suspended, wake));
     }
     if matches!(boundary, Boundary::End) {
         if state.phase == event::Phase::Idle {
@@ -260,7 +262,7 @@ pub(in crate::conn::io::ingress) fn ingest<
         if matches!(emitted, Boundary::More) {
             if parts.ingress.events.is_full() {
                 parts.park(stream, recv)?;
-                return Ok(wake);
+                return Ok((Status::Suspended, wake));
             }
             state.receive(stream, 0, Boundary::End)?;
             ingress::try_event(&mut parts.ingress.events)?.push_back(event::Event::Finished {
@@ -268,7 +270,7 @@ pub(in crate::conn::io::ingress) fn ingest<
             });
         }
     }
-    Ok(wake)
+    Ok((Status::Open, wake))
 }
 
 fn headers<'d, const PUSH: bool, P, A, H, C, K, S>(

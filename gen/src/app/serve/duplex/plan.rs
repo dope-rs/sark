@@ -269,7 +269,6 @@ impl<'spec> Plan<'spec> {
                 #route_b
                 #( <#routes as #ns_core::duplex::Route<#l_env, #state>>::Session: #ns_core::duplex::Session<'d>, )*
             {
-                #[inline(always)]
                 fn receive(
                     &mut self,
                     #v_input: #ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>,
@@ -280,12 +279,10 @@ impl<'spec> Plan<'spec> {
                     match self { #( Self::#variants(#v_sess) => #v_sess.receive(#v_input, #v_output, #v_buf, #v_pend), )* }
                 }
 
-                #[inline(always)]
                 fn finish(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::duplex::Directive {
                     match self { #( Self::#variants(#v_sess) => #v_sess.finish(#v_output, #v_buf, #v_pend), )* }
                 }
 
-                #[inline(always)]
                 fn activate(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::duplex::Directive {
                     match self { #( Self::#variants(#v_sess) => #v_sess.activate(#v_output, #v_buf, #v_pend), )* }
                 }

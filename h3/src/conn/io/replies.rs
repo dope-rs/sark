@@ -30,7 +30,6 @@ use crate::{
         },
         output,
     },
-    frame,
     qpack::ledger,
     stream,
 };
@@ -102,19 +101,18 @@ pub struct Pending<'d, I> {
 
 impl<'d, I> Pending<'d, I> {
     pub(crate) fn discard<P: rules::Policy, A: rules::Push, H: block::Initial>(
-        owner: slot::Occupied<'_, Self>,
+        &self,
         reply: Reply<'_, 'd, P, A, H>,
         target: (stream::Target, Option<Cancellation>),
     ) {
         let (target, cancel) = target;
-        if cancel.is_none() && owner.section.is_some() {
+        if cancel.is_none() && self.section.is_some() {
             reply
                 .conn
                 .qpack
                 .qpack_encoder
                 .cancel(target.stream_id().get());
         }
-        drop(owner);
     }
 }
 
@@ -175,11 +173,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Reply<'a, 'd, 
         let conn = self.conn;
         let charge = input.charge();
         conn.queues
-            .try_write::<M, _, 1, false>(
-                [(target, input)],
-                Ok(charge),
-                output::WriteCharge::default(),
-            )
+            .try_write::<M, _, 1, false>(write::Batch::regular([(target, input)], Ok(charge)))
             .map_err(|rejected| {
                 let ([(_, input)], error) = rejected.into_parts();
                 (error, input)
@@ -199,8 +193,6 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A, block::Plan> 
         let capacity = capacity::Count::new((conn.qpack.qpack_encoder.maximum() / 32) as u32);
         let (fields, _) = Section::frame(
             target,
-            frame::TYPE_HEADERS,
-            None,
             &mut conn.qpack.qpack_encoder,
             conn.settings.peer_settings.as_ref(),
             fields,

@@ -57,6 +57,9 @@ fn payload_bounds() {
 
 #[test]
 fn config_checks_bounds() {
+    use config::{Error, Field};
+    use sark_core::manifold::lane::limits::Bound;
+
     assert!(matches!(
         config::Validated::<Plan>::new(Config {
             recv_window_target: 0x8000_0000,
@@ -109,22 +112,26 @@ fn config_checks_bounds() {
         }),
         Err(config::Error::OutboundTooSmall { .. })
     ));
-    assert!(matches!(
-        config::Validated::<Plan>::new(Config {
-            inbound_capacity: usize::MAX,
-            ..Config::default()
-        }),
-        Err(config::Error::IngressCount(_))
-    ));
-    let payload = (capacity::Payload::default().with_arena(u32::MAX as usize + 1))
-        .expect("the arena must represent a count wider than the retained limit");
-    assert!(matches!(
-        config::Validated::<Plan>::new(Config {
-            payload_capacity: payload,
-            ..Config::default()
-        }),
-        Err(config::Error::RetentionCount(_))
-    ));
+    let max = u32::MAX as usize;
+    let chunks = capacity::Payload::new(max - 1, 1).expect("wide ingress");
+    let arena = capacity::Payload::default()
+        .with_arena(max + 1)
+        .expect("wide arena");
+    for (field, payload, inbound, rejected) in [
+        (Field::Inbound, chunks, usize::MAX, usize::MAX),
+        (Field::Chunks, chunks, 1, max + 1),
+        (Field::Retention, arena, 1, max + 1),
+    ] {
+        assert!(matches!(
+            config::Validated::<Plan>::new(Config {
+                payload_capacity: payload,
+                inbound_capacity: inbound,
+                ..Config::default()
+            }),
+            Err(Error::Limit(Bound::Count { resource, maximum, error }))
+                if resource == field && maximum == max && error.requested() == rejected
+        ));
+    }
     assert!(matches!(
         config::Validated::<Plan>::new(Config {
             outbound_capacity: usize::MAX,

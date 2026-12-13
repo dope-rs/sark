@@ -9,7 +9,11 @@ use crate::common::{
     conn::{Connection as _, next_event, payload::Write as _},
     field::entry,
     ledger::Section as _,
-    message::{Frame as _, qpack::Wire as _},
+    message::{
+        Frame as _,
+        capacity::Capacity as _,
+        qpack::{Kind, Wire as _},
+    },
     qpack,
 };
 
@@ -29,6 +33,56 @@ use sark_h3::{
     link::{Handoff, Status},
     qpack::{encoder::Encoder, stream::Instruction},
 };
+
+#[test]
+fn rank_shift() {
+    let mut config = Config::qpack();
+    config.qpack.decoder.blocked_streams = 2;
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("server");
+    let (block, setup) = Kind::Request
+        .try_blocked(Id::ZERO)
+        .expect("dynamic section");
+    let head = block.try_frame(TYPE_HEADERS).expect("HEADERS");
+    let other = Id::new(4).expect("colliding stream");
+    for id in [Id::ZERO, other] {
+        Receive::new(&mut conn)
+            .append(id, &head, Boundary::End)
+            .expect("blocked HEADERS");
+        assert!(Receive::new(&mut conn).is_blocked(id));
+    }
+    let miss = Id::new(8192).expect("distinct bucket");
+    assert!(!Receive::new(&mut conn).is_blocked(miss));
+    Receive::new(&mut conn)
+        .reset(miss, None, Code::ZERO)
+        .expect("untracked reset");
+    assert!(matches!(
+        next_event(&mut conn).expect("untracked reset"),
+        Some(Event::Reset { stream_id, .. }) if stream_id == miss.into()
+    ));
+    assert!(Receive::new(&mut conn).is_blocked(Id::ZERO));
+    Receive::new(&mut conn)
+        .reset(Id::ZERO, None, Code::ZERO)
+        .expect("remove first blocked stream");
+    assert!(matches!(
+        next_event(&mut conn).expect("reset"),
+        Some(Event::Reset { stream_id, .. }) if stream_id == Id::ZERO.into()
+    ));
+    assert!(Receive::new(&mut conn).is_blocked(other));
+    Receive::new(&mut conn)
+        .append(
+            Id::new(2).expect("encoder stream"),
+            setup.try_wire().expect("encoder input"),
+            Boundary::More,
+        )
+        .expect("resume shifted stream");
+    assert!(matches!(
+        next_event(&mut conn).expect("resumed HEADERS"),
+        Some(Event::Headers { message, head }) if message.stream_id() == other.into()
+            && message.boundary() == Boundary::End
+            && head.fields().get(b"x-dynamic") == Some(b"retained".as_slice())
+    ));
+    assert!(next_event(&mut conn).expect("drained").is_none());
+}
 
 #[test]
 fn cancel_partial_headers() {

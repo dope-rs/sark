@@ -4,11 +4,11 @@ use dope::manifold::client::app::Stop;
 use std::{cell, num::NonZero, ops::ControlFlow};
 
 use dope::core::client;
-use dope::core::driver::{self, settings::Resource};
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready::wake;
+use dope::core::driver::{self, settings::Resource};
 use dope::manifold::app::{creation, env};
-use dope::manifold::client::conn::engine;
+use dope::manifold::client::conn::{self, engine};
 use dope::manifold::client::session::ingress;
 use dope::manifold::client::{port, side};
 use dope::manifold::network::conn::pool::change;
@@ -17,7 +17,11 @@ use dope::manifold::service;
 use dope::manifold::service::{bindings::failures, discover, health, sync};
 use dope::net;
 use dope::runtime::random::HashState;
-use o3::{base::cell::region, buffer::resident, depot::{capacity::Count, queue::resident::Fixed}};
+use o3::{
+    base::cell::region,
+    buffer::resident,
+    depot::{capacity::Count, queue::resident::Fixed},
+};
 use wake::{fanout, queue, table};
 
 use crate::client::manifold::{
@@ -35,29 +39,28 @@ pub use unary::Unary;
 
 type Addr<E> = <<E as env::Spec>::Transport as net::Transport>::Addr;
 type Grant<'d, ID> = (
-    &'d mut (
-        resident::Domain,
-        <Setup<ID> as Resource>::Domains,
-    ),
+    &'d mut (resident::Domain, <Setup<ID> as Resource>::Domains),
     region::Seed<'d, <ID as Identity>::Path>,
 );
 type Machine<'life, 'd, ID, E, H> = engine::Machine<
     'life,
     'd,
-    ID,
-    Driver<'life, 'd, ID>,
-    service::Pool<
-        'd,
+    engine::Bundle<
         ID,
-        <E as env::Spec>::Transport,
-        sync::Preserve,
-        Addr<E>,
-        16,
-        discover::Silent<{ u32::MAX as usize }>,
+        Driver<'life, 'd, ID>,
+        service::Pool<
+            'd,
+            ID,
+            <E as env::Spec>::Transport,
+            sync::Preserve,
+            Addr<E>,
+            16,
+            discover::Silent<{ u32::MAX as usize }>,
+        >,
+        E,
+        side::Disabled,
+        H,
     >,
-    E,
-    side::Disabled,
-    H,
 >;
 
 pub(in crate::client::manifold) struct Shared<'d, ID: Identity> {
@@ -132,52 +135,53 @@ impl<'d, ID: Identity> Shared<'d, ID> {
         state
     }
 
-    pub(in crate::client::manifold) fn drain(
-        &self,
-        state: &mut State<'d, ID>,
-    ) -> cancels::Empty<'_, 'd, ID> {
+    fn drain(&self, state: &mut State<'d, ID>) -> cancels::Empty<'_, 'd, ID> {
         let mut changed = false;
         let idle = loop {
-            let (conn, key, stream) = match sealed::pop(&self.cancels) {
-                Ok(call) => call,
+            match sealed::pop(&self.cancels) {
+                Ok((conn, key)) => self.cancel(state, conn, key, &mut changed),
                 Err(idle) => break idle,
-            };
-            let target = if let Some(active) = state.phase.get_mut(conn) {
-                changed = true;
-                active
-                    .session
-                    .cancel(&mut state.input, stream, &self.completion_waiters)
-            } else {
-                None
-            };
-            if target.is_none() {
-                match key {
-                    cancels::Key::Unary(key) => {
-                        changed |= matches!(
-                            state.input.claims.cancel_unary(key, &mut state.input.fault),
-                            crate::client::receive::Cancel::Complete(_)
-                        );
-                    }
-                    cancels::Key::Stream(key) => {
-                        changed |= matches!(
-                            state.input.claims.cancel_feed(key, &mut state.input.fault),
-                            crate::client::receive::Cancel::Complete(_)
-                        );
-                    }
-                    cancels::Key::Call(_) => {}
-                }
             }
         };
         if changed {
-            if let Some((_, active)) = state.phase.parser() {
-                active
-                    .session
-                    .refill(&mut state.input, &self.completion_waiters);
-                active.ready.wake();
-            }
-            self.wake_space(state);
+            self.refill(state);
         }
         idle
+    }
+
+    fn cancel(
+        &self,
+        state: &mut State<'d, ID>,
+        conn: conn::Id<'d, ID>,
+        key: cancels::Key,
+        changed: &mut bool,
+    ) {
+        if let Some(active) = state.phase.get_mut(conn) {
+            *changed = true;
+            if active
+                .session
+                .cancel(&mut state.input, key.stream, &self.completion_waiters)
+                .is_some()
+            {
+                return;
+            }
+        }
+        if let Some(target) = key.target {
+            *changed |= matches!(
+                state.input.claims.release(target, &mut state.input.fault),
+                crate::client::receive::Cancel::Complete(_)
+            );
+        }
+    }
+
+    fn refill(&self, state: &mut State<'d, ID>) {
+        if let Some((_, active)) = state.phase.parser() {
+            active
+                .session
+                .refill(&mut state.input, &self.completion_waiters);
+            active.ready.wake();
+        }
+        self.wake_space(state);
     }
 
     pub(in crate::client::manifold) fn try_new(
@@ -232,13 +236,10 @@ impl<'d, ID: Identity + 'd> Port<'d, ID> {
             .0
             .try_budget(self.retained, origin)
             .map_err(creation::Error::Resident)?;
-        let ingress = ingress::Plan::external(
-            ingress::Admit::new(budget),
-            Count::EMPTY,
-        );
+        let ingress = ingress::Plan::external(ingress::Admit::new(budget), Count::EMPTY);
         let target = Driver::new(self, budget);
         let hash = HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
-        plan.bind(wire, hash, (), leaf, &mut domains.1)
+        plan.bind(wire, hash, leaf, &mut domains.1)
             .prepare::<_, _, _, sync::Preserve, _, E, 16>(ingress, failure, target, set, driver)
     }
 }
