@@ -1,6 +1,5 @@
 //! Canonical Sark protocol and generated-routing facade.
 
-pub use sark_client as client;
 pub use sark_core as core;
 pub use sark_core::{
     manifold::EmptyState,

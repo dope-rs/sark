@@ -22,7 +22,6 @@ use crate::common::client::{
 };
 use dope::manifold::client::attempt;
 use dope::manifold::network::conn::event;
-use sark::client::protocol::retry::Policy;
 use sark_client::{
     Client, Error, Failure, RequestError, Safety,
     config::Config,
@@ -30,7 +29,7 @@ use sark_client::{
     conn::connect,
     exchange::{capacity, timeout},
     process::{self, Process as _},
-    protocol::{self, response},
+    protocol::{self, response, retry::Policy},
 };
 use sark_http::{
     h1::{field::syntax, head},

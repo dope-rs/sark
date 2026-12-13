@@ -12,7 +12,6 @@ license.workspace = true
 [dependencies]
 sark-core.workspace = true
 sark-gen.workspace = true
-sark-client.workspace = true
 sark-http.workspace = true
 
 [dev-dependencies]

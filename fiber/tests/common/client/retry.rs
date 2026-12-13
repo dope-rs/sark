@@ -2,7 +2,7 @@ use dope_test::harness::{
     GUARD,
     peer::{Error, TcpAcceptor},
 };
-use sark::client::protocol::retry::Policy;
+use sark_client::protocol::retry::Policy;
 use std::num::NonZero;
 
 use crate::common::client::runtime::peer;

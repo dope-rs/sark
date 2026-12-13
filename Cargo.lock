@@ -791,7 +791,6 @@ dependencies = [
  "dope-quic",
  "dope-test",
  "o3",
- "sark-client",
  "sark-core",
  "sark-gen",
  "sark-h1",
