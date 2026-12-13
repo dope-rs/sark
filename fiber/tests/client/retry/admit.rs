@@ -1,0 +1,320 @@
+use crate::common::client::runtime::peer;
+use dope::{core::dope_sys::thread, runtime::process::STACK};
+use dope_fiber::session::Drive as _;
+use dope_test::harness::{
+    GUARD,
+    peer::{AcceptScript, TcpAcceptor},
+};
+use std::{mem, net, str, time::Duration};
+
+use crate::common::client::{
+    Shutdown,
+    config::{Config as _, FLAVORS},
+    retry::{INVALID_GZIP, MISSING_LOCATION},
+    runtime::{
+        calls,
+        cases::{Flavor, Request},
+        origins,
+        peer::Response as _,
+    },
+};
+use sark::client::protocol::retry::Policy;
+use sark_client::{
+    Error, Request as _, RequestError, Safety,
+    config::Config,
+    conn::connect,
+    exchange::capacity,
+    protocol::{self, redirect},
+};
+use sark_http::{field, h1::switch, method::Method};
+
+#[test]
+fn rejects_invalid_headers() {
+    let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("validation listener");
+    let addr = acceptor.local_addr().expect("listener address");
+    let bad = |byte| RequestError::HeaderValue(field::Error::InvalidByte { index: 3, byte });
+    let space = field::Error::InvalidByte {
+        index: 3,
+        byte: b' ',
+    };
+    for flavor in FLAVORS {
+        for (name, value, expected) in [
+            ("Host", "other.example", RequestError::ReservedHeader),
+            ("Transfer-Encoding", "chunked", RequestError::ReservedHeader),
+            ("bad name", "value", RequestError::HeaderName(space)),
+            ("x-test", "bad\r\nvalue", bad(b'\r')),
+            ("x-test", "bad\0value", bad(0)),
+            ("x-test", "bad\u{b}value", bad(11)),
+            ("x-test", "bad\u{c}value", bad(12)),
+            ("x-test", "bad\u{7f}value", bad(127)),
+        ] {
+            Request::new(
+                flavor,
+                addr,
+                Config::new(addr.to_string()),
+                Method::GET,
+                "/",
+                &[(name, value)],
+                &[],
+            )
+            .run(|outcome| {
+                let failure = outcome.err().expect("invalid headers");
+                assert_eq!(failure.safety(), Safety::BeforeSubmit);
+                assert!(matches!(failure.cause(), Error::Request(actual) if *actual == expected));
+            })
+            .expect("drive request fixture");
+            peer::Conn::empty(&mut acceptor).expect("validation never submits any bytes");
+        }
+    }
+}
+
+#[test]
+fn failed_origin_keeps_slot() -> Result<(), peer::Run> {
+    peer::Reply::Wire(&[], b"HTTP/1.1 204 No Content\r\n\r\n").run(|addr| {
+        let config = Config::new(addr.to_string()).request_pool(1, 128);
+        origins::Plan::new(config, 1, 1, 1)
+            .expect("dynamic plan")
+            .enter(
+                (),
+                |app| {
+                    let client = app.handle;
+                    let failed = app
+                        .app
+                        .drive(
+                            (),
+                            client.send_with(Method::POST, "/", &[], &calls::OVERSIZED),
+                        )
+                        .expect("request encoding");
+                    let failed = failed.err().expect("bounded request bytes");
+                    assert_eq!(failed.attempt(), 1);
+                    assert!(failed.safety() == Safety::BeforeSubmit);
+                    assert!(matches!(
+                        failed.cause(),
+                        Error::Capacity(capacity::Error::RequestBytes(_))
+                    ));
+                    let failed = app
+                        .app
+                        .drive((), client.get(calls::INVALID))
+                        .expect("resolve request");
+                    let failed = failed.err().expect("invalid host");
+                    assert_eq!(failed.attempt(), 1);
+                    assert!(matches!(
+                        failed.cause(),
+                        Error::Connect(connect::Error::Resolve(_))
+                    ));
+                    for path in [calls::INVALID, calls::REJECTED] {
+                        let failed = app
+                            .app
+                            .drive((), client.send_with(Method::CONNECT, path, &[], &[]))
+                            .expect("drive CONNECT");
+                        assert!(matches!(
+                            failed
+                                .err()
+                                .expect("request error precedes resolve")
+                                .cause(),
+                            Error::Request(RequestError::UnsupportedTransition)
+                        ));
+                    }
+                    let reply = app
+                        .app
+                        .drive((), client.get("/"))
+                        .expect("valid request")
+                        .expect("origin capacity retained");
+                    assert_eq!(reply.status().as_u16(), 204);
+                },
+                &mut Shutdown,
+            )
+            .expect("HTTP client execution");
+    })
+}
+
+#[test]
+fn rejects_connect() {
+    for flavor in FLAVORS {
+        let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("CONNECT listener");
+        let addr = acceptor.local_addr().expect("listener address");
+        Request::new(
+            flavor,
+            addr,
+            flavor.try_config(addr).expect("HTTP host allocation"),
+            Method::CONNECT,
+            "example.test:443",
+            &[],
+            &[],
+        )
+        .run(|outcome| {
+            let failure = outcome.err().expect("unsupported CONNECT");
+            assert_eq!(failure.safety(), Safety::BeforeSubmit);
+            assert!(
+                matches!(
+                    failure.cause(),
+                    Error::Request(RequestError::UnsupportedTransition)
+                ),
+                "{failure:?}"
+            );
+        })
+        .expect("drive request fixture");
+        peer::Conn::empty(&mut acceptor).expect("CONNECT never submits any bytes");
+    }
+}
+
+#[test]
+fn rejects_switch() {
+    for flavor in FLAVORS {
+        AcceptScript::with(
+            |acceptor| {
+                peer::Conn::serve::<true, _>(acceptor, |stream, request| {
+                    assert_eq!(request.method(), "GET");
+                    assert_eq!(request.target(), "/switch");
+                    stream.write_all(&"HTTP/1.1 101 Switching Protocols".response(&[], &[]))
+                })
+            },
+            |peer| {
+                Request::get(
+                    flavor,
+                    peer.addr(),
+                    flavor
+                        .try_config(peer.addr())
+                        .expect("HTTP host allocation"),
+                    "/switch",
+                )
+                .run(|outcome| {
+                    let failure = outcome.err().expect("unsolicited 101 must be rejected");
+                    assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                    assert!(matches!(
+                        failure.cause(),
+                        Error::Protocol(protocol::Error::Transition(
+                            switch::Error::UnexpectedSwitch
+                        ))
+                    ));
+                })
+                .expect("drive request fixture");
+                peer.stop()
+                    .expect("peer thread")
+                    .expect("stop switching-protocol peer");
+            },
+        )
+        .expect("spawn switching-protocol peer")
+    }
+}
+
+#[test]
+fn attempts() {
+    for flavor in FLAVORS {
+        for (reply, coding) in [(INVALID_GZIP, true), (MISSING_LOCATION, false)] {
+            let mut first = true;
+            AcceptScript::with(
+                move |acceptor| {
+                    peer::Conn::serve::<false, _>(acceptor, move |stream, _| {
+                        if mem::take(&mut first) {
+                            return peer::Conn::shutdown(stream);
+                        }
+                        stream.write_all(reply)
+                    })
+                },
+                |server| {
+                    Request::get(
+                        flavor,
+                        server.addr(),
+                        Config::new(server.addr().to_string()).timeout(Duration::from_secs(3)),
+                        "/",
+                    )
+                    .run(|result| {
+                        let failure = result.err().expect("postprocessing must fail");
+                        assert!(if coding {
+                            matches!(failure.cause(), Error::Decompression(_))
+                        } else {
+                            matches!(failure.cause(), Error::Redirect(redirect::Error::Location))
+                        });
+                        assert_eq!(failure.attempt(), 2);
+                        assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                    })
+                    .expect("drive request fixture");
+                    server
+                        .stop()
+                        .expect("peer thread")
+                        .expect("stop retry postprocessing peer");
+                },
+            )
+            .expect("spawn retry postprocessing peer")
+        }
+    }
+}
+
+#[test]
+fn get_retries() {
+    for flavor in FLAVORS {
+        let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("retry listener");
+        let addr = acceptor.local_addr().expect("listener address");
+        let (served, ()) = thread::Join::scope(
+            move || {
+                let config = Config::new(addr.to_string())
+                    .retry(Policy::default())
+                    .timeout(Duration::from_secs(3));
+                Request::get(flavor, addr, config, "/effect")
+                    .run(|result| {
+                        assert_eq!(result.expect("retried response").status().as_u16(), 200)
+                    })
+                    .expect("drive request fixture");
+            },
+            STACK,
+            |join| {
+                let result = (|| {
+                    for first in [true, false] {
+                        let stream = acceptor.accept_for(GUARD)?.expect("retry connection");
+                        stream.read_wait(Some(GUARD))?;
+                        stream.write_wait(Some(GUARD))?;
+                        stream.set_nodelay(true)?;
+                        let mut conn = peer::Conn::new(&stream);
+                        let request = conn.try_request()?.expect("retry request");
+                        assert_eq!(request.method(), "GET");
+                        assert_eq!(request.target(), "/effect");
+                        if first {
+                            stream.shutdown(net::Shutdown::Both)?;
+                            continue;
+                        }
+                        conn.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )?;
+                        conn.closed()?;
+                    }
+                    Ok::<_, peer::Error>(())
+                })();
+                (result, join.finish())
+            },
+        )
+        .expect("client worker");
+        served.expect("exactly two retry requests");
+        peer::Conn::empty(&mut acceptor).expect("no extra retry requests");
+    }
+}
+
+#[test]
+fn uses_exact_authority() {
+    AcceptScript::with(
+        |acceptor| {
+            peer::Conn::serve::<false, _>(acceptor, |stream, request| {
+                let request = str::from_utf8(request.wire()).expect("ASCII request");
+                assert!(request.contains("\r\nHost: [2001:DB8::1]:8080\r\n"));
+                let response = "HTTP/1.1 200 OK"
+                    .response(&[("Connection", "close"), ("Content-Length", "2")], b"ok");
+                stream.write_all(response.as_slice())
+            })
+        },
+        |server| {
+            Request::get(
+                Flavor::Fixed,
+                server.addr(),
+                Config::try_new("[2001:DB8::1]:8080").expect("HTTP host allocation"),
+                "/authority",
+            )
+            .run(|result| assert_eq!(result.expect("authority response").status().as_u16(), 200))
+            .expect("drive request fixture");
+            server
+                .stop()
+                .expect("peer thread")
+                .expect("stop authority peer");
+        },
+    )
+    .expect("spawn authority peer")
+}

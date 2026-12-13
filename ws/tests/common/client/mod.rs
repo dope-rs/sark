@@ -156,8 +156,7 @@ struct Capture<'a> {
 
 impl client::Handshake for Capture<'_> {
     fn handshake(&mut self, req: headers::Request<'_>) -> Result<headers::Encoded, client::Error> {
-        let edits = headers::Changes::new(&self.added_headers, &self.remove_headers);
-        req.finish_edits(edits)
+        req.finish_with(&self.added_headers, &self.remove_headers)
     }
 }
 

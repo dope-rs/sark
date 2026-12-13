@@ -1,4 +1,4 @@
-use dope::core::driver::storage::Value;
+use dope_test::setup::Value;
 use dope_tls::rustls;
 use std::mem::MaybeUninit;
 use std::{convert::Infallible, fmt::Debug, net, ops::ControlFlow, time};
@@ -261,7 +261,7 @@ impl Plan {
             .try_build(layout, &mut place)
             .map_err(|error| Error::Execute(format!("{:?}", error.kind())))?;
         let result = native.run(
-            Value::new(owner),
+            Value(owner),
             (state, config, plan, wire),
             |(state, config, plan, wire), store, core, domains, seed| {
                 let wire = match store.pinned().get_ref().bind(wire) {

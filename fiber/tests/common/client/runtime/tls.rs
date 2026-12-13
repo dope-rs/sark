@@ -5,10 +5,10 @@ use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, net::SocketAddr, rc
 
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{KeyTag, table};
-use dope::core::driver::storage;
 use dope::core::executor;
 use dope::core::executor::session::{self, OBSERVE};
 use dope::core::{client::provider, driver};
+use dope_test::setup::Value;
 
 use dope::core::topology::lending;
 use dope::manifold::app::env;
@@ -161,7 +161,7 @@ impl Plan {
         let mut place = Default::default();
         let native = super::executor((), layout, &mut place).map_err(Error::Execution)?;
         let result = native.run(
-            storage::Value::new(tls),
+            Value(tls),
             (http, address, endpoint, plan, consumer, run),
             |(http, address, endpoint, plan, consumer, run),
              storage,

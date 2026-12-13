@@ -89,14 +89,6 @@ impl<'d> Data<'d> {
         self.owner.as_ref()
     }
 
-    pub fn len(&self) -> usize {
-        self.owner.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.owner.is_empty()
-    }
-
     pub(crate) fn into_owner(self) -> Shared<resident::State<'d>> {
         self.owner
     }

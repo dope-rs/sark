@@ -35,10 +35,6 @@ use crate::{
     session::{Connector, open},
 };
 
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-struct Target(num::NonZero<usize>);
-
 /// Separates fixed-client response storage from its physical connection target.
 /// One physical connection is the default, independent of response-lane count.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -63,29 +59,6 @@ impl Topology {
     }
 }
 
-impl Target {
-    fn try_new(target: usize, lanes: usize) -> Result<Self, config::Error> {
-        num::NonZero::new(target)
-            .filter(|count| count.get() <= lanes)
-            .map(Self)
-            .ok_or(config::Error::ConnectorConnections {
-                connections: target,
-                response_lanes: lanes,
-            })
-    }
-
-    fn plan<ID: Identity>(
-        self,
-        egress: egress::Config,
-        base: time::Duration,
-        max: time::Duration,
-    ) -> Result<plan::Plan<ID, { u32::MAX as usize }>, config::Error> {
-        let spec = plan::Spec::new(base, max).map_err(config::Error::ConnectorConfig)?;
-        plan::Plan::new(self.0.get(), spec.with_egress(egress))
-            .map_err(config::Error::ConnectorClaim)
-    }
-}
-
 pub struct Port<
     'w,
     'd,
@@ -98,7 +71,6 @@ pub struct Port<
 {
     pub(super) protocol: Protocol<'d, ID, PhantomData<P>, terminal::Error<'w, W>, F>,
     pub(super) exhausted: Cell<Option<Exhaustion>>,
-    target: Target,
 }
 
 impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F, P: 'd> Port<'w, 'd, ID, W, F, P>
@@ -122,25 +94,6 @@ where
         O: start::Sink<'w, 'd, W, ID>,
     {
         (self.protocol.ingress, Connector::bind(self, open))
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.protocol.io.capacity().count().get()
-    }
-
-    /// Exact retained-egress limit validated with the request pool plan.
-    pub fn egress(&self) -> egress::Config {
-        self.protocol.io.config()
-    }
-
-    /// Reconstructs the validated connector plan for custom installers that
-    /// create discovery inside the driver's generative lifetime.
-    pub fn plan(
-        &self,
-        base: time::Duration,
-        max: time::Duration,
-    ) -> Result<plan::Plan<ID, { u32::MAX as usize }>, config::Error> {
-        self.target.plan::<ID>(self.egress(), base, max)
     }
 }
 
@@ -189,7 +142,7 @@ where
 
 pub struct Plan<ID: Identity = KeyTag<0>, W: wire::Spec = wire::Identity, F = report::Never> {
     timers: usize,
-    target: Target,
+    target: num::NonZero<usize>,
     plan: config::Plan,
     wire: crate::Covariant<(W, F, ID)>,
 }
@@ -200,7 +153,15 @@ where
 {
     pub fn new(config: config::Config, topology: Topology) -> Result<Self, config::Error> {
         let plan = config::Plan::from_config::<F>(config, topology.lanes, topology.target)?;
-        let target = Target::try_new(topology.target, topology.lanes)?;
+        let target = match num::NonZero::new(topology.target) {
+            Some(target) if target.get() <= topology.lanes => target,
+            _ => {
+                return Err(config::Error::ConnectorConnections {
+                    connections: topology.target,
+                    response_lanes: topology.lanes,
+                });
+            }
+        };
         Ok(Self {
             timers: topology.timers,
             target,
@@ -209,13 +170,18 @@ where
         })
     }
 
+    pub fn egress(&self) -> egress::Config {
+        self.plan.staging.retained()
+    }
+
     pub fn plan(
         &self,
         base: time::Duration,
         max: time::Duration,
     ) -> Result<plan::Plan<ID, { u32::MAX as usize }>, config::Error> {
-        self.target
-            .plan::<ID>(self.plan.staging.retained(), base, max)
+        let spec = plan::Spec::new(base, max).map_err(config::Error::ConnectorConfig)?;
+        plan::Plan::new(self.target.get(), spec.with_egress(self.egress()))
+            .map_err(config::Error::ConnectorClaim)
     }
 }
 
@@ -265,12 +231,7 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
     where
         R: report::Policy<terminal::Error<'w, W>>,
     {
-        let Self {
-            timers,
-            target,
-            plan,
-            wire: _,
-        } = self;
+        let Self { timers, plan, .. } = self;
         let config::Plan {
             codec,
             decode,
@@ -308,7 +269,6 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
                     timer: builder.timer(),
                 },
             },
-            target,
             exhausted: Cell::new(None),
         }))
     }

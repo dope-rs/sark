@@ -185,9 +185,6 @@ impl<'d, ID: Identity, P: 'd, N: 'd> Port<'d, ID, P, N> {
             origin.wake(&self.protocol.transport.waiters);
         }
     }
-    pub fn capacity(&self) -> usize {
-        self.protocol.io.capacity().count().get()
-    }
 }
 
 impl<'d, ID: Identity + 'd, P: 'd, N: 'd> Bind<'d, region::Seed<'d, ID::Path>>
