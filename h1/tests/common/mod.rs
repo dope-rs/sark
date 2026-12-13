@@ -1,5 +1,3 @@
-dope_fiber::probe!(dope_fiber);
-
 use std::{convert::Infallible, marker::PhantomData};
 
 use dope::net::link::egress::data;
