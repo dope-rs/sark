@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use crate::common::Yield;
 use o3::buffer::write::{Sink, consume};
-use sark_http::payload::response::{Encode, Encoded, Output, exact, status::Code};
+use sark_core::http::payload::response::{Encode, Encoded, Output, exact, status::Code};
 
 use crate::common::support::Fixed;
 

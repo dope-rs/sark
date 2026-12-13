@@ -1,6 +1,6 @@
 use o3::{alloc, buffer::write::Sink};
+use sark_core::http::field::metadata::integer;
 use sark_h3::qpack::encoder;
-use sark_http::field::metadata::integer;
 
 use crate::common::{conn::build::Fields as _, field::REQUEST};
 
@@ -37,7 +37,7 @@ impl Instruction<'_> {
     }
 }
 
-use sark_http::field;
+use sark_core::http::field;
 
 pub mod wire;
 

@@ -1,4 +1,4 @@
-use sark_http::field::metadata::lower;
+use sark_core::http::field::metadata::lower;
 
 use crate::qpack::decoder;
 

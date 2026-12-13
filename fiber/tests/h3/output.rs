@@ -3,7 +3,7 @@ use crate::common::h3::{
     proof::{CancelAction, Dispatch, Readiness, request::Spec},
     sessions::{self, Scenario},
 };
-use sark_core::deadline::control;
+use sark_core::manifold::deadline::control;
 use sark_h3::conn::options::{Config, Egress};
 
 #[test]

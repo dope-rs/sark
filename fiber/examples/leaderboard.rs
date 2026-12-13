@@ -3,9 +3,14 @@ use std::process::{ExitCode, Termination};
 use cartel_redis::client::ops::Sorted as _;
 use cartel_redis::protocol::parser::frame::Groups;
 use o3::buffer::write::Init;
-use sark::http::request::Bytes;
-use sark_http::payload::response::{exact::Overflow, status::Code};
-use sark_json::writing::{TryEncode, TrySize};
+use sark::core::request::Bytes;
+use sark_core::{
+    http::payload::response::{exact::Overflow, status::Code},
+    json::{
+        Text,
+        writing::{TryEncode, TrySize},
+    },
+};
 use scores::Scores;
 
 const BOARD_KEY: &[u8] = b"sark:leaderboard";
@@ -20,14 +25,14 @@ mod provider;
 mod scores;
 pub mod store;
 
-#[sark_json::json(try_encode)]
+#[sark_core::json(try_encode)]
 struct Added {
     ok: bool,
     added: u64,
     total: u64,
 }
 
-#[sark_json::json(try_encode)]
+#[sark_core::json(try_encode)]
 struct Position<'region> {
     user: Bytes<'region>,
     rank: u64,
@@ -68,7 +73,7 @@ impl<T: TryEncode + TrySize> Reply<T> {
 
 type Failure<'region, 's, 'app, 'd> = store::Failure<'s, 'app, 'd, Bytes<'region>>;
 
-#[sark_json::json(try_encode)]
+#[sark_core::json(try_encode)]
 struct Problem<'region, 's, 'app, 'd> {
     #[field(nested)]
     error: Failure<'region, 's, 'app, 'd>,
@@ -116,7 +121,7 @@ sark::define_route! {
     App: cartel_redis::client::Node<REDIS_CONNECTOR_ID> => {
         POST "/score" => request(query) async(capacity = MAX_CONNECTIONS, body = discarded)
         async |request: Submit<'_>, redis| {
-            let user = sark_json::Text::try_new(request.user)
+            let user = Text::try_new(request.user)
                 .map_err(|error| Error::from(store::Failure::utf8(error)))?;
             if user.is_empty() {
                 return Err(Error::from(store::Failure::EmptyUser));
@@ -151,7 +156,7 @@ sark::define_route! {
         },
         GET "/rank/:user" => request(path) async(capacity = MAX_CONNECTIONS, body = discarded)
         async |request: Rank<'_>, redis| {
-            let user = sark_json::Text::try_new(request.user)
+            let user = Text::try_new(request.user)
                 .map_err(|error| Error::from(store::Failure::utf8(error)))?;
             if user.is_empty() {
                 return Err(Error::from(store::Failure::EmptyUser));

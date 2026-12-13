@@ -4,7 +4,7 @@ pub mod response;
 mod state;
 
 pub use key::Key;
-use sark_http::{
+use sark_core::http::{
     field::base64,
     h1::{framing, head::line::Version},
     payload::response::status,

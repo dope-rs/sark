@@ -3,8 +3,8 @@ use dope_quic::{
     stream,
     wire::stream::{Direction, Id},
 };
+use sark_core::http::field::metadata::{block, section::rules};
 use sark_core::life::{self, mode};
-use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
     link::Flush,

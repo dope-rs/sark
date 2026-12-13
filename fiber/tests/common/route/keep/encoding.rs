@@ -6,13 +6,17 @@ use o3::buffer::{
     resident::bound,
     write::{Sink, consume},
 };
-use sark_http::{
-    field::{self, Lower},
-    literal,
-    payload::{
-        Kind, fixed,
-        response::{Encode, bounded, dispatch, encoded, exact, headers::Application, status::Code},
+use sark_core::{
+    http::{
+        field::{self, Lower},
+        payload::{
+            Kind, fixed,
+            response::{
+                Encode, bounded, dispatch, encoded, exact, headers::Application, status::Code,
+            },
+        },
     },
+    literal,
 };
 
 #[sark_fiber::request]

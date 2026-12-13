@@ -1,7 +1,7 @@
 use std::mem;
 
 use o3::{alloc, depot::heap::packed};
-use sark_http::{
+use sark_core::http::{
     field::{
         self, Origin,
         metadata::{

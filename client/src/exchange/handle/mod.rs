@@ -11,7 +11,7 @@ use dope_fiber::task::{
     context::Context,
     time::{budget, clock, sleep::Sleep},
 };
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 use crate::{
     Client, Error, Failure, Request, Safety, channel,

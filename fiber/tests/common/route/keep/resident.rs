@@ -1,6 +1,6 @@
 use dope_fiber::task::{Stream, context::PollCall};
 use o3::buffer::resident::bound;
-use sark_http::payload::{
+use sark_core::http::payload::{
     Kind,
     response::{
         dispatch::{Emit, Polled, Source, Transaction, chunk::Chunk},

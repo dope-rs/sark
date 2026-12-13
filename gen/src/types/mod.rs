@@ -110,10 +110,10 @@ impl<'a> View<'a> {
     }
 
     pub(super) fn raw(&self, paths: &Paths, kind: ValueKind) -> syn::Type {
-        let ns_http = &paths.http;
+        let ns_core = &paths.core;
         match kind {
             ValueKind::Bytes => {
-                syn::parse_quote! { ::core::option::Option<#ns_http::request::span::Span> }
+                syn::parse_quote! { ::core::option::Option<#ns_core::request::span::Span> }
             }
             _ => {
                 if self.is_optional() {
@@ -163,8 +163,8 @@ impl<'a> View<'a> {
 pub(super) fn retained(ty: &syn::Type, paths: &Paths) -> syn::Type {
     let mut owned = ty.clone();
     if let Some(bytes) = shared_bytes(&mut owned) {
-        let http = &paths.http;
-        *bytes = syn::parse_quote!(#http::request::Bytes<'d>);
+        let core = &paths.core;
+        *bytes = syn::parse_quote!(#core::request::Bytes<'d>);
     }
     owned
 }

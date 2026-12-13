@@ -8,6 +8,11 @@ use crate::common::{
         rules::{Declared, Stable},
     },
 };
+use sark_core::http::field::metadata::{
+    block::{self, Plan},
+    map::record::Entry,
+    strings::Encoding,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{
@@ -16,7 +21,6 @@ use sark_h2::{
     },
     stream::Id,
 };
-use sark_http::field::metadata::{block, block::Plan, map::record::Entry, strings::Encoding};
 
 fn request<'a>(path: &'a [u8], host: &'a [u8], extra: &'a [u8]) -> [Entry<'a>; 5] {
     [

@@ -2,7 +2,7 @@ use dope_quic::stream::send::Buffer;
 use std::{convert::Infallible, iter};
 
 use dope_quic::errors::Code;
-use sark_http::literal;
+use sark_core::literal;
 
 use crate::common::{atomic::Setup, field::entry};
 

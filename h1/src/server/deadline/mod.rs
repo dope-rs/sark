@@ -11,8 +11,8 @@ use dope::{
 };
 use o3::alloc;
 use sark_core::{
-    deadline,
     life::{self, exchange, sequence},
+    manifold::deadline,
 };
 
 mod domain;

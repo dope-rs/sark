@@ -1,14 +1,14 @@
 use core::mem;
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use crate::common;
 use crate::common::message::promise::Authority;
+use sark_core::http::field::metadata::section::rules::RetainRaw;
 use sark_h3::conn::{
     Connection,
     event::Role,
     options::{Config, Decode, Ingress, Qpack, Streams, plan},
 };
-use sark_http::field::metadata::section::rules::RetainRaw;
 
 #[test]
 fn derives_settings() {
@@ -51,12 +51,12 @@ fn derives_settings() {
 fn prefixed_field_limit() {
     use common::{conn::build::Fields as _, field::entry};
     use dope_quic::wire::stream::Id;
+    use sark_core::literal;
     use sark_core::manifold::stream::Boundary;
     use sark_h3::conn::{
         event::Event,
         io::{Receive, Send, Step},
     };
-    use sark_http::literal;
 
     let mut conn = plan::Config::new(Config {
         ingress: Ingress {
@@ -98,6 +98,13 @@ fn peer_field_accounting() {
     use core::marker::PhantomData;
     use dope_quic::wire::{stream::Id, varint::VarInt};
     use sark_core::manifold::stream::Boundary;
+    use sark_core::{
+        http::{
+            field::{Indexing, Lower, Response, Value, metadata::block::Connect},
+            payload::response::status::Code,
+        },
+        literal,
+    };
     use sark_h3::{
         conn::{
             Error,
@@ -106,9 +113,6 @@ fn peer_field_accounting() {
         frame::Settings,
         qpack::encoder,
     };
-    use sark_http::field::{Indexing, Lower, Value, metadata::block::Connect};
-    use sark_http::literal;
-    use sark_http::{field::Response, payload::response::status::Code};
 
     for limit in [41, 42] {
         for implicit in [false, true] {
@@ -172,6 +176,7 @@ fn reject_keeps_push_table() {
     use common::{conn::build::Settings as _, field::entry, stream::Stream as _};
     use dope_quic::wire::{stream::Id, varint::VarInt};
     use sark_core::manifold::stream::Boundary;
+    use sark_core::{http::field::metadata::block::Connect, literal};
     use sark_h3::{
         conn::{
             Error,
@@ -180,8 +185,6 @@ fn reject_keeps_push_table() {
         frame::Settings,
         qpack::encoder,
     };
-    use sark_http::field::metadata::block::Connect;
-    use sark_http::literal;
 
     let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
     let peer = Settings::new(

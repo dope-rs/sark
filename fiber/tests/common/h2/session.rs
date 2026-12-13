@@ -1,6 +1,6 @@
 use o3::buffer::storage::Shared;
 use o3::buffer::{resident, segments, write};
-use sark_core::duplex;
+use sark_core::manifold::duplex;
 use std::convert::Infallible;
 
 use crate::common::h2::apps::{DuplexEcho, STATIC_DUPLEX_BODY, STATIC_DUPLEX_INPUT};

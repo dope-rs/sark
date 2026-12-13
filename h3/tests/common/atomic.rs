@@ -1,17 +1,17 @@
 use dope_quic::wire::stream::Id;
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::metadata::{
+        block,
+        section::rules::{RejectPush, RetainRaw},
+    },
+    literal,
+};
 use sark_h3::conn::{
     Connection,
     io::{Receive, Send},
     options::{self, Config},
     output::Write,
-};
-use sark_http::{
-    field::metadata::{
-        block,
-        section::rules::{RejectPush, RetainRaw},
-    },
-    literal,
 };
 
 use crate::common::{

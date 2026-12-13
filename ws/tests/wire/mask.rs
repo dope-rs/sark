@@ -2,7 +2,7 @@ use std::array;
 
 use crate::common::{Echo, Mask as _, protocol::Payload as _};
 use o3::buffer::write::raw::Slice;
-use sark_core::duplex::Session as _;
+use sark_core::manifold::duplex::Session as _;
 use sark_ws::{frame, mask, server};
 
 #[test]

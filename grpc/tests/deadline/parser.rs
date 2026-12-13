@@ -1,12 +1,12 @@
 use std::time::Duration;
 
 use crate::common::headers::{self, Fields};
+use sark_core::http::field::metadata::map::record::Entry;
 use sark_grpc::{
     Code, Status,
     details::Diagnostic,
     protocol::{request, request::timeout::Error, response},
 };
-use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn units() {

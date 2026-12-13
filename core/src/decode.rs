@@ -3,19 +3,21 @@ use crate::{
     body::{self, admit, credit, flow},
     route,
 };
+use crate::{
+    http::{
+        field::{
+            metadata::section::{rules, state::decode::Head, storage::Fault},
+            text,
+        },
+        method,
+        payload::response::status::Code,
+    },
+    request::{Id, Tag, span},
+};
 use core::convert::Infallible;
 use o3::{
     buffer::resident::bound,
     mem::slot::{self, Product},
-};
-use sark_http::{
-    field::{
-        metadata::section::{rules, state::decode::Head, storage::Fault},
-        text,
-    },
-    method,
-    payload::response::status::Code,
-    request::{Id, Tag, span},
 };
 
 #[derive(Debug)]

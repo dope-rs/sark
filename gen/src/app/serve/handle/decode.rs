@@ -16,7 +16,6 @@ pub(in crate::app::serve) fn egress<M>(
     lifetime: &syn::Lifetime,
 ) -> TokenStream {
     let ns_core = &paths.core;
-    let ns_http = &paths.http;
     let state = spec.state.ty();
 
     let bounds = entries.iter().map(|item| {
@@ -26,7 +25,7 @@ pub(in crate::app::serve) fn egress<M>(
                 <#route as #ns_core::manifold::Route<#state>>::Bound<#lifetime>
             },
             spec::Kind::Duplex => quote! {
-                #ns_http::o3::buffer::resident::bound::AtMost<0>
+                #ns_core::o3::buffer::resident::bound::AtMost<0>
             },
         }
     });
@@ -39,8 +38,8 @@ pub(in crate::app::serve) fn egress<M>(
             }
         });
     bounds.chain(guards).fold(
-        quote!(#ns_http::o3::buffer::resident::bound::AtMost<0>),
-        |left, right| quote!(#ns_http::o3::buffer::resident::bound::Max<#left, #right>),
+        quote!(#ns_core::o3::buffer::resident::bound::AtMost<0>),
+        |left, right| quote!(#ns_core::o3::buffer::resident::bound::Max<#left, #right>),
     )
 }
 
@@ -78,7 +77,6 @@ impl Decode {
         let n_head = symbols.ident("__head");
 
         let ns_core = &paths.core;
-        let ns_http = &paths.http;
 
         let prefix = spec.state_generics.ident("__SARK_PREFIX");
         let head_ty = &head.names.prepared_ident;
@@ -100,13 +98,13 @@ impl Decode {
             if entry.request.any() {
                 let param = symbols.ident(&format!("__Cause{index}"));
                 cases.extend(quote!(#variant(#param),));
-                errors.push(quote!(<#schema as #ns_http::request::Fields>::Error));
+                errors.push(quote!(<#schema as #ns_core::request::Fields>::Error));
                 types.push(param);
             }
             let project = quote! {
                 <<#schema as #ns_core::route::Schema>::Head
                     as #ns_core::request::Projection<#schema>>::Data<
-                        #ns_http::field::metadata::section::storage::Bytes,
+                        #ns_core::http::field::metadata::section::storage::Bytes,
                     >
             };
             let parsed = if entry.guards.is_empty() {
@@ -115,7 +113,7 @@ impl Decode {
                 quote! {
                     #ns_core::request::binding::Parsed<
                         #ns_core::request::binding::Head<
-                            #ns_http::field::metadata::section::storage::Bytes,
+                            #ns_core::http::field::metadata::section::storage::Bytes,
                             <#schema as #ns_core::route::Schema>::Frame,
                         >,
                         #schema,
@@ -159,8 +157,8 @@ impl Decode {
         let full = quote! {
             fn try_prefixed<const #prefix: ::core::primitive::usize>(
                 &self,
-                #n_head: #ns_http::field::metadata::section::state::decode::Head<
-                    #ns_http::field::metadata::section::rules::RetainRaw<#prefix>,
+                #n_head: #ns_core::http::field::metadata::section::state::decode::Head<
+                    #ns_core::http::field::metadata::section::rules::RetainRaw<#prefix>,
                 >,
             ) -> ::core::result::Result<Self::Head, #ns_core::decode::HeadError<Self::Cause>> {
                 #full
@@ -174,7 +172,7 @@ impl Decode {
 
             fn try_head(
                 &self,
-                #n_head: #ns_http::field::metadata::section::state::decode::Head<#plan>,
+                #n_head: #ns_core::http::field::metadata::section::state::decode::Head<#plan>,
             ) -> ::core::result::Result<
                 Self::Head,
                 #ns_core::decode::HeadError<Self::Cause>,

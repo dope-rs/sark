@@ -1,16 +1,22 @@
-use std::{borrow::BorrowMut, marker::PhantomData, mem, pin::Pin, task};
+use std::{
+    borrow::BorrowMut,
+    marker::PhantomData,
+    mem,
+    pin::Pin,
+    task::{Poll, ready},
+};
 
 use dope::{
     core::client,
     core::driver::{
+        Local,
         route::{Identity, KeyTag},
-        schedule::ready::wake::{fanout, queue},
+        schedule::ready::wake::{Address, fanout, queue},
     },
     manifold::client::conn,
 };
-use dope_fiber::task::{Fiber, context::PollCall};
 use o3::{base::cell::region, depot::queue::resident::Fixed};
-use sark_core::manifold::stream::Boundary;
+use sark_core::manifold::{client::Operation, stream::Boundary};
 
 use crate::{
     client::{
@@ -55,7 +61,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
         Self { port, bound }
     }
 
-    pub fn wait_active(&self) -> impl Fiber<'d, Output = Result<(), error::Error>> {
+    pub fn wait_active(&self) -> impl Operation<'d, Output = Result<(), error::Error>> {
         Active {
             handle: Some(*self),
             slot: fanout::Registration::new(),
@@ -99,7 +105,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
         metadata: &metadata::Metadata,
         codec: &mut C,
         message: &C::Encode,
-    ) -> task::Poll<Result<handle::Call<'app, 'life, 'd, P, T, false, ID>, error::Error>>
+    ) -> Poll<Result<handle::Call<'app, 'life, 'd, P, T, false, ID>, error::Error>>
     where
         T: Ticket<'d>,
         cancels::Key: From<(crate::Key, T)>,
@@ -108,7 +114,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
         let source = shared.get_mut(token);
         let (conn, active) = match source.phase.open() {
             Some(active) => active,
-            None => return task::Poll::Ready(Err(source.unavailable())),
+            None => return Poll::Ready(Err(source.unavailable())),
         };
         let result = active.session.reserve(codec, message).map(|payload| {
             let payload = payload?;
@@ -125,11 +131,8 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
             )?;
             Ok(call)
         });
-        let value = match active.admit(shared, result)? {
-            task::Poll::Ready(value) => value,
-            task::Poll::Pending => return task::Poll::Pending,
-        };
-        task::Poll::Ready(self.try_call(*conn, shared.drain(source), source, value))
+        let value = ready!(active.admit(shared, result))?;
+        Poll::Ready(self.try_call(*conn, shared.drain(source), source, value))
     }
 
     pub fn poll_unary<'a, D: crate::Codec + 'a>(
@@ -139,7 +142,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
         metadata: &'a metadata::Metadata,
         codec: &'a mut D,
         message: &'a D::Encode,
-    ) -> impl Fiber<
+    ) -> impl Operation<
         'd,
         Output = Result<
             handle::Call<'app, 'life, 'd, P, receive::UnaryKey, false, ID>,
@@ -191,7 +194,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
         path: &'a [u8],
         target: Option<&'a [u8]>,
         metadata: &'a metadata::Metadata,
-    ) -> impl Fiber<
+    ) -> impl Operation<
         'd,
         Output = Result<
             handle::Call<'app, 'life, 'd, P, receive::UnaryKey, true, ID>,
@@ -215,7 +218,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
         path: &'a [u8],
         target: Option<&'a [u8]>,
         metadata: &'a metadata::Metadata,
-    ) -> impl Fiber<
+    ) -> impl Operation<
         'd,
         Output = Result<
             handle::Call<'app, 'life, 'd, P, receive::StreamKey, true, ID>,
@@ -241,7 +244,10 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
         metadata: &'a metadata::Metadata,
         codec: D,
         message: &'a D::Encode,
-    ) -> impl Fiber<'d, Output = Result<handle::Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>> + 'a
+    ) -> impl Operation<
+        'd,
+        Output = Result<handle::Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>,
+    > + 'a
     where
         'd: 'a,
     {
@@ -255,7 +261,7 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P,
         metadata: &'a metadata::Metadata,
         codec: D,
         message: &'a D::Encode,
-    ) -> impl Fiber<
+    ) -> impl Operation<
         'd,
         Output = Result<
             handle::Call<'app, 'life, 'd, P, receive::StreamKey, false, ID>,
@@ -287,7 +293,7 @@ struct Open<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, T> {
     kind: PhantomData<fn() -> T>,
 }
 
-impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity, T> Fiber<'d>
+impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity, T> Operation<'d>
     for Open<'_, 'app, 'life, 'd, P, ID, T>
 where
     T: Ticket<'d>,
@@ -295,14 +301,13 @@ where
 {
     type Output = Result<handle::Call<'app, 'life, 'd, P, T, true, ID>, error::Error>;
 
-    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.project();
+    fn poll(self: Pin<&mut Self>, driver: &mut Local<'d>, _: Address<'d>) -> Poll<Self::Output> {
+        let this = self.project();
         let Some(handle) = this.handle.take() else {
-            return task::Poll::Pending;
+            return Poll::Pending;
         };
-        task::Poll::Ready(handle.try_open::<T>(
-            context.driver().state_token(),
+        Poll::Ready(handle.try_open::<T>(
+            driver.state_token(),
             this.path,
             *this.target,
             this.metadata,
@@ -334,22 +339,19 @@ impl<'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C, T> PinnedDrop
     }
 }
 
-impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C: BorrowMut<D>, T> Fiber<'d>
-    for Waiter<'_, 'app, 'life, 'd, P, ID, D, C, T>
+impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C: BorrowMut<D>, T>
+    Operation<'d> for Waiter<'_, 'app, 'life, 'd, P, ID, D, C, T>
 where
     T: Ticket<'d>,
     cancels::Key: From<(crate::Key, T)>,
 {
     type Output = Result<handle::Call<'app, 'life, 'd, P, T, false, ID>, error::Error>;
 
-    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.project();
+    fn poll(self: Pin<&mut Self>, driver: &mut Local<'d>, wake: Address<'d>) -> Poll<Self::Output> {
+        let this = self.project();
         let Some(handle) = this.handle.as_ref() else {
-            return task::Poll::Pending;
+            return Poll::Pending;
         };
-        let wake = context.completion();
-        let driver = context.driver();
         let result = handle::poll_sender(
             handle.port,
             &wake,
@@ -376,17 +378,14 @@ struct Active<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> {
     slot: fanout::Registration<'life, 'd>,
 }
 
-impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Fiber<'d> for Active<'app, '_, 'd, P, ID> {
+impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Operation<'d> for Active<'app, '_, 'd, P, ID> {
     type Output = Result<(), error::Error>;
 
-    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.get_mut();
+    fn poll(self: Pin<&mut Self>, driver: &mut Local<'d>, wake: Address<'d>) -> Poll<Self::Output> {
+        let this = self.get_mut();
         let Some(handle) = this.handle else {
-            return task::Poll::Pending;
+            return Poll::Pending;
         };
-        let wake = context.completion();
-        let driver = context.driver();
         let state = handle.port.shared.get_mut(driver.state_token());
         let result = if state.open().is_some() {
             Ok(())
@@ -399,12 +398,12 @@ impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Fiber<'d> for Active<'app, '_, 'd
                 .change_waiters
                 .try_register(&mut this.slot, &wake)
             {
-                Ok(()) => return task::Poll::Pending,
+                Ok(()) => return Poll::Pending,
                 Err(cause) => Err(error::Error::Change(cause)),
             }
         };
         this.slot.clear();
         this.handle = None;
-        task::Poll::Ready(result)
+        Poll::Ready(result)
     }
 }

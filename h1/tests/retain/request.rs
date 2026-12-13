@@ -3,9 +3,9 @@ use std::num::NonZero;
 
 use dope_test::alloc::Tracker;
 use o3::buffer::write::{Sink as _, consume::Consume as _};
+use sark_core::http::{h1::head::line, payload::response::Method};
 use sark_core::request::Values;
 use sark_h1::session::serve::Scanned;
-use sark_http::{h1::head::line, payload::response::Method};
 
 use crate::common::head::{Admission, Request, Setup};
 const HEAD: &[u8] = b"POST /retain?key=value HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n";

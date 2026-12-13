@@ -10,7 +10,7 @@ use std::{
 
 use dope_tls::rustls;
 use o3::base::marker::ThreadBound;
-use sark_http::{
+use sark_core::http::{
     h1::{
         framing,
         head::{Limit, ParseError, response::State},

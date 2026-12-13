@@ -1,7 +1,7 @@
 use core::ops::ControlFlow;
 
 use dope_quic::wire::stream::Id;
-use sark_http::field::metadata::{
+use sark_core::http::field::metadata::{
     block,
     section::{rules, state::decode::Final},
 };

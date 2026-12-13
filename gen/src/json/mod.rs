@@ -15,8 +15,7 @@ pub(super) fn build(
     mode: mode::Mode,
     mut st: syn::ItemStruct,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    let ns_json = &paths.json;
-    let ns_http = &paths.http;
+    let ns_core = &paths.core;
     let [v_raw, v_idx, v_depth] = ["__raw", "__idx", "__depth"].map(tokens::local);
     let [v_bytes, v_decode, v_done, v_error] =
         ["__bytes", "__decoder", "__decoded", "__error"].map(tokens::local);
@@ -157,8 +156,8 @@ pub(super) fn build(
 
     let stream = {
         let order = match mode.kind {
-            mode::JsonKind::Ordered => quote::quote!(#ns_json::segment::Order::Ordered),
-            mode::JsonKind::Unordered => quote::quote!(#ns_json::segment::Order::Unordered),
+            mode::JsonKind::Ordered => quote::quote!(#ns_core::json::segment::Order::Ordered),
+            mode::JsonKind::Unordered => quote::quote!(#ns_core::json::segment::Order::Unordered),
         };
         let schema = plan
             .fields
@@ -167,22 +166,22 @@ pub(super) fn build(
                 let name =
                     syn::LitByteStr::new(field.name.as_bytes(), proc_macro2::Span::call_site());
                 let view = if field.mode.nested || field.mode.seq {
-                    quote::quote!(#ns_json::segment::Projection::Segments)
+                    quote::quote!(#ns_core::json::segment::Projection::Segments)
                 } else {
                     let class = scalar::Classified::of(&field.ty)?;
                     match class.scalar {
                         scalar::Scalar::Shared if !field.mode.raw && !field.mode.plain => {
-                            quote::quote!(#ns_json::segment::Projection::Frame)
+                            quote::quote!(#ns_core::json::segment::Projection::Frame)
                         }
                         scalar::Scalar::Shared | scalar::Scalar::Token => {
-                            quote::quote!(#ns_json::segment::Projection::Bytes)
+                            quote::quote!(#ns_core::json::segment::Projection::Bytes)
                         }
                         _ => {
-                            quote::quote!(#ns_json::segment::Projection::Scalar)
+                            quote::quote!(#ns_core::json::segment::Projection::Scalar)
                         }
                     }
                 };
-                Ok(quote::quote!(#ns_json::segment::Field::new(
+                Ok(quote::quote!(#ns_core::json::segment::Field::new(
                     #name,
                     #view,
                 )))
@@ -200,7 +199,7 @@ pub(super) fn build(
     };
 
     let decode = quote::quote! {
-        let mut #v_decode = #ns_json::segment::Decoder::<Self>::new(::std::iter::once(#v_bytes))?;
+        let mut #v_decode = #ns_core::json::segment::Decoder::<Self>::new(::std::iter::once(#v_bytes))?;
         loop {
             match #v_decode.poll(
                 ::core::num::NonZero::<::core::primitive::usize>::MAX,
@@ -241,19 +240,19 @@ pub(super) fn build(
                 #marker: ::core::marker::PhantomData<&'req ()>,
             }
 
-        impl #ns_json::parsing::Request for #name {
+        impl #ns_core::json::parsing::Request for #name {
                 type View<'req> = #view<'req>;
 
                 fn prefix<'req, 'input: 'req>(
                     #v_raw: &'input [::core::primitive::u8],
                     mut #v_idx: ::core::primitive::usize,
-                    #v_depth: #ns_json::parsing::Depth,
+                    #v_depth: #ns_core::json::parsing::Depth,
                 ) -> ::core::result::Result<
                     (Self::View<'req>, ::core::primitive::usize),
-                    #ns_json::parsing::Error<'input>,
+                    #ns_core::json::parsing::Error<'input>,
                 > {
-                    #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
-                    #ns_json::input::Input::expect_byte(#v_raw, &mut #v_idx, b'{')?;
+                    #ns_core::json::input::Input::ws(#v_raw, &mut #v_idx);
+                    #ns_core::json::input::Input::expect_byte(#v_raw, &mut #v_idx, b'{')?;
                     #(#locals)*
                     #body
                     ::core::result::Result::Ok((#view {
@@ -263,18 +262,18 @@ pub(super) fn build(
                 }
             }
 
-            impl<'view> #ns_json::parsing::Request for #view<'view> {
+            impl<'view> #ns_core::json::parsing::Request for #view<'view> {
                 type View<'req> = #view<'req>;
 
                 fn prefix<'req, 'input: 'req>(
                     #v_raw: &'input [::core::primitive::u8],
                     #v_idx: ::core::primitive::usize,
-                    #v_depth: #ns_json::parsing::Depth,
+                    #v_depth: #ns_core::json::parsing::Depth,
                 ) -> ::core::result::Result<
                     (Self::View<'req>, ::core::primitive::usize),
-                    #ns_json::parsing::Error<'input>,
+                    #ns_core::json::parsing::Error<'input>,
                 > {
-                    <#name as #ns_json::parsing::Request>::prefix(#v_raw, #v_idx, #v_depth)
+                    <#name as #ns_core::json::parsing::Request>::prefix(#v_raw, #v_idx, #v_depth)
                 }
             }
 
@@ -292,9 +291,9 @@ pub(super) fn build(
             #request
             #scoped
 
-            impl #ns_json::parsing::Decode for #name {
-                fn decode<'__e>(#v_bytes: #ns_http::o3::buffer::storage::Shared) ->
-                    ::core::result::Result<Self, #ns_json::parsing::Error<'__e>> {
+            impl #ns_core::json::parsing::Decode for #name {
+                fn decode<'__e>(#v_bytes: #ns_core::o3::buffer::storage::Shared) ->
+                    ::core::result::Result<Self, #ns_core::json::parsing::Error<'__e>> {
                     #decode
                 }
                 #borrow

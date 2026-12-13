@@ -11,23 +11,22 @@ pub use turn::Turn;
 use core::convert::Infallible;
 use dope::{
     core::{
-        driver::{route::Identity, schedule::app},
+        driver::{
+            route::Identity,
+            schedule::{app, ready::Target},
+        },
         io::transfer,
     },
     manifold::network::{conn::egress, listener::conn, wire::Spec},
-};
-use dope_fiber::task::{
-    context::{self, Continue},
-    storage::fixed::Id,
 };
 use o3::{
     buffer::{resident::bound::Bound, segments::scatter, storage::inline, write},
     depot::arena::slab,
     mem::{self, slot},
 };
+use sark_core::http::payload::response::dispatch::chunk::Chunk;
 use sark_core::life::{self, audit::Snapshot, exchange, sequence};
-use sark_http::payload::response::dispatch::chunk::Chunk;
-use sark_task::Quota;
+use sark_core::manifold::task::Quota;
 
 use crate::{
     Content,
@@ -38,8 +37,6 @@ use crate::{
         output::{Grant, Written},
     },
 };
-
-type Selected<'a, F, M, W> = slot::Arm<'a, slot::Leaf<context::Child<F, M>>, W>;
 
 const CRLF: [u8; 2] = *b"\r\n";
 const TERMINATOR: [u8; 5] = *b"0\r\n\r\n";
@@ -106,6 +103,17 @@ fn ready<C: Copy, L: sequence::Mode<C>, const FRESH: bool, const SLOTS: usize>(
     }
 }
 
+fn exhausted<C: Copy, L: sequence::Mode<C>>(
+    target: Target<'_>,
+    life: &mut L,
+    exchange: exchange::Id<C, u64>,
+) {
+    target.wake();
+    if !L::ENABLED {
+        life.observe(life::Event::TaskPollPending(exchange));
+    }
+}
+
 fn reset<A: Default, const Q: usize>(active: &mut A, quota: [&mut u32; Q]) {
     *active = A::default();
     Quota::new(quota).refund();
@@ -120,17 +128,6 @@ pub enum Polling<'turn, 'd> {
 impl<'turn, 'd> Polling<'turn, 'd> {
     pub(in crate::session) fn from_work(work: Option<app::Lease<'turn, 'd>>) -> Self {
         work.map_or(Self::Ready, Self::Admitted)
-    }
-
-    pub(in crate::session) fn admit(
-        self,
-        work: app::Work<'turn, 'd>,
-    ) -> Option<Continue<'turn, 'd>> {
-        match self {
-            Self::Wait => None,
-            Self::Ready => Some(work.permit().map_or(Continue::Exhausted, Continue::Permit)),
-            Self::Admitted(lease) => Some(Continue::Permit(lease.commit())),
-        }
     }
 
     pub(in crate::session) fn is_enabled(&self) -> bool {
@@ -172,14 +169,14 @@ impl<I, P> Activity for Active<I, P> {
     }
 }
 
-impl<'s, 'd, D, P> Activity<Id<'s, 'd, D>> for Active<Id<'s, 'd, D>, P> {
-    type Key = Id<'s, 'd, D>;
+impl<I, P> Activity<(I,)> for Active<I, P> {
+    type Key = I;
 
     fn key(&self) -> Option<&Self::Key> {
         <Self as Activity>::key(self)
     }
 
-    fn park(&mut self, key: Self::Key) {
+    fn park(&mut self, (key,): (I,)) {
         self.key = Some(key);
     }
 }

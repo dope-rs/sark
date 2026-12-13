@@ -1,6 +1,6 @@
 use dope_net::link::egress::data::{Content, Offset, Payload as _};
 use o3::buffer::{hold::Charge, raw::Scatter as _};
-use sark_http::payload::compress::{Compression as _, Gzip};
+use sark_core::http::payload::compress::{Compression as _, Gzip};
 use std::convert::Infallible;
 
 #[test]

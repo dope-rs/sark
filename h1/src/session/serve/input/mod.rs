@@ -12,13 +12,13 @@ use o3::{
     buffer::{View, storage},
     mem::slot,
 };
+use sark_core::request;
 use sark_core::{
     body::{self, admit, credit, flow},
     life::{self, sequence},
     request::BindError,
     route,
 };
-use sark_http::request;
 
 pub(super) mod buffers;
 pub(super) mod paths;

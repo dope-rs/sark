@@ -1,4 +1,4 @@
-use sark_http::h1::head;
+use sark_core::http::h1::head;
 
 const DEFAULT_HEAD_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_BODY_BYTES: usize = 16 * 1024 * 1024;

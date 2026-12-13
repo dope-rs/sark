@@ -1,5 +1,5 @@
 use core::slice;
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use crate::common::qpack::Instruction;
 use dope_quic::wire::stream::Id;

@@ -10,11 +10,11 @@ use dope_quic::{
 };
 use o3::buffer::hold::{self, evidence::Mode};
 use resident::Local;
-use sark_core::life::{self, Observer as _, exchange, mode, owners};
-use sark_http::{
+use sark_core::http::{
     field::metadata::{block, section::rules},
     owner::{self, cause},
 };
+use sark_core::life::{self, Observer as _, exchange, mode, owners};
 use send::admit;
 use stream::{release, send};
 

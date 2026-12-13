@@ -2,7 +2,7 @@ use std::{cell::Cell, convert::Infallible, num::NonZero, str};
 
 use crate::common::server::{self, peer::Endpoint as _};
 use dope::manifold::network::listener::conn::write::HEADER_CAPACITY;
-use sark_http::payload::compress::Gzip;
+use sark_core::http::payload::compress::Gzip;
 
 #[test]
 fn frames_compressed() {
@@ -100,11 +100,11 @@ fn frames_compressed() {
         ]).expect("informational rejection");
         assert!(reply.starts_with(b"HTTP/1.1 500 "));
     }).expect("encoded response session");
-    use sark_h1::wire::{Failure, output::Error, response};
-    use sark_http::{
+    use sark_core::http::{
         h1::head::request::Coding,
         payload::response::{exact, status::Code},
     };
+    use sark_h1::wire::{Failure, output::Error, response};
     let padded = 131 + b"vary: Accept-Encoding\r\n".len();
     let overflow = Error::Overflow {
         base: padded - 20 + usize::MAX.ilog10() as usize + 1,

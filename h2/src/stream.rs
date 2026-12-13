@@ -6,8 +6,8 @@ use o3::{
     base::num::bounded,
     depot::map::keyed::{self, ring},
 };
+use sark_core::http::{field::metadata::block::Content, payload::response::Method};
 use sark_core::manifold::stream::{Boundary, Home, Section};
-use sark_http::{field::metadata::block::Content, payload::response::Method};
 
 use crate::Key;
 

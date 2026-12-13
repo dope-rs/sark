@@ -11,15 +11,15 @@ use common::{
         session::{Frame, Wire},
     },
 };
+use sark_core::http::field::metadata::{
+    block::{Plan, Response},
+    map::record::Entry,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::event::Event,
     frame::{Block, numbers::ErrorCode},
     stream::Id,
-};
-use sark_http::field::metadata::{
-    block::{Plan, Response},
-    map::record::Entry,
 };
 
 #[test]
@@ -289,7 +289,7 @@ fn connect_response_length() {
 #[test]
 fn connect_before_response() {
     use common::headers::entry;
-    use sark_http::literal;
+    use sark_core::literal;
 
     let mut client = Session::<Response>::try_connect().expect("client");
     let mut server = Session::<Plan>::try_connect().expect("server");

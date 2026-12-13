@@ -9,19 +9,15 @@ use dope::{
     manifold::network::listener::{conn, handler},
     net::link::egress::data::Payload,
 };
-use dope_fiber::task::storage::fixed::schedule::{self, entry};
-use o3::{
-    alloc,
-    buffer::segments::scatter,
-    mem::{Lease, lease, slot},
-};
-use sark_core::life::{self, exchange, mode};
+use o3::{alloc, buffer::segments::scatter, mem::slot};
 use sark_core::{
     body::{admit, credit, flow},
-    manifold, route,
+    http::owner::{self, cause},
+    life::{self, exchange, mode},
+    manifold,
+    request::Id,
+    route,
 };
-use sark_http::owner::{self, cause};
-use sark_http::request::Id;
 
 pub(in crate::server) mod input;
 pub mod registry;
@@ -33,10 +29,8 @@ pub mod works;
 pub const WORK_LANES: usize = works::ADMISSION_LANE + 1;
 const _: () = assert!(WORK_LANES == 9);
 
-type Pool<'d, Flat, ID> = schedule::Pool<'d, Flat, ID, crate::server::Target<'d, ID>>;
-type Dequeued<'p, 'd, F, T> = Lease<entry::Record<'p, 'd, F, T, T, true>, lease::Open>;
-type Tasks<'a, 'brand, 'd, F, ID, Case, const N: usize> =
-    run::Streams<'a, 'brand, 'd, F, ID, Case, &'a mut [u32; N]>;
+type Tasks<'a, 'd, P, ID, Case, const N: usize> =
+    run::Streams<'a, 'd, P, ID, Case, &'a mut [u32; N]>;
 type Resources<'a, 'meta, 'work, 'd, L, X> = (
     L,
     &'a mut Connection<'d, <X as Plan<'d>>::Fields, <X as Plan<'d>>::Evidence>,

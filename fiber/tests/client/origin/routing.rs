@@ -12,7 +12,7 @@ use dope_fiber::session::Drive as _;
 use dope_test::harness::peer::AcceptScript;
 use o3::buffer::raw::Chunks as _;
 use sark_client::{Error, OriginError, Request as _, RequestError, config::Config};
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 #[test]
 fn rejects_secret_replay() {

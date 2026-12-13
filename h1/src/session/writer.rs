@@ -9,12 +9,12 @@ use dope::manifold::network::{
     listener::conn::{self, write},
 };
 use o3::buffer::{hold, resident::bound};
+use sark_core::http::payload::{fixed, response::dispatch::Sync};
 use sark_core::life::{
     self, exchange,
     response::{Capture, Record},
     sequence,
 };
-use sark_http::payload::{fixed, response::dispatch::Sync};
 use std::mem::take;
 
 pub(super) const MINIMUM: usize = 1024;

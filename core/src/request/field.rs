@@ -7,8 +7,8 @@ use std::{
     str::{self, FromStr, Utf8Error},
 };
 
-use sark_http::{
-    field::{
+use crate::{
+    http::field::{
         head,
         text::{Ascii, IntError},
     },

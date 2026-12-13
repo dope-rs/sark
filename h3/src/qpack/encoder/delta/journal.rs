@@ -1,5 +1,5 @@
 use o3::buffer::write::Sink;
-use sark_http::{
+use sark_core::http::{
     field::metadata::{integer, map::record},
     payload::compress::dynamic::table,
 };

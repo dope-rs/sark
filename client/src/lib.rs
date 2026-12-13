@@ -6,7 +6,7 @@ use dope_fiber::task::{
     Fiber,
     time::{budget, sleep::Sleep},
 };
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 use crate::{
     conn::connect,
@@ -22,7 +22,7 @@ use std::{
 use dope_fiber::reply::recv::attach;
 use o3::alloc;
 use protocol::redirect;
-use sark_http::{field, payload::compress::inflate, uri};
+use sark_core::http::{field, payload::compress::inflate, uri};
 
 pub mod channel;
 pub mod config;

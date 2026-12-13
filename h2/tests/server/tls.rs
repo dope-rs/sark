@@ -25,6 +25,7 @@ use dope_tls::{
     config::keys::Identity,
     tls::endpoint::{self, layout::Staged},
 };
+use sark_core::http::field::metadata::block::Response;
 use sark_core::{life::session::report::On, manifold::stream::Boundary};
 use sark_h2::{
     conn::{config::Config, event::Event, machine::Connection},
@@ -35,7 +36,6 @@ use sark_h2::{
         service,
     },
 };
-use sark_http::field::metadata::block::Response;
 
 #[test]
 fn retains_across_records() {

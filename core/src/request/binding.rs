@@ -4,8 +4,10 @@ use o3::{
     buffer::{pool, storage},
     mem::{Rejected, rc},
 };
-use sark_http::{
-    field::{
+
+use crate::{
+    decode::FieldError,
+    http::field::{
         head::Name,
         metadata::{
             block::{self, Form},
@@ -18,19 +20,12 @@ use sark_http::{
             },
         },
     },
-    request,
     request::{
-        Bound, Error, Id, Layout, Slot, Source, Target,
+        self, BindError, Bound, Error, Id, Layout, Parts, Projection, Slot, Source, Target, Values,
+        Wire,
+        frame::proof::{self, Bind as _, Shape as _},
         query::{Entries, Syntax},
         span::Span,
-    },
-};
-
-use crate::{
-    decode::FieldError,
-    request::{
-        BindError, Parts, Projection, Values, Wire,
-        frame::proof::{self, Bind as _, Shape as _},
     },
     route::{self, Schema, field::query},
 };
@@ -52,7 +47,7 @@ const _: () = {
 };
 
 impl<O: Source + Into<<O as Source>::Storage>, P: proof::Bind<(), (), Values = ()>> Head<O, P> {
-    pub fn bind(owner: O, layout: request::Layout) -> Result<Self, BindError> {
+    pub fn bind(owner: O, layout: Layout) -> Result<Self, BindError> {
         Self::try_bound(Bound::try_bind(owner, layout).map_err(BindError::Layout)?)
     }
 

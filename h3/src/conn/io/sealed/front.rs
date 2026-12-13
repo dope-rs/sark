@@ -10,11 +10,11 @@ use o3::{
     depot::{capacity, queue::group},
     mem::slot,
 };
+use sark_core::http::owner::{Change, Effect, cause::Staging};
 use sark_core::{
     life::{self, owners::Sink},
     manifold::stream::Boundary,
 };
-use sark_http::owner::{Change, Effect, cause::Staging};
 use send::admit;
 
 use crate::{

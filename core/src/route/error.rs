@@ -1,6 +1,6 @@
 use std::{convert, mem};
 
-use sark_http::request::RangeError;
+use crate::request::RangeError;
 
 use crate::{request::field, route};
 

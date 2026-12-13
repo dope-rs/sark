@@ -52,13 +52,12 @@ impl Stage {
 
     fn h3_product<M>(self, paths: &Paths, item: &serve::RouteSpec<'_, M>) -> TokenStream {
         let core = &paths.core;
-        let http = &paths.http;
         let schema = &item.schema;
         let inline = quote!(());
         let ranges = quote!(::core::convert::Infallible);
         let (prefix, head) = if matches!(self, Self::Receiving(_)) {
             (
-                quote!(#http::request::Id<'d>),
+                quote!(#core::request::Id<'d>),
                 quote!(<#schema as #core::route::Own<'d, #inline, #ranges>>::Fields),
             )
         } else {
@@ -66,7 +65,7 @@ impl Stage {
                 quote!(()),
                 quote!(<<#schema as #core::route::Schema>::Head
                     as #core::request::Projection<#schema>>::Data<
-                        #http::field::metadata::section::storage::Bytes>),
+                        #core::http::field::metadata::section::storage::Bytes>),
             )
         };
         let codec = codec(paths, schema, &inline, &ranges, item.kind);
@@ -86,7 +85,6 @@ impl Stage {
         fixed: bool,
     ) -> (TokenStream, TokenStream) {
         let core = &paths.core;
-        let http = &paths.http;
         let h1 = &paths.h1;
         let fiber = &paths.fiber;
         let identity = names.ident("__ID");
@@ -102,13 +100,13 @@ impl Stage {
             (
                 quote!(<#schema as #core::route::Own<'d>>::Fields),
                 codec,
-                quote!(#http::request::Id<'d>),
+                quote!(#core::request::Id<'d>),
             )
         } else {
             (
                 quote!(<<#schema as #core::route::Schema>::Head
                 as #core::request::Projection<#schema>>::Data<
-                    #http::o3::buffer::storage::Shared>),
+                    #core::o3::buffer::storage::Shared>),
                 quote!(<#schema as #core::route::Schema>::Body),
                 quote!(()),
             )

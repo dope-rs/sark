@@ -15,8 +15,9 @@ use common::{
 #[test]
 fn rejects_resident_once() {
     use common::h1::stacks;
+    use sark_core::http::payload::response::status::Code;
+    use sark_h1::http::codec::canned;
     use sark_h1::wire::{Failure, output::Error};
-    use sark_http::{h1::codec::canned, payload::response::status::Code};
 
     let (pair, plan) = server::Plan::isolated().expect("isolated listener");
     pair.run(

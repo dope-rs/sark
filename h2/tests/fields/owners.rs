@@ -3,6 +3,7 @@ use crate::common::{
     protocol::{Session, conn::Controls},
 };
 use o3::buffer::{pool::Pool, storage::Shared};
+use sark_core::http::field::metadata::{block::Plan, section::rules::Discard};
 use sark_h2::{
     conn::{
         config::{Config, Validated},
@@ -11,7 +12,6 @@ use sark_h2::{
     },
     frame::Ack,
 };
-use sark_http::field::metadata::{block::Plan, section::rules::Discard};
 
 #[test]
 fn owner_boundaries() {

@@ -7,6 +7,7 @@ use crate::common::{
         session::{Frame, Wire},
     },
 };
+use sark_core::http::field::metadata::{block::Response, map::record::Entry};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{Error, event::Event, machine::Connection},
@@ -15,8 +16,6 @@ use sark_h2::{
         numbers::{ErrorCode, SettingId},
     },
 };
-use sark_http::field::metadata::block::Response;
-use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn retains_setting_failure() {

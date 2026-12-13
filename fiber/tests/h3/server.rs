@@ -10,14 +10,20 @@ use crate::common::h3::{
 use dope_test::harness::observe::VecCellExt as _;
 use o3::{base::time::Positive, buffer::hold::Charge};
 use sark_core::{
-    deadline::{Phase, config, control},
+    http::field::{Entry, Lower, Value},
+    literal,
+};
+use sark_core::{
     life::{
         Outcome,
         audit::Capability,
         mode,
         session::{self, Disabled},
     },
-    manifold::stream::Boundary,
+    manifold::{
+        deadline::{Phase, config, control},
+        stream::Boundary,
+    },
     route::fault::Full,
 };
 use sark_h3::{
@@ -28,8 +34,6 @@ use sark_h3::{
     frame,
     manifold::{self, server::Config},
 };
-use sark_http::field::{Entry, Lower, Value};
-use sark_http::literal;
 use std::{cell::Cell, num::NonZero, time::Duration};
 
 #[test]
@@ -443,7 +447,7 @@ fn stream_observation() {
 #[test]
 fn response_failure() {
     use o3::buffer::{storage, write::consume};
-    use sark_http::payload::response::status::Code;
+    use sark_core::http::payload::response::status::Code;
 
     let length = consume::Error::new(NonZero::new(2).expect("length"), 1);
     for (path, cause, polls, drops) in [

@@ -6,9 +6,9 @@ use o3::buffer::{
     storage::AllocError,
     write::{Sink as _, raw::Slice},
 };
-use sark_core::{
+use sark_core::manifold::{
     duplex::{input, machine},
-    manifold::stream::Boundary,
+    stream::Boundary,
 };
 
 #[test]

@@ -1,10 +1,10 @@
+use sark_core::http::{
+    field::metadata::block::{Connect, Plan, Response},
+    preface::CLIENT,
+};
 use sark_h2::{
     conn::{config, machine::Connection},
     frame::{HEADER_LEN, controls::Settings, layout::Header, numbers::SettingId},
-};
-use sark_http::{
-    field::metadata::block::{Connect, Plan, Response},
-    preface::CLIENT,
 };
 
 fn settings(bytes: &[u8]) -> Settings<'_> {

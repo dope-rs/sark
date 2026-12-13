@@ -1,16 +1,16 @@
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 pub mod bridge;
 pub mod build;
 pub mod native;
 pub mod payload;
 
+use sark_core::http::field::metadata::{block::Connect, section::rules};
 use sark_h3::conn::{
     self,
     event::{Event, Token},
     io::Step,
     options::{self, Config, Protocol},
 };
-use sark_http::field::metadata::{block::Connect, section::rules};
 
 use crate::common::message::capacity::Capacity as _;
 

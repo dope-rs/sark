@@ -35,7 +35,6 @@ pub(super) fn bindings(
     let paths = context.paths;
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
-    let http = &paths.http;
     let h1 = &paths.h1;
     let serve = quote!(#h1::session::serve);
     let env = names.lifetime("env");
@@ -63,7 +62,7 @@ pub(super) fn bindings(
         let method = if no_guard {
             quote!(())
         } else {
-            quote!(&'static #http::method::Method)
+            quote!(&'static #core::http::method::Method)
         };
         let empty = item.is_bodyless();
         let [chunk, fixed] = &row.input;
@@ -75,12 +74,12 @@ pub(super) fn bindings(
         };
         let phases = quote!(#fixed, (#chunk, #w_chunk));
         let query = if upgrade {
-            quote!(#http::h1::head::line::Request<#in_wire>)
+            quote!(#core::http::h1::head::line::Request<#in_wire>)
         } else {
             quote!(<<#schema as #core::route::Schema>::Query as
                 #core::route::field::query::Fields<#schema>>::Input<
-                    #http::h1::head::line::Request<#in_wire>,
-                    #http::h1::head::line::Parts>)
+                    #core::http::h1::head::line::Request<#in_wire>,
+                    #core::http::h1::head::line::Parts>)
         };
         let route_ty = quote!(#serve::Head<#env, 'd, #identity, #wire, #mode, #index>);
         let selected = quote!(<Self as #route_ty>);
@@ -93,7 +92,7 @@ pub(super) fn bindings(
         };
         let mut accept = quote!(());
         let response = item.entry.method.response(paths);
-        let mut output = quote!(#http::payload::response::dispatch::route::Mounted<(), { #response as u8 }>);
+        let mut output = quote!(#core::http::payload::response::dispatch::route::Mounted<(), { #response as u8 }>);
         let mut task_def = TokenStream::new();
         let execute = match &item.mode {
             Mode::Sync | Mode::Stream { .. } => {
@@ -105,7 +104,7 @@ pub(super) fn bindings(
                 let (polled, reserve, quota, storage, gzip) =
                     response_storage(context, direct, item, task);
                 let mutable = (!storage.is_empty()).then(|| quote!(mut));
-                output = quote!(#http::payload::response::dispatch::route::Mounted<#route, { #response as u8 }>);
+                output = quote!(#core::http::payload::response::dispatch::route::Mounted<#route, { #response as u8 }>);
                 quote! {
                     let #mutable #this = self.project();
                     #storage
@@ -138,7 +137,7 @@ pub(super) fn bindings(
                         fn try_start<#grant>(
                             self: ::core::pin::Pin<&mut Self>,
                             request: <#schema as #core::route::Own<'d>>::Ready,
-                            id: #http::request::Id<'d>,
+                            id: #core::request::Id<'d>,
                             response: #h1::wire::response::Context,
                             active: #serve::Start<#grant, Self::Activity>,
                         ) -> #serve::Installed<#grant, 'd> {
@@ -216,7 +215,7 @@ pub(super) fn bindings(
                     let #serve::Scanned {
                         parsed,
                         permit: #permit,
-                        head: #http::h1::head::request::Admitted { framing, connection, coding, .. },
+                        head: #core::http::h1::head::request::Admitted { framing, connection, coding, .. },
                     } = scanned;
                     #bind_app #complete #execute
                 }

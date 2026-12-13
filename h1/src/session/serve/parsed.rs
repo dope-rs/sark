@@ -17,8 +17,8 @@ use sark_core::{
     request::Read,
     route,
 };
-use sark_http::{
-    h1::{field, framing},
+use sark_core::{
+    http::h1::{field, framing},
     request,
 };
 

@@ -19,11 +19,11 @@ use o3::{
     depot::{heap::packed, queue::group},
     mem::{Rejected, slot},
 };
-use sark_core::{manifold::stream::Boundary, route::fault::Full};
-use sark_http::{
+use sark_core::http::{
     field::metadata::{block, section::rules},
     payload::response::dispatch::chunk::Chunk,
 };
+use sark_core::{manifold::stream::Boundary, route::fault::Full};
 
 use crate::{
     conn::{

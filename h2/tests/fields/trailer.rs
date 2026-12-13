@@ -7,6 +7,7 @@ use std::{cell::Cell, convert::Infallible, time::Duration};
 
 use crate::common::session::{self, Connect};
 use dope_test::harness::server::Pair;
+use sark_core::http::{field::metadata::map::record::Entry, preface::CLIENT};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     frame::{
@@ -18,7 +19,6 @@ use sark_h2::{
     hpack::encode::{Encoder, Mode},
     stream::Id,
 };
-use sark_http::{field::metadata::map::record::Entry, preface::CLIENT};
 
 use crate::common::{
     INITIAL_SETTINGS,

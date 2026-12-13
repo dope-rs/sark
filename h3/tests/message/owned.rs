@@ -1,7 +1,8 @@
 use dope_quic::stream::send::Buffer;
-use sark_http::field;
-use sark_http::field::metadata::block;
-use sark_http::literal;
+use sark_core::{
+    http::field::{self, metadata::block},
+    literal,
+};
 
 use crate::common::{
     conn::{bridge::Pair, build::Fields as _, next_event, payload::Write as _},

@@ -1,4 +1,4 @@
-use sark_http::field::metadata::map::record::Entry;
+use sark_core::http::field::metadata::map::record::Entry;
 
 pub const REQUEST: [Entry<'static>; 4] = [
     Entry::new(b":method", b"GET"),

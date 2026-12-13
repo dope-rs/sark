@@ -89,8 +89,8 @@ pub(in crate::app) fn line(
     input: &syn::Ident,
     cases: &BTreeMap<usize, TokenStream>,
 ) -> TokenStream {
-    let http = &paths.http;
-    let line = quote!(#http::h1::head::line);
+    let core = &paths.core;
+    let line = quote!(#core::http::h1::head::line);
     let [prefix, proof, selected] = ["__prefix", "__proof", "__selected"].map(local);
     let mut methods = BTreeMap::<Method, Routes>::new();
     let mut choices = BTreeMap::new();

@@ -1,7 +1,7 @@
 use std::{cell::Cell, net};
 
 use o3::{base::cell::region, depot};
-use sark_http::uri;
+use sark_core::http::uri;
 
 use crate::{
     Error, OriginError,

@@ -4,11 +4,11 @@ use std::convert::Infallible;
 use std::num;
 
 use dope_quic::{errors, wire, wire::stream::Id};
-use sark_core::manifold::stream::Boundary;
-use sark_http::field::metadata::{
+use sark_core::http::field::metadata::{
     block,
     section::{self, rules, state::decode::Head},
 };
+use sark_core::manifold::stream::Boundary;
 
 use crate::frame;
 

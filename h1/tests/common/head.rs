@@ -3,27 +3,30 @@ use std::{cell::Cell, convert::Infallible, num::NonZero};
 
 use dope_test::alloc::Tracker;
 use sark_core::{
+    http::{
+        field::{
+            head::{Flags, Qualities},
+            metadata::{map::record, section::storage},
+        },
+        h1::{
+            field::{Cursor, End, Progress, syntax},
+            head::{
+                self,
+                line::{self, error},
+                request::{Admitted, Fields},
+            },
+        },
+        payload::response::Method,
+    },
+    request::{self, Prefix, Slot, Source, Tag, span::Span},
+};
+use sark_core::{
     request::{Projection, Wire, frame::proof},
     route::{self, field::query},
 };
 use sark_h1::{
     session::serve::{ReadHead, Scanned},
     wire::{Failure, recv::BODY_CAPACITY},
-};
-use sark_http::field::head::{Flags, Qualities};
-use sark_http::h1::{
-    field::{Cursor, End, Progress, syntax},
-    head::{
-        self,
-        request::{Admitted, Fields},
-    },
-};
-use sark_http::request::{self, Prefix, Slot, Source, Tag};
-use sark_http::{
-    field::metadata::{map::record, section::storage},
-    h1::head::line::{self, error},
-    payload::response::Method,
-    request::span::Span,
 };
 
 thread_local! {

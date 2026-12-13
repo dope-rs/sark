@@ -131,7 +131,9 @@ pub(super) fn h3_poll(
     let spec = context.plan.spec;
     let names = &spec.state_generics;
     let core = &paths.core;
+    let fiber = &paths.fiber;
     let incoming = Body::name(spec);
+    let state = spec.state.ty();
     let [root, input, ledger, native, budget, parent, this] = names.idents([
         "__root", "__input", "__ledger", "__native", "__budget", "__parent", "this",
     ]);
@@ -140,68 +142,70 @@ pub(super) fn h3_poll(
     let mut arms = TokenStream::new();
     let mut waiting = Vec::new();
     for item in &context.plan.entries {
-        if let serve::Mode::Fiber { task, fiber: kind } = &item.mode {
-            let schema = &item.schema;
-            let codec =
-                quote!(<#schema as #core::route::Own<'d, (), ::core::convert::Infallible>>::Codec);
+        let route = &item.entry.route;
+        let schema = &item.schema;
+        let (task, phase, maker) = match &item.mode {
+            serve::Mode::Fiber { task, fiber } => (task, "Future", Some(fiber.slot)),
+            serve::Mode::Duplex { .. } => continue,
+            mode => {
+                let open = Stage::Buffered(Phase::Open).name(item);
+                waiting.push(quote!(#incoming::#open(_)));
+                let serve::Mode::Stream { task } = mode else {
+                    continue;
+                };
+                if item.entry.method == route::Method::Head {
+                    let ready = Stage::Ready.name(item);
+                    let method = item.entry.method.response(paths);
+                    arms.extend(quote! {
+                        #incoming::#ready(#input) => {
+                            #root.respond::<#route, #state, #schema, { #method as ::core::primitive::u8 }>(
+                                #input, self.as_ref().get_ref().#f_core.#f_state, #ledger, #native,
+                            );
+                            ::core::ops::ControlFlow::Break(())
+                        }
+                    });
+                    continue;
+                }
+                (task, "Body", None)
+            }
+        };
+        let task = serve::Task::new(item, task);
+        let case = flat::case(queued, &task.phase(phase));
+        let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
+        let storage = quote! {
+            #h3::manifold::server::run::Tasks::<_, _, #count> {
+                scope: #fiber::task::Slot(#this.#f_tasks.reborrow()), quota: #quota,
+                parent: #parent, tag: #case,
+            }
+        };
+        if let Some(slot) = maker {
             let finished = Stage::Receiving(Phase::Finished).name(item);
             let open = Stage::Receiving(Phase::Open).name(item);
-            let task = serve::Task::new(item, task);
-            let case = flat::case(queued, &task.phase("Future"));
-            let handler = super::handler(paths, &this, kind.slot);
-            let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
+            let handler = super::handler(paths, &this, slot);
             arms.extend(quote! {
-                #incoming::#open(#input) => #root.poll_open::<#codec, _>(
+                #incoming::#open(#input) => #root.poll_open::<
+                    <#schema as #core::route::Own<'d, (), ::core::convert::Infallible>>::Codec, _,
+                >(
                     #input, #incoming::#open, #ledger, #native, #budget,
                 ),
                 #incoming::#finished(#input) => {
                     let #this = self.as_mut().project().#f_core.project();
                     #root.poll_task::<#schema, _, _, _, _, _, #count>(
                         #input, #incoming::#finished, (#ledger, #native), #budget,
-                        #h3::manifold::server::run::Tasks {
-                            scope: #this.#f_tasks.reborrow(), quota: #quota,
-                            parent: #parent.into(), tag: #case::Value,
-                        },
-                        #handler,
+                        #storage, #handler,
                     )
                 }
             });
-        } else if matches!(item.kind, spec::Kind::Sync | spec::Kind::Stream) {
-            let open = Stage::Buffered(Phase::Open).name(item);
-            waiting.push(quote!(#incoming::#open(_)));
-            if let serve::Mode::Stream { task } = &item.mode {
-                let state = spec.state.ty();
-                let route = &item.entry.route;
-                let schema = &item.schema;
-                let ready = Stage::Ready.name(item);
-                let method = item.entry.method.response(paths);
-                let invoke = if item.entry.method == route::Method::Head {
-                    quote! {
-                        #root.respond::<#route, #state, #schema, { #method as ::core::primitive::u8 }>(
-                            #input, self.as_ref().get_ref().#f_core.#f_state, #ledger, #native,
-                        );
-                        ::core::ops::ControlFlow::Break(())
-                    }
-                } else {
-                    let task = serve::Task::new(item, task);
-                    let case = flat::case(queued, &task.phase("Body"));
-                    let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
-                    let storage = names.ident("__storage");
-                    quote! {
-                        let #this = self.as_mut().project().#f_core.project();
-                        let #storage = #h3::manifold::server::run::Tasks::<_, _, _, #count> {
-                            scope: #this.#f_tasks.reborrow(), quota: #quota,
-                            parent: #parent.into(), tag: #case::Value,
-                        };
-                        #storage.open::<#route, #state, #schema, _, _>(
-                            #root, #input, *#this.#f_state, #ledger, #native,
-                        )
-                    }
-                };
-                arms.extend(quote! {
-                    #incoming::#ready(#input) => { #invoke }
-                });
-            }
+        } else {
+            let ready = Stage::Ready.name(item);
+            arms.extend(quote! {
+                #incoming::#ready(#input) => {
+                    let #this = self.as_mut().project().#f_core.project();
+                    #storage.open::<#route, #state, #schema, _, _, _>(
+                        #root, #input, *#this.#f_state, #ledger, #native,
+                    )
+                }
+            });
         }
     }
     if !waiting.is_empty() {

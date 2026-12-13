@@ -5,7 +5,7 @@ use o3::{
     buffer::{self, hold, resident, storage},
     mem::slot,
 };
-use sark_http::field::metadata::section::rules;
+use sark_core::http::field::metadata::section::rules;
 
 use crate::{
     conn,

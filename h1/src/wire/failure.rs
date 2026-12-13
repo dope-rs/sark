@@ -1,5 +1,6 @@
 use core::{convert::Infallible, mem};
 
+use crate::http::{chunk, codec::canned};
 use o3::{
     alloc,
     buffer::{
@@ -8,13 +9,10 @@ use o3::{
     },
 };
 use ranges::retain;
+use sark_core::http::payload::fixed::Body;
 use sark_core::{
     body::{self, credit, ingress},
     request, route,
-};
-use sark_http::{
-    h1::{chunk, codec::canned},
-    payload::fixed::Body,
 };
 use sark_ws::{server, upgrade};
 

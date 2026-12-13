@@ -34,6 +34,7 @@ impl Flat {
         producer: usize,
     ) -> TokenStream {
         let h1 = &paths.h1;
+        let fiber = &paths.fiber;
         let future = case(&self.name, &task.phase("Future"));
         let maker = syn::Index::from(producer);
         let [tasks, quotas, makers, state, timer] =
@@ -42,7 +43,9 @@ impl Flat {
         quote! {
             let mut app = self.project();
             let mut pool = app.#tasks.as_mut().reborrow();
-            let permit = match #h1::session::serve::Reserve::reserve((&mut pool, ()), #quota) {
+            let permit = match #h1::session::serve::Reserve::reserve(
+                #fiber::task::Slot((&mut pool, ())), #quota,
+            ) {
                 ::core::result::Result::Ok(permit) => permit,
                 ::core::result::Result::Err(reason) => return active.reject(reason),
             };
@@ -191,7 +194,6 @@ pub(super) fn counts(
 
 pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>) -> Flat {
     let ns = &paths.fiber;
-    let http = &paths.http;
     let h1 = &paths.h1;
     let core = &paths.core;
     let flat = name(spec, false);
@@ -217,7 +219,7 @@ pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>
             let o = task.phase("O");
             let actual = &fiber.future;
             let output = quote!(<#actual as #ns::dope_fiber::task::Fiber<'d>>::Output);
-            let id = quote!(#http::request::Id<'d>);
+            let id = quote!(#core::request::Id<'d>);
             let context = quote!(#h1::wire::response::Context);
             params.push(quote!(#f));
             params.push(quote!(#o));
@@ -241,7 +243,7 @@ pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>
         let route = task.route();
         let route = quote!(<#route as #core::manifold::Route<#state>>);
         args.push(quote!(#route::Stream<'d>));
-        args.push(quote!(<#route::Stream<'d> as #http::payload::response::dispatch::Extent<#route::Kind>>::Count));
+        args.push(quote!(<#route::Stream<'d> as #core::http::payload::response::dispatch::Extent<#route::Kind>>::Count));
         let s = task.phase("S");
         let count = task.phase("Count");
         let (end, emit) = end(task, &mut ends);
@@ -249,7 +251,7 @@ pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>
         params.push(quote!(#count));
         variants.push(quote!(#child<#s, #count>));
         impls.push((
-            quote!(#core::manifold::task::Body<#case, (#s, #count), ()>),
+            quote!(#core::manifold::task::Body<#case, (#s, #count)>),
             quote!(#child { child: value.stream.0, metadata: value.stream.1 }),
         ));
         if emit {

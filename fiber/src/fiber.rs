@@ -1,7 +1,7 @@
 use std::{array, task};
 
 use dope_fiber::task::{Stream, context::PollCall};
-use sark_http::payload::response::dispatch::{self, chunk};
+use sark_core::http::payload::response::dispatch::{self, chunk};
 
 /// A stream that yields iterator chunks without allocation.
 #[repr(transparent)]

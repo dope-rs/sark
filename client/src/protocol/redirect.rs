@@ -1,6 +1,6 @@
 use std::{collections::TryReserveError, mem, str};
 
-use sark_http::{
+use sark_core::http::{
     method::Method,
     payload::response::status,
     uri::{self, target},

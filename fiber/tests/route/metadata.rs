@@ -12,8 +12,8 @@ use common::{
 fn declared_room() {
     use common::route::{baseline::Full, skip::Lean};
     use o3::buffer::write::{Sink as _, raw::Slice};
+    use sark_core::http::{h1::head::line::Version, payload::response::declared::Spec as _};
     use sark_h1::wire::response::Context;
-    use sark_http::{h1::head::line::Version, payload::response::declared::Spec as _};
 
     const DATE: &[u8; 29] = b"Mon, 07 Dec 2026 00:00:00 GMT";
     const WIRE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nContent-Length: 2\r\nDate: Mon, 07 Dec 2026 00:00:00 GMT\r\n\r\nok";
@@ -147,7 +147,7 @@ fn selects_requested_fields() {
 
 #[test]
 fn skip_shapes_headers() {
-    use sark_http::{
+    use sark_core::http::{
         field::date::Stamp,
         h1::{
             framing::ResponseBody,

@@ -9,7 +9,7 @@ use o3::{
         keyed::{self, inline},
     },
 };
-use sark_http::payload::response::Method;
+use sark_core::http::payload::response::Method;
 
 use crate::{qpack::identity::Identity, stream::Keyed};
 

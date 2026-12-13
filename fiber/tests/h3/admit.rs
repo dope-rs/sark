@@ -133,8 +133,8 @@ fn task_pressure() {
 fn retained_sibling() {
     use o3::base::time::Positive;
     use sark_core::{
-        deadline::{Phase, config::Config},
         life::session::Disabled,
+        manifold::deadline::{Phase, config::Config},
     };
 
     let mut input = Spec::new(b"/async/raw", RAW_INPUT)
@@ -242,7 +242,7 @@ fn stream_credit_returns() {
 
 #[test]
 fn parks_credit() {
-    use sark_http::field::Entry;
+    use sark_core::http::field::Entry;
 
     let [method, scheme, host, path] = Spec::POST_BODY;
     let fields = [method, scheme, host, path, Entry::fixed_len::<2>()];
@@ -272,14 +272,14 @@ fn blocked_head_credit() {
     use dope_quic::conn::life::options::{Config, Options};
     use o3::base::time::Positive;
     use sark_core::{
-        deadline::{Phase, config},
-        life::{mode::Observed, session::Disabled},
-    };
-    use sark_h3::qpack::encoder::Encoder;
-    use sark_http::{
-        field::{Entry, Lower, Value},
+        http::field::{Entry, Lower, Value},
         literal,
     };
+    use sark_core::{
+        life::{mode::Observed, session::Disabled},
+        manifold::deadline::{Phase, config},
+    };
+    use sark_h3::qpack::encoder::Encoder;
     use std::cell::Cell;
 
     const UNI: u64 = 14;

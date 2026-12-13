@@ -3,15 +3,10 @@ use std::{num::NonZero, task::Poll};
 use dope::core::driver::{self, schedule::ready::node::owner};
 use dope_test::harness::Executor;
 use o3::buffer::{resident, segments, storage::Shared};
-use sark::{
-    core::{
-        body::{Contiguous, flow::Codec as _},
-        route,
-    },
-    http::{
-        h1::head::{Limit, request::Parts},
-        request,
-    },
+use sark::core::{
+    body::{Contiguous, flow::Codec as _},
+    http::h1::head::{Limit, request::Parts},
+    request, route,
 };
 
 use crate::common::router::ParamReq;

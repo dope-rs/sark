@@ -1,15 +1,17 @@
 use dope_quic::wire::{stream::Id, varint::VarInt};
 use o3::{alloc, buffer::write::Sink};
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::{
+        self,
+        metadata::{block, section::rules},
+    },
+    literal,
+};
 use sark_h3::{
     conn::{Connection, event::Role, io::Send},
     frame::{self, STREAM_TYPE_PUSH, TYPE_PUSH_PROMISE},
 };
-use sark_http::field::{
-    self,
-    metadata::{block, section::rules},
-};
-use sark_http::literal;
 
 use crate::common::{
     field::{REQUEST, entry},

@@ -1,12 +1,13 @@
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::{Entry, Pseudo, Value, metadata::block::Response},
+    literal,
+};
 use sark_h2::{
     conn::{Admission, Error, config, machine::Connection},
     frame::numbers::ErrorCode,
     stream::Id,
 };
-use sark_http::field::metadata::block::Response;
-use sark_http::field::{Entry, Pseudo, Value};
-use sark_http::literal;
 
 #[test]
 fn preserves_full_registry() {

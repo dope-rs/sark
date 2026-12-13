@@ -1,6 +1,15 @@
 use core::{convert::Infallible, ops};
 
 use o3::{alloc, buffer::storage::Shared};
+use sark_core::http::field::metadata::{
+    block::{self, Connect},
+    map::record::Entry,
+    section::{
+        self,
+        rules::{self, Disposition, Push},
+        storage::{Fault, Fields, Tag},
+    },
+};
 use sark_h2::{
     conn::{
         config,
@@ -12,15 +21,6 @@ use sark_h2::{
         numbers::{ErrorCode, ParseError},
     },
     stream::Id,
-};
-use sark_http::field::metadata::{
-    block::{self, Connect},
-    map::record::Entry,
-    section::{
-        self,
-        rules::{self, Disposition, Push},
-        storage::{Fault, Fields, Tag},
-    },
 };
 
 use crate::common::{
@@ -132,7 +132,7 @@ impl rules::Plan for Stable {
     const SKIP_DISCARDED: bool = true;
 
     fn disposition(input: rules::Candidate<'_, Self>) -> Disposition<Self::Inspect> {
-        use sark_http::field::head::Name;
+        use sark_core::http::field::head::Name;
         let (name, known) = input.identify();
         match known {
             Name::Path => Disposition::Tagged(Tag::PATH),

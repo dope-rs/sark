@@ -1,8 +1,8 @@
 use crate::common::stream::Stream as _;
 use core::num::NonZero;
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
-use sark_http::literal;
+use sark_core::literal;
 
 use crate::common::{
     conn::{build::Settings as _, next_event, payload::Write as _},
@@ -13,6 +13,10 @@ use crate::common::{
 };
 use dope_quic::wire::{stream::Id, varint};
 use dope_test::alloc::Tracker;
+use sark_core::http::field::{
+    Entry, Indexing, Lower, Value,
+    metadata::{block::Connect, section::rules, strings::Encoding},
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -28,10 +32,6 @@ use sark_h3::{
         encoder::{self, Encoder},
         stream::{self, Instruction},
     },
-};
-use sark_http::field::{
-    Entry, Indexing, Lower, Value,
-    metadata::{block::Connect, section::rules, strings::Encoding},
 };
 
 #[test]

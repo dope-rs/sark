@@ -10,21 +10,22 @@ use o3::{
         write::{Sink, consume},
     },
 };
-use sark_http::{
-    field::Value,
-    literal,
-    method::Method,
-    payload::{
-        fixed,
-        response::{
-            Encode, Encoded, Output,
-            dispatch::{Stream, chunk::Chunk},
-            exact,
-            headers::Application,
-            status,
+use sark_core::{
+    http::{
+        field::Value,
+        method::Method,
+        payload::{
+            fixed,
+            response::{
+                Encode, Encoded, Output,
+                dispatch::{Stream, chunk::Chunk},
+                exact,
+                headers::Application,
+                status,
+            },
         },
     },
-    request,
+    literal, request,
 };
 
 use crate::common::h2::{facts::*, *};
@@ -35,7 +36,7 @@ use crate::common::{
     support::{Fixed, Reply},
 };
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub struct Item {
     pub id: i64,
     pub value: storage::Shared,
@@ -43,7 +44,7 @@ pub struct Item {
     pub tags: Vec<storage::Shared>,
 }
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub struct Nested {
     #[field(seq, nested)]
     pub items: Vec<Item>,
@@ -61,7 +62,7 @@ pub struct SegmentReq {
     pub payload: request::Segments,
 }
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub struct LargeJson {
     pub value: u64,
 }

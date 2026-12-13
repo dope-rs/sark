@@ -30,7 +30,7 @@ use sark_core::{
     life::{self, sequence},
     route,
 };
-use sark_http::{h1::framing, request};
+use sark_core::{http::h1::framing, request};
 
 pub trait Task<'env, 'd, ID, W, L, const OP: usize>: serve::Head<'env, 'd, ID, W, L, OP>
 where

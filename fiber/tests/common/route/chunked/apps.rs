@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::{segments, storage};
+use sark_core::request::Bytes;
 use sark_fiber::request::BodyLen;
-use sark_http::request::Bytes;
 
 use crate::common::{
     h1::retained::{Failure, State},
@@ -26,7 +26,7 @@ pub struct WholeReq {
     pub payload: Shared,
 }
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub struct JsonPayload {
     pub value: storage::Shared,
 }

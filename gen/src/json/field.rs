@@ -97,8 +97,7 @@ impl FieldMode {
         target: Projection<'_>,
     ) -> syn::Result<syn::Type> {
         use crate::types::View;
-        let json = &paths.json;
-        let http = &paths.http;
+        let core = &paths.core;
         let view = View::new(ty);
         let inner = if self.seq || self.nested {
             None
@@ -114,17 +113,17 @@ impl FieldMode {
         };
         let mapped = match target {
             Projection::Task(life) if self.nested => {
-                syn::parse_quote!(<#item as #json::segment::IntoRequest>::Request<#life>)
+                syn::parse_quote!(<#item as #core::json::segment::IntoRequest>::Request<#life>)
             }
             Projection::Request if self.nested => {
-                syn::parse_quote!(<#item as #json::parsing::Request>::View<'req>)
+                syn::parse_quote!(<#item as #core::json::parsing::Request>::View<'req>)
             }
             _ if !View::new(item).is_named("Shared") => item.clone(),
-            Projection::Task(life) => syn::parse_quote!(#http::request::Bytes<#life>),
+            Projection::Task(life) => syn::parse_quote!(#core::request::Bytes<#life>),
             Projection::Request if self.raw || self.plain => {
                 syn::parse_quote!(&'req [::core::primitive::u8])
             }
-            Projection::Request => syn::parse_quote!(#json::Bytes<'req>),
+            Projection::Request => syn::parse_quote!(#core::json::Bytes<'req>),
         };
         Ok(if self.seq {
             syn::parse_quote!(::std::vec::Vec<#mapped>)
@@ -138,7 +137,7 @@ impl FieldMode {
 
 /// Preserves the admitted byte domain in the generated public field.
 pub(super) fn proof_type(paths: &Paths, ty: &syn::Type, mode: FieldMode) -> syn::Result<syn::Type> {
-    let ns_json = &paths.json;
+    let ns_core = &paths.core;
     let view = crate::types::View::new(ty);
     if mode.nested || mode.flatten {
         return Ok(ty.clone());
@@ -160,7 +159,7 @@ pub(super) fn proof_type(paths: &Paths, ty: &syn::Type, mode: FieldMode) -> syn:
         Scalar::String if mode.raw || mode.plain => proof_name(mode),
         _ => return Ok(ty.clone()),
     };
-    Ok(syn::parse_quote!(#ns_json::#proof<#ty>))
+    Ok(syn::parse_quote!(#ns_core::json::#proof<#ty>))
 }
 
 pub(super) fn proof_name(mode: FieldMode) -> syn::Ident {

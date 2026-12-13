@@ -25,7 +25,6 @@ pub(super) fn build(
     let names = &context.plan.spec.state_generics;
     let [now, deadline, exchange, charge] = names.idents(["now", "deadline", "exchange", "charge"]);
     let core = &paths.core;
-    let http = &paths.http;
     let h1 = &paths.h1;
     let fiber = &paths.fiber;
     let listener = quote!(#fiber::dope::manifold::network::listener);
@@ -80,7 +79,7 @@ pub(super) fn build(
     let source = plan.source.duplex.state().input_type(paths);
     let switch = if enabled {
         let duplex = plan.source.duplex.ty(paths, false);
-        quote!(#h1::switch::Enabled<#core::duplex::machine::Machine<'d, #duplex>>)
+        quote!(#h1::switch::Enabled<#core::manifold::duplex::machine::Machine<'d, #duplex>>)
     } else {
         quote!(#h1::switch::Disabled)
     };
@@ -358,15 +357,15 @@ pub(super) fn build(
 
             fn released(
                 self: ::core::pin::Pin<&mut Self>, #id: #id_type,
-                #body: #http::o3::mem::slot::Occupied<'_, Self::Egress>,
+                #body: #core::o3::mem::slot::Occupied<'_, Self::Egress>,
                 #out_tag: Self::EgressTag, #outcome: #listener::handler::Disposition,
             ) {
                 let #this = self.project();
                 ::core::mem::drop(#body);
                 if let Some((#exchange, #charge)) = #this.#f_life.transport(#id, #out_tag) {
                     let #outcome = match #outcome {
-                        #listener::handler::Disposition::Sent => #http::owner::cause::Transport::Sent,
-                        #listener::handler::Disposition::Closed => #http::owner::cause::Transport::Closed,
+                        #listener::handler::Disposition::Sent => #core::http::owner::cause::Transport::Sent,
+                        #listener::handler::Disposition::Closed => #core::http::owner::cause::Transport::Closed,
                     };
                     #this.#f_life.release(#exchange, #charge, #outcome);
                 }

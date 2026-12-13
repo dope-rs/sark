@@ -27,7 +27,6 @@ impl Head {
         use quote::quote;
         let symbols = &spec.state_generics;
         let core = &paths.core;
-        let http = &paths.http;
         let [head, fields, plan, select] =
             symbols.idents(["__head", "__fields", "__control_plan", "__selection"]);
         let [target_r, target, path_r, peer, host] = symbols.idents([
@@ -78,9 +77,9 @@ impl Head {
         let fail = |missing: bool| {
             if native.is_some() {
                 let status = if missing {
-                    quote!(#http::payload::response::status::Code::NOT_FOUND)
+                    quote!(#core::http::payload::response::status::Code::NOT_FOUND)
                 } else {
-                    quote!(#http::payload::response::status::Code::BAD_REQUEST)
+                    quote!(#core::http::payload::response::status::Code::BAD_REQUEST)
                 };
                 quote!(break #bad #status;)
             } else {
@@ -112,13 +111,13 @@ impl Head {
             quote! {
                 let #error = #label: { #body };
                 #release
-                let #code = #http::payload::response::status::Code::BAD_REQUEST;
+                let #code = #core::http::payload::response::status::Code::BAD_REQUEST;
                 return { #reject };
             }
         };
         let target_s = quote! {
             let #target_r = match match #plan.form() {
-                #http::field::metadata::block::Form::Connect => #peer.clone(),
+                #core::http::field::metadata::block::Form::Connect => #peer.clone(),
                 _ => #path_r.clone(),
             } {
                 ::core::option::Option::Some(#target_r) => #target_r,
@@ -135,7 +134,7 @@ impl Head {
             let start = symbols.ident("__fields_start");
             quote! {
                 #target_s
-                let #start = if #plan.form() == #http::field::metadata::block::Form::Connect {
+                let #start = if #plan.form() == #core::http::field::metadata::block::Form::Connect {
                     0
                 } else {
                     #target_r.end
@@ -196,7 +195,7 @@ impl Head {
             };
             let project = quote! {{
                 #tagged
-                let mut #headers = <<#request as #http::request::Fields>::RawHeaders
+                let mut #headers = <<#request as #core::request::Fields>::RawHeaders
                     as ::core::default::Default>::default();
                 if let ::core::result::Result::Err(#error) = #read { #field_e }
                 match <#reader as #core::request::binding::Compressed<#request>>::compressed(
@@ -237,7 +236,7 @@ impl Head {
             };
             let body = reject(body, &schema, true);
             if planned {
-                let form = quote!(#http::field::metadata::block::Form);
+                let form = quote!(#core::http::field::metadata::block::Form);
                 let expected = match item.entry.method {
                     Method::Connect if item.entry.protocol.is_some() => quote!(#form::ExtendedConnect),
                     Method::Connect => quote!(#form::Connect),
@@ -282,21 +281,21 @@ impl Head {
             let media = native.is_some().then(|| {
                 let fallback = symbols.ident("__Fallback");
                 let post = if entries.iter().any(|item| item.entry.method == Method::Post) {
-                    quote!(#method_k == ::core::option::Option::Some(#http::method::Known::Post))
+                    quote!(#method_k == ::core::option::Option::Some(#core::http::method::Known::Post))
                 } else {
                     quote!(#method_b.is_equal(b"POST"))
                 };
                 quote! {
                     if #post && #fallback::is_route(#route_t) {
-                        break #bad #http::literal!(#http::payload::response::status::Code::from_u16(415));
+                        break #bad #core::literal!(#core::http::payload::response::status::Code::from_u16(415));
                     }
                 }
             });
             quote! {
-                const #method_n: &[::core::primitive::u8] = #http::field::head::Name::Method.wire();
-                const #path_n: &[::core::primitive::u8] = #http::field::head::Name::Path.wire();
-                const #peer_n: &[::core::primitive::u8] = #http::field::head::Name::Authority.wire();
-                const #proto_n: &[::core::primitive::u8] = #http::field::head::Name::Protocol.wire();
+                const #method_n: &[::core::primitive::u8] = #core::http::field::head::Name::Method.wire();
+                const #path_n: &[::core::primitive::u8] = #core::http::field::head::Name::Path.wire();
+                const #peer_n: &[::core::primitive::u8] = #core::http::field::head::Name::Authority.wire();
+                const #proto_n: &[::core::primitive::u8] = #core::http::field::head::Name::Protocol.wire();
                 let mut #method_b = ::core::option::Option::None;
                 let mut #path_r = ::core::option::Option::None;
                 let mut #peer = ::core::option::Option::None;
@@ -319,7 +318,7 @@ impl Head {
                         _ => {}
                     }
                 };
-                let #method_b = #http::field::metadata::map::record::Span::from_slice(
+                let #method_b = #core::http::field::metadata::map::record::Span::from_slice(
                     match #method_b {
                         ::core::option::Option::Some(#method_b) => #method_b,
                         ::core::option::Option::None => { #bad_req }
@@ -327,7 +326,7 @@ impl Head {
                 );
                 #target_s
                 let #route_t: &[::core::primitive::u8] = if #plan.form()
-                    == #http::field::metadata::block::Form::Connect
+                    == #core::http::field::metadata::block::Form::Connect
                 {
                     b"*"
                 } else {

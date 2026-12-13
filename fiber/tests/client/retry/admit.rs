@@ -25,7 +25,7 @@ use sark_client::{
     exchange::capacity,
     protocol::{self, redirect, retry::Policy},
 };
-use sark_http::{field, h1::switch, method::Method};
+use sark_core::http::{field, h1::switch, method::Method};
 
 #[test]
 fn rejects_invalid_headers() {

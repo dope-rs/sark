@@ -16,8 +16,8 @@ use o3::{
         queue::links,
     },
 };
+use sark_core::http::field;
 use sark_core::manifold::stream::{Boundary, FRONT};
-use sark_http::field;
 
 use crate::block::{Initial, Response};
 use crate::{

@@ -113,24 +113,24 @@ impl Method {
     }
 
     pub(super) fn key_token(self, paths: &Paths) -> proc_macro2::TokenStream {
-        let ns_http = &paths.http;
+        let ns_core = &paths.core;
         let path = syn::Ident::new(Self::ALL[self as usize].2, proc_macro2::Span::call_site());
-        quote::quote!(#ns_http::method::Known::#path)
+        quote::quote!(#ns_core::http::method::Known::#path)
     }
 
     pub(super) fn response(self, paths: &Paths) -> proc_macro2::TokenStream {
-        let http = &paths.http;
+        let core = &paths.core;
         let method = match self {
             Self::Head => quote::quote!(Head),
             Self::Connect => quote::quote!(Connect),
             _ => quote::quote!(Other),
         };
-        quote::quote!(#http::payload::response::Method::#method)
+        quote::quote!(#core::http::payload::response::Method::#method)
     }
 
     pub(super) fn http_token(self, paths: &Paths) -> proc_macro2::TokenStream {
-        let ns_http = &paths.http;
+        let ns_core = &paths.core;
         let path = syn::Ident::new(Self::ALL[self as usize].1, proc_macro2::Span::call_site());
-        quote::quote!(#ns_http::method::Method::#path)
+        quote::quote!(#ns_core::http::method::Method::#path)
     }
 }

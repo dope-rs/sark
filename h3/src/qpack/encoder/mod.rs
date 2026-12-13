@@ -9,9 +9,11 @@ use o3::{
     },
     depot::heap::packed,
 };
-use sark_http::{
-    self, field,
-    field::metadata::{block::encode::Lines, strings},
+use sark_core::http::{
+    field::{
+        self,
+        metadata::{block::encode::Lines, strings},
+    },
     payload::compress::dynamic::{hash, mode, plan},
 };
 

@@ -24,12 +24,12 @@ use o3::{
     buffer::{self, storage, write::consume::Consume as _},
     mem::slot,
 };
+use sark_core::http::h1::framing::RequestBody;
 use sark_core::{
     body::{self, admit, credit, flow, ingress},
     life::{self, exchange, sequence},
     route,
 };
-use sark_http::h1::framing::RequestBody;
 
 type Buffered<'ranges, 'root, 'd, C, I, Permit> = Result<
     ControlFlow<

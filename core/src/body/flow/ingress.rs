@@ -1,3 +1,4 @@
+use crate::body::ingress::Boundary;
 use crate::body::{
     self, admit, credit,
     flow::{self, PushError},
@@ -11,7 +12,6 @@ use o3::{
     },
     mem::{Rejected, slot},
 };
-use sark_http::h1::chunk::Boundary;
 
 pub trait Ingress<'d, C: flow::Buffer<'d>>: Sized {
     type Completed<'a>: BorrowMut<C::Output<(), ()>>

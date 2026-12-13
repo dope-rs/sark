@@ -1,10 +1,9 @@
 use dope::core::driver::Seed;
+use sark_core::http::{field::metadata::block::Response, payload::compress::dynamic::hash};
 use sark_h2::conn::{
     config::{self, Config, capacity::Encoder},
     machine::Connection,
 };
-use sark_http::field::metadata::block::Response;
-use sark_http::payload::compress::dynamic::hash;
 
 #[test]
 fn retains_custom_capacity() {

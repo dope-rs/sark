@@ -3,18 +3,20 @@ pub mod common;
 use common::response::*;
 use dope_test::alloc::Tracker;
 use o3::buffer::{storage::Shared, write::raw::Slice};
-use sark::http::{
-    field::Value,
-    literal,
-    payload::{
-        Kind, fixed,
-        response::{
-            dispatch::{self, Emit},
-            status::Code,
+use sark::core::{
+    http::{
+        field::Value,
+        payload::{
+            Kind, fixed,
+            response::{
+                dispatch::{self, Emit},
+                status::Code,
+            },
         },
     },
+    literal,
 };
-use sark_json::{Text, writing};
+use sark_core::json::{Text, writing};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();

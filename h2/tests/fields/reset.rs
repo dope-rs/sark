@@ -7,6 +7,7 @@ use crate::common::{
     protocol::{Session, session::Wire},
 };
 use o3::buffer::storage::Shared;
+use sark_core::http::field::metadata::block::Response;
 use sark_core::manifold::{client::io, stream::Boundary};
 use sark_h2::{
     conn::{
@@ -16,7 +17,6 @@ use sark_h2::{
     },
     frame::numbers::ErrorCode,
 };
-use sark_http::field::metadata::block::Response;
 
 #[test]
 fn drains_pending_resets() {

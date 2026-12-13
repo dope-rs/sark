@@ -1,17 +1,23 @@
 use o3::buffer::segments;
+use sark_core::http::{
+    field::date::Omit,
+    payload::response::dispatch::{
+        self,
+        route::{Policy, PolicyOf},
+    },
+};
 use sark_core::manifold::{Invoke, Route};
 use sark_core::route::Schema;
-use sark_http::field::date::Omit;
-use sark_http::payload::response::dispatch;
-use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
 use std::convert::Infallible;
 
 use std::cell::Cell;
 
 use o3::buffer::resident::bound;
+use sark_core::{
+    http::payload::response::{Output, status::Code},
+    request::Source,
+};
 use sark_h2::server::service::Request;
-use sark_http::payload::response::{Output, status::Code};
-use sark_http::request::Source;
 
 pub const LENGTH: usize = 64 << 10;
 

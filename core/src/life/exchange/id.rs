@@ -1,4 +1,4 @@
-use crate::{deadline, life};
+use crate::{life, manifold::deadline};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id<C, S> {

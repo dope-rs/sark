@@ -57,7 +57,6 @@ pub(in crate::app::serve::handle) fn build<M>(
     use quote::{format_ident, quote};
 
     let ns_core = &paths.core;
-    let ns_http = &paths.http;
     let prepared = format_ident!("{}Head", spec.name);
     let policy = format_ident!("{}Policy", spec.name);
     let choice = format_ident!("{}HeadRoute", spec.name);
@@ -102,15 +101,15 @@ pub(in crate::app::serve::handle) fn build<M>(
         quote! {
             #path::#variant(_) => {
                 let ::core::option::Option::Some(#n_slot) =
-                    <#request as #ns_http::request::Fields>::span(#n_name)
+                    <#request as #ns_core::request::Fields>::span(#n_name)
                 else {
-                    return #ns_http::field::metadata::section::rules::Disposition::Discard;
+                    return #ns_core::http::field::metadata::section::rules::Disposition::Discard;
                 };
                 let #n_slot =
-                    <<#request as #ns_http::request::Fields>::Header
-                        as #ns_http::request::Slot>::into_tag(#n_slot);
-                #ns_http::field::metadata::section::rules::Disposition::Tagged(
-                    #ns_http::field::metadata::section::storage::Tag::user(#n_slot),
+                    <<#request as #ns_core::request::Fields>::Header
+                        as #ns_core::request::Slot>::into_tag(#n_slot);
+                #ns_core::http::field::metadata::section::rules::Disposition::Tagged(
+                    #ns_core::http::field::metadata::section::storage::Tag::user(#n_slot),
                 )
             }
         }
@@ -141,12 +140,12 @@ pub(in crate::app::serve::handle) fn build<M>(
         });
         let protocol = match connect {
             duplex::Connect::Enabled => quote! {
-                #ns_http::field::metadata::section::rules::Disposition::Tagged(
-                    #ns_http::field::metadata::section::storage::Tag::PROTOCOL,
+                #ns_core::http::field::metadata::section::rules::Disposition::Tagged(
+                    #ns_core::http::field::metadata::section::storage::Tag::PROTOCOL,
                 )
             },
             duplex::Connect::Disabled => {
-                quote!(#ns_http::field::metadata::section::rules::Disposition::Discard)
+                quote!(#ns_core::http::field::metadata::section::rules::Disposition::Discard)
             }
         };
         let mutable = tunnel.then(|| quote!(mut));
@@ -154,12 +153,12 @@ pub(in crate::app::serve::handle) fn build<M>(
         let regular = tunnel.then(|| quote!(#v_this.connect();));
         let classic = tunnel.then(|| quote! {
             fn connect(&mut self) {
-                if self.method == ::core::option::Option::Some(#ns_http::method::Known::Connect)
+                if self.method == ::core::option::Option::Some(#ns_core::http::method::Known::Connect)
                     && ::core::matches!(self.selected.target, #path::Waiting(::core::option::Option::None))
                     && self.protocol.is_none()
                 {
                     if let ::core::option::Option::Some(route) = Self::select::<true>(
-                        #ns_http::method::Known::Connect, b"*", ::core::option::Option::None,
+                        #ns_core::http::method::Known::Connect, b"*", ::core::option::Option::None,
                     ) {
                         self.choose::<true, false, ()>(route, ::core::option::Option::None, ::core::option::Option::None);
                     }
@@ -182,7 +181,7 @@ pub(in crate::app::serve::handle) fn build<M>(
             #[doc(hidden)]
             #vis struct #plan #decls {
                 method: ::core::option::Option<
-                    #ns_http::method::Known,
+                    #ns_core::http::method::Known,
                 >,
                 protocol: ::core::option::Option<::core::ops::Range<::core::primitive::usize>>,
                 selected: #select #args,
@@ -211,7 +210,7 @@ pub(in crate::app::serve::handle) fn build<M>(
 
             impl #decls #plan #args #clause {
                 fn select<const #only: ::core::primitive::bool>(
-                    #key: #ns_http::method::Known,
+                    #key: #ns_core::http::method::Known,
                     #n_target: &[::core::primitive::u8],
                     #proto: ::core::option::Option<&[::core::primitive::u8]>,
                 ) -> ::core::option::Option<#route #args> {
@@ -224,48 +223,48 @@ pub(in crate::app::serve::handle) fn build<M>(
 
                 fn resolve(
                     &mut self,
-                    #n_kept: &#ns_http::o3::buffer::pool::Span,
-                ) -> #ns_http::field::metadata::block::Validation {
+                    #n_kept: &#ns_core::o3::buffer::pool::Span,
+                ) -> #ns_core::http::field::metadata::block::Validation {
                     let (#n_method, #n_target, end) = match (self.method, &self.selected.target) {
                         (
                             ::core::option::Option::Some(#n_method),
                             #path::Waiting(::core::option::Option::Some((#n_target, end))),
                         ) => (#n_method, #n_target.clone(), *end),
-                        _ => return #ns_http::field::metadata::block::Validation::Valid,
+                        _ => return #ns_core::http::field::metadata::block::Validation::Valid,
                     };
                     let #n_rproto = match self.protocol.as_ref() {
                         ::core::option::Option::Some(#n_proto) => {
                             let ::core::option::Option::Some(#n_proto) =
                                 #n_kept.as_slice().get(#n_proto.clone())
                             else {
-                                return #ns_http::field::metadata::block::Validation::Malformed;
+                                return #ns_core::http::field::metadata::block::Validation::Malformed;
                             };
                             ::core::option::Option::Some(#n_proto)
                         }
                         ::core::option::Option::None => ::core::option::Option::None,
                     };
                     let ::core::option::Option::Some(target) =
-                        #ns_http::request::query::Entries::target(#n_kept, #n_target.clone())
+                        #ns_core::request::query::Entries::target(#n_kept, #n_target.clone())
                     else {
-                        return #ns_http::field::metadata::block::Validation::Malformed;
+                        return #ns_core::http::field::metadata::block::Validation::Malformed;
                     };
                     let ::core::option::Option::Some((path, mut query)) = target.split_at(end) else {
-                        return #ns_http::field::metadata::block::Validation::Malformed;
+                        return #ns_core::http::field::metadata::block::Validation::Malformed;
                     };
                     if let ::core::option::Option::Some(route) = Self::select::<true>(#n_method, path, #n_rproto) {
                         self.choose::<false, true, _>(
                             route, ::core::option::Option::Some(#n_target), query.as_mut(),
                         );
                     }
-                    #ns_http::field::metadata::block::Validation::Valid
+                    #ns_core::http::field::metadata::block::Validation::Valid
                 }
             }
 
-            impl #decls #ns_http::field::metadata::section::Policy for #plan #args
+            impl #decls #ns_core::http::field::metadata::section::Policy for #plan #args
                 #clause
             {
                 type Selection = #select #args;
-                type Block = #ns_http::field::metadata::section::storage::Fields;
+                type Block = #ns_core::http::field::metadata::section::storage::Fields;
 
                 fn finish(#mutable self) -> Self::Selection {
                     #finish
@@ -273,15 +272,15 @@ pub(in crate::app::serve::handle) fn build<M>(
                 }
             }
 
-            impl #decls #ns_http::h1::head::line::Capture for #plan #args
+            impl #decls #ns_core::http::h1::head::line::Capture for #plan #args
                 #clause
             {
 
                 fn query<const LINE: ::core::primitive::bool>(
                     &mut self,
-                    method: #ns_http::method::Known,
+                    method: #ns_core::http::method::Known,
                     path: &[::core::primitive::u8],
-                    query: &mut #ns_http::request::query::Entries<'_, false, #ns_http::request::query::Uri<LINE>>,
+                    query: &mut #ns_core::request::query::Entries<'_, false, #ns_core::request::query::Uri<LINE>>,
                 ) {
                     if let ::core::option::Option::Some(route) = Self::select::<true>(method, path, ::core::option::Option::None) {
                         self.choose::<true, false, _>(route, ::core::option::Option::None, ::core::option::Option::Some(query));
@@ -291,71 +290,71 @@ pub(in crate::app::serve::handle) fn build<M>(
                 }
             }
 
-            impl #decls #ns_http::field::metadata::section::rules::Plan for #plan #args
+            impl #decls #ns_core::http::field::metadata::section::rules::Plan for #plan #args
                 #clause
             {
-                type Inspect = #ns_http::field::metadata::section::rules::Inspect;
+                type Inspect = #ns_core::http::field::metadata::section::rules::Inspect;
                 const SKIP_DISCARDED: ::core::primitive::bool = true;
 
                 #project
 
                 fn disposition(
-                    #n_input: #ns_http::field::metadata::section::rules::Candidate<'_, Self>,
-                ) -> #ns_http::field::metadata::section::rules::Disposition<Self::Inspect> {
+                    #n_input: #ns_core::http::field::metadata::section::rules::Candidate<'_, Self>,
+                ) -> #ns_core::http::field::metadata::section::rules::Disposition<Self::Inspect> {
                     let (#v_this, #n_name, #n_known) = #n_input.classify();
                     match #n_known {
-                        #ns_http::field::head::Name::Method =>
-                            return #ns_http::field::metadata::section::rules::Disposition::Inspect(
-                                #ns_http::field::metadata::section::rules::Inspect::Method,
+                        #ns_core::http::field::head::Name::Method =>
+                            return #ns_core::http::field::metadata::section::rules::Disposition::Inspect(
+                                #ns_core::http::field::metadata::section::rules::Inspect::Method,
                             ),
-                        #ns_http::field::head::Name::Path => {
-                            return #ns_http::field::metadata::section::rules::Disposition::Tagged(
-                                #ns_http::field::metadata::section::storage::Tag::PATH,
+                        #ns_core::http::field::head::Name::Path => {
+                            return #ns_core::http::field::metadata::section::rules::Disposition::Tagged(
+                                #ns_core::http::field::metadata::section::storage::Tag::PATH,
                             );
                         }
-                        #ns_http::field::head::Name::Authority => {
+                        #ns_core::http::field::head::Name::Authority => {
                             return if #tunnel || #retain {
-                                #ns_http::field::metadata::section::rules::Disposition::Tagged(
-                                    #ns_http::field::metadata::section::storage::Tag::AUTHORITY,
+                                #ns_core::http::field::metadata::section::rules::Disposition::Tagged(
+                                    #ns_core::http::field::metadata::section::storage::Tag::AUTHORITY,
                                 )
                             } else {
-                                #ns_http::field::metadata::section::rules::Disposition::Discard
+                                #ns_core::http::field::metadata::section::rules::Disposition::Discard
                             };
                         }
-                        #ns_http::field::head::Name::Protocol => {
+                        #ns_core::http::field::head::Name::Protocol => {
                             return #protocol;
                         }
-                        #ns_http::field::head::Name::Host
+                        #ns_core::http::field::head::Name::Host
                             if #retain => {
-                                return #ns_http::field::metadata::section::rules::Disposition::Tagged(
-                                    #ns_http::field::metadata::section::storage::Tag::HOST,
+                                return #ns_core::http::field::metadata::section::rules::Disposition::Tagged(
+                                    #ns_core::http::field::metadata::section::storage::Tag::HOST,
                                 );
                             }
-                        #ns_http::field::head::Name::ContentLength => {
-                            return #ns_http::field::metadata::section::rules::Disposition::Tagged(
-                                #ns_http::field::metadata::section::storage::Tag::CONTENT_LENGTH,
+                        #ns_core::http::field::head::Name::ContentLength => {
+                            return #ns_core::http::field::metadata::section::rules::Disposition::Tagged(
+                                #ns_core::http::field::metadata::section::storage::Tag::CONTENT_LENGTH,
                             );
                         }
-                        #ns_http::field::head::Name::Host
-                        | #ns_http::field::head::Name::Te
-                        | #ns_http::field::head::Name::Regular => {}
-                        _ => return #ns_http::field::metadata::section::rules::Disposition::Discard,
+                        #ns_core::http::field::head::Name::Host
+                        | #ns_core::http::field::head::Name::Te
+                        | #ns_core::http::field::head::Name::Regular => {}
+                        _ => return #ns_core::http::field::metadata::section::rules::Disposition::Discard,
                     }
                     #regular
                     match &#v_this.selected.target {
                         #( #arms )*
                         #path::Missing | #path::Waiting(_) =>
-                            #ns_http::field::metadata::section::rules::Disposition::Discard,
+                            #ns_core::http::field::metadata::section::rules::Disposition::Discard,
                     }
                 }
 
                 fn inspect(
-                    #ns_http::field::metadata::section::rules::Inspect::Method: Self::Inspect,
-                    #n_input: #ns_http::field::metadata::section::rules::Observation<
+                    #ns_core::http::field::metadata::section::rules::Inspect::Method: Self::Inspect,
+                    #n_input: #ns_core::http::field::metadata::section::rules::Observation<
                         '_,
                         Self,
                     >,
-                ) -> #ns_http::field::metadata::block::Validation {
+                ) -> #ns_core::http::field::metadata::block::Validation {
                     let #n_known = #n_input.method();
                     let (
                         #v_this,
@@ -374,24 +373,24 @@ pub(in crate::app::serve::handle) fn build<M>(
                 }
 
                 fn commit(
-                    #n_input: #ns_http::field::metadata::section::rules::Commit<'_, Self>,
-                ) -> #ns_http::field::metadata::block::Validation {
+                    #n_input: #ns_core::http::field::metadata::section::rules::Commit<'_, Self>,
+                ) -> #ns_core::http::field::metadata::block::Validation {
                     let (#v_this, #n_tag, #n_value, #n_kept) = #n_input.into_parts();
                     match #n_tag {
-                        #ns_http::field::metadata::section::storage::Tag::PATH => {
+                        #ns_core::http::field::metadata::section::storage::Tag::PATH => {
                             return #v_this.resolve(#n_kept);
                         }
-                        #ns_http::field::metadata::section::storage::Tag::AUTHORITY =>
+                        #ns_core::http::field::metadata::section::storage::Tag::AUTHORITY =>
                             #v_this.selected.authority = ::core::option::Option::Some(#n_value),
-                        #ns_http::field::metadata::section::storage::Tag::HOST =>
+                        #ns_core::http::field::metadata::section::storage::Tag::HOST =>
                             #v_this.selected.host = ::core::option::Option::Some(#n_value),
-                        #ns_http::field::metadata::section::storage::Tag::PROTOCOL => {
+                        #ns_core::http::field::metadata::section::storage::Tag::PROTOCOL => {
                             #v_this.protocol = ::core::option::Option::Some(#n_value);
                             return #v_this.resolve(#n_kept);
                         }
                         _ => {}
                     }
-                    #ns_http::field::metadata::block::Validation::Valid
+                    #ns_core::http::field::metadata::block::Validation::Valid
                 }
 
             }

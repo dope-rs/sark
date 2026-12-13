@@ -45,7 +45,6 @@ fn request_cases<'a>(
     item: &'a serve::RouteSpec<'a, serve::Mode<'a>>,
 ) -> Route<'a> {
     let core = &paths.core;
-    let http = &paths.http;
     let h2 = &paths.h2;
     let name = &item.prepared;
     let schema = &item.schema;
@@ -57,7 +56,7 @@ fn request_cases<'a>(
     } else {
         codec.clone()
     };
-    let id = quote!(#http::request::Id<'d>);
+    let id = quote!(#core::request::Id<'d>);
     let mut pair = |head: &TokenStream, guarded: bool| {
         let open = if guarded {
             format_ident!("{name}GOpen")
@@ -109,7 +108,7 @@ fn request_cases<'a>(
     };
     let guard = handle::guard_type(&item.entry.guards).map(|ty| {
         let head = quote!(#core::request::binding::Parsed<
-            #core::request::binding::Head<#http::field::metadata::section::storage::Bytes,
+            #core::request::binding::Head<#core::http::field::metadata::section::storage::Bytes,
                 <#schema as #core::route::Schema>::Frame>, #schema>);
         let (open, done) = pair(&head, true);
         Guard {
@@ -123,7 +122,7 @@ fn request_cases<'a>(
         quote!(<#schema as #core::route::Own<'d,#inline,#inline>>::Fields)
     } else {
         quote!(<<#schema as #core::route::Schema>::Head as
-            #core::request::Projection<#schema>>::Data<#http::field::metadata::section::storage::Bytes>)
+            #core::request::Projection<#schema>>::Data<#core::http::field::metadata::section::storage::Bytes>)
     };
     let (open, done) = pair(&head, false);
     let fixed = if let serve::Mode::Fiber { fiber, task } = &item.mode
@@ -197,7 +196,7 @@ pub(super) fn task_input<'a>(
         .then(|| context.plan.duplex.ty(paths, true));
     let bound = session
         .as_ref()
-        .map(|ty| quote!(#ty: #core::duplex::Session<'d>,));
+        .map(|ty| quote!(#ty: #core::manifold::duplex::Session<'d>,));
     let decl = quote!(#(#lives,)* #(#params,)* #outputs);
     let preds = quote!(where #bounds #(#source_b)* #bound);
     let [phase, origin] = spec.state_generics.idents(["__H2Row", "__Origin"]);
@@ -208,7 +207,7 @@ pub(super) fn task_input<'a>(
         .map(|item| request_cases(&mut variants, &mut charged, &origin, paths, spec, item))
         .collect();
     let duplex = session
-        .map(|session| quote!(#core::duplex::input::State<'d,#session,#h2::conn::event::Buf<'d>>));
+        .map(|session| quote!(#core::manifold::duplex::input::State<'d,#session,#h2::conn::event::Buf<'d>>));
     let arg = (!charged.is_empty()).then_some(&origin);
     let ty = quote!(#phase<#(#lives,)* #args #outputs #arg>);
     let input = Input {

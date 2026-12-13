@@ -2,7 +2,7 @@ use std::{convert::Infallible, mem::size_of};
 
 use dope::manifold::network::listener::conn::write::End;
 use o3::buffer::{self, bytes::window::Snapshot, write::Sink as _};
-use sark_http::{
+use sark_core::http::{
     field::head::MAX_HEADER_LINE_BYTES,
     h1::{
         field::{self, syntax},
@@ -11,8 +11,8 @@ use sark_http::{
     payload::response::Method,
 };
 
+use crate::http::codec::canned;
 use crate::wire::parsing::{Reason, Rejection};
-use sark_http::h1::codec::canned;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

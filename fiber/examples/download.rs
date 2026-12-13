@@ -20,12 +20,14 @@ use o3::buffer::{
     storage,
     write::{Sink as _, consume},
 };
-use sark::http::payload::response::{
+use sark::core::http::payload::response::{
     dispatch::{Stream, chunk},
     headers::Application,
 };
-use sark_http::field::{self, Value};
-use sark_http::literal;
+use sark_core::{
+    http::field::{self, Value},
+    literal,
+};
 
 #[sark::request]
 struct Request {

@@ -1,4 +1,4 @@
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 use std::{
     slice,
     time::{Duration, Instant},
@@ -23,6 +23,7 @@ use dope_quic::{
 };
 use o3::buffer::{resident, storage};
 use sark_core::manifold::stream::Boundary;
+use sark_core::{http::field::metadata::block::ContentError, literal};
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -34,8 +35,6 @@ use sark_h3::{
     link::{Handoff, Status},
     manifold::Session,
 };
-use sark_http::field::metadata::block::ContentError;
-use sark_http::literal;
 
 #[test]
 fn data_releases_fragments() {

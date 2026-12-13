@@ -12,9 +12,7 @@ use o3::{
     mem::Rejected,
 };
 use prost::encoding::{self, DecodeContext, int32};
-use sark_core::manifold::client::event;
-use sark_h2::conn;
-use sark_http::{
+use sark_core::http::{
     field::{
         base64,
         metadata::{lower::plain, map},
@@ -22,6 +20,8 @@ use sark_http::{
     },
     payload::response::status,
 };
+use sark_core::manifold::client::event;
+use sark_h2::conn;
 
 use crate::{
     Reason, Status,

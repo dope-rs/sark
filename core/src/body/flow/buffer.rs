@@ -1,4 +1,5 @@
 use crate::body::{AsciiU64, Contiguous, Intake, Seal, Segmented, credit, flow};
+use crate::http::field::text;
 use core::{
     borrow::{Borrow, BorrowMut},
     convert::Infallible,
@@ -10,7 +11,6 @@ use o3::{
     buffer::{self, hold, resident, segments, storage},
     mem::{self, Rejected},
 };
-use sark_http::field::text;
 use segments::assembly::{self, total};
 
 type Selection<O, R, E> = Result<ControlFlow<O, R>, E>;

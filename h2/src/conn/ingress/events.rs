@@ -1,5 +1,5 @@
 use o3::mem::slot;
-use sark_http::field::metadata::section::Policy;
+use sark_core::http::field::metadata::section::Policy;
 
 use crate::block::Initial;
 use crate::{conn::event, frame::numbers};

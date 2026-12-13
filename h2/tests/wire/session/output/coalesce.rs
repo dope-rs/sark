@@ -5,6 +5,7 @@ use common::{
 };
 use o3::buffer::storage;
 use o3::depot::arena::slab;
+use sark_core::{http::field::metadata::block::Plan, literal};
 use sark_core::{
     life::{mode::Disabled, owners},
     manifold::{client::io, stream::Boundary},
@@ -23,7 +24,6 @@ use sark_h2::{
     },
     stream,
 };
-use sark_http::{field::metadata::block::Plan, literal};
 use std::{array, iter, ops::ControlFlow};
 
 use crate::common;

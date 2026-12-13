@@ -15,25 +15,6 @@ type Ready<'s, 'd> = Result<Option<Prepared<'s, 'd, ServerPeer>>, inbound::Fault
 pub const TEXT_PREFIX: &[u8] = b"\x01\x01\xe2";
 pub const TEXT_SUFFIX: &[u8] = b"\x80\x12\x82\xacabcdefghijklmnop";
 
-pub const TERMINAL: [(&[u8], inbound::Fault); 4] = [
-    (
-        b"\xc1\0",
-        inbound::Fault::Frame(frame::Error::Reserved { bits: 0x40 }),
-    ),
-    (
-        b"\x81\x80\0\0\0\0",
-        inbound::Fault::Mask {
-            expected: inbound::Mask::Clear,
-            actual: inbound::Mask::Masked,
-        },
-    ),
-    (b"\x8b\0", inbound::Fault::Opcode { actual: 11 }),
-    (
-        b"\x80\0",
-        inbound::Fault::Fragment(fragment::Error::UnexpectedContinuation),
-    ),
-];
-
 type Split<'a> = (&'a [u8], &'a [u8], Result<&'a str, fragment::Utf8>);
 
 pub const SPLIT_TEXT: [Split<'_>; 4] = [

@@ -3,7 +3,7 @@ use crate::body::{
     credit::{self, Amount, Balance, Domain, Loan, Origin},
     flow,
 };
-use sark_http::request::Id;
+use crate::request::Id;
 
 pub struct Ledger<'a, O: Domain> {
     retained: &'a mut O::Total,

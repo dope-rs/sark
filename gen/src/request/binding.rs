@@ -11,14 +11,14 @@ fn defaults(
 ) -> syn::Result<[TokenStream; 2]> {
     let value = match kind {
         types::ValueKind::Bytes => {
-            let ns_http = &paths.http;
+            let ns_core = &paths.core;
             let bytes = syn::LitByteStr::new(default.value().as_bytes(), default.span());
             return Ok([
                 quote::quote!(&#bytes[..]),
                 quote::quote! {
-                    #ns_http::request::Bytes::new(
+                    #ns_core::request::Bytes::new(
                         #req.owner().id(),
-                        #ns_http::o3::buffer::storage::Shared::<#ns_http::o3::buffer::resident::State<'_>>::from(&#bytes[..])
+                        #ns_core::o3::buffer::storage::Shared::<#ns_core::o3::buffer::resident::State<'_>>::from(&#bytes[..])
                     )
                 },
             ]);

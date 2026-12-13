@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 
 use o3::buffer::{self, resident, segments, storage};
-use sark_http::{h1::head::response::Coding, payload::response::status};
+use sark_core::http::{h1::head::response::Coding, payload::response::status};
 
 use crate::{
     protocol::{self, response, sequence},

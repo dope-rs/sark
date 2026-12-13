@@ -1,5 +1,7 @@
-use sark_http::field::{self, metadata::map::record::Entry};
-use sark_http::literal;
+use sark_core::{
+    http::field::{self, metadata::map::record::Entry},
+    literal,
+};
 
 use crate::common::headers::{GET, entry};
 

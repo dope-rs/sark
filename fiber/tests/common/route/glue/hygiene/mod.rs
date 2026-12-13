@@ -1,4 +1,4 @@
-use sark_http::payload::{fixed, response::status};
+use sark_core::http::payload::{fixed, response::status};
 
 pub mod headers;
 

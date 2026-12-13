@@ -16,12 +16,12 @@ use dope::manifold::{
 };
 use dope::runtime::random::HashState;
 use dope_test::{harness::server::Pair, reclaim::Reports};
+use sark_core::http::field::metadata::block::Response;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{event::Event, machine::Connection},
     server::{runtime::app::App, service},
 };
-use sark_http::field::metadata::block::Response;
 
 use crate::common::body::{
     self, LIMITS, Peer,

@@ -1,6 +1,8 @@
 use o3::{alloc, buffer::write::Sink};
-use sark_http::field::metadata::{hpack::huffman::source, integer};
-use sark_http::payload::compress::dynamic::table::delta::buffer;
+use sark_core::http::{
+    field::metadata::{hpack::huffman::source, integer},
+    payload::compress::dynamic::table::delta::buffer,
+};
 
 mod encoder;
 pub mod fields;

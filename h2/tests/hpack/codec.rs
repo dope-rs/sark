@@ -4,12 +4,14 @@ use crate::common::{
     protocol::{Session, session::Frame},
 };
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{frame, hpack::encode::Encoder};
-use sark_http::{
-    field::{self, metadata::block::Plan},
+use sark_core::{
+    http::{
+        field::{self, metadata::block::Plan},
+        payload::response::status::Code,
+    },
     literal,
-    payload::response::status::Code,
 };
+use sark_h2::{frame, hpack::encode::Encoder};
 use std::marker::PhantomData;
 
 #[test]

@@ -1,12 +1,11 @@
 use crate::common::protocol::Session;
 use crate::common::protocol::session::Frame;
+use sark_core::http::field::metadata::{block::Plan, hpack::decode, integer::PrefixedInt};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{Error, event::Event},
     frame::Block,
 };
-use sark_http::field::metadata::block::Plan;
-use sark_http::field::metadata::{hpack::decode, integer::PrefixedInt};
 
 #[test]
 fn evicts_oldest() {

@@ -19,7 +19,7 @@ use dope::{
     },
     net::link::egress::data,
 };
-use sark_core::duplex::{self, machine};
+use sark_core::manifold::duplex::{self, machine};
 use std::{mem::MaybeUninit, ops::ControlFlow};
 
 pub(in crate::session) mod entry;

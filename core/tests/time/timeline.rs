@@ -9,7 +9,7 @@ use o3::{
         heap::keyed,
     },
 };
-use sark_core::deadline::{
+use sark_core::manifold::deadline::{
     Agenda, Book, Exact, Expired, Mutation, Phase, Poll, Scheduled, WakeReason,
     config::Config,
     timeline::{Change, Expiry, Timeline, Transition},

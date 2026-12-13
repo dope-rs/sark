@@ -1,12 +1,12 @@
 use dope_quic::wire::stream::Id;
 use o3::buffer::{hold, segments};
 use sark_core::{
-    deadline::Phase,
+    http::owner::{
+        Change,
+        cause::{Acquire, Staging, Transport},
+    },
     life::{Event, Outcome, audit},
-};
-use sark_http::owner::{
-    Change,
-    cause::{Acquire, Staging, Transport},
+    manifold::deadline::Phase,
 };
 
 use crate::common::h3::proof::{ConnKey, Endpoint, Metric, charge};

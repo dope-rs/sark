@@ -1,9 +1,9 @@
 use crate::common::headers::{self, Capture, Fields};
+use sark_core::http::field::{Indexing, metadata::map::record::Entry};
 use sark_grpc::{
     metadata::Metadata,
     protocol::{request, response},
 };
-use sark_http::field::{Indexing, metadata::map::record::Entry};
 
 #[test]
 fn binary_round_trip() {

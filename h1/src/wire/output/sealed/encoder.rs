@@ -7,20 +7,25 @@ use crate::wire::response::{
 };
 use dope::net::link::egress::data;
 use o3::{base::num::bounded, buffer::write::Sink as _};
-use sark_core::life::response::Capture;
-use sark_http::payload::response::dispatch::route::PolicyOf;
-use sark_http::{
-    field,
-    owner::evidence,
-    payload::{
-        compress::{self, Compression},
-        response::{
-            Body, Destination, Encode, Encoded, dispatch, encoded, headers::Application, status,
+use sark_core::{
+    http::{
+        field,
+        owner::evidence,
+        payload::{
+            compress::{self, Compression},
+            response::{
+                Body, Destination, Encode, Encoded,
+                dispatch::{self, route::PolicyOf},
+                encoded,
+                headers::Application,
+                status,
+            },
         },
     },
+    life::response::Capture,
+    manifold::task::StreamSlot,
     request::Id,
 };
-use sark_task::StreamSlot;
 use std::ops::ControlFlow;
 
 pub struct Encoder<'e, 'd, N, C: Compression, E, A, R: PolicyOf, const POLLED: bool> {

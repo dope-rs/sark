@@ -19,14 +19,16 @@ use o3::{
 };
 use sark_core::{
     body::credit::{self, Discard},
-    duplex,
+    http::payload::response::{Method, dispatch::chunk::Chunk, status::Code},
     life::{self, Outcome},
-    manifold::schedule::{
-        Insert, Records,
-        seat::exchange::{Bound, Clock, Policy, Streams},
+    manifold::{
+        duplex,
+        schedule::{
+            Insert, Records,
+            seat::exchange::{Bound, Clock, Policy, Streams},
+        },
     },
 };
-use sark_http::payload::response::{Method, dispatch::chunk::Chunk, status::Code};
 use std::{ops::ControlFlow, pin::Pin};
 
 pub(in crate::manifold) struct Entries<

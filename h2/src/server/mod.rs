@@ -7,13 +7,15 @@ use o3::{
     depot::{map::keyed::exact::phase, queue::indexed::lanes::entry},
     mem::slot,
 };
+use sark_core::http::field::metadata::{
+    block,
+    section::{rules::RejectPush, storage},
+};
 use sark_core::{
     body::{self, admit, credit::Limits, flow},
     request::{self, binding},
     route,
 };
-use sark_http::field::metadata::section::rules::RejectPush;
-use sark_http::field::metadata::{block, section::storage};
 #[doc(hidden)]
 pub use target::Target;
 

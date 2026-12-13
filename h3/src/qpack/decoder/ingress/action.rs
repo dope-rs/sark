@@ -1,4 +1,4 @@
-use sark_http::field::metadata::{block, integer, strings};
+use sark_core::http::field::metadata::{block, integer, strings};
 
 use crate::qpack::decoder::ingress::{Idle, Loan};
 

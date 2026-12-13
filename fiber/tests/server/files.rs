@@ -78,9 +78,9 @@ fn serve(outer: &Path, inner: &Path, readers: NonZero<u32>, peer: impl FnOnce(So
     use common::server::{MAX_CONNECTIONS, Plan};
     use dope::manifold::network::{listener::Watch, wire};
     use o3::base::cell::region::Seed;
+    use sark_core::http::field::date;
     use sark_core::life::mode::Disabled;
     use sark_fiber::{Config, Throughput};
-    use sark_http::field::date;
 
     let (pair, plan) = Plan::isolated().expect("listener");
     pair.run(

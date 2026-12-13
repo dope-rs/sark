@@ -216,9 +216,9 @@ impl Body {
         marker: &proc_macro2::TokenStream,
     ) -> proc_macro2::TokenStream {
         use quote::quote;
-        let http = &paths.http;
+        let core = &paths.core;
         if !self.is_in_type(value) {
-            return quote!(<#value as #http::payload::response::dispatch::Emit<
+            return quote!(<#value as #core::http::payload::response::dispatch::Emit<
                 #lifetime, #lifetime, #marker,
             >>::Bound);
         }
@@ -238,11 +238,11 @@ impl Body {
                     let left = self.bound(paths, left, lifetime, marker);
                     let error = if result { quote!(()) } else { marker.clone() };
                     let right = self.bound(paths, right, lifetime, &error);
-                    return quote!(#http::o3::buffer::resident::bound::Max<#left, #right>);
+                    return quote!(#core::o3::buffer::resident::bound::Max<#left, #right>);
                 }
             }
         }
-        quote!(#http::o3::buffer::resident::bound::Unbounded)
+        quote!(#core::o3::buffer::resident::bound::Unbounded)
     }
 
     pub(super) fn is_in_bound(&self, value: &syn::WherePredicate) -> bool {

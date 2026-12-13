@@ -1,7 +1,7 @@
 use core::{marker, mem::replace};
 
 use o3::{depot::capacity::Count, mem::slot};
-use sark_http::field::metadata::section::Policy;
+use sark_core::http::field::metadata::section::Policy;
 
 use sark_core::{
     life::session,

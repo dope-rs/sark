@@ -6,8 +6,7 @@ use o3::buffer::{
     pool::{self, owners},
     write::{Digits, Sink as _, consume},
 };
-use sark_core::life::response::Capture;
-use sark_http::{
+use sark_core::http::{
     field,
     h1::CONTENT_LENGTH,
     owner::evidence,
@@ -20,6 +19,7 @@ use sark_http::{
         },
     },
 };
+use sark_core::life::response::Capture;
 
 pub(super) const fn can_fit_short<P: PolicyOf, H: field::Source<Application>>(room: usize) -> bool {
     let Some(group) = H::GROUP else { return false };

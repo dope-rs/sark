@@ -1,6 +1,6 @@
 use o3::buffer::storage::Shared;
 use o3::buffer::{self, resident};
-use sark_http::{
+use sark_core::http::{
     field,
     h1::{field::Entry, head::response::Coding},
     payload::response::status,

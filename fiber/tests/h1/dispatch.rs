@@ -1,4 +1,4 @@
-use sark_http::h1::CONTINUE_100;
+use sark_h1::http::CONTINUE_100;
 use std::convert::Infallible;
 use std::{
     cell::Cell,

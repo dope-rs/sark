@@ -39,12 +39,18 @@ use dope_tls::{
 use o3::base::cell::region::Seed;
 use o3::buffer::hold::limits::Bound;
 use sark_core::{
-    deadline::{self, config::Config},
+    http::field::{Entry, Lower, Value, date, metadata::block::Response},
+    literal,
+};
+use sark_core::{
     life::{
         mode,
         session::{self, report::On},
     },
-    manifold::stream::Boundary,
+    manifold::{
+        deadline::{self, config::Config},
+        stream::Boundary,
+    },
 };
 use sark_grpc::{
     Code, Status,
@@ -70,10 +76,6 @@ use sark_h2::{
     server::runtime,
     stream::Id,
 };
-use sark_http::field::date;
-use sark_http::field::metadata::block::Response;
-use sark_http::field::{Entry, Lower, Value};
-use sark_http::literal;
 
 #[test]
 fn shared_driver_tls() {

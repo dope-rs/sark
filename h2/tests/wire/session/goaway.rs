@@ -3,6 +3,7 @@ use crate::common::{
     hpack::{Fields, GET},
     protocol::session::{Frame, Wire},
 };
+use sark_core::http::field::metadata::block::Plan;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{config::Config, machine::Connection},
@@ -10,7 +11,6 @@ use sark_h2::{
     frame::numbers::ErrorCode,
     stream::Id,
 };
-use sark_http::field::metadata::block::Plan;
 
 #[test]
 fn post_goaway_refuses_head() {

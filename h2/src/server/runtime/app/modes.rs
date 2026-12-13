@@ -37,13 +37,12 @@ use dope::{
 };
 use o3::buffer::bytes;
 use sark_core::{
-    deadline::control,
+    http::{
+        payload::compress::dynamic::hash,
+        preface::{self, Prefix},
+    },
     life::{mode, session::report::Report},
-    manifold::schedule,
-};
-use sark_http::{
-    payload::compress::dynamic::hash,
-    preface::{self, Prefix},
+    manifold::{deadline::control, schedule},
 };
 
 #[pin_project::pin_project]

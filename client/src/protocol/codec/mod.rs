@@ -6,7 +6,7 @@ use dope::{
     manifold::client::session::codec::{self, staging::Buffered},
 };
 use o3::buffer::{self, hold, resident, resident::staging, storage, write::consume::scope};
-use sark_http::{
+use sark_core::http::{
     h1::{framing, head::response, switch},
     payload::response::status::Code,
 };

@@ -24,8 +24,8 @@ use dope_test::{
     setup::Value,
     turn::{self, Reach as _},
 };
+use sark_core::http::h1::switch::Kind;
 use sark_h1::switch;
-use sark_http::h1::switch::Kind;
 
 type Env = Bundle<tcp::Tcp, Identity, Throughput>;
 
@@ -233,7 +233,7 @@ fn switch_moves_tail_once() {
 #[test]
 fn empty_suffix_rejection() {
     use o3::{base::cell::region, buffer::resident};
-    use sark_core::duplex::machine;
+    use sark_core::manifold::duplex::machine;
     use sark_h1::{pump::Tail, switch::Engine};
     use sark_ws::server::Session;
 

@@ -1,4 +1,4 @@
-use sark_http::{field, h1::field::Connection, payload::response::status};
+use sark_core::http::{field, h1::field::Connection, payload::response::status};
 
 use crate::upgrade::{Error, Header, Need, Negotiation, state};
 

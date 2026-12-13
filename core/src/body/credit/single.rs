@@ -3,9 +3,9 @@ use crate::body::{
     credit::{Ledger, Loan, Stored},
     flow,
 };
+use crate::request::Id;
 use core::marker::PhantomData;
 use o3::{base::marker::ThreadBound, mem::slot};
-use sark_http::request::Id;
 
 pub struct Single {
     _thread: ThreadBound,

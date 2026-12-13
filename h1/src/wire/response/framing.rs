@@ -1,12 +1,11 @@
 use o3::{base::num::bounded, buffer::write::Digits};
-use sark_http::payload::response::dispatch::route::PolicyOf;
-use sark_http::{
+use sark_core::http::{
     field::{
         self,
         date::{Stamp, Value},
     },
     h1::CONTENT_LENGTH,
-    payload::response::{Content, headers, status::Code},
+    payload::response::{Content, dispatch::route::PolicyOf, headers, status::Code},
 };
 
 use crate::wire::response::{Context, Error, Writer, consts, sealed, writer::Measure};

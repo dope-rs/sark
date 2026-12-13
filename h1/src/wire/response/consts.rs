@@ -1,4 +1,4 @@
-use sark_http::payload::response::dispatch::route::Policy;
+use sark_core::http::payload::response::dispatch::route::Policy;
 
 const VARY: &[u8] = b"vary: Accept-Encoding\r\n";
 pub(in crate::wire) const DATE: &[u8] = b"Date: ";

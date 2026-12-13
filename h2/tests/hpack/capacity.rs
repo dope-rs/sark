@@ -1,5 +1,5 @@
+use sark_core::http::payload::compress::dynamic::plan;
 use sark_h2::hpack::{capacity::Error, encode::Encoder};
-use sark_http::payload::compress::dynamic::plan;
 
 #[test]
 fn rejects_encoder_limit() {

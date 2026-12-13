@@ -5,13 +5,13 @@ use dope_quic::{
     wire::stream,
 };
 use o3::buffer::{resident, segments, storage};
+use sark_core::http::{
+    owner::evidence::{self, Sink as _},
+    payload::response::Destination,
+};
 use sark_core::{
     life::{self, exchange, response::Sink},
     manifold::task::response,
-};
-use sark_http::{
-    owner::evidence::{self, Sink as _},
-    payload::response::Destination,
 };
 use std::convert::Infallible;
 

@@ -1,8 +1,8 @@
 use std::{mem::MaybeUninit, num::NonZero};
 
 use o3::buffer::{self, resident, segments::queue, storage};
+use sark_core::http::field::metadata::section::rules;
 use sark_core::life::session;
-use sark_http::field::metadata::section::rules;
 
 use crate::{
     Endpoint,

@@ -1,10 +1,9 @@
 use crate::session::serve::Query;
-use sark_core::{request::binding, route, route::field::query::Fields};
-use sark_http::{
-    h1::head::line,
-    method::Known,
+use sark_core::{
+    http::{h1::head::line, method::Known},
     request::query::{Entries, Uri},
 };
+use sark_core::{request::binding, route, route::field::query::Fields};
 
 pub struct Eager<R: route::Schema>(pub Query<R::RawHeaders>);
 

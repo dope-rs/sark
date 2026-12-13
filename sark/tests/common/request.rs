@@ -1,12 +1,11 @@
 use o3::buffer::storage;
 use sark_core::{
+    http::{h1::head::line, method::Known},
+    request::query::{Entries, Uri},
+};
+use sark_core::{
     request::field::NumberError,
     route::{self, Schema, field::query::Fields as _},
-};
-use sark_http::{
-    h1::head::line,
-    method::Known,
-    request::query::{Entries, Uri},
 };
 
 pub const UNORDERED: &[u8] = b"/?&limit=7&counter=bad&flag=true&count=41&co=17&count=bad&&";
@@ -62,7 +61,7 @@ pub struct Ordered {
     pub limit: u64,
 }
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub struct Payload {
     pub value: u64,
 }
@@ -71,7 +70,7 @@ pub struct Payload {
 #[json_body(Payload)]
 pub struct Json {}
 
-#[sark_json::json(ordered, plain)]
+#[sark_core::json(ordered, plain)]
 pub struct PlainBody {
     pub text: storage::Shared,
     #[field(raw)]

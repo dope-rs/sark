@@ -7,7 +7,7 @@ use dope_quic::{
     wire::stream::{self, Kind},
 };
 use o3::{buffer::segments, depot::arena::slab::key};
-use sark_core::{body::flow::Failure, duplex::machine};
+use sark_core::{body::flow::Failure, manifold::duplex::machine};
 
 use crate::{frame::ErrorCode, stream::Target};
 

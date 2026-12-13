@@ -1,7 +1,7 @@
 use std::{array::IntoIter, cell::Cell, pin::Pin, rc::Rc, task::Poll};
 
 use dope_fiber::task::{Stream, context::PollCall};
-use sark_http::payload::response::dispatch::{self, Source, chunk::Chunk};
+use sark_core::http::payload::response::dispatch::{self, Source, chunk::Chunk};
 
 pub struct Counted<'d> {
     length: u64,

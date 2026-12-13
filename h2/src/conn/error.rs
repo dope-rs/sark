@@ -12,16 +12,16 @@ use o3::{
     depot::{heap::keyed, map::keyed::exact::Refusal, queue::group},
     mem::rc,
 };
-use sark_core::{
-    manifold::client::{event, io},
-    route::fault::Full,
-};
-use sark_http::{
+use sark_core::http::{
     field::metadata::{hpack::decode, lower},
     payload::{
         owned,
         response::{exact, status::Code},
     },
+};
+use sark_core::{
+    manifold::client::{event, io},
+    route::fault::Full,
 };
 
 use crate::{

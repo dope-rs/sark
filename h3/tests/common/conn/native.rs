@@ -20,8 +20,8 @@ use dope_quic::{
     wire::stream::Id,
 };
 use o3::buffer::hold::evidence;
+use sark_core::http::field::metadata::{block, section::rules};
 use sark_h3::manifold::{self, Notification, Session};
-use sark_http::field::metadata::{block, section::rules};
 use std::{cell::Cell, pin::Pin};
 
 pub const CODE: Code = Code::from_u16(42);

@@ -3,13 +3,12 @@ use crate::body::{
     credit::{self, Balance, Parts},
     flow::{self, PushError},
 };
+use crate::{json::segment, request::Id};
 use core::{convert::Infallible, num::NonZero, ops::Deref, task::Poll};
 use o3::{
     buffer::{resident, segments, storage},
     mem::{self, Rejected, slot},
 };
-use sark_http::request::Id;
-use sark_json::segment;
 
 type Seed<T, O, E> = Result<T, (credit::Release<O>, E)>;
 

@@ -11,8 +11,8 @@ use dope_quic::{
     wire::{Mark, stream::Id, varint::VarInt},
 };
 use o3::buffer::{Residency, hold, segments, storage::inline};
+use sark_core::http::payload::response::dispatch::chunk::Chunk;
 use sark_core::manifold::stream::Boundary;
-use sark_http::payload::response::dispatch::chunk::Chunk;
 
 use crate::{conn::io::write::Stage, frame::Prefix, stream};
 

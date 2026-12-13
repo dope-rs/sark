@@ -25,7 +25,6 @@ pub(super) fn response_storage<'spec>(
     app: &syn::Ident,
     storage: &syn::Ident,
 ) -> TokenStream {
-    let h2 = &context.paths.h2;
     let spec = context.plan.spec;
     let names = &spec.state_generics;
     let [router, turn] = names.idents(["__http_router", "__turn"]);
@@ -38,7 +37,7 @@ pub(super) fn response_storage<'spec>(
         let case = flat::case(&flat::name(spec, true), &task.phase("Body"));
         let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
         streams(
-            h2,
+            context.paths,
             [&router, &this, storage],
             &turn,
             key,
@@ -139,7 +138,7 @@ pub(super) fn task_begin(
                 let turn = quote!(#opening.turn);
                 let key = quote!(#opening.key());
                 let streams = streams(
-                    h2,
+                    paths,
                     [&router, &this, &storage],
                     turn,
                     key,
@@ -225,7 +224,7 @@ pub(super) fn task_poll(
         let view = select(phase, open, &value);
         let key = quote!(#input.key());
         let streams = streams(
-            h2,
+            paths,
             [&router, &this, &storage],
             &turn,
             key,
@@ -327,7 +326,7 @@ pub(super) fn task_guard(
             let (case, quota) = serve::Task::new(item, task).future(spec);
             let handler = handler(paths, &this, fiber.slot);
             let streams = streams(
-                h2,
+                paths,
                 [&router, &this, &storage],
                 &turn,
                 &key,

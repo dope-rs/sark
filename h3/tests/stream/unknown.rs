@@ -1,5 +1,5 @@
 use crate::common::stream;
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use dope_quic::wire::stream::Id;
 use o3::buffer::{resident, storage};

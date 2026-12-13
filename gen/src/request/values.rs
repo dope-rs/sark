@@ -95,7 +95,6 @@ impl FieldPlan {
         proc_macro2::TokenStream,
     ) {
         let ns_core = &paths.core;
-        let ns_http = &paths.http;
         let [v_tag, v_name, v_heads, v_slot, v_value, v_span, v_cause] =
             ["tag", "name", "headers", "slot", "value", "span", "cause"].map(local);
         let variants: Vec<_> = self.entries.iter().map(|field| &field.variant).collect();
@@ -107,8 +106,8 @@ impl FieldPlan {
         let admitted = self.entries.last().map(|field| {
             let index = u32::from(field.slot);
             quote::quote_spanned! {field.ident.span()=>
-                const _: #ns_http::field::metadata::section::storage::Slot =
-                    #ns_http::field::metadata::section::storage::Slot::exact::<#index>();
+                const _: #ns_core::http::field::metadata::section::storage::Slot =
+                    #ns_core::http::field::metadata::section::storage::Slot::exact::<#index>();
             }
         });
         let decl = quote::quote! {
@@ -118,23 +117,23 @@ impl FieldPlan {
             #vis enum #kind { #( #variants, )* }
         };
         let def = quote::quote! {
-            impl #ns_http::request::Slot for #kind {
-                fn into_tag(self) -> #ns_http::field::metadata::section::storage::Slot {
+            impl #ns_core::request::Slot for #kind {
+                fn into_tag(self) -> #ns_core::http::field::metadata::section::storage::Slot {
                     match self {
                         #( Self::#variants =>
-                            #ns_http::field::metadata::section::storage::Slot::exact::<#indices>(), )*
+                            #ns_core::http::field::metadata::section::storage::Slot::exact::<#indices>(), )*
                     }
                 }
 
                 fn from_tag(
-                    #v_tag: #ns_http::field::metadata::section::storage::Slot,
+                    #v_tag: #ns_core::http::field::metadata::section::storage::Slot,
                 ) -> ::core::result::Result<
                     Self,
-                    #ns_http::request::Tag,
+                    #ns_core::request::Tag,
                 > {
                     match #v_tag.get() {
                         #( #indices => ::core::result::Result::Ok(Self::#variants), )*
-                        _ => ::core::result::Result::Err(#ns_http::request::Tag::new(#v_tag.get() as ::core::primitive::u16)),
+                        _ => ::core::result::Result::Err(#ns_core::request::Tag::new(#v_tag.get() as ::core::primitive::u16)),
                     }
                 }
             }
@@ -171,7 +170,7 @@ impl FieldPlan {
                         return quote::quote! { #kind::#slot => {
                             let #encoding = match #encoding {
                                 ::core::option::Option::Some(#encoding) => #encoding,
-                                ::core::option::Option::None => #ns_http::field::head::Qualities::try_parse(#v_value)
+                                ::core::option::Option::None => #ns_core::http::field::head::Qualities::try_parse(#v_value)
                                     .map_err(|#v_cause| #ns_core::route::Error::Header {
                                         field: #identity::#field,
                                         cause: #ns_core::request::field::Error::AcceptEncoding(#v_cause),
@@ -213,8 +212,8 @@ impl FieldPlan {
                 #v_heads: &mut Self::RawHeaders,
                 #v_slot: Self::Header,
                 #v_value: &[::core::primitive::u8],
-                #v_span: #ns_http::request::span::Span,
-                #quality: ::core::option::Option<#ns_http::field::head::Qualities>,
+                #v_span: #ns_core::request::span::Span,
+                #quality: ::core::option::Option<#ns_core::http::field::head::Qualities>,
             ) -> ::core::result::Result<(), Self::Error> {
                 match #v_slot { #( #sets, )* }
                 ::core::result::Result::Ok(())

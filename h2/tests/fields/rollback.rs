@@ -1,7 +1,7 @@
+use sark_core::http::field::metadata::block::Response;
 use sark_core::manifold::client::io::{self, Reject};
 use sark_h2::conn::machine::{Connection, streams::Writer};
 use sark_h2::{conn::outputs::transfer::Prepared, frame::HEADER_LEN};
-use sark_http::field::metadata::block::Response;
 use std::ops::ControlFlow;
 
 use crate::common;
@@ -10,8 +10,10 @@ use crate::common;
 fn prepared_owner_rollback() {
     use o3::buffer::{pool, storage};
     use sark_core::manifold::stream::Boundary;
-    use sark_http::field::{Entry, Pseudo, Value};
-    use sark_http::literal;
+    use sark_core::{
+        http::field::{Entry, Pseudo, Value},
+        literal,
+    };
 
     let mut client = Connection::<Response>::try_new().expect("H2 client allocation");
     client.consume(usize::MAX);

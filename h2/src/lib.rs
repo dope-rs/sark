@@ -1,6 +1,6 @@
 use o3::buffer::hold;
 use o3::depot::arena::slab;
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use crate::conn::machine::streams;
 use core::ops::ControlFlow;

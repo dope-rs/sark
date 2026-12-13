@@ -21,8 +21,7 @@ pub(super) fn expand(
 ) -> TokenStream {
     let ns_core = &paths.core;
     let ns_fiber = &paths.fiber;
-    let http = &paths.http;
-    let dispatch = quote!(#http::payload::response::dispatch);
+    let dispatch = quote!(#ns_core::http::payload::response::dispatch);
     let req = &input.schema;
     let state_ty = input.state_param();
     let task_lts = user_lifetimes(generics);

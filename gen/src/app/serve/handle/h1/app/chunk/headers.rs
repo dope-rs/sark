@@ -21,10 +21,9 @@ pub(super) fn admission(
     origin: &syn::Ident,
 ) -> TokenStream {
     let h1 = &paths.h1;
-    let http = &paths.http;
     let core = &paths.core;
     let upgrade = item.entry.mode.is_upgrade().then(|| quote! {
-        let line = ::core::borrow::Borrow::<#http::h1::head::line::Request<#origin::Wire>>
+        let line = ::core::borrow::Borrow::<#core::http::h1::head::line::Request<#origin::Wire>>
             ::borrow(head).request();
         let accept = match admission.finish(
             line.method(), line.target(), line.version(), framing.body(),
@@ -32,7 +31,7 @@ pub(super) fn admission(
         ) {
             Ok(accept) => accept,
             Err(cause) => {
-                let error = #http::h1::head::Error::<::core::convert::Infallible, _>::Admission(cause);
+                let error = #core::http::h1::head::Error::<::core::convert::Infallible, _>::Admission(cause);
                 let (input, source) = parsed.into_origin().into_parts();
                 return turn.reject(input, lifecycle, source, error, native);
             }
@@ -52,7 +51,7 @@ pub(super) fn admission(
                     let exchange = #open;
                     return #h1::session::serve::RequestScope::new(turn, lifecycle).reject(
                         input, exchange, source,
-                        #h1::wire::parsing::Reason::capacity(#http::h1::codec::canned::SERVICE_UNAVAILABLE).into(),
+                        #h1::wire::parsing::Reason::capacity(#h1::http::codec::canned::SERVICE_UNAVAILABLE).into(),
                         native,
                     );
                 }
@@ -69,12 +68,12 @@ pub(super) fn admission(
                 break 'guard native;
             };
             let (native, done) = native.take();
-            let stamp = <#http::field::date::Stamp as #http::field::date::Value>::load(turn.clock);
+            let stamp = <#core::http::field::date::Stamp as #core::http::field::date::Value>::load(turn.clock);
             let written = <<#selected::Guard as #core::route::guard::Guard<#selected::State>>::Reply<
-                '_, 'd, ()> as #http::payload::response::dispatch::Emit<'_, 'd>>::consume(
+                '_, 'd, ()> as #core::http::payload::response::dispatch::Emit<'_, 'd>>::consume(
                 reply, #h1::wire::output::Encoder::<_, _, _, _, _, false> {
                     native: #h1::session::Admitted::new(native),
-                    date: #h1::wire::output::Headers::<#http::payload::response::dispatch::route::Mounted<(), { #response as u8 }>>::new(
+                    date: #h1::wire::output::Headers::<#core::http::payload::response::dispatch::route::Mounted<(), { #response as u8 }>>::new(
                         &stamp, response.persist(#h1::wire::head::Connection::Close),
                     ),
                     gzip: ::core::option::Option::<&mut ()>::None,
@@ -96,7 +95,7 @@ pub(super) fn admission(
     };
     quote! {
         let head = parsed.origin().head();
-        let parts = ::core::borrow::Borrow::<#http::h1::head::line::Parts>::borrow(head);
+        let parts = ::core::borrow::Borrow::<#core::http::h1::head::line::Parts>::borrow(head);
         #upgrade
         let response = #h1::wire::response::Context::admitted(
             parts.version(), connection, coding,
@@ -120,11 +119,12 @@ pub(super) fn response_storage(
     let [f_gzip, f_tasks, f_quotas] = ["gzip", "tasks", "quotas"].map(tokens::local);
     match task {
         Some(task) if item.entry.method != Method::Head => {
+            let fiber = &context.paths.fiber;
             let case = flat::case(&direct.name, &task.phase("Task"));
             let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
             (
                 true,
-                quote!((&mut #pool, #case)),
+                quote!(#fiber::task::Slot((&mut #pool, #case))),
                 quota,
                 quote!(let mut #pool = #this.#f_tasks.as_mut().reborrow();),
                 quote!(&mut ()),
@@ -154,7 +154,7 @@ pub(super) fn head_entries(
     item: &RouteSpec<'_, Mode<'_>>,
 ) -> TokenStream {
     let h1 = &paths.h1;
-    let http = &paths.http;
+    let core = &paths.core;
     let names = &context.plan.spec.state_generics;
     let root = names.ident("__request_state");
     let route = &item.entry.route;
@@ -163,7 +163,7 @@ pub(super) fn head_entries(
     let fields = names.ident("__query_fields");
     let negot = if matches!(item.mode, Mode::Sync) {
         quote!({
-            <#route as #http::payload::response::dispatch::route::PolicyOf>::POLICY.allows_gzip()
+            <#route as #core::http::payload::response::dispatch::route::PolicyOf>::POLICY.allows_gzip()
         })
     } else {
         quote!(false)
@@ -213,22 +213,22 @@ pub(super) fn select_head(
         "selected",
     ]);
     let h1 = &paths.h1;
-    let http = &paths.http;
+    let core = &paths.core;
     let close = quote!(#h1::wire::parsing::Reason::protocol);
     quote! {
         let mut #capture: #selector = ::core::default::Default::default();
-        let large = #input.as_ref().len() > #http::h1::head::MAX_BYTES;
-        let #line = match #http::h1::head::line::Request::try_route(
+        let large = #input.as_ref().len() > #core::http::h1::head::MAX_BYTES;
+        let #line = match #core::http::h1::head::line::Request::try_route(
             &mut *#input, #methods, ::core::option::Option::Some(&mut #capture),
         ) {
             Ok(Some(#line)) => #line,
             Ok(None) if large => {
-                let reason = #close(#http::h1::codec::canned::PAYLOAD_TOO_LARGE);
+                let reason = #close(#h1::http::codec::canned::PAYLOAD_TOO_LARGE);
                 return #turn.reject(#input, #life, (), reason, #native);
             }
             Ok(None) => return #native.retain(#turn, #input, #life),
             Err(_) => {
-                let reason = #close(#http::h1::codec::canned::BAD_REQUEST);
+                let reason = #close(#h1::http::codec::canned::BAD_REQUEST);
                 return #turn.reject(#input, #life, (), reason, #native);
             }
         };

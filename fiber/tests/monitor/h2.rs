@@ -31,6 +31,7 @@ use dope::manifold::timing;
 use dope::runtime::random::HashState;
 use dope_test::{alloc::Tracker, harness::server::Pair, setup};
 use o3::base::cell::region::Seed;
+use sark_core::http::field::metadata::{block::Validation, hpack::decode::Admission};
 use sark_core::{
     life::{mode::Observed, session::report::On},
     manifold::stream::Boundary,
@@ -39,7 +40,6 @@ use sark_h2::{
     conn::{self, event::Rejected},
     frame::numbers,
 };
-use sark_http::field::metadata::{block::Validation, hpack::decode::Admission};
 
 #[test]
 fn construction_owns_alloc() {
@@ -170,9 +170,11 @@ fn stream_failure_isolated() {
         chunks::Trace,
         route::body::stream::{Failure, StreamFailureDispatch},
     };
+    use sark_core::{
+        http::field::{Entry, Pseudo, Value},
+        literal,
+    };
     use sark_h2::conn::event::Event;
-    use sark_http::field::{Entry, Pseudo, Value};
-    use sark_http::literal;
 
     Pair::bind()
         .expect("listener")
@@ -703,9 +705,11 @@ fn json_fails_before_data() {
 #[test]
 fn refuses_admitted_resp() {
     use o3::depot::array;
+    use sark_core::{
+        http::field::{Entry, Pseudo, Value},
+        literal,
+    };
     use sark_h2::conn::event::Event;
-    use sark_http::field::{Entry, Pseudo, Value};
-    use sark_http::literal;
 
     Pair::bind()
         .expect("listener")

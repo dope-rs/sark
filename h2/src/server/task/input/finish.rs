@@ -16,13 +16,10 @@ use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use o3::mem::slot;
 use sark_core::{
     body::flow,
+    http::{field::metadata::section::storage, owner::cause, payload::response::dispatch::Emit},
     life,
-    manifold::{self, schedule::ControlTurn},
+    manifold::{self, schedule::ControlTurn, task::StreamSlot},
 };
-use sark_http::{
-    field::metadata::section::storage, owner::cause, payload::response::dispatch::Emit,
-};
-use sark_task::StreamSlot;
 use std::{borrow::BorrowMut, convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 
 pub(in crate::server::task) fn complete_buffered<

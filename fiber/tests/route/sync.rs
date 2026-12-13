@@ -27,10 +27,14 @@ use dope::{
 };
 use dope_test::harness::server::Pair;
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::{
+        field,
+        payload::{fixed, response::status::Code},
+    },
+    literal,
+};
 use sark_h2::server;
-use sark_http::field;
-use sark_http::literal;
-use sark_http::payload::{fixed, response::status::Code};
 
 #[sark::response(raw)]
 pub struct Fixed<'d> {

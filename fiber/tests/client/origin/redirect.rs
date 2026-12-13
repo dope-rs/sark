@@ -11,7 +11,7 @@ use dope::{core::dope_sys::thread, runtime::process};
 use dope_test::harness::{GUARD, peer::TcpAcceptor};
 use sark_client::config::Config;
 use sark_client::{Error, Safety, protocol::redirect};
-use sark_http::{method::Known, payload::response::status};
+use sark_core::http::{method::Known, payload::response::status};
 
 const TO_B: &[u8] =
     b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";

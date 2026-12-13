@@ -3,12 +3,8 @@
 use std::mem;
 
 use dope::core::driver::schedule::ready::node::owner;
-use dope_fiber::task::storage::fixed::schedule::entry;
 use dope_quic::{conn::id, wire::stream::Id};
-use o3::{
-    depot::capacity,
-    mem::{Lease, lease},
-};
+use o3::depot::capacity;
 use sark_core::body;
 
 use crate::{conn::options, manifold::requests};
@@ -25,9 +21,6 @@ pub mod task;
 
 pub use handler::{Handler, mode::Mode, tasks::Tasks};
 pub use session::Session;
-
-type Selected<'a, 'd, Q, const ID: u8> =
-    Lease<entry::Record<'a, 'd, Q, Handle<'d, ID>, Handle<'d, ID>, true>, lease::Open>;
 
 const DEFAULT_MAX_CONNECTION_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// One request may retain at most a quarter of the default connection budget.

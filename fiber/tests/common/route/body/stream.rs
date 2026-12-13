@@ -9,7 +9,7 @@ use o3::buffer::{
     resident,
     storage::{self, Shared},
 };
-use sark::http::payload::response::{
+use sark::core::http::payload::response::{
     dispatch::{
         Stream,
         chunk::{self, Chunk},
@@ -17,11 +17,11 @@ use sark::http::payload::response::{
     headers::Application,
 };
 use sark_core::life::{self, audit};
-use sark_fiber::fiber::{IntoStream, IterStream};
-use sark_http::{
-    field::{self, Value},
+use sark_core::{
+    http::field::{self, Value},
     literal,
 };
+use sark_fiber::fiber::{IntoStream, IterStream};
 
 use crate::common::{
     chunks::{Chunks, Counted, Trace},

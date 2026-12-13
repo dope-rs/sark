@@ -1,11 +1,15 @@
-use core::{pin, task};
+use core::{
+    pin::Pin,
+    task::{Poll, ready},
+};
 
 use dope::core::driver::{
+    Local,
     route::Identity,
-    schedule::ready::wake::{queue, table},
+    schedule::ready::wake::{Address, queue, table},
 };
-use dope_fiber::task::{Fiber, context};
 use o3::depot::queue::resident::Fixed;
+use sark_core::manifold::client::Operation;
 
 use crate::{
     client::{
@@ -44,7 +48,7 @@ where
 impl<'app, P: ?Sized + 'app, D: crate::Codec, ID: Identity> PinnedDrop
     for Unary<'_, 'app, '_, '_, P, D, ID>
 {
-    fn drop(self: pin::Pin<&mut Self>) {
+    fn drop(self: Pin<&mut Self>) {
         if let Phase::Starting { handle, lease, .. } = self.project().phase {
             handle.port.shared.sender_waiters.cancel(lease);
         }
@@ -76,16 +80,13 @@ impl<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity>
     }
 }
 
-impl<'app, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> Fiber<'d>
+impl<'app, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> Operation<'d>
     for Unary<'_, 'app, '_, 'd, P, D, ID>
 {
     type Output = Result<handle::Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.get_mut();
-        let wake = context.completion();
-        let driver = context.driver();
+    fn poll(self: Pin<&mut Self>, driver: &mut Local<'d>, wake: Address<'d>) -> Poll<Self::Output> {
+        let this = self.get_mut();
         let token = driver.state_token();
         loop {
             match &mut this.phase {
@@ -97,7 +98,7 @@ impl<'app, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> Fiber<'d>
                     message,
                     lease,
                 } => {
-                    let result = handle::poll_sender(
+                    let started = ready!(handle::poll_sender(
                         handle.port,
                         &wake,
                         lease,
@@ -109,21 +110,12 @@ impl<'app, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> Fiber<'d>
                             &mut this.codec,
                             message,
                         ),
-                    );
-                    match result {
-                        task::Poll::Ready(Ok(started)) => {
-                            lease.clear();
-                            this.phase = Phase::Calling {
-                                call: started,
-                                lease: None,
-                            };
-                        }
-                        task::Poll::Ready(Err(error)) => {
-                            lease.clear();
-                            return task::Poll::Ready(Err(error));
-                        }
-                        task::Poll::Pending => return task::Poll::Pending,
-                    }
+                    ));
+                    lease.clear();
+                    this.phase = Phase::Calling {
+                        call: started?,
+                        lease: None,
+                    };
                 }
                 Phase::Calling { call, lease } => {
                     let result = call.poll_receive(token, lease, &wake, &mut this.codec);

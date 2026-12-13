@@ -25,20 +25,20 @@ use dope::{
 };
 use dope_test::harness::server::Pair;
 use o3::base::cell::region::Seed;
-use sark_core::{
-    deadline::{self, config},
-    life::{self, audit, mode},
-};
-use sark_fiber::Config;
-use sark_h1::server::run;
-use sark_http::{
+use sark_core::http::{
     h1::{
-        CONTINUE_100,
         framing::ResponseBody,
-        head::{Limit, response},
+        head::{Limit, line::Version, response},
     },
     payload::response::Method,
 };
+use sark_core::{
+    life::{self, audit, mode},
+    manifold::deadline::{self, config},
+};
+use sark_fiber::Config;
+use sark_h1::http::{CONTINUE_100, codec::canned};
+use sark_h1::server::run;
 
 #[test]
 fn stream_pipelines() {
@@ -184,7 +184,7 @@ fn streams_response() {
             ).expect("rejected stream admission");
             assert_eq!(
                 response,
-                sark_http::h1::codec::canned::SERVICE_UNAVAILABLE.as_slice(),
+                canned::SERVICE_UNAVAILABLE.as_slice(),
             );
         },
     ).expect("harness");
@@ -244,7 +244,7 @@ fn late_failure_closes() {
                 let expected = if version == "HTTP/1.0" && method != "HEAD" {
                     Some(format!("{:?}", sark_h1::wire::Failure::Output(
                         sark_h1::wire::output::Error::StreamingVersion(
-                            sark_http::h1::head::line::Version::Ten,
+                            Version::Ten,
                         ),
                     )))
                 } else {
@@ -277,7 +277,7 @@ fn late_failure_closes() {
                 if version == "HTTP/1.0" && method != "HEAD" {
                     assert_eq!(
                         response.as_bytes(),
-                        sark_http::h1::codec::canned::INTERNAL_SERVER_ERROR.as_slice(),
+                        canned::INTERNAL_SERVER_ERROR.as_slice(),
                     );
                     return;
                 }

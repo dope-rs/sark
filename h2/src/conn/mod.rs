@@ -2,14 +2,12 @@ use core::mem;
 
 use crate::InlineData;
 
-use dope::core::{
-    Errno,
-    driver::schedule::ready::node::{self, owner},
-};
-use dope_fiber::task::storage::fixed::schedule::queue;
+use dope::core::Errno;
 use o3::{alloc, depot::capacity};
-use sark_core::manifold::schedule;
-use sark_http::field::metadata::hpack::decode::HeaderPhase;
+use sark_core::{
+    http::field::metadata::hpack::decode::HeaderPhase,
+    manifold::{schedule, task::entry},
+};
 
 use crate::{
     Endpoint,
@@ -59,9 +57,7 @@ pub enum Binding {
 pub enum Install {
     Binding(Binding),
     Quota,
-    Task(node::Error),
-    Owner(owner::Error),
-    Exhausted,
+    Entry(entry::Error),
 }
 
 impl Binding {
@@ -69,26 +65,6 @@ impl Binding {
         match self {
             Self::Full => numbers::ErrorCode::RefusedStream,
             Self::Bound | Self::Held | Self::Outside => numbers::ErrorCode::InternalError,
-        }
-    }
-}
-
-impl<T> From<queue::Error<T>> for Install {
-    fn from(error: queue::Error<T>) -> Self {
-        match error {
-            queue::Error::Task(error) => Self::Task(error),
-            queue::Error::IdentityExhausted => Self::Exhausted,
-            queue::Error::Owner(error) => Self::Owner(match error {
-                queue::OwnerError::Foreign { owner } => owner::Error::Foreign {
-                    lane: owner.lane(),
-                    generation: owner.generation(),
-                },
-                queue::OwnerError::Stale { owner, current } => owner::Error::Stale {
-                    lane: owner.lane(),
-                    generation: owner.generation(),
-                    current,
-                },
-            }),
         }
     }
 }

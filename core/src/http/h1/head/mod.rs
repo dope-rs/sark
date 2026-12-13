@@ -1,0 +1,166 @@
+//! HTTP/1 head syntax, framing, and admission.
+
+use core::{convert::Infallible, mem};
+
+use o3::buffer::storage;
+
+use crate::http::{
+    field::head,
+    h1::{
+        field::{self, syntax},
+        framing, switch, target,
+    },
+    payload::response::status,
+};
+use crate::request::span;
+
+mod limit;
+pub mod line;
+pub mod request;
+pub mod response;
+mod state;
+mod tail;
+
+pub use limit::Limit;
+
+pub const MAX_BYTES: usize = 64 * 1024;
+
+pub trait Admission<S = span::Span>: Default {
+    type Error;
+
+    const MAX_BYTES: usize = MAX_BYTES;
+    const FIELDS: bool = true;
+
+    fn field(&mut self, _: &[u8], _: &[u8], _: S) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl Admission for () {
+    type Error = Infallible;
+    const FIELDS: bool = false;
+}
+
+#[derive(Debug)]
+pub enum Error<E, A> {
+    Storage(storage::AllocError),
+    Syntax(syntax::Error),
+    Name {
+        offset: usize,
+        actual: u8,
+    },
+    Value {
+        offset: usize,
+        actual: u8,
+    },
+    Point {
+        base: usize,
+        relative: usize,
+        available: usize,
+    },
+    Ending {
+        start: usize,
+        available: usize,
+    },
+    Limit {
+        observed: usize,
+        limit: usize,
+    },
+    Field {
+        start: usize,
+        available: usize,
+        cause: head::Error,
+    },
+    Header(E),
+    Admission(A),
+    Span(crate::request::Error),
+    Offset {
+        base: usize,
+        relative: usize,
+        suffix: usize,
+        available: usize,
+    },
+    Fields {
+        actual: usize,
+        limit: usize,
+    },
+    Length {
+        len: usize,
+    },
+    Target(Semantic),
+    Method(Semantic),
+    Layout(target::Error),
+    UnsupportedTransferEncoding,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Boundary {
+    Invalid,
+    TooLarge { actual: usize, limit: usize },
+    Span(span::Error),
+}
+
+impl Boundary {
+    fn fields(end: usize) -> Result<u32, Self> {
+        match u32::try_from(end) {
+            Ok(end) => Ok(end),
+            Err(_) => Err(Self::TooLarge {
+                actual: end,
+                limit: u32::MAX as usize,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Semantic {
+    Status(status::Error),
+    Field(field::Error),
+    Host(target::HostError),
+    Routing(target::Invalid),
+    Authority(target::Error),
+    Connection(field::TokenError),
+    Upgrade(switch::UpgradeError),
+    Admission(framing::RequestError),
+    Transition(switch::Error),
+    Framing(framing::Error),
+}
+
+const _: () = {
+    assert!(mem::size_of::<Boundary>() == 4 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<Boundary>>() == mem::size_of::<Boundary>());
+    assert!(!mem::needs_drop::<Boundary>());
+    assert!(mem::size_of::<Semantic>() == 6 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<Semantic>>() == mem::size_of::<Semantic>());
+    assert!(!mem::needs_drop::<Semantic>());
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ParseError<E> {
+    Boundary(Boundary),
+    Field(syntax::Error),
+    Semantic(Semantic),
+    Sink(E),
+}
+
+impl<E> ParseError<E> {
+    pub const fn invalid() -> Self {
+        Self::Boundary(Boundary::Invalid)
+    }
+
+    pub const fn too_large(actual: usize, limit: usize) -> Self {
+        Self::Boundary(Boundary::TooLarge { actual, limit })
+    }
+}
+
+impl<E, A> From<storage::AllocError> for Error<E, A> {
+    fn from(error: storage::AllocError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl<E, A> From<Infallible> for Error<E, A> {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}

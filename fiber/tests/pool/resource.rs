@@ -73,13 +73,14 @@ fn retains_provider_state() {
     use dope_test::harness::server::Pair;
     use dope_test::reclaim::Reports;
     use o3::base::cell::region::Seed;
+    use sark_core::{
+        http::field::{Entry, Pseudo, Value, date::Clock},
+        literal,
+    };
     use sark_core::{life::mode, manifold::stream::Boundary};
     use sark_fiber::{Config, Throughput};
     use sark_h1::server::run::prepare;
     use sark_h2::server::runtime::Plan;
-    use sark_http::field::date::Clock;
-    use sark_http::field::{Entry, Pseudo, Value};
-    use sark_http::literal;
 
     let harness = Pair::bind().expect("bind dependent listener");
     let h2 = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("dependent H2 listener");

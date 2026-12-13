@@ -3,7 +3,7 @@ use std::num::NonZero;
 
 use dope_quic::{conn::stream::resident::Local, wire::stream::Id};
 use o3::depot::queue::ring;
-use sark_http::field::metadata::{block, section::rules};
+use sark_core::http::field::metadata::{block, section::rules};
 
 use crate::{
     conn::{

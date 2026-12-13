@@ -1,6 +1,6 @@
 use o3::alloc;
 use sark_core::decode::HeadError;
-use sark_http::{
+use sark_core::http::{
     field::{self, text::IntError},
     method,
     payload::response::status::Code,

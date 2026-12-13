@@ -17,12 +17,15 @@ use sark_core::{
     life::{exchange, mode},
     route::Own,
 };
+use sark_core::{
+    http::{h1::head::line::Version, payload::response::status::Code},
+    request::Seq,
+};
 use sark_fiber::{
     driver::{Binding, route::KeyTag, schedule::ready::node::owner, settings},
     manifold::runtime::TaskRoute,
 };
 use sark_h1::{session::serve::Input, wire::response};
-use sark_http::{h1::head::line::Version, payload::response::status::Code, request::Seq};
 
 use crate::common::route::glue::{
     empty::{self, DROPS},

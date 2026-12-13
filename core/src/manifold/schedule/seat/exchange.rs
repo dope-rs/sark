@@ -9,7 +9,8 @@ use o3::depot::{
     queue::{indexed::lanes::entry, links::Index},
 };
 
-use crate::{
+use crate::manifold::{
+    self,
     deadline::{
         Lane, Phase, Poll, Scheduled,
         config::Config,
@@ -17,12 +18,9 @@ use crate::{
         staging::{Fit, Staging, Store},
         timeline::Transition,
     },
-    manifold::{
-        self,
-        schedule::{
-            Insert, Records, Slot,
-            seat::{Sealed, sealed},
-        },
+    schedule::{
+        Insert, Records, Slot,
+        seat::{Sealed, sealed},
     },
 };
 

@@ -31,7 +31,7 @@ pub fn header_name(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let value = syn::parse_macro_input!(input as syn::LitStr);
     emit(
         |paths| Ok(response::name(paths, &value).1),
-        runtime::Requirement::Http,
+        runtime::Requirement::Portable,
     )
 }
 
@@ -188,7 +188,7 @@ pub fn json(
     let mode = syn::parse_macro_input!(attr as json::mode::Mode);
     emit(
         |paths| json::build(paths, mode, st),
-        runtime::Requirement::Json,
+        runtime::Requirement::Portable,
     )
 }
 
@@ -203,16 +203,7 @@ pub fn request(
     let mode = syn::parse_macro_input!(attr as request::mode::Mode);
     let st = syn::parse_macro_input!(item as syn::ItemStruct);
     emit(
-        |paths| {
-            if st
-                .attrs
-                .iter()
-                .any(|attr| attr.path().is_ident("json_body"))
-            {
-                paths.json.require()?;
-            }
-            request::build(paths, mode, st)
-        },
+        |paths| request::build(paths, mode, st),
         runtime::Requirement::Portable,
     )
 }
@@ -226,12 +217,7 @@ pub fn response(
     let mode = syn::parse_macro_input!(attr as response::Mode);
     let st = syn::parse_macro_input!(item as syn::ItemStruct);
     emit(
-        |paths| {
-            if matches!(mode, response::Mode::Json) {
-                paths.json.require()?;
-            }
-            code::build(paths, mode, st)
-        },
+        |paths| code::build(paths, mode, st),
         runtime::Requirement::Portable,
     )
 }

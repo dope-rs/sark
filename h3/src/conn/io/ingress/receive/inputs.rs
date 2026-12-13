@@ -1,8 +1,8 @@
 use dope_quic::{errors, wire::stream::Id};
 use o3::buffer::storage::{BuildError, Shared};
 use o3::buffer::{hold, resident};
+use sark_core::http::field::metadata::{block, section::rules};
 use sark_core::manifold::stream::Boundary;
-use sark_http::field::metadata::{block, section::rules};
 
 use ingress::schedule::Credit;
 

@@ -7,29 +7,37 @@ use crate::{
     manifold::{
         requests,
         server::{
-            self, failure,
+            failure,
             lane::Plan,
             rotation,
             run::Entry,
-            task::{flow, ingress, pending},
+            task::{ingress, pending},
         },
     },
 };
 use dope::core::driver::{
     self,
-    schedule::{app::step, ready},
+    schedule::{
+        app::step,
+        ready::{self, node::owner::Scope::Any},
+    },
 };
-use dope_fiber::task::context::Requeue;
 use dope_quic::{conn::id, runtime::mux::auth, stream::Retain, wire::stream};
 use sark_core::{
+    http::field::metadata::{block, section::rules},
     life::{
         self, Outcome, exchange,
         session::report::{Report, Scope},
     },
-    manifold::stream::Boundary,
+    manifold::{
+        stream::Boundary,
+        task::{
+            Quota, Storage as _,
+            entry::{Attached as _, Detached, Ready as _},
+            exec::Chunked,
+        },
+    },
 };
-use sark_http::field::metadata::{block, section::rules};
-use sark_task::{Chunked, Quota, Storage as _};
 use std::{fmt::Debug, ops::ControlFlow};
 
 pub(super) fn send_chunk<'d, C: Copy, O, P: rules::Policy, T: Stage<'d>>(
@@ -65,10 +73,10 @@ where
 }
 
 pub trait Body<'d, X: Plan<'d, ID, App = Self>, const ID: u8>: super::Application<'d, ID> {
-    fn poll<'plane, 'scope, E: Debug, L, Auth, const N: usize>(
-        selected: server::Selected<'plane, 'd, Self::Queued, ID>,
+    fn poll<'scope, E: Debug, L, Auth, const N: usize>(
+        mut record: impl Detached<Value = Self::Queued, Target = Self::Target>,
         outcome: Chunked<'d, E>,
-        requeue: Requeue,
+        requeue: bool,
         (driver, life): (&mut driver::Local<'d>, &mut X::Mode),
         quota: Quota<'_, N>,
         conns: super::Connections<'scope, 'd, Auth, X, ID, L>,
@@ -81,13 +89,12 @@ pub trait Body<'d, X: Plan<'d, ID, App = Self>, const ID: u8>: super::Applicatio
     {
         let (queue, target, chunk) = match outcome {
             Chunked::Held => {
-                return pending::<false, _, _, ID>(selected, requeue, life, parent);
+                return pending::<false, _, _, ID>(record, requeue, life, parent);
             }
             Chunked::Pending => {
-                return pending::<true, _, _, ID>(selected, requeue, life, parent);
+                return pending::<true, _, _, ID>(record, requeue, life, parent);
             }
             Chunked::Item(item) => {
-                let mut record = selected.into_parts().0;
                 let target = *record.target();
                 let queue = record.owners();
                 if let Some(parent) = parent {
@@ -99,14 +106,13 @@ pub trait Body<'d, X: Plan<'d, ID, App = Self>, const ID: u8>: super::Applicatio
                         let flow = exchange::Id::new(target.connection(), target.stream());
                         life.external(Scope::Exchange(flow), &error);
                         drop(error);
-                        quota.discard(record);
+                        quota.release(record.vacate());
                         Err(false)
                     }
                 };
                 (queue, target, chunk)
             }
             Chunked::Done => {
-                let record = selected.into_parts().0;
                 let queue = record.owners();
                 let target = quota.discard(record);
                 if let Some(parent) = parent {
@@ -125,7 +131,7 @@ pub trait Body<'d, X: Plan<'d, ID, App = Self>, const ID: u8>: super::Applicatio
                     Entry::Streaming(task) => task,
                     other => {
                         selected.entry = other;
-                        quota.discard(entry);
+                        quota.release(entry.vacate());
                         break 'reply ControlFlow::Break(());
                     }
                 };
@@ -163,7 +169,7 @@ pub trait Body<'d, X: Plan<'d, ID, App = Self>, const ID: u8>: super::Applicatio
                     }
                     selected.entry = Entry::Streaming(task);
                     if Self::Queued::clear_held(entry.value()).is_break() {
-                        quota.discard(entry);
+                        quota.release(entry.vacate());
                         selected.entry = Entry::Stopped;
                         break 'reply selected.finish(
                             &mut native,
@@ -177,7 +183,7 @@ pub trait Body<'d, X: Plan<'d, ID, App = Self>, const ID: u8>: super::Applicatio
                     selected.idle();
                     break 'reply native.flow();
                 };
-                quota.discard(entry);
+                quota.release(entry.vacate());
                 drop(task);
                 selected.finish(&mut native, id, false, outcome, cancel.err())
             }
@@ -186,12 +192,12 @@ pub trait Body<'d, X: Plan<'d, ID, App = Self>, const ID: u8>: super::Applicatio
             }
             (None, Ok((item, _, entry, quota))) => {
                 drop(item);
-                quota.discard(entry);
+                quota.release(entry.vacate());
                 ControlFlow::Break(())
             }
             (None, Err(_)) => ControlFlow::Break(()),
         });
-        flow(queue, parent.is_some())
+        queue.flow(Any, parent.is_some())
     }
 }
 

@@ -12,12 +12,10 @@ license.workspace = true
 [dependencies]
 sark-core.workspace = true
 sark-gen.workspace = true
-sark-http.workspace = true
 
 [dev-dependencies]
 sark-h1.workspace = true
 sark-h2.workspace = true
-sark-json.workspace = true
 dope-test.workspace = true
 dope.workspace = true
 sark-h3.workspace = true

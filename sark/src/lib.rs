@@ -10,4 +10,3 @@ pub use sark_gen::{
     define_cleartext_route, define_route, define_router, define_task_route, duplex, handler,
     header_name, request, response, serve, static_response,
 };
-pub use sark_http as http;

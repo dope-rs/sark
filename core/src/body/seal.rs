@@ -1,8 +1,7 @@
 use core::num::NonZero;
 
+use crate::{json::segment, request::Id};
 use o3::{base::cell::region, buffer::segments};
-use sark_http::request::Id;
-use sark_json::segment;
 
 use crate::body::{AsciiU64, Contiguous, Segmented, credit};
 

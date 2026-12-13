@@ -1,5 +1,5 @@
 use dope_quic::conn::life::options::{Config, Options};
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use crate::common::conn::bridge::Pair;
 use sark_core::manifold::stream::Boundary;

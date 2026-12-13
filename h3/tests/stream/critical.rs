@@ -1,4 +1,5 @@
 use dope_quic::{errors::Code, wire::stream::Id};
+use sark_core::http::field::metadata::block;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::conn::{
     Connection, Error,
@@ -6,7 +7,6 @@ use sark_h3::conn::{
     io::{Receive, Send, Step},
     options,
 };
-use sark_http::field::metadata::block;
 
 #[test]
 fn critical_stop() {

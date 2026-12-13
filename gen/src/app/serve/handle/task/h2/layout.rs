@@ -19,7 +19,6 @@ pub(super) fn incoming_definition(
 ) -> TokenStream {
     let h2 = &paths.h2;
     let core = &paths.core;
-    let http = &paths.http;
     let phase = &input.phase;
     let spec = context.plan.spec;
     let visible = spec.vis.item([]);
@@ -33,7 +32,7 @@ pub(super) fn incoming_definition(
     } else {
         bound.clone()
     };
-    let status = quote!(#http::payload::response::status::Code);
+    let status = quote!(#core::http::payload::response::status::Code);
     let head = quote!(#h2::server::response::Head<'d>);
     let pending = quote!(#h2::server::response::Pending<'d>);
     let body = quote!(#core::manifold::task::response::State);
@@ -69,7 +68,7 @@ pub(super) fn incoming_definition(
     }
     let fixed = input.routes.iter().filter_map(|route| {
         let (name, reply, case) = route.fixed.as_ref()?;
-        let output = quote!(#core::manifold::task::Head<#case, #reply, #http::request::Id<'d>>);
+        let output = quote!(#core::manifold::task::Head<#case, #reply, #core::request::Id<'d>>);
         Some(quote! {
             impl #decl ::core::convert::From<#output> for #ty #preds {
                 fn from(#value: #output) -> Self {
@@ -168,7 +167,6 @@ fn reset_definition(paths: &Paths, spec: &spec::Spec, input: &Input<'_>) -> Toke
     ]);
     let core = &paths.core;
     let h2 = &paths.h2;
-    let http = &paths.http;
     let key_ty = paths.h2_key();
     let [row, ledger, conn, owner, key, mode, code] = names.idents([
         "__reset_input",
@@ -211,11 +209,11 @@ fn reset_definition(paths: &Paths, spec: &spec::Spec, input: &Input<'_>) -> Toke
         fn reset<#owner_t: Copy, #fields, #evidence, #mode_t, const #local: bool, const #closed: bool>(
             #row: Self,
             #ledger: &mut #core::body::credit::Ledger<'_, #origin>,
-            #conn: &mut #h2::conn::machine::Connection<'d,#http::field::metadata::block::Plan,#fields,
-                #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,#http::field::metadata::section::rules::RejectPush,#evidence>,
+            #conn: &mut #h2::conn::machine::Connection<'d,#core::http::field::metadata::block::Plan,#fields,
+                #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,#core::http::field::metadata::section::rules::RejectPush,#evidence>,
             #owner: #owner_t, #key: #key_ty, #mode: &mut #mode_t, #code: #h2::frame::numbers::ErrorCode,
         ) -> Result<(), #core::body::credit::Error>
-        where #fields: #http::field::metadata::section::rules::Policy,
+        where #fields: #core::http::field::metadata::section::rules::Policy,
             #evidence: #h2::conn::event::Evidence,
             #mode_t: #core::life::Mode<#owner_t,#key_ty>,
         {

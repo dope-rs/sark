@@ -7,6 +7,9 @@ use crate::common::{
 };
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::Shared;
+use sark_core::http::field::metadata::{
+    block::Plan, hpack::decode, integer::PrefixedInt, strings::Encoding,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{
@@ -17,8 +20,6 @@ use sark_h2::{
     frame::numbers::ErrorCode,
     stream::Id,
 };
-use sark_http::field::metadata::block::Plan;
-use sark_http::field::metadata::{hpack::decode, integer::PrefixedInt, strings::Encoding};
 
 #[test]
 fn refusal_avoids_scratch() {

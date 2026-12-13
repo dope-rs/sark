@@ -1,4 +1,4 @@
-use sark_http::{method::Method, payload::response::status, uri::path::Error};
+use sark_core::http::{method::Method, payload::response::status, uri::path::Error};
 
 pub const BASE: &str = "http://example.test/start";
 pub const START: &str = "/start";

@@ -26,7 +26,6 @@ pub(super) fn constructors(
     let ns_core = &paths.core;
     let key_ty = paths.h2_key();
     let ns_fiber = &paths.fiber;
-    let http = &paths.http;
     let vis = spec.vis.member();
     let state_ty = spec.state.ty();
     let ctor = spec.constructors();
@@ -79,7 +78,7 @@ pub(super) fn constructors(
     let plan = quote!(#h2::server::Plan<
             #ns_fiber::dope::manifold::app::receive::limits::Budget,
             #h2::server::Config,
-            #h2::conn::config::Validated<#http::field::metadata::block::Plan>,
+            #h2::conn::config::Validated<#ns_core::http::field::metadata::block::Plan>,
         >);
     let common = quote! {
         'd: #l_env, #( #lives: #l_env, )*
@@ -139,7 +138,7 @@ pub(super) fn constructors(
                             'd, #g_id, Config = #h2::server::Config, Due = #h2::server::task::timers::Due,
                             Failure = #failure, Build = #h2::server::task::Build<#leaf>,
                         > + #l_env,
-                        #g_wire, #g_fault, #g_mode, #ns_core::deadline::control::Disabled,
+                        #g_wire, #g_fault, #g_mode, #ns_core::manifold::deadline::control::Disabled,
                     >,
                     #fail<#prepare>,
                 >
@@ -166,7 +165,7 @@ pub(super) fn constructors(
                         #f_stamp: (#v_reg, #service),
                     };
                     Ok(#h2::server::runtime::app::App::new(
-                        app, #v_proto, #v_mode, #ns_core::deadline::control::Disabled, #v_fault,
+                        app, #v_proto, #v_mode, #ns_core::manifold::deadline::control::Disabled, #v_fault,
                     ))
                 }
             }

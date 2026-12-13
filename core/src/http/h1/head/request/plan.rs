@@ -1,0 +1,143 @@
+use std::num::NonZero;
+
+use line::error;
+use o3::buffer;
+
+use crate::http::{
+    h1::{
+        field::{self, Connection},
+        framing,
+        head::{
+            Boundary, ParseError, Semantic, line,
+            request::{Fields, sealed::route},
+            state,
+            tail::Tail,
+        },
+        switch,
+    },
+    payload::response::Method,
+};
+use crate::request::{self, span};
+
+#[derive(Clone, Copy)]
+pub struct Plan {
+    admission: framing::Admission,
+    pub(super) route: route::Line,
+    connection: Connection,
+    upgrades: switch::Offers,
+    version: line::Version,
+    tail: Tail,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::http::h1::head) struct Start {
+    line: line::Summary,
+    transition: Method,
+    fields: u32,
+}
+
+impl Start {
+    pub(super) fn from<S: buffer::raw::Source, P: line::Data>(
+        line: line::Request<S, P>,
+    ) -> Result<Self, Boundary> {
+        let fields = Boundary::fields(line.end())?;
+        Ok(Self {
+            line: (&line).into(),
+            transition: Method::from_bytes(line.method()),
+            fields,
+        })
+    }
+}
+
+impl Plan {
+    pub const fn admission(&self) -> framing::Admission {
+        self.admission
+    }
+
+    pub const fn request(&self) -> request::Layout {
+        self.route.layout()
+    }
+
+    pub const fn connection(&self) -> Connection {
+        self.connection
+    }
+
+    pub const fn transition(&self) -> switch::Intent {
+        self.route.transition()
+    }
+
+    pub const fn upgrades(&self) -> switch::Offers {
+        self.upgrades
+    }
+
+    pub const fn version(&self) -> line::Version {
+        self.version
+    }
+
+    pub const fn fields(&self) -> span::Span {
+        self.tail.fields()
+    }
+
+    pub const fn wire_len(&self) -> NonZero<u32> {
+        self.tail.wire_len()
+    }
+}
+
+impl state::Kind for Plan {
+    type Input = ();
+    type Start = Start;
+    type Fields = Fields;
+
+    fn start<const CLOSED: bool, E>(
+        (): (),
+        bytes: &[u8],
+    ) -> Result<line::Progress<Start>, ParseError<E>> {
+        let progress = match line::Request::progress::<CLOSED>(bytes) {
+            Ok(progress) => progress,
+            Err(error::Request::Syntax) => return Err(ParseError::invalid()),
+            Err(error::Request::Target(cause)) => {
+                return Err(ParseError::Semantic(Semantic::Authority(cause)));
+            }
+            Err(error::Request::Span(cause)) => {
+                return Err(ParseError::Boundary(Boundary::Span(cause)));
+            }
+        };
+        Ok(match progress {
+            line::Progress::Complete(line) => {
+                line::Progress::Complete(Start::from(line).map_err(ParseError::Boundary)?)
+            }
+            line::Progress::Partial(cursor) => line::Progress::Partial(cursor),
+        })
+    }
+
+    fn fields(start: &Start) -> u32 {
+        start.fields
+    }
+
+    fn observe(
+        start: &Start,
+        fields: Fields,
+        field: &field::Entry<'_>,
+    ) -> Result<Fields, Semantic> {
+        fields.apply(field, start.line.version())
+    }
+
+    fn finish<E>(fields: Fields, start: Start, tail: Tail) -> Result<Plan, ParseError<E>> {
+        let conn = fields.connection();
+        let upgrades = fields.upgrades();
+        let intent = fields
+            .transition(start.transition, start.line.version())
+            .map_err(ParseError::Semantic)?;
+        let (permit, request, auth) = fields
+            .admit_parts(&start.line)
+            .map_err(ParseError::Semantic)?;
+        Ok(Plan {
+            admission: permit,
+            route: route::Line::new(request, auth, intent, permit.expectation()),
+            connection: conn,
+            upgrades,
+            version: start.line.version(),
+            tail,
+        })
+    }
+}

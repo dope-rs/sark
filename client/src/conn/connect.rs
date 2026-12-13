@@ -4,7 +4,7 @@ use dope::core::driver::result::SubmitError;
 use dope::manifold::client::{attempt, close, conn::open, port::error};
 use dope::manifold::network::conn::event;
 use dope_fiber::reply::store;
-use sark_http::uri;
+use sark_core::http::uri;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {

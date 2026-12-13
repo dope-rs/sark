@@ -1,6 +1,6 @@
 use dynamic::{hash, insert, mode, plan, table};
 use o3::{alloc, depot::heap::packed};
-use sark_http::payload::compress::{dynamic, dynamic::Field};
+use sark_core::http::payload::compress::dynamic::{self, Field};
 
 use crate::qpack::{self, ledger};
 

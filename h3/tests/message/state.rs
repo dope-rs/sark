@@ -1,8 +1,8 @@
 use core::slice;
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 
 use dope_quic::wire::{stream::Id, varint::VarInt};
-use sark_http::literal;
+use sark_core::literal;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},
@@ -14,6 +14,7 @@ use crate::common::{
     stream::Stream as _,
 };
 
+use sark_core::http::field::metadata::strings::Encoding;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -24,7 +25,6 @@ use sark_h3::{
     frame::{TYPE_DATA, TYPE_HEADERS},
     qpack::encoder::Encoder,
 };
-use sark_http::field::metadata::strings::Encoding;
 
 #[test]
 fn fragmented_decode() {

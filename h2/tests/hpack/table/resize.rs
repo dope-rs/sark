@@ -1,6 +1,6 @@
 use crate::common::hpack::GET;
+use sark_core::http::field::metadata::integer::PrefixedInt;
 use sark_h2::hpack::encode::Encoder;
-use sark_http::field::metadata::integer::PrefixedInt;
 
 #[test]
 fn encoder_updates() {

@@ -3,6 +3,7 @@ use crate::common::{
     qpack::wire::{Declared, Stable, Wire},
 };
 use dope_quic::wire::stream::Id;
+use sark_core::http::field::metadata::{block, section::rules, strings::Encoding};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -13,7 +14,6 @@ use sark_h3::{
     frame,
     qpack::decoder,
 };
-use sark_http::field::metadata::{block, section::rules, strings::Encoding};
 
 #[test]
 fn literal_grammar() {

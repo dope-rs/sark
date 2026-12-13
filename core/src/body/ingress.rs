@@ -1,4 +1,4 @@
-use core::num;
+use core::{mem, num};
 use std::collections;
 
 use o3::{
@@ -47,6 +47,18 @@ impl From<collections::TryReserveError> for Error {
 pub struct Ranges(pub(super) Vec<(u16, u16)>);
 
 pub const MAX_CHUNK_PAYLOAD_RANGES: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Boundary {
+    More,
+    End,
+}
+
+const _: () = {
+    assert!(mem::size_of::<Boundary>() == mem::size_of::<bool>());
+    assert!(mem::align_of::<Boundary>() == mem::align_of::<bool>());
+};
 
 #[derive(Clone, Copy)]
 #[repr(u8)]

@@ -1,5 +1,5 @@
+use sark_core::http::field::metadata::map::record::Entry;
 use sark_h2::hpack::encode::{self, Encoder};
-use sark_http::field::metadata::map::record::Entry;
 
 pub const WIDE_INDEXED: Entry<'static> = Entry::new(b"x-name", b"0");
 

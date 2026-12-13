@@ -1,0 +1,87 @@
+use o3::buffer::{pool, storage::Shared, write::Sink as _};
+use sark_core::http::field::Indexing;
+use sark_core::http::field::metadata::{
+    lower::plain,
+    packed,
+    packed::prefix::{self, Prefix},
+    section::storage::{self, Block as _, Writer},
+};
+
+#[test]
+fn rejects_short_records() {
+    let mut bytes = [0; 2 * Prefix::LEN];
+    bytes[Prefix::LEN..2 * Prefix::LEN - 1].fill(u8::MAX);
+    let short = prefix::Error::Prefix {
+        required: Prefix::LEN,
+        available: 1,
+    };
+    let payload = prefix::Error::Payload {
+        required: 2 * u32::MAX as usize,
+        available: 0,
+    };
+    for (input, offset, cause) in [(&bytes[..1], 0, short), (&bytes[..], Prefix::LEN, payload)] {
+        let mut lease = pool::Span::try_new(input.len()).expect("allocate");
+        lease.try_append(input).expect("capacity").commit();
+        assert_eq!(
+            packed::Decoded::try_from(lease).err(),
+            Some(storage::Fault::Packed { offset, cause })
+        );
+    }
+}
+
+#[test]
+fn commits_complete_records() {
+    let lease = pool::Span::try_new(32).expect("allocate");
+    let mut writer = Writer::<packed::Decoded>::try_new(lease).expect("prefix");
+    let mut field = writer.try_field().expect("record");
+    field.write_slice(b"x").expect("payload");
+    let rejected = field.finish(2, Indexing::Allowed);
+    assert!(matches!(rejected, Err(plain::Error::Layout([0, 2, 1]))));
+    let mut field = writer.try_field().expect("record");
+    field.write_slice(b"nv").expect("payload");
+    field.finish(1, Indexing::Allowed).expect("complete field");
+    let decoded = <packed::Decoded as storage::Block>::from(writer.finish());
+    let mut fields = decoded.iter();
+    let field = fields.next().expect("committed field");
+    assert_eq!(
+        (field.name, field.value),
+        (b"n".as_slice(), b"v".as_slice())
+    );
+    assert!(fields.next().is_none());
+}
+
+#[test]
+fn retains_frozen_slot() {
+    type Kept = packed::Decoded<pool::Span, 26>;
+    let base = pool::Layout::new(1, 34).expect("header layout");
+    let layout = Writer::<Kept>::try_layout(base, 34).expect("field-list capacity");
+    let pool = pool::Pool::try_from(layout).expect("header slot");
+    for freeze in 0..3 {
+        let lease = pool.acquire().expect("exclusive header slot");
+        let address = lease.as_ref().as_ptr();
+        let mut writer = Writer::<Kept>::try_new(lease).expect("seal prefix");
+        let mut field = writer.try_field().expect("record");
+        field.write_slice(b"nv").expect("payload");
+        field.finish(1, Indexing::Allowed).expect("field");
+        let decoded = <Kept as storage::Block>::from(writer.finish());
+        let (field, range) = decoded.ranges().next().expect("retained field");
+        assert_eq!(range, 36..37);
+        assert!(std::ptr::eq(field.value, &decoded.as_bytes()[range]));
+        assert_eq!(decoded.get(b"n"), Some(b"v".as_slice()));
+        let shared: Shared = match freeze {
+            0 => {
+                let mut lease = decoded.into_lease();
+                assert_eq!(lease.as_ref().as_ptr(), address);
+                lease.as_mut_slice()[36] = b'w';
+                lease.freeze().into_shared()
+            }
+            1 => decoded.into(),
+            _ => decoded.into_bytes().into(),
+        };
+        assert_eq!(shared.as_ref().as_ptr(), address);
+        assert_eq!(shared.as_ref()[36], if freeze == 0 { b'w' } else { b'v' });
+        assert!(pool.acquire().is_none());
+        drop(shared);
+        assert_eq!(pool.available(), 1);
+    }
+}

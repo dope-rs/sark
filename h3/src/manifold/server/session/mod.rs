@@ -1,4 +1,4 @@
-use sark_http::{
+use sark_core::http::{
     field::{
         date,
         metadata::{block, section::rules},
@@ -26,14 +26,16 @@ use io::ingress::schedule;
 use o3::buffer::hold::evidence;
 use owners::Projection;
 use sark_core::{
-    deadline::{Poll, Scheduled},
+    http::owner::cause::Staging,
     life::{
         self, audit, exchange,
         session::{self, report},
     },
-    manifold::schedule::seat::exchange::{Clock, Policy},
+    manifold::{
+        deadline::{Poll, Scheduled},
+        schedule::seat::exchange::{Clock, Policy},
+    },
 };
-use sark_http::owner::cause::Staging;
 
 use crate::{
     conn::{self, io, io::write::Gate},

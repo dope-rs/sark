@@ -13,7 +13,6 @@ pub(super) fn build(
     generics: &Generics,
     h1: bool,
     active: bool,
-    dual: &syn::Path,
 ) -> TokenStream {
     let api = &spec.name;
     let fiber = &paths.fiber;
@@ -29,7 +28,7 @@ pub(super) fn build(
         });
     let region = quote!(#fiber::o3::base::cell::region);
     let wire = quote!(#fiber::dope::manifold::network::wire);
-    let launch = quote!(#dual::launch);
+    let launch = quote!(#fiber::dual);
     let bind = quote!(#launch::Bind);
     let error = quote!(#h3::manifold::server::startup::BindError);
     let decl = generics.declaration();
@@ -95,7 +94,7 @@ pub(super) fn build(
                     #p.plan.udp, #d, (#p.keys.udp, &mut #p.domains.1),
                     #router, #p.log.0, #launch::DEADLINE,
                 ).map_err(#error::Endpoint).map_err(#bind::H3)?;
-                ::core::result::Result::Ok(#dual::Pair { tcp: #tcp, udp: #udp })
+                ::core::result::Result::Ok(#launch::Pair { tcp: #tcp, udp: #udp })
             }
         }
     }

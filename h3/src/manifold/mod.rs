@@ -15,11 +15,11 @@ use dope_quic::{
 };
 use encoder::pending::Initial;
 use o3::mem::slot;
-use sark_core::life;
-use sark_http::{
+use sark_core::http::{
     field::metadata::{block, section::rules},
     owner::cause,
 };
+use sark_core::life;
 
 use crate::{
     conn::{

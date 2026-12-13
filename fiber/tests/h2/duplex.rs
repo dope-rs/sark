@@ -10,12 +10,12 @@ use common::h2::{
 };
 
 use dope_test::harness::server::Pair;
+use sark_core::http::field::metadata::block::{Connect, Response};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::conn::{
     config::{self, Settings},
     machine::Connection,
 };
-use sark_http::field::metadata::block::{Connect, Response};
 
 #[test]
 fn duplex_ownership() {
@@ -106,8 +106,8 @@ fn duplex_ownership() {
 fn guarded_duplex_resume() {
     use common::h2::facts::GuardProbe;
     use sark_core::life::mode;
-    use sark_http::{
-        field::{Entry, Lower, Pseudo, Value},
+    use sark_core::{
+        http::field::{Entry, Lower, Pseudo, Value},
         literal,
     };
 

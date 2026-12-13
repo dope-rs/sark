@@ -1,11 +1,11 @@
 use crate::common::protocol::Session;
 use crate::common::protocol::conn::{Control, Controls};
+use sark_core::http::field::metadata::block::Plan;
 use sark_h2::{
     conn::event::Event,
     frame::numbers::{Length, Type},
     stream::Id,
 };
-use sark_http::field::metadata::block::Plan;
 
 use crate::common::{INITIAL_SETTINGS, protocol::preface::Preface};
 use sark_h2::{

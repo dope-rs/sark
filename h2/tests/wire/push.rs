@@ -8,6 +8,9 @@ use crate::common::{
     },
 };
 use o3::buffer::storage::Shared;
+use sark_core::http::field::metadata::{
+    block::Response, map::record::Entry, section::rules::RetainRaw,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{
@@ -19,7 +22,6 @@ use sark_h2::{
     frame::{self, Ack, numbers::ErrorCode},
     stream::{self, Id},
 };
-use sark_http::field::metadata::{block::Response, map::record::Entry, section::rules::RetainRaw};
 
 #[test]
 fn disabled_push_ack() {

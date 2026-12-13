@@ -1,5 +1,9 @@
 use dope_quic::wire::stream::Id;
 use o3::{alloc, buffer::write::Sink};
+use sark_core::http::field::{
+    self,
+    metadata::{block, section::rules},
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -9,10 +13,6 @@ use sark_h3::{
     },
     frame,
     qpack::encoder::{self, Encoder},
-};
-use sark_http::field::{
-    self,
-    metadata::{block, section::rules},
 };
 
 use crate::common::conn::{next_event, payload::Write as _};

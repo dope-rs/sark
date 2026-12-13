@@ -5,7 +5,7 @@ use dope_quic::{
     },
     stream::Recv,
 };
-use sark_http::{
+use sark_core::http::{
     field::metadata::{block, section::rules},
     payload::compress::dynamic::hash,
 };

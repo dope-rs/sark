@@ -5,10 +5,16 @@ use o3::buffer::segments;
 use sark_core::life::session::report::{Event, Sink};
 use sark_core::manifold::{Invoke, Route};
 use sark_core::route::Schema;
-use sark_http::field;
-use sark_http::field::date::Omit;
-use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
-use sark_http::{payload::response::dispatch, request::Source};
+use sark_core::{
+    http::{
+        field::{self, date::Omit},
+        payload::response::dispatch::{
+            self,
+            route::{Policy, PolicyOf},
+        },
+    },
+    request::Source,
+};
 use std::convert::Infallible;
 use std::fmt;
 
@@ -32,15 +38,15 @@ use dope::{
     net::{link::egress, tcp},
 };
 use o3::buffer::resident::bound;
+use sark_core::http::payload::{
+    fixed,
+    response::{Output, Static, headers::Application, status::Code},
+};
 use sark_h2::server::{
     self,
     app::link,
     runtime::{self, Plan},
     service::Request,
-};
-use sark_http::payload::{
-    fixed,
-    response::{Output, Static, headers::Application, status::Code},
 };
 
 use crate::common::headers::TEXT;

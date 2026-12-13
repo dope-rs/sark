@@ -6,14 +6,15 @@ use crate::common::{
         session::{Frame, Wire},
     },
 };
+use sark_core::http::field::metadata::{
+    block::Plan, hpack::decode::Admission, map::record::Entry, section::rules,
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{config, event::Event, machine::Connection},
     stream::Id,
 };
 use sark_h2::{frame, frame::numbers::ErrorCode};
-use sark_http::field::metadata::block::Plan;
-use sark_http::field::metadata::{map::record::Entry, section::rules};
 
 #[test]
 fn accepts_trailers() {
@@ -71,7 +72,7 @@ fn accepts_trailers() {
                     error: ErrorCode::ProtocolError,
                     validation: Some(rejected),
                     ..
-                }) if rejected.admit == sark_http::field::metadata::hpack::decode::Admission::Exceeded
+                }) if rejected.admit == Admission::Exceeded
             ));
         }
     }

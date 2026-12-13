@@ -2,9 +2,11 @@ use std::num::NonZero;
 
 use o3::buffer::storage;
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::{Entry, Lower, Pseudo, Source, Value},
+    literal,
+};
 use sark_h3::frame::{self, ErrorCode, Payload};
-use sark_http::field::{Entry, Lower, Pseudo, Source, Value};
-use sark_http::literal;
 
 use crate::common::h3::proof::Dispatch;
 
@@ -266,7 +268,7 @@ pub(crate) struct NamedPathReq {
     pub(crate) user_id: storage::Shared,
 }
 
-#[sark_json::json(ordered, plain)]
+#[sark_core::json(ordered, plain)]
 pub(crate) struct JsonBody {
     pub(crate) value: storage::Shared,
 }
@@ -275,7 +277,7 @@ pub(crate) struct JsonBody {
 #[json_body(JsonBody)]
 pub(crate) struct JsonReq {}
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub(crate) struct LargeJson {
     pub(crate) value: u64,
 }
@@ -284,7 +286,7 @@ pub(crate) struct LargeJson {
 #[json_body(LargeJson)]
 pub(crate) struct LargeJsonReq {}
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub(crate) struct JsonItem {
     pub(crate) id: u64,
     pub(crate) value: storage::Shared,
@@ -292,7 +294,7 @@ pub(crate) struct JsonItem {
     pub(crate) tags: Vec<storage::Shared>,
 }
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub(crate) struct JsonTree {
     #[field(seq, nested)]
     pub(crate) items: Vec<JsonItem>,

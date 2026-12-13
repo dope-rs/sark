@@ -73,7 +73,6 @@ pub(super) fn extras<'source, 'spec>(
     let [g_d, g_mode, g_id, g_store, g_wire, policy] =
         symbols.idents(["__D", "__MODE", "__ID", "__P", "__W", "__Native"]);
     let ns_core = &paths.core;
-    let ns_http = &paths.http;
     let ns_fiber = &paths.fiber;
     let ns_h1 = &paths.h1;
     let spec = source.spec;
@@ -158,7 +157,7 @@ pub(super) fn extras<'source, 'spec>(
             quote!(#f_gzip: (),),
             quote!(#f_gzip: #v_gzip,),
             quote! {
-                let #v_gzip = <#coding as #ns_http::payload::compress::Compression>::try_new()
+                let #v_gzip = <#coding as #ns_core::http::payload::compress::Compression>::try_new()
                     .map_err(#ns_h1::server::listener::bind::Error::Allocation)?;
             },
         )
@@ -197,7 +196,7 @@ pub(super) fn extras<'source, 'spec>(
                 Peer = (),
                 #out_mode
             >
-            + #ns_core::duplex::Application<'d>
+            + #ns_core::manifold::duplex::Application<'d>
             #http1,
             #ns_h1::server::listener::bind::Error,
         >
@@ -265,7 +264,7 @@ pub(super) fn extras<'source, 'spec>(
             #brand
             #v_state:&#l_env #state_ty,#v_config:#config,#arg_mode
             #n_bind:#ns_fiber::dope::core::driver::Binding<'d>,
-            #n_until:#g_d,#n_clock:&#g_clock #ns_http::field::date::Clock,
+            #n_until:#g_d,#n_clock:&#g_clock #ns_core::http::field::date::Clock,
             #prod_arg
         )->#ctor_out
         where #bounds

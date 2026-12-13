@@ -1,7 +1,6 @@
 use dope_quic::errors::Code;
+use sark_core::{http::field::metadata::block, literal};
 use sark_h3::VarInt;
-use sark_http::field::metadata::block;
-use sark_http::literal;
 
 use crate::common::{
     conn::{
@@ -21,6 +20,7 @@ use std::num::NonZero;
 
 use dope_quic::wire::stream::Id;
 use o3::{depot::queue::group, mem::credit};
+use sark_core::http::field::metadata::section::rules::{RejectPush, RetainRaw};
 use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::{
     conn::{
@@ -34,7 +34,6 @@ use sark_h3::{
     qpack::encoder::Encoder,
     stream::UniType,
 };
-use sark_http::field::metadata::section::rules::{RejectPush, RetainRaw};
 
 #[test]
 fn reuses_bounded_queues() {

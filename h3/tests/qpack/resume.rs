@@ -1,4 +1,4 @@
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 use std::time::{Duration, Instant};
 
 use crate::common::{
@@ -9,6 +9,7 @@ use crate::common::{
 };
 use dope_quic::wire::stream::Id;
 use o3::buffer::write::Sink as _;
+use sark_core::literal;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{Error, event::Event, io::Step, options},
@@ -16,7 +17,6 @@ use sark_h3::{
     manifold::{Error::H3, Session},
     qpack::{decoder::Error::LiteralEncoding, encoder::Encoder},
 };
-use sark_http::literal;
 
 #[test]
 fn encoder_resumes_request() {

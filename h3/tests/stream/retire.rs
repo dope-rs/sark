@@ -4,11 +4,11 @@ use dope_quic::{
     conn::{life::options, stream::resident},
     errors::Code,
 };
+use sark_core::http::field::metadata::block;
 use sark_h3::{
     conn::{event::Event, io::Step, options::Config},
     manifold::Session,
 };
-use sark_http::field::metadata::block;
 
 use crate::common::conn::bridge::Pair;
 

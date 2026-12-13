@@ -1,5 +1,18 @@
 use dope_quic::wire::stream::Id;
 use sark_core::{decode::Decode, manifold::stream::Boundary};
+use sark_core::{
+    http::{
+        field::{
+            self, Entry, Pseudo, Value,
+            metadata::{
+                block,
+                section::{rules::RejectPush, state::decode::Head, storage::Block},
+            },
+        },
+        payload::{fixed, response::status::Code},
+    },
+    literal,
+};
 use sark_h3::{
     conn::{
         self, Connection,
@@ -9,15 +22,6 @@ use sark_h3::{
     },
     frame::{self, Payload, TYPE_HEADERS},
     qpack::encoder::{self, Encoder},
-};
-use sark_http::field::metadata::{
-    block,
-    section::{rules::RejectPush, state::decode::Head, storage::Block},
-};
-use sark_http::{
-    field::{self, Entry, Pseudo, Value},
-    literal,
-    payload::{fixed, response::status::Code},
 };
 
 pub const REQUEST: [Entry<'static>; 5] = [

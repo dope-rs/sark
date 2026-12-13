@@ -2,7 +2,7 @@
 
 use core::{convert::Infallible, mem};
 
-use sark_http::h1::switch::Kind;
+use sark_core::http::h1::switch::Kind;
 
 mod engine;
 

@@ -16,7 +16,7 @@ use sark_client::{
     process::{self, Process},
     reply::decode::Policy,
 };
-use sark_http::{method::Method, payload::compress::inflate};
+use sark_core::http::{method::Method, payload::compress::inflate};
 
 #[test]
 fn processing_bound() -> Result<(), peer::Run> {

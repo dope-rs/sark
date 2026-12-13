@@ -12,13 +12,13 @@ use o3::buffer::{
     write::Sink,
 };
 use o3::mem::slot;
-use sark_core::duplex::{self, machine};
+use sark_core::manifold::duplex::{self, machine};
 use std::{
     mem::{self, MaybeUninit},
     ops,
 };
 
-use sark_http::h1::switch::Kind;
+use sark_core::http::h1::switch::Kind;
 
 mod reject;
 

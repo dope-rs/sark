@@ -1,11 +1,11 @@
 use core::{convert::Infallible, num::NonZero, ops::ControlFlow};
 use o3::{buffer::segments, mem};
 
+use sark_core::http::{field, payload::response::status::Code};
 use sark_core::{
     life::{self, owners},
     manifold::stream::Boundary,
 };
-use sark_http::{field, payload::response::status::Code};
 
 use crate::{
     block::{Initial, Plan},

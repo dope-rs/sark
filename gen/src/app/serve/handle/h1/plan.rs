@@ -102,7 +102,6 @@ impl State {
     fn new(paths: &Paths, plan: &serve::ProtocolPlan<'_>) -> Self {
         let spec = plan.spec;
         let core = &paths.core;
-        let http = &paths.http;
         let h1 = &paths.h1;
         let symbols = &spec.state_generics;
         let state = spec.state.ty();
@@ -111,7 +110,7 @@ impl State {
         let wire = quote!(&#query_i mut #core::o3::buffer::bytes::window::Cursor<
             #query_c, #query_f, { #h1::wire::recv::BODY_CAPACITY }
         >);
-        let source = quote!(#http::h1::head::line::Request<#wire>);
+        let source = quote!(#core::http::h1::head::line::Request<#wire>);
         let name = format_ident!("__{}H1State", spec.name);
         let mut bounds = Vec::new();
         let mut inputs = Vec::with_capacity(plan.entries.len());
@@ -146,7 +145,7 @@ impl State {
                         ::core::borrow::Borrow<
                             <<#request as #core::route::Schema>::Query
                                 as #core::route::field::query::Fields<#request>>::Input<
-                                    #source, #http::h1::head::line::Parts,
+                                    #source, #core::http::h1::head::line::Parts,
                                 >,
                         >,
                 });
@@ -163,7 +162,7 @@ impl State {
                 let check = handle::guard_type(&item.entry.guards).map(|guard| {
                     quote! {
                         #storage::Source: #h1::session::Check<
-                            'd, #state, #guard, &'static #http::method::Method,
+                            'd, #state, #guard, &'static #core::http::method::Method,
                         >,
                     }
                 });
@@ -315,14 +314,14 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
             .any(|route| route.entry.mode.is_upgrade());
         let duplex = plan.duplex.state();
         let clock = plan.spec.state_generics.lifetime("clock");
-        let http = &paths.http;
+        let core = &paths.core;
         let stamp = duplex.stamp(
-            quote!(&#clock #http::field::date::Clock),
+            quote!(&#clock #core::http::field::date::Clock),
             duplex.retention(paths),
             upgrade.then(|| quote!(::std::vec::Vec<::core::primitive::u8>)),
         );
         let egress = if clear.is_some() || matches!(duplex, duplex::State::Enabled) {
-            quote!(#http::o3::buffer::resident::bound::Unbounded)
+            quote!(#core::o3::buffer::resident::bound::Unbounded)
         } else {
             let driver = syn::Lifetime::new("'d", Span::call_site());
             decode::egress(paths, plan.spec, &plan.entries, &driver)
@@ -347,7 +346,7 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
 
     pub(in crate::app::serve) fn compression(&self, paths: &Paths) -> TokenStream {
         let h1 = &paths.h1;
-        let http = &paths.http;
+        let core = &paths.core;
         let routes = self
             .source
             .entries
@@ -357,7 +356,7 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
         quote! {
             <#h1::wire::output::Select<{
                 false #( ||
-                    <#routes as #http::payload::response::dispatch::route::PolicyOf>::POLICY.allows_gzip()
+                    <#routes as #core::http::payload::response::dispatch::route::PolicyOf>::POLICY.allows_gzip()
                 )*
             }> as #h1::wire::output::Selected>::Compression
         }
@@ -366,8 +365,8 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
     pub(in crate::app::serve) fn frame(&self, paths: &Paths) -> TokenStream {
         if self.streaming {
             let h1 = &paths.h1;
-            let http = &paths.http;
-            quote!(<#http::payload::response::dispatch::chunk::Chunk<'d> as #h1::session::output::Encode>::Frame)
+            let core = &paths.core;
+            quote!(<#core::http::payload::response::dispatch::chunk::Chunk<'d> as #h1::session::output::Encode>::Frame)
         } else {
             quote!(::core::convert::Infallible)
         }
@@ -375,10 +374,9 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
 
     pub(in crate::app::serve) fn output(&self, paths: &Paths) -> TokenStream {
         let core = &paths.core;
-        let http = &paths.http;
         let fiber = &paths.fiber;
         let frame = self.frame(paths);
-        let gzip = quote!(#http::payload::compress::Gzip);
+        let gzip = quote!(#core::http::payload::compress::Gzip);
         quote!(#fiber::dope::net::link::egress::data::Content<'d, #frame, #core::o3::buffer::pool::Fixed<
             { #gzip::SLOTS.get() }, { #gzip::CAPACITY.get() }
         >>)

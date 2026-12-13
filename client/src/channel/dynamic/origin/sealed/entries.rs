@@ -11,7 +11,7 @@ use o3::{
         queue::{links, resident::Fixed},
     },
 };
-use sark_http::uri::target;
+use sark_core::http::uri::target;
 
 use crate::{
     OriginError,

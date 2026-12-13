@@ -8,6 +8,10 @@ use crate::common::{
 };
 use dope_quic::wire::{stream::Id, varint::VarInt};
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::metadata::block::{self, ContentError},
+    literal,
+};
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -16,8 +20,6 @@ use sark_h3::{
     },
     frame::{TYPE_DATA, TYPE_PUSH_PROMISE},
 };
-use sark_http::field::metadata::{block, block::ContentError};
-use sark_http::literal;
 
 #[test]
 fn data_before_fin() {

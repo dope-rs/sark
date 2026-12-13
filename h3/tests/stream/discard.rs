@@ -2,9 +2,9 @@ use crate::common::conn::next_event;
 use dope_quic::{errors::Code, wire::stream::Id};
 use o3::buffer::storage::Shared;
 use o3::depot::{capacity, queue::ring};
+use sark_core::http::field::metadata::block;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::conn::{Connection, Error, event, io::Receive};
-use sark_http::field::metadata::block;
 
 #[test]
 fn discards_wrapped_events() {

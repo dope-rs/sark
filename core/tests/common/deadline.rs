@@ -7,7 +7,7 @@ use o3::{
         heap,
     },
 };
-use sark_core::deadline::{
+use sark_core::manifold::deadline::{
     Phase,
     config::{Config, Window},
     control::{Control, Policy},

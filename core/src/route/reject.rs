@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use sark_http::payload::response::status::Code;
+use crate::http::payload::response::status::Code;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

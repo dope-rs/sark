@@ -28,7 +28,6 @@ pub(in crate::app::serve) fn build(
 ) -> Flat {
     let spec = plan.spec;
     let ns = &paths.fiber;
-    let http = &paths.http;
     let core = &paths.core;
     let flat = if h2 {
         flat::name(spec, true)
@@ -43,7 +42,6 @@ pub(in crate::app::serve) fn build(
     if !enabled {
         return Flat::empty(flat);
     }
-    let schedule = quote!(#ns::dope_fiber::task::storage::fixed::schedule::entry);
     let child = quote!(#ns::dope_fiber::task::context::Child);
     let task_ns = quote!(#core::manifold::task);
     let slots = quote!(#core::o3::mem::slot);
@@ -79,19 +77,17 @@ pub(in crate::app::serve) fn build(
     if cases.is_empty() {
         return Flat::empty(flat);
     }
-    let layout = quote!(#flat<#lifetime #(#params),*>);
     let generics = quote!(<#lifetime #(#params),*>);
+    let layout = quote!(#flat #generics);
     let quota_n = plan.quotas.len();
     let quota_t = if quota_n == 0 && !h2 {
         quote!(())
     } else {
         quote!([u32; #quota_n])
     };
-    let [entry, quotas, value, arm] = spec
+    let [entry, quotas, value, arm, loan] = spec
         .state_generics
-        .idents(["__entry", "__quotas", "__value", "__arm"]);
-    let [target, source] = spec.state_generics.idents(["__Target", "__Source"]);
-    let slot = spec.state_generics.lifetime("slot");
+        .idents(["__entry", "__quotas", "__value", "__arm", "__Loan"]);
     let width = cases.len();
     let word = serve::tag_repr(width);
     let mut variants = Vec::new();
@@ -109,18 +105,18 @@ pub(in crate::app::serve) fn build(
         let path = flat::path(&slots, index, width);
         let (ty, leaf, wrap) = match phase {
             Phase::Future => (
-                quote!(#schedule::Future<#case, #param, #http::request::Id<'d>>),
-                quote!(#child<#param, #http::request::Id<'d>>),
+                quote!(#task_ns::entry::Future<#case, #param, #core::request::Id<'d>>),
+                quote!(#child<#param, #core::request::Id<'d>>),
                 quote!(#child { child: #value.future, metadata: #value.id }),
             ),
             Phase::Head => {
-                let head = quote!(#task_ns::Head<#case, #param, #http::request::Id<'d>>);
+                let head = quote!(#task_ns::Head<#case, #param, #core::request::Id<'d>>);
                 (head.clone(), head, quote!(#value))
             }
             Phase::Body => (
                 quote!(#task_ns::Body<#case, #param>),
                 quote!(#child<#param, bool>),
-                quote!(#child { child: #value.stream, metadata: #value.held }),
+                quote!(#child { child: #value.stream, metadata: true }),
             ),
         };
         variants.push(leaf);
@@ -132,27 +128,35 @@ pub(in crate::app::serve) fn build(
             },
             _ => quote!(#flow::Break(())),
         });
+        let (derive, quota) = match (h2, phase) {
+            (true, Phase::Future) => {
+                tags.extend(quote! {
+                    impl #task_ns::Charge<#quota_t, #count> for #case {
+                        fn counters(#quotas: &mut #quota_t) -> [&mut ::core::primitive::u32; #count] {
+                            #quota
+                        }
+                    }
+                });
+                (
+                    None,
+                    quote!(<#case as #task_ns::Charge<#quota_t, #count>>::counters(#quotas)),
+                )
+            }
+            (true, Phase::Body) if task.is_stream() => (Some(quote!(#[derive(Default)])), quota),
+            _ => (None, quota),
+        };
         if quota_n != 0 {
             cancel.push(quote! {
                 #arm.clear();
-                #ns::sark_task::Quota::new(
-                    <#case as #task_ns::Charge<#quota_t, #count>>::counters(#quotas),
-                ).discard(#entry)
+                #task_ns::Quota::new(#quota).discard(#entry)
             });
         }
         tags.extend(quote! {
-            #[derive(Clone, Copy, Default)]
-            enum #case { #[default] Value }
-            impl #generics #schedule::Variant<#layout> for #case {
-                type Value = #ty;
-
-                fn wrap(#value: #ty) -> #layout {
-                    #flat { task: #slots::Sum::new::<#path>(#wrap) }
-                }
-            }
-            impl #task_ns::Charge<#quota_t, #count> for #case {
-                fn counters(#quotas: &mut #quota_t) -> [&mut ::core::primitive::u32; #count] {
-                    #quota
+            #derive
+            struct #case;
+            impl #generics ::core::convert::From<#ty> for #layout {
+                fn from(#value: #ty) -> Self {
+                    Self { task: #slots::Sum::new::<#path>(#wrap) }
                 }
             }
         });
@@ -169,17 +173,15 @@ pub(in crate::app::serve) fn build(
         }
     };
     let storage = quote! {
-        impl<'d, #(#params),*> #ns::sark_task::Storage<'d>
-            for #layout
-        {
+        impl #generics #task_ns::Storage for #layout {
             type Quotas = #quota_t;
             fn clear_held(self: ::core::pin::Pin<&mut Self>) -> #flow<()> {
                 #clear
             }
-            fn cancel<#slot, #target: ::core::marker::Copy, #source: #slot>(
-                #entry: #schedule::Record<#slot, 'd, Self, #target, #source>,
+            fn cancel<#loan: #task_ns::Loan<Value = Self>>(
+                #entry: #loan,
                 #quotas: &mut Self::Quotas,
-            ) -> #target {
+            ) -> #loan::Target {
                 #cancel
             }
         }

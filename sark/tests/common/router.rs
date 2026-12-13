@@ -1,4 +1,4 @@
-use sark::http::payload::response::status::Code;
+use sark::core::http::payload::response::status::Code;
 
 #[sark::request]
 pub struct EchoRequest {

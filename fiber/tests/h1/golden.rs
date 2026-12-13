@@ -16,7 +16,7 @@ use std::{
 
 use crate::common::server::{MAX_CONNECTIONS, Plan};
 use clap::{Arg, Command, value_parser};
-use sark_http::{
+use sark_core::http::{
     field::text::IntError,
     payload::{fixed, response::status::Code},
 };

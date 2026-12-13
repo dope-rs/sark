@@ -32,8 +32,8 @@ use o3::buffer::{
     storage::{self, provided::account, range},
 };
 use o3::mem::Rejected;
+use sark_core::http::h1::switch::Kind;
 use sark_h1::switch::{self, Engine};
-use sark_http::h1::switch::Kind;
 use sark_ws::server::{self, app::Sink};
 
 const SWITCH_LEN: usize = 1024 * 1024;

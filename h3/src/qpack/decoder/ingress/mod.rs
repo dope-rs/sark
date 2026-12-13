@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use std::ops::ControlFlow;
 
-use sark_http::{
+use sark_core::http::{
     field::metadata::{block, hpack::huffman::decoder, integer, strings},
     payload::compress::dynamic::insert::{self, stages, write},
 };

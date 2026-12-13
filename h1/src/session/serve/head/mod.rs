@@ -32,9 +32,11 @@ use sark_core::{
     life::sequence,
     route::{self, guard},
 };
-use sark_http::payload::response::dispatch::route::PolicyOf;
-use sark_http::{
-    h1::head::{self, line, request::Admitted},
+use sark_core::{
+    http::{
+        h1::head::{self, line, request::Admitted},
+        payload::response::dispatch::route::PolicyOf,
+    },
     request::Fields,
 };
 

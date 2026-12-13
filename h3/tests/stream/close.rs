@@ -1,4 +1,8 @@
 use crate::common::conn::bridge::{Pair, Releases};
+use sark_core::http::{
+    field::metadata::block,
+    owner::{Change, cause},
+};
 use sark_core::{
     life::{Event, mode::Observed},
     manifold::stream::Boundary,
@@ -7,8 +11,6 @@ use sark_h3::{
     link::Flush,
     manifold::{Session, owners::Projection},
 };
-use sark_http::field::metadata::block;
-use sark_http::owner::{Change, cause};
 
 #[test]
 fn closes_remaining_output() {

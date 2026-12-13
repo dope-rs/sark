@@ -1,7 +1,7 @@
 use std::mem;
 
 use o3::{alloc, buffer::write::consume};
-use sark_http::h1::switch::Kind;
+use sark_core::http::h1::switch::Kind;
 
 use crate::{pump::Operation, switch};
 

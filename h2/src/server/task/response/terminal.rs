@@ -6,52 +6,51 @@ use crate::{
         lane::Plan,
         response::encode,
         task::{
-            Connection, Dequeued, WORK_LANES, identify,
+            Connection, WORK_LANES, identify,
             input::{finish, reject, write},
-            registry,
-            response::{self, Installed},
-            run,
+            registry, response, run,
             works::{self, queued_flow},
         },
     },
 };
 use dope::core::driver::{route::Identity, schedule::app::step::Flow};
 use dope::manifold::network::listener::conn;
-use dope_fiber::task::{context::Requeue, storage::fixed, storage::fixed::schedule::entry};
-use o3::{base::num::Epoch, depot::arena::slab::external};
 use sark_core::{
     body::credit,
+    http::{
+        owner::cause,
+        payload::response::dispatch::{self, route::PolicyOf},
+    },
     life::{self, Mode as _},
     manifold::{
         schedule::ControlTurn,
-        task::{Body, Head},
+        task::{
+            Body, Head, Quota, Storage, StreamSlot,
+            entry::{Detached, Record, Reuse, Vacant},
+        },
     },
-};
-use sark_http::{
-    owner::cause,
-    payload::response::dispatch::{self, route::PolicyOf},
     request::Id,
 };
-use sark_task::{Quota, Storage, StreamSlot};
 use std::{convert::Infallible, ops::ControlFlow, task::Poll};
 
-type Vacant<'s, 'd, F, ID, const D: bool> =
-    entry::Vacant<'s, 'd, F, Target<'d, ID>, Target<'d, ID>, D>;
-
-pub trait Terminal<'d, Route, Reply, Flat, const METHOD: u8>
+pub trait Terminal<'d, Route, Reply, Flat: Storage, const METHOD: u8>
 where
     Reply: dispatch::Emit<'d, 'd, Route, Infallible>,
 {
-    fn place<ID: Identity + 'd, const D: bool>(
-        vacant: Vacant<'_, 'd, Flat, ID, D>,
-    ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Installed<'d, ID>>>;
+    type Receipt<R>;
 
-    fn complete<'reg, 'row, ID, I, Task, const D: bool, X, const N: usize, Stage: super::Finish>(
+    fn place<V: Vacant<Value = Flat>>(
+        vacant: V,
+    ) -> impl StreamSlot<Reply::Stream, Owner = Option<Self::Receipt<V::Record>>>;
+
+    fn record<R>(receipt: Self::Receipt<R>) -> R;
+
+    fn complete<'row, ID, I, Task, R, const D: bool, X, const N: usize, Stage: super::Finish>(
         turn: &mut run::Turn<'_, '_, 'd, X>,
         carrier: &mut Connection<'d, X::Fields>,
-        vacant: Vacant<'_, 'd, Flat, ID, D>,
-        head: Head<impl Copy, Reply, Id<'d>>,
-        binding: registry::Entry<'reg, Task>,
+        vacant: impl Vacant<Value = Flat, Record = R>,
+        head: Head<impl Sized, Reply, Id<'d>>,
+        binding: registry::Entry<'_, Task>,
         incoming: super::Row<'row, I, WORK_LANES, Stage>,
         quota: [&mut u32; N],
     ) -> ControlTurn<DataBlock>
@@ -59,6 +58,7 @@ where
         'd: 'row,
         ID: Identity + 'd,
         I: run::Incoming<'d>,
+        R: Record<D, Value = Flat, Target = Target<'d, ID>>,
         X: Plan<'d, Conn = conn::Id<'d, ID>>,
         Route: PolicyOf,
     {
@@ -93,7 +93,11 @@ where
                         output, ready, binding, quota, turn,
                     );
                 };
-                let source = receipt.held::<_, N, Stage>(binding, quota);
+                let mut record = Self::record::<R>(receipt);
+                if Stage::FRESH {
+                    record.target().report.finish();
+                }
+                let source = (record.idle(), binding, Quota::new(quota));
                 let (writer, progress) = ready.commit();
                 return write::head::<
                     _,
@@ -127,20 +131,10 @@ where
     }
 
     fn poll_stream<ID, I, O: credit::Origin, X, HeadCase, const N: usize>(
-        batch: &mut run::Batch<
-            '_,
-            '_,
-            '_,
-            '_,
-            'd,
-            I,
-            O,
-            X,
-            fixed::Id<'_, 'd, ID, external::Key<Epoch>>,
-        >,
-        state: Dequeued<'_, 'd, Flat, Target<'d, ID>>,
+        batch: &mut run::Batch<'_, '_, '_, '_, 'd, I, O, X, impl Sized>,
+        mut record: impl Detached<Value = Flat, Target = Target<'d, ID>>,
         outcome: Poll<(Reply, Id<'d>)>,
-        requeue: Requeue,
+        requeue: bool,
         head_tag: HeadCase,
         quota: [&mut u32; N],
     ) -> (Flow, ControlTurn<DataBlock>)
@@ -148,7 +142,7 @@ where
         ID: Identity + 'd,
         I: run::Reset<'d, O> + run::Marker<false>,
         X: Plan<'d, Conn = conn::Id<'d, ID>>,
-        HeadCase: entry::Variant<Flat, Value = Head<HeadCase, Reply, Id<'d>>>,
+        Flat: From<Head<HeadCase, Reply, Id<'d>>>,
         Route: PolicyOf,
     {
         const {
@@ -156,9 +150,8 @@ where
         }
         let turn = &mut *batch.turn;
         let Poll::Ready((output, request)) = outcome else {
-            return works::pending(state, requeue, batch.index, turn.owner, turn.mode);
+            return works::pending(record, requeue, batch.index, turn.owner, turn.mode);
         };
-        let mut record = state.into_parts().0;
         let queue = record.owners();
         let stream = record.target().stream();
         let task_row = record.vacate();
@@ -204,11 +197,11 @@ where
             return (queued_flow(queue, turn.owner, false), control);
         }
         let mut entry = task_row
-            .insert::<HeadCase>(Head {
+            .insert(Flat::from(Head {
                 tag: head_tag,
                 completed: output,
                 id: request,
-            })
+            }))
             .idle();
         let incoming = vacant.insert(I::VALUE);
         let control = ControlTurn::blocked(DataBlock::Egress).apply(incoming);
@@ -225,23 +218,36 @@ impl<'d, Route, Reply, Flat, Case, S, const METHOD: u8> Terminal<'d, Route, Repl
     for Body<Case, S>
 where
     Reply: dispatch::Emit<'d, 'd, Route, Infallible, Stream = S>,
-    Case: Copy + Default + entry::Variant<Flat, Value = Self>,
-    Flat: Storage<'d>,
+    Case: Default,
+    Flat: Storage + From<Self>,
 {
-    fn place<ID: Identity + 'd, const D: bool>(
-        vacant: Vacant<'_, 'd, Flat, ID, D>,
-    ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Installed<'d, ID>>> {
-        (vacant, Case::default())
+    type Receipt<R> = R;
+
+    fn place<V: Vacant<Value = Flat>>(
+        vacant: V,
+    ) -> impl StreamSlot<Reply::Stream, Owner = Option<Self::Receipt<V::Record>>> {
+        Reuse(vacant, Case::default())
+    }
+
+    fn record<R>(receipt: R) -> R {
+        receipt
     }
 }
 
-impl<'d, Route, Reply, Flat, const METHOD: u8> Terminal<'d, Route, Reply, Flat, METHOD> for ()
+impl<'d, Route, Reply, Flat: Storage, const METHOD: u8> Terminal<'d, Route, Reply, Flat, METHOD>
+    for ()
 where
     Reply: dispatch::Emit<'d, 'd, Route, Infallible>,
 {
-    fn place<ID: Identity + 'd, const D: bool>(
-        vacant: Vacant<'_, 'd, Flat, ID, D>,
-    ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Installed<'d, ID>>> {
+    type Receipt<R> = (Infallible, Infallible);
+
+    fn place<V: Vacant<Value = Flat>>(
+        vacant: V,
+    ) -> impl StreamSlot<Reply::Stream, Owner = Option<Self::Receipt<V::Record>>> {
         drop(vacant);
+    }
+
+    fn record<R>(receipt: Self::Receipt<R>) -> R {
+        match receipt.0 {}
     }
 }

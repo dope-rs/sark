@@ -6,7 +6,7 @@ use dope::core::executor::{self, session};
 use dope_fiber::task::Fiber;
 use sark_client::Client;
 use sark_client::protocol::response::Event;
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 use crate::common::client::{
     config::Config as _,

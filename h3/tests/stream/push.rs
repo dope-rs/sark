@@ -1,4 +1,4 @@
-use sark_http::field::metadata::block;
+use sark_core::http::field::metadata::block;
 use std::cell::Cell;
 
 use crate::common::{
@@ -9,6 +9,7 @@ use crate::common::{
 };
 
 use dope_quic::wire::stream::Id;
+use sark_core::literal;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::conn::{
     Connection, Error,
@@ -16,7 +17,6 @@ use sark_h3::conn::{
     io::{Receive, Send},
     options, push,
 };
-use sark_http::literal;
 
 #[test]
 fn push_grant_commit() {

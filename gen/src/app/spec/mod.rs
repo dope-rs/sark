@@ -4,7 +4,7 @@ use syn::{ext::IdentExt, visit::Visit};
 
 use crate::{
     app::{files, inputs, route::plan::Plan, scope::Exports},
-    runtime::{self, paths::Paths},
+    runtime::paths::Paths,
     types,
 };
 
@@ -50,7 +50,7 @@ impl State {
 
 pub(super) struct Spec {
     pub(super) vis: Exports,
-    pub(super) dual: Option<syn::Path>,
+    pub(super) dual: bool,
     pub(super) name: proc_macro2::Ident,
     pub(super) state: State,
     pub(super) driver: Driver,
@@ -176,7 +176,9 @@ impl Spec {
                 Mode::Sync | Mode::Stream { .. } | Mode::Fiber { .. } => {
                     quote!(#route: #core::manifold::Route<#state>,)
                 }
-                Mode::Duplex { .. } => quote!(#route: #core::duplex::Route<#env, #state>,),
+                Mode::Duplex { .. } => {
+                    quote!(#route: #core::manifold::duplex::Route<#env, #state>,)
+                }
             }
         });
         quote!(#( #clauses, )* #( #routes )*)
@@ -355,7 +357,7 @@ impl Spec {
                 "an application route count must fit in u32",
             ));
         }
-        let dual = if dual {
+        if dual {
             if !matches!(state, State::Declared { .. }) || matches!(driver, Driver::Present) {
                 return Err(syn::Error::new_spanned(
                     &name,
@@ -363,15 +365,7 @@ impl Spec {
                 ));
             }
             paths.h3.require()?;
-            Some(runtime::optional("sark-dual")?.ok_or_else(|| {
-                syn::Error::new_spanned(
-                    &name,
-                    "generated code requires `sark-dual` as a direct dependency",
-                )
-            })?)
-        } else {
-            None
-        };
+        }
         let plan = Plan::new(&specs, mounts)?;
 
         Ok(Self {

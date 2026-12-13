@@ -1,11 +1,13 @@
 use cartel_redis::protocol::parser::frame;
 use o3::buffer::write::Init;
-use sark_http::payload::response::exact::Overflow;
-use sark_json::writing::{TryEncode, TrySize};
+use sark_core::{
+    http::payload::response::exact::Overflow,
+    json::writing::{TryEncode, TrySize},
+};
 
 pub(super) struct Scores<'s, 'app, 'd>(pub(super) frame::Scores<'s, 'app, 'd>);
 
-#[sark_json::json(try_encode)]
+#[sark_core::json(try_encode)]
 struct Entry<'a> {
     user: &'a [u8],
     score: f64,

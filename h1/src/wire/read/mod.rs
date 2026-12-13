@@ -9,12 +9,12 @@ use o3::buffer::{
     storage::{self, range},
 };
 use sark_core::{
+    http::h1::head::line::{Parts, Request},
+    request::Layout,
+};
+use sark_core::{
     request::{self, Read, Values, Wire, binding, frame::proof},
     route,
-};
-use sark_http::{
-    h1::head::line::{Parts, Request},
-    request::Layout,
 };
 use std::{borrow::Borrow, num::NonZero};
 

@@ -13,9 +13,11 @@ use o3::{
     buffer::{hold, pool},
 };
 use sark_core::{
-    deadline::{Phase, config},
     life::mode,
-    manifold::stream::Boundary,
+    manifold::{
+        deadline::{Phase, config},
+        stream::Boundary,
+    },
 };
 use sark_h2::{
     conn::event::Event,

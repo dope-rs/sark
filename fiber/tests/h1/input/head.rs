@@ -11,7 +11,7 @@ use crate::common::{
     route::keep::events::REJECTED_REQUESTS,
     server::{self, peer::Endpoint as _},
 };
-use sark_http::h1::head::MAX_BYTES;
+use sark_core::http::h1::head::MAX_BYTES;
 
 #[test]
 fn rejects_head_once() {

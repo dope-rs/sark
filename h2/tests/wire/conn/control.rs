@@ -6,6 +6,7 @@ use crate::common::{
         preface::Preface,
     },
 };
+use sark_core::http::field::metadata::block::{Plan, Response};
 use sark_h2::{
     conn::{Error, Protocol, event::Event, machine::Connection},
     frame::{
@@ -15,7 +16,6 @@ use sark_h2::{
     },
     stream::Id,
 };
-use sark_http::field::metadata::block::{Plan, Response};
 
 #[test]
 fn server_ping() {

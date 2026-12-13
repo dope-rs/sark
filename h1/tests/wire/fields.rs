@@ -5,12 +5,7 @@ use crate::common::{
     },
 };
 use o3::buffer::write::{self, Sink as _};
-use sark_h1::wire::output::{self, Headers};
-use sark_h1::wire::response::{
-    Count, Error, Writer,
-    framing::{Framing as _, Length},
-};
-use sark_http::{
+use sark_core::http::{
     field,
     payload::{
         compress::{Compression as _, Gzip},
@@ -21,6 +16,11 @@ use sark_http::{
             status::Code,
         },
     },
+};
+use sark_h1::wire::output::{self, Headers};
+use sark_h1::wire::response::{
+    Count, Error, Writer,
+    framing::{Framing as _, Length},
 };
 use std::fmt::Debug;
 

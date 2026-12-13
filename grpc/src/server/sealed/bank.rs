@@ -20,9 +20,8 @@ use o3::{
     },
 };
 use sark_core::{
-    deadline::control,
     life::{self, session::report::Close},
-    manifold::{schedule, server::drain},
+    manifold::{deadline::control, schedule, server::drain},
 };
 use sark_h2::{
     conn::event,

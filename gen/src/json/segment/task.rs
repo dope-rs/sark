@@ -17,7 +17,7 @@ pub(in crate::json) fn expand(
         generics,
         ..
     } = item;
-    let ns_json = &paths.json;
+    let ns_core = &paths.core;
     let scoped = quote::format_ident!("{}Scoped", name);
     let life = syn::parse_quote!('d);
     let mapped = plan
@@ -55,7 +55,7 @@ pub(in crate::json) fn expand(
             pub #marker: ::core::marker::PhantomData<&'d ()>,
         }
 
-        impl #own_impl #ns_json::segment::IntoRequest for #name #owned_ty #own_pred {
+        impl #own_impl #ns_core::json::segment::IntoRequest for #name #owned_ty #own_pred {
             type Request<'d> = #scoped #req_ty;
         }
 

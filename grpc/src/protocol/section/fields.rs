@@ -4,14 +4,14 @@ use o3::buffer::pool::{
     self,
     packed::{self, fold},
 };
-use sark_core::manifold::stream::Section;
-use sark_http::{
+use sark_core::http::{
     field::{
         Indexing, base64,
         metadata::{block, map::record::Entry},
     },
     payload::response::status,
 };
+use sark_core::manifold::stream::Section;
 
 use crate::{
     Reason, Retained,

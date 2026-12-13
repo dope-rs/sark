@@ -3,11 +3,10 @@
 use dope::manifold::app::{Maintain, Park};
 use dope::manifold::client::app;
 use dope::manifold::network::conn::egress::metadata::Queue;
-use std::{cell, marker::PhantomData, task::Poll, time};
+use std::{cell, marker::PhantomData, time};
 
-use dope::core::driver;
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::driver::schedule::ready::wake;
+use dope::core::driver::schedule::{app::Next, ready::wake};
 use dope::core::driver::settings::errors;
 use dope::manifold::client::port::{self, batch::Error};
 use dope::manifold::client::{conn, conn::open};
@@ -16,16 +15,12 @@ use dope::manifold::network::conn::egress::metadata::batch;
 use dope::manifold::network::conn::identity;
 use dope::manifold::service::health;
 use dope::net::link::egress::{self, lane::Capacity};
-use dope_fiber::task::{Fiber, PollFn, context::Context, wait};
-use o3::{base::cell::region, buffer::storage};
+use o3::{base::cell::region, buffer::storage, depot::queue::links::wait::Fifo};
 use wake::store;
 
-use crate::{
-    client::{
-        self, codec,
-        plan::{Plan, Sequence},
-    },
-    inbound,
+use crate::client::{
+    self, codec,
+    plan::{Plan, Sequence},
 };
 
 mod demand;
@@ -50,7 +45,7 @@ pub(super) enum Connection {
 pub(super) struct SharedState<'d, ID: Identity> {
     pub(super) conn_id: identity::Binding<conn::Id<'d, ID>, Connection>,
     pub(super) exhausted: cell::Cell<Option<open::Exhaustion>>,
-    pub(super) active_waiters: wait::Queue<'d>,
+    pub(super) waiters: Fifo<wake::Address<'d>>,
     pub(super) send_waiter: store::Slot<'d>,
     pub(super) send_plan: cell::Cell<Option<batch::Plan>>,
     pub(super) claimed: cell::Cell<bool>,
@@ -59,14 +54,13 @@ pub(super) struct SharedState<'d, ID: Identity> {
 }
 
 impl<'d, ID: Identity> SharedState<'d, ID> {
-    pub(super) fn new(cap: wait::Capacity, driver: driver::Reference<'d>) -> Self {
+    pub(super) fn new(waits: usize) -> Self {
         use std::cell::Cell;
 
-        let active = wait::Queue::new(driver, cap);
         Self {
             conn_id: identity::Binding::new(),
             exhausted: Cell::new(None),
-            active_waiters: active,
+            waiters: Fifo::new(waits),
             send_waiter: store::Slot::empty(),
             send_plan: Cell::new(None),
             claimed: Cell::new(false),
@@ -162,37 +156,6 @@ impl<'d, ID: Identity> Port<'d, ID> {
         plan::Plan::new(lanes, spec).map_err(PlanError::Layout)
     }
 
-    pub(super) fn send<'b>(
-        &'b self,
-        opcode: u8,
-        data: &'b [u8],
-    ) -> impl Fiber<'d, Output = Result<(), client::Error>> + 'b
-    where
-        'd: 'b,
-    {
-        PollFn::new(move |cx: &mut Context<'_, 'd>| {
-            Poll::Ready(
-                self.try_plan(opcode, data)
-                    .and_then(|plan| self.try_commit(cx.region_token(), plan)),
-            )
-        })
-    }
-
-    pub(super) fn close<'b>(
-        &'b self,
-        close: inbound::Close<'b>,
-    ) -> impl Fiber<'d, Output = Result<(), client::Error>> + 'b
-    where
-        'd: 'b,
-    {
-        PollFn::new(move |cx: &mut Context<'_, 'd>| {
-            Poll::Ready(
-                Plan::one(0x8, close.payload())
-                    .and_then(|plan| self.try_commit(cx.region_token(), plan)),
-            )
-        })
-    }
-
     pub(super) fn try_plan<'a>(
         &self,
         opcode: u8,
@@ -264,8 +227,14 @@ impl<'d, ID: Identity> Port<'d, ID> {
 
 impl<'d, ID: Identity> Maintain<'d> for &SharedState<'d, ID> {
     fn park(self, Park { work, .. }: Park<'_, '_, 'd>) {
-        use dope_fiber::task::wait::WakeStatus;
-        if self.wake_pending.get() && self.active_waiters.wake(work) == WakeStatus::Complete {
+        if self.wake_pending.get() {
+            loop {
+                match work.try_pop(&self.waiters) {
+                    Next::Item(wake, _permit) => wake.wake(),
+                    Next::Empty => break,
+                    Next::Exhausted(()) => return,
+                }
+            }
             self.wake_pending.set(false);
         }
     }

@@ -2,18 +2,20 @@ use sark_h2::conn::outputs::transfer::Prepared;
 use std::{marker::PhantomData, ops::ControlFlow};
 
 use o3::buffer::{pool, segments};
+use sark_core::{
+    http::{
+        field::{
+            self,
+            metadata::block::{Plan, Response},
+        },
+        payload::response::status::Code,
+    },
+    literal,
+};
 use sark_h2::{
     conn::{config::capacity, event::Event},
     frame::numbers::ErrorCode,
     stream::State,
-};
-use sark_http::{
-    field::{
-        self,
-        metadata::block::{Plan, Response},
-    },
-    literal,
-    payload::response::status::Code,
 };
 
 use crate::common::headers::{self, entry};

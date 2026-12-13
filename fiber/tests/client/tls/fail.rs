@@ -24,7 +24,7 @@ use sark_client::{
     exchange::capacity,
     protocol::response,
 };
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 fn assert_truncated(failure: &Failure<Cause<'_, terminal::Error<'_, Tls<ClientConnection>>>>) {
     assert_eq!(failure.safety(), Safety::PossiblyCommitted);

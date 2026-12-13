@@ -7,8 +7,10 @@ use o3::{
         write::{Commit, Sink as _, SpareExt as _, consume},
     },
 };
-use sark_http::field::{self, storage};
-use sark_http::literal;
+use sark_core::{
+    http::field::{self, storage},
+    literal,
+};
 
 use crate::client;
 

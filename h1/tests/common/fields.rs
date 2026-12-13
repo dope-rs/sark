@@ -1,15 +1,17 @@
 use std::cell::Cell;
 
-use sark_h1::wire::{output::Headers, response::Context};
-use sark_http::{
-    field::{self, Lower},
-    h1::head::line::Version,
-    literal,
-    payload::response::{
-        dispatch::route,
-        headers::{self, Application},
+use sark_core::{
+    http::{
+        field::{self, Lower},
+        h1::head::line::Version,
+        payload::response::{
+            dispatch::route,
+            headers::{self, Application},
+        },
     },
+    literal,
 };
+use sark_h1::wire::{output::Headers, response::Context};
 
 pub const DATE: &[u8; 29] = b"Mon, 01 Jan 2026 00:00:00 GMT";
 pub const RESPONSE: Context = Context::new(Version::Eleven);

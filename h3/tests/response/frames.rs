@@ -1,5 +1,6 @@
 use dope_quic::stream::send::Buffer;
 use dope_quic::wire::stream::Id;
+use sark_core::literal;
 use sark_h3::{
     conn::{
         self,
@@ -9,7 +10,6 @@ use sark_h3::{
     frame::{Header, Prefix},
     stream::Target,
 };
-use sark_http::literal;
 
 use crate::common::{atomic::Setup, field::entry};
 

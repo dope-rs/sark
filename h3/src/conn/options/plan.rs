@@ -17,14 +17,14 @@ use o3::{
         },
     },
 };
-use sark_core::manifold::lane::limits::Bound;
-use sark_http::{
+use sark_core::http::{
     field::metadata::{
         block,
         section::{rules, storage::Writer},
     },
     payload::compress::dynamic::{hash, plan},
 };
+use sark_core::manifold::lane::limits::Bound;
 
 use crate::{
     conn,

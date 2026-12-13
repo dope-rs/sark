@@ -34,18 +34,18 @@ impl Compound<'_> {
             name: input,
             others,
         } = *self;
-        let ns_json = &paths.json;
+        let ns_core = &paths.core;
         let name = &field.name;
         let stopped = others.then(|| quote::quote!(_ => ::core::unreachable!("worker"),));
         let (job_ty, job_new) = if field.mode.nested && !field.mode.seq {
             (
-                quote::quote!(::std::boxed::Box<#ns_json::segment::Decoder<'d, #stored, #context>>),
-                quote::quote!(#ns_json::segment::Decoder::try_admitted(&mut input, self.__context)),
+                quote::quote!(::std::boxed::Box<#ns_core::json::segment::Decoder<'d, #stored, #context>>),
+                quote::quote!(#ns_core::json::segment::Decoder::try_admitted(&mut input, self.__context)),
             )
         } else if field.mode.nested {
             (
-                quote::quote!(#ns_json::segment::Nested<'d, <#stored as ::core::iter::IntoIterator>::Item, #context>),
-                quote::quote!(#ns_json::segment::Nested::admitted(input, self.__context)),
+                quote::quote!(#ns_core::json::segment::Nested<'d, <#stored as ::core::iter::IntoIterator>::Item, #context>),
+                quote::quote!(#ns_core::json::segment::Nested::admitted(input, self.__context)),
             )
         } else {
             let elem = types::View::new(&field.ty).vector().ok_or_else(|| {
@@ -59,19 +59,19 @@ impl Compound<'_> {
             }
             let proof = field::proof_name(field.mode);
             (
-                quote::quote!(#ns_json::segment::frames::Frames<'d, #context, #ns_json::#proof<#ns_json::o3::buffer::storage::Shared>>),
-                quote::quote!(#ns_json::segment::frames::Frames::admitted(input, self.__context)),
+                quote::quote!(#ns_core::json::segment::frames::Frames<'d, #context, #ns_core::json::#proof<#ns_core::o3::buffer::storage::Shared>>),
+                quote::quote!(#ns_core::json::segment::frames::Frames::admitted(input, self.__context)),
             )
         };
         let mutable = (!field.mode.seq).then(|| quote::quote!(mut));
         let retire = if field.mode.seq {
-            quote::quote!(#ns_json::segment::Materialize::release(worker, budget))
+            quote::quote!(#ns_core::json::segment::Materialize::release(worker, budget))
         } else {
             quote::quote!(worker.release(budget))
         };
         let (poll, value, failure, waiting) = if field.mode.seq {
             (
-                quote::quote!(#ns_json::segment::Materialize::step(worker, remaining)),
+                quote::quote!(#ns_core::json::segment::Materialize::step(worker, remaining)),
                 quote::quote!(value),
                 quote::quote!(*phase = #input::Select;),
                 TokenStream::new(),
@@ -114,7 +114,7 @@ impl Compound<'_> {
                 #input::Select => {
                     let error = match self.__document.select(#selected) {
                         ::core::result::Result::Ok(true) => continue,
-                        ::core::result::Result::Ok(false) => #ns_json::parsing::Error::Missing(#name),
+                        ::core::result::Result::Ok(false) => #ns_core::json::parsing::Error::Missing(#name),
                         ::core::result::Result::Err(error) => error.into(),
                     };
                     self.__error = ::core::option::Option::Some(::core::result::Result::Err(error));

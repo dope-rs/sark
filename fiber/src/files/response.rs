@@ -1,16 +1,18 @@
 use o3::buffer::resident::bound::Unbounded;
-use sark_http::{
-    field::{self, Value},
-    literal,
-    payload::{
-        self,
-        compress::dynamic::ENTRY_OVERHEAD,
-        response::{
-            dispatch::{Emit, Polled, Transaction},
-            headers::Application,
-            status::Code,
+use sark_core::{
+    http::{
+        field::{self, Value},
+        payload::{
+            self,
+            compress::dynamic::ENTRY_OVERHEAD,
+            response::{
+                dispatch::{Emit, Polled, Transaction},
+                headers::Application,
+                status::Code,
+            },
         },
     },
+    literal,
 };
 
 use crate::files::{Coding, Method, Mode};

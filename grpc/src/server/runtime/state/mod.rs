@@ -15,6 +15,7 @@ use dope::{
     manifold::network::{listener::conn::Id, wire},
 };
 use o3::depot::{capacity::Count, queue::pool};
+use sark_core::http::field::metadata::section::rules::RawSelection;
 use sark_core::{
     life::session::report::Close,
     manifold::{
@@ -31,7 +32,6 @@ use sark_h2::{
         task::{self, run, works},
     },
 };
-use sark_http::field::metadata::section::rules::RawSelection;
 use std::{
     marker::PhantomData,
     mem::{replace, take},

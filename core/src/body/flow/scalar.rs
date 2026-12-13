@@ -1,6 +1,6 @@
 use crate::body::{self, AsciiU64, Intake, Seal, flow};
+use crate::http::field::text;
 use o3::buffer::segments;
-use sark_http::field::text;
 
 pub trait Scalar: Seal + Sized {
     type State: AsMut<[AsciiU64]> + Copy + Default;

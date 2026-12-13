@@ -4,7 +4,7 @@ use std::{convert::Infallible, net::SocketAddr};
 use dope::manifold::client::attempt::queue::mailbox;
 use sark_client::{Failure, reply::Scoped};
 use sark_client::{Request as _, config};
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 use crate::common::client::{
     Shutdown,

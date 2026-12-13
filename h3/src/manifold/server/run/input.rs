@@ -3,25 +3,33 @@ use crate::{
     manifold::{
         requests,
         server::{
+            Handle,
             lane::Plan,
             run::receiver,
             task::ingress::head::{self, InputWork, Retirement},
         },
     },
 };
-use dope::core::driver::{route::KeyTag, schedule::clock::timer::Timer};
-use dope_fiber::task::storage::fixed::{self, schedule::entry};
+use dope::core::driver::schedule::clock::timer::Timer;
 use dope_quic::stream::Retain;
-use o3::{base::num::Epoch, depot::arena::slab::external, mem::slot};
+use o3::mem::{Return, slot};
 use sark_core::{
     body::{self, admit, credit, flow},
-    deadline::timeline::Transition,
     decode,
-    manifold::{Invoke, Route, stream::Boundary, task},
-    request,
+    http::{field::metadata::section::storage::Bytes, payload::response::Method},
+    life::{Event, Mode as _, Outcome, exchange},
+    manifold::{
+        Invoke, Route,
+        deadline::timeline::Transition,
+        stream::Boundary,
+        task::{
+            self,
+            entry::{self, Install as _},
+        },
+    },
+    request::{self, Id},
     route::{Own, Schema},
 };
-use sark_http::{field::metadata::section::storage::Bytes, payload::response::Method, request::Id};
 use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ops::ControlFlow, task::Poll};
 
 type Buffer<'d, Q, P, O> = credit::Loan<super::Buffered<'d, Q, P>, O>;
@@ -392,7 +400,7 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
         ControlFlow::Continue(self.wait(open(input), work))
     }
 
-    pub fn poll_task<'brand, 'env, R, S, F, V, Case, K, const N: usize>(
+    pub fn poll_task<'env, R, S, P, V, Case, K, const N: usize>(
         self,
         mut input: Finished<'d, R, O>,
         closed: impl FnOnce(Finished<'d, R, O>) -> super::Incoming<'d, X, ID, O>,
@@ -401,19 +409,16 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
             &mut head::Head<'_, '_, 'd, X, ID>,
         ),
         budget: NonZero<usize>,
-        tasks: super::Tasks<'_, 'brand, 'd, F, Case, ID, N>,
+        tasks: super::Tasks<'_, 'd, P, Case, N>,
         handler: task::Handler<'_, 'env, 'd, K, S>,
     ) -> ControlFlow<(), Option<requests::Id>>
     where
         'd: 'env,
         R: Own<'d, (), Infallible>,
-        Case: entry::Variant<F, Value = entry::Future<Case, V, Id<'d>>>,
+        P: entry::Scope<'d, Target = Handle<'d, ID>>,
+        P::Value: From<entry::Future<Case, V, Id<'d>>>,
         K: Copy + FnOnce((R::Ready, &'env S, Timer<'d>)) -> V,
-        X::App: super::Application<
-                'd,
-                ID,
-                Task = fixed::Id<'brand, 'd, KeyTag<ID>, external::Key<Epoch>>,
-            >,
+        X::App: super::Application<'d, ID, Queued = P::Value, Task = P::Task>,
     {
         let id = self.id();
         let mut evidence = native.evidence(id);
@@ -433,7 +438,40 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
         let sequence = input.get().prefix;
         let request = decode::State::request::<R, _, _, _, _>(input, part, ledger, &mut evidence);
         drop(evidence);
-        tasks.start(self, id, request, sequence, handler, native)
+        let (permit, quota, tag) = match tasks.try_admit(native.handle) {
+            Ok(grant) => grant,
+            Err(denial) => {
+                drop(request);
+                self.live.stop(false).reset(
+                    native,
+                    id,
+                    ErrorCode::CODES.reject(denial),
+                    Outcome::Rejected,
+                );
+                return ControlFlow::Break(());
+            }
+        };
+        let (token, queued) = permit.install(
+            P::Value::from(entry::Future {
+                tag,
+                future: (*handler.make)((request, *handler.state, *handler.timer)),
+                id: sequence,
+            }),
+            Handle::from_request(native.handle, id),
+        );
+        Return::return_item(queued, ());
+        quota.charge();
+        let mut selected = self.live;
+        selected.entry = super::Entry::Active(token);
+        selected.idle();
+        native.life.observe(Event::TaskAdmitted(exchange::Id::new(
+            native.handle,
+            id.stream_id(),
+        )));
+        selected
+            .row
+            .transition(Transition::HandlerStarted, native.now);
+        ControlFlow::Break(())
     }
 }
 

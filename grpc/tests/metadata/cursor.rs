@@ -1,6 +1,6 @@
 use crate::common::headers::{self, Fields};
+use sark_core::http::field::{Indexing, metadata::map::record::Entry};
 use sark_grpc::Status;
-use sark_http::field::{Indexing, metadata::map::record::Entry};
 
 #[test]
 fn retains_following_field() {

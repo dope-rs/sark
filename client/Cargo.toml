@@ -10,7 +10,8 @@ readme.workspace = true
 license.workspace = true
 
 [dependencies]
-sark-http.workspace = true
+sark-core.workspace = true
+sark-h1.workspace = true
 dope.workspace = true
 dope-fiber.workspace = true
 dope-gen.workspace = true

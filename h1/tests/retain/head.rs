@@ -4,17 +4,17 @@ use crate::common::head::{self, EXPECTED, OWNED, Request, Scan, Setup};
 use dope::manifold::network::conn::Stated;
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::{AllocError, alloc::Error::Allocation};
-use sark_h1::wire::{head::Cold, parsing::Rejection};
-use sark_http::{
+use sark_core::http::{
     field::{head::Error::ContentLength, text::IntError},
     h1::{
-        codec::canned,
         field::syntax,
         head::{Error, line::Version},
         target,
     },
     payload::response::Method,
 };
+use sark_h1::http::codec::canned;
+use sark_h1::wire::{head::Cold, parsing::Rejection};
 use sark_ws::upgrade::{self, request::Admission};
 
 #[test]
@@ -150,12 +150,12 @@ fn upgrade_order() -> Result<(), Setup> {
 
 #[test]
 fn rejection_causes() {
+    use sark_core::http::payload::compress;
     use sark_core::{
         body::{self, credit},
         route::Reject,
     };
     use sark_h1::wire::{Failure, output};
-    use sark_http::payload::compress;
 
     let limit = credit::Error::ByteLimit {
         scope: credit::Scope::Request,
@@ -211,7 +211,7 @@ fn transfer_coding() -> Result<(), Setup> {
             let routed = canon
                 .try_admit::<Infallible, Infallible, ()>(&line, Method::from_bytes(line.method()));
             if allowed {
-                use sark_http::h1::framing::RequestBody;
+                use sark_core::http::h1::framing::RequestBody;
                 assert!(matches!(routed, Ok(plan) if plan.framing.body() == RequestBody::Chunked));
                 continue;
             }

@@ -5,7 +5,7 @@ use dope::core::driver::schedule::clock::timer::{Timer, delay};
 use dope_fiber::task::Fiber;
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::{segments, storage};
-use sark_http::{payload::response::status, request};
+use sark_core::{http::payload::response::status, json::Text, request};
 
 use crate::common::support::Reply;
 
@@ -64,7 +64,7 @@ pub struct EchoReq {
     pub payload: Shared,
 }
 
-#[sark_json::json(ordered, plain)]
+#[sark_core::json(ordered, plain)]
 pub struct JsonPayload {
     pub value: storage::Shared,
 }
@@ -73,14 +73,14 @@ pub struct JsonPayload {
 #[json_body(JsonPayload)]
 pub struct JsonReq {}
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub struct Item {
     pub value: storage::Shared,
     #[field(seq)]
     tags: Vec<storage::Shared>,
 }
 
-#[sark_json::json(ordered)]
+#[sark_core::json(ordered)]
 pub struct Catalog {
     #[field(seq, nested)]
     items: Vec<Item>,
@@ -142,7 +142,7 @@ pub(crate) async fn json_bytes<'d, 'state>(
 ) -> Reply<request::Bytes<'d>> {
     let source = request.body.value.as_slice().as_ptr();
     state.delay(timer, Duration::from_millis(40)).await;
-    let body = sark_json::Text::from(request.body.value).into_inner();
+    let body = Text::from(request.body.value).into_inner();
     state.pointer(source, body.as_slice().as_ptr());
     Reply::ok(body)
 }

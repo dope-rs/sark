@@ -3,8 +3,10 @@
 use core::convert::Infallible;
 
 use crate::switch::{self, Phase};
-use sark_core::duplex::{self, machine::Machine};
-use sark_http::h1::switch::Kind;
+use sark_core::{
+    http::h1::switch::Kind,
+    manifold::duplex::{self, machine::Machine},
+};
 
 pub trait Engine<'d> {
     type Raw;
@@ -26,7 +28,7 @@ pub trait Engine<'d> {
     where
         Self: Engine<'d, Live = Machine<'d, D>>,
     {
-        use sark_core::duplex::machine;
+        use sark_core::manifold::duplex::machine;
         match self.raw() {
             Ok(raw) => {
                 raw.hold() == machine::Hold::Held

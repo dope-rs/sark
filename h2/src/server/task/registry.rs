@@ -2,26 +2,19 @@ use crate::{
     conn::Binding,
     server::{
         Target,
-        task::{Pool, WORK_LANES, run},
+        task::{WORK_LANES, run},
     },
 };
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
-use dope_fiber::task::storage::{Scope, fixed};
-use o3::{
-    base::num::Epoch,
-    depot::{
-        arena::slab::external,
-        map::{
-            self,
-            keyed::exact::{self, phase},
-        },
-    },
+use o3::depot::map::{
+    self,
+    keyed::exact::{self, phase},
 };
 use sark_core::{
     body::credit,
     life::{self, exchange, session::report::Close},
+    manifold::task::{Storage, entry::Scope},
 };
-use sark_task::Storage;
 use std::{marker::PhantomData, num::NonZero, pin::Pin};
 
 pub struct Table {
@@ -111,28 +104,28 @@ impl Table {
 
 pub struct Removed<'a, T>(T, PhantomData<&'a mut Table>);
 
+#[derive(Debug)]
+struct Stale;
+
 impl<T> Removed<'_, T> {
     pub fn task(&self) -> &T {
         &self.0
     }
-}
 
-#[derive(Debug)]
-struct Stale;
-
-impl<'brand, 'd, ID: Identity + 'd> Removed<'_, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>> {
-    pub fn cancel<Flat: Storage<'d>, M: life::Mode<conn::Id<'d, ID>, crate::Key>>(
+    pub fn cancel<'d, ID: Identity + 'd, P>(
         self,
-        mut entries: Scope<'brand, Pin<&mut Pool<'d, Flat, ID>>>,
-        quotas: &mut Flat::Quotas,
+        mut entries: P,
+        quotas: &mut <P::Value as Storage>::Quotas,
         call: exchange::Id<conn::Id<'d, ID>, crate::Key>,
-        mode: &mut M,
-    ) {
+        mode: &mut impl life::Mode<conn::Id<'d, ID>, crate::Key>,
+    ) where
+        P: Scope<'d, Task = T, Target = Target<'d, ID>, Value: Storage>,
+    {
         let Some(entry) = entries.entry(&self.0) else {
             mode.diagnostic(&(call.stream(), Stale));
             return;
         };
-        if Flat::cancel(entry, quotas).report.is_pending() {
+        if P::Value::cancel(entry, quotas).report.is_pending() {
             mode.observe(life::Event::TaskCancelled(call));
         }
     }

@@ -5,3 +5,4 @@ mod pool;
 mod retry;
 mod tls;
 mod wire;
+mod ws;

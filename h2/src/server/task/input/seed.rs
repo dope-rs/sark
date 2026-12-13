@@ -19,7 +19,7 @@ use sark_core::{
     request::Read,
     route::{self, guard::Guard},
 };
-use sark_http::{method::Method, request::Seq};
+use sark_core::{http::method::Method, request::Seq};
 use std::{convert::Infallible, ops::ControlFlow};
 
 type Request<'row, 'd, I, Q, P, O> =

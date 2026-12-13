@@ -1,3 +1,4 @@
+use sark_core::http::field::metadata::block::Plan;
 use sark_h2::{
     conn::{
         config,
@@ -6,7 +7,6 @@ use sark_h2::{
     },
     frame::numbers,
 };
-use sark_http::field::metadata::block::Plan;
 
 #[test]
 fn payload_bounds() {

@@ -2,7 +2,7 @@ use dope::core::driver::{Seed, route::Identity, schedule::ready};
 use o3::buffer::resident;
 use std::task;
 
-use sark_http::payload::compress::dynamic::hash;
+use sark_core::http::payload::compress::dynamic::hash;
 
 use crate::client::{
     manifold::{channel::Shared, error},

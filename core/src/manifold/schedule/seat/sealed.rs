@@ -9,12 +9,10 @@ use o3::depot::{
     },
 };
 
-use crate::{
+use crate::manifold::{
+    self,
     deadline::{config::Config, control::Disabled},
-    manifold::{
-        self,
-        schedule::{Slot, seat::exchange::Active},
-    },
+    schedule::{Slot, seat::exchange::Active},
 };
 
 pub trait Sealed {}

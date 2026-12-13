@@ -39,11 +39,13 @@ use o3::{
     mem::slot,
 };
 use sark_core::{
-    deadline::control::{self, State as _},
+    http::{field::date, owner::Effect, payload::compress::dynamic::hash, preface::Prefix},
     life::{exchange, mode, owners, session::report::Report},
-    manifold::schedule,
+    manifold::{
+        deadline::control::{self, State as _},
+        schedule,
+    },
 };
-use sark_http::{field::date, owner::Effect, payload::compress::dynamic::hash, preface::Prefix};
 
 mod flow;
 pub mod modes;

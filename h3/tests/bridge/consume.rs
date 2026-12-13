@@ -15,6 +15,10 @@ use dope_quic::{
     },
 };
 use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::field::metadata::block::{self, ContentError},
+    literal,
+};
 use sark_h3::{
     conn,
     conn::{
@@ -27,8 +31,6 @@ use sark_h3::{
     manifold::{self, Session},
     qpack::stream::Instruction,
 };
-use sark_http::field::metadata::block::{self, ContentError};
-use sark_http::literal;
 
 use crate::common::{
     conn::{bridge::Pair, build::Fields as _},

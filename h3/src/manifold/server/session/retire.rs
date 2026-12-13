@@ -2,8 +2,8 @@ use std::ops::ControlFlow;
 
 use conn::{scope, stream::resident::Release};
 use dope_quic::{conn, errors, stream};
+use sark_core::http::field::metadata::{block, section::rules};
 use sark_core::life::{self, exchange};
-use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
     conn::io::ingress::schedule,

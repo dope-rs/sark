@@ -1,6 +1,8 @@
-use sark_http::{
-    field,
-    h1::{field::Connection, framing, head},
+use sark_core::{
+    http::{
+        field,
+        h1::{field::Connection, framing, head},
+    },
     request::span::Span,
 };
 

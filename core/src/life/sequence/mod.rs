@@ -1,10 +1,10 @@
 use core::{marker::PhantomData, mem};
 
-use o3::buffer::hold;
-use sark_http::{
+use crate::http::{
     owner::{self, cause},
     payload::response::dispatch,
 };
+use o3::buffer::hold;
 
 use crate::life::{self, exchange, response::Capture};
 

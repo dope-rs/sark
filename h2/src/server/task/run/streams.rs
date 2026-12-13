@@ -2,7 +2,7 @@ use crate::{
     conn::{DataBlock, Install, event},
     frame::numbers::{self, ErrorCode},
     server::{
-        self, RoutedInput, Selected, Vacant,
+        RoutedInput, Selected, Target, Vacant,
         lane::Plan,
         response,
         task::{
@@ -15,57 +15,59 @@ use crate::{
 };
 use dope::core::driver::{
     route::Identity,
-    schedule::{clock::timer::Timer, ready::node::owner},
+    schedule::{
+        clock::timer::Timer,
+        ready::{self, node::owner},
+    },
 };
 use dope::manifold::network::listener::conn;
-use dope_fiber::task::{
-    Fiber,
-    context::wake,
-    storage::{Scope, fixed, fixed::schedule::entry},
-};
-use o3::depot::array::Index;
 use o3::{
-    base::num::Epoch,
-    depot::{arena::slab::external, map::keyed::exact},
+    depot::{array::Index, map::keyed::exact},
     mem::Return,
 };
 use sark_core::{
     body::{self, admit, credit, flow},
-    deadline::{control::Transitions, timeline::Transition},
     decode,
+    http::field::metadata::section::rules,
     life::{self, Mode as _},
     manifold::{
+        deadline::{control::Transitions, timeline::Transition},
         schedule::ControlTurn,
         stream::Boundary,
-        task::{Body, Charge, Handler},
+        task::{
+            Body, Charge, Handler, Quota, Storage, StreamSlot,
+            entry::{self, Install as _, Record},
+        },
     },
+    request::Id,
     route,
 };
-use sark_http::{field::metadata::section::rules, request::Id};
-use sark_task::{Denial as _, Quota, Storage, StreamSlot};
-use std::{convert::Infallible, pin::Pin, task::Poll};
+use std::{convert::Infallible, task::Poll};
 
-pub struct Streams<'slot, 'brand, 'd, F, ID: Identity + 'd, Case, Q> {
-    pub scope: Scope<'brand, Pin<&'slot mut super::Pool<'d, F, ID>>>,
+pub struct Streams<'slot, 'd, P, ID: Identity + 'd, Case, Q>
+where
+    P: entry::Scope<'d, Target = Target<'d, ID>>,
+{
+    pub scope: P,
     pub table: &'slot mut registry::Table,
-    pub index: &'slot mut exact::Table<crate::Key, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
+    pub index: &'slot mut exact::Table<crate::Key, P::Task>,
     pub quota: Q,
     pub connection: conn::Id<'d, ID>,
     pub key: crate::Key,
-    pub parent: wake::RootWaker<'d>,
+    pub parent: ready::Target<'d>,
     pub tag: Case,
 }
 
-impl<'slot, 'brand, 'd, F, ID, Case, S, const N: usize> StreamSlot<S>
-    for Streams<'slot, 'brand, 'd, F, ID, Case, [&'slot mut u32; N]>
+impl<'slot, 'd, P, ID, Case, S, const N: usize> StreamSlot<S>
+    for Streams<'slot, 'd, P, ID, Case, [&'slot mut u32; N]>
 where
     ID: Identity + 'd,
-    Case: entry::Variant<F, Value = Body<Case, S>>,
+    P: entry::Scope<'d, Target = Target<'d, ID>, Value: From<Body<Case, S>>>,
 {
     type Owner = Result<
         Option<(
-            entry::Record<'slot, 'd, F, server::Target<'d, ID>>,
-            registry::Entry<'slot, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
+            <P::Record as Record<true>>::Attached,
+            registry::Entry<'slot, P::Task>,
             Quota<'slot, N>,
         )>,
         Install,
@@ -82,14 +84,14 @@ where
         let quota = Quota::available(self.quota).ok_or(Install::Quota)?;
         let admitted = self
             .scope
-            .into_admit(owner::Owner::from(self.connection), self.parent)?;
+            .into_admit(owner::Owner::from(self.connection), self.parent)
+            .map_err(Install::Entry)?;
         let target = binding.target();
-        let (id, state) = admitted.install::<Case>(
-            Body {
+        let (id, state) = admitted.install(
+            P::Value::from(Body {
                 tag: self.tag,
-                held: true,
                 stream: source,
-            },
+            }),
             target,
         );
         let binding = binding.insert(id);
@@ -98,12 +100,11 @@ where
     }
 }
 
-impl<'slot, 'd, Flat, ID, Case, const TOTAL: usize>
-    Streams<'slot, '_, 'd, Flat, ID, Case, &'slot mut [u32; TOTAL]>
+impl<'slot, 'd, P, ID, Case, const TOTAL: usize>
+    Streams<'slot, 'd, P, ID, Case, &'slot mut [u32; TOTAL]>
 where
     ID: Identity + 'd,
-    Flat: Storage<'d, Quotas = [u32; TOTAL]>,
-    Case: Copy,
+    P: entry::Scope<'d, Target = Target<'d, ID>, Value: Storage<Quotas = [u32; TOTAL]>>,
 {
     pub fn finished<'row, 'env, I, Q, O, Future, S, K, F, M, const QUOTA: usize>(
         self,
@@ -118,9 +119,8 @@ where
         'd: 'env,
         O: credit::Origin,
         Q: route::Own<'d, Infallible, Infallible>,
-        Case: entry::Variant<Flat, Value = entry::Future<Case, Future, Id<'d>>>
-            + Charge<[u32; TOTAL], QUOTA>,
-        Future: Fiber<'d>,
+        P::Value: From<entry::Future<Case, Future, Id<'d>>>,
+        Case: Charge<[u32; TOTAL], QUOTA>,
         K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
         F: rules::Policy,
         M: life::Mode<conn::Id<'d, ID>, crate::Key, Observer: Transitions<crate::Key>>,
@@ -177,12 +177,12 @@ where
                 Err(error) => break 'admit error.reject(),
             };
             let target = binding.target();
-            let (id, state) = admitted.install::<Case>(
-                entry::Future {
+            let (id, state) = admitted.install(
+                P::Value::from(entry::Future {
                     tag: self.tag,
                     future: (*handler.make)((request, *handler.state, *handler.timer)),
                     id,
-                },
+                }),
                 target,
             );
             Return::return_item(state, ());
@@ -216,9 +216,8 @@ where
         'd: 'env,
         O: credit::Origin,
         Q: route::Own<'d, Infallible, Infallible>,
-        Case: entry::Variant<Flat, Value = entry::Future<Case, Future, Id<'d>>>
-            + Charge<[u32; TOTAL], QUOTA>,
-        Future: Fiber<'d>,
+        P::Value: From<entry::Future<Case, Future, Id<'d>>>,
+        Case: Charge<[u32; TOTAL], QUOTA>,
         K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
         X: Plan<'d, Conn = conn::Id<'d, ID>, Evidence = event::Retirement>,
     {
@@ -279,7 +278,7 @@ where
                         body::DEFAULT_BUILD_STEP_BUDGET,
                     );
                     drop(evidence);
-                    opened::<ID, I, Flat, Case, Q::Codec, _, _, _>(
+                    opened::<ID, I, P, Case, Q::Codec, _, _, _>(
                         row, progress, ledger, carrier, self, mode,
                     );
                     return ControlTurn::idle();
@@ -312,10 +311,11 @@ where
     }
 }
 
-impl<'slot, 'd, Flat, ID, Case> Streams<'slot, '_, 'd, Flat, ID, Case, &'slot mut Flat::Quotas>
+impl<'slot, 'd, P, ID, Case>
+    Streams<'slot, 'd, P, ID, Case, &'slot mut <P::Value as Storage>::Quotas>
 where
     ID: Identity + 'd,
-    Flat: Storage<'d>,
+    P: entry::Scope<'d, Target = Target<'d, ID>, Value: Storage>,
 {
     pub fn closed<O: credit::Origin, F: rules::Policy, M, const DATA: usize>(
         self,
@@ -350,7 +350,7 @@ where
         let call = identify(self.connection, key);
         response::retire::<_, _, true, false>(carrier.egress(), self.connection, key, mode, code);
         if let Some(task) = self.table.take_stream(self.index, key) {
-            task.cancel::<Flat, M>(self.scope, self.quota, call, mode);
+            task.cancel(self.scope, self.quota, call, mode);
         }
         call.retire(mode, life::Outcome::Rejected);
     }

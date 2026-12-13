@@ -28,18 +28,25 @@ use dope::runtime::random::HashState;
 use o3::buffer::{resident::bound, segments};
 use sark_core::manifold::{Invoke, Route};
 use sark_core::route::Schema;
+use sark_core::{
+    http::{
+        field::{self, Lower, date::Omit},
+        payload::response::{
+            self, Static,
+            dispatch::{
+                self,
+                route::{Policy, PolicyOf},
+            },
+            headers::Application,
+            status::Code,
+        },
+    },
+    literal, request,
+};
 use sark_h2::server::{
     Config, ConfigError,
     runtime::{self, app},
     service::{self, Request},
-};
-use sark_http::field::date::Omit;
-use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
-use sark_http::{
-    field::{self, Lower},
-    literal,
-    payload::response::{self, Static, dispatch, headers::Application, status::Code},
-    request,
 };
 
 const FIELDS: &[field::Entry<'static, Application>; 1] = &[field::Entry::new(

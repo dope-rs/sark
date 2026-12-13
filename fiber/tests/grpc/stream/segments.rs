@@ -1,0 +1,61 @@
+use crate::common::Probe as _;
+use crate::common::support::grpc::{
+    clients,
+    messages::{Packet, TRUNCATED},
+    native::{DEFAULT_SETTINGS, Peer},
+};
+use dope::core::io::socket::Listener;
+use dope_test::turn::TEST;
+use sark_fiber::exec::Task;
+use sark_grpc::{
+    Code,
+    client::config::Limits,
+    details::Diagnostic,
+    encode::{Bytes, Prost},
+    metadata::Metadata,
+};
+use sark_h2::frame::{Ack, payload::Payload};
+
+#[test]
+fn fragments_keep_owners() {
+    let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native peer");
+    let defaults = Limits::default();
+    let limits = Limits::try_new(1, defaults.bytes(), defaults.input(), defaults.output())
+        .expect("one call");
+    clients::Plan::new(listener.local_addr(), limits, 1).expect("plan")
+        .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
+            TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                Task(client.wait_active()).await.expect("active");
+                let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
+                let metadata = Metadata::new();
+                let mut codec = Bytes;
+                let request = [];
+                let mut call = Task(client.poll_unary(b"/proof/Fragment", None, &metadata, &mut codec, &request)).await.expect("call");
+                while !peer.next(|frame| matches!(frame, Payload::Headers(_))).await {}
+                for bytes in [
+                    b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x02\0\0\0\0\0\x01\0\0\0\0\x08\x06\0\0\0\0\0fragment".as_slice(),
+                    b"\0\0\x06\0\0\0\0\0\x01\0\0\x07\x0a\x05f\0\0\x08\x06\0\0\0\0\0fragment".as_slice(),
+                ] {
+                    peer.write(bytes).await;
+                    while !peer.next(|frame| matches!(frame, Payload::Ping(ping) if ping.ack == Ack::Complete)).await {}
+                    assert!(TEST.poll_once(Task(call.recv_raw())).await.is_none());
+                }
+                peer.write(b"\0\0\x04\0\0\0\0\0\x01irst\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010").await;
+                let response = Task(call.recv_raw()).await.expect("fragment completion");
+                assert_eq!(response.into_decoded(&mut Prost::<Packet>::new())
+                    .expect("protobuf across native fragments").data, b"first");
+                drop(call);
+
+                let mut call = Task(client.poll_unary(b"/proof/Decode", None, &metadata, &mut codec, &request)).await.expect("same native slot");
+                while !peer.next(|frame| matches!(frame, Payload::Headers(head) if head.stream_id().into_u32() == 3)).await {}
+                peer.write(b"\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x0b\0\0\0\0\0\x03\0\0\0\0\x06\x0a\x01x\x0a\x02y\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010").await;
+                let status = Task(call.recv_raw()).await.expect("complete wire message")
+                    .into_decoded(&mut Prost::<Packet>::new()).err().expect("typed protobuf error");
+                let expected = <Packet as prost::Message>::decode(TRUNCATED).err().expect("same truncated field");
+                assert_eq!(status.code(), Code::Internal);
+                assert!(matches!(Diagnostic::from(&status), Diagnostic::Decode(actual) if actual == &expected));
+                drop(call);
+                drop(Task(client.open_bidi(b"/proof/Reused", None, &metadata)).await.expect("failed decode releases final owner"));
+            })).expect("native segmented response");
+        }).expect("runtime");
+}

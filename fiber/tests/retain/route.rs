@@ -24,11 +24,11 @@ use dope_test::{
     harness::{Executor, server::Pair},
 };
 use o3::{alloc, base::cell::region::Seed, buffer::hold::limits::Bound};
+use sark_core::http::field::date;
 use sark_core::{life::mode::Disabled, manifold::stream::Boundary};
 use sark_fiber::{Config, EmptyState, Throughput, server::Serve};
 use sark_h1::server::{deadline::policies, listener::bind};
 use sark_h2::server::runtime;
-use sark_http::field::date;
 
 use crate::common::{
     h1::{DUPLEX_STATE, SingleDuplexApplication, retained::State},

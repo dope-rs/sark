@@ -1,6 +1,7 @@
 use crate::wire::read::Borrowed;
 use std::{collections, mem, num::NonZero};
 
+use crate::http::chunk;
 use o3::{
     buffer::hold::{self, ranges},
     mem::Rejected,
@@ -10,7 +11,6 @@ use sark_core::body::{
     admit::{Bound, Length},
     flow, ingress,
 };
-use sark_http::h1::chunk;
 
 pub struct Limit {
     maximum: usize,

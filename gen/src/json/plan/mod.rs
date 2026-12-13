@@ -25,20 +25,20 @@ struct Emission {
 
 impl Emission {
     fn size(&self, paths: &Paths, size: &syn::Ident, base: TokenStream) -> TokenStream {
-        let ns_http = &paths.http;
+        let ns_core = &paths.core;
         let lengths = &self.lengths;
         quote! {
             let mut #size = #base;
-            #( #size = #ns_http::payload::response::exact::Overflow::try_add(#size, #lengths)?; )*
+            #( #size = #ns_core::http::payload::response::exact::Overflow::try_add(#size, #lengths)?; )*
             ::core::result::Result::Ok(#size)
         }
     }
 
     fn write(&self, paths: &Paths) -> TokenStream {
-        let ns_json = &paths.json;
+        let ns_core = &paths.core;
         let writes = &self.writes;
         quote! {
-            use #ns_json::writing::Write as _;
+            use #ns_core::json::writing::Write as _;
             #( #writes )*
             ::core::result::Result::Ok(())
         }
@@ -73,7 +73,7 @@ impl Plan<'_> {
     }
 
     fn decoders<const ORDERED: bool>(&self, paths: &Paths) -> syn::Result<TokenStream> {
-        let ns_json = &paths.json;
+        let ns_core = &paths.core;
         let [v_raw, v_idx] = ["__raw", "__idx"].map(tokens::local);
         self.fields
             .iter()
@@ -84,14 +84,14 @@ impl Plan<'_> {
                 if ORDERED {
                     let ty = field::proof_type(paths, &field.ty, field.mode)?;
                     Ok(quote! {
-                        <Self as #ns_json::segment::Decode>::SCHEMA.expect_prop::<#index>(#v_raw, &mut #v_idx)?;
+                        <Self as #ns_core::json::segment::Decode>::SCHEMA.expect_prop::<#index>(#v_raw, &mut #v_idx)?;
                         let #bind: #ty = #decode;
                     })
                 } else {
                     let lit = LitByteStr::new(field.name.as_bytes(), Span::call_site());
                     Ok(quote! {
-                        #ns_json::input::Name::Plain(#lit) |
-                        #ns_json::input::Name::Field(::core::option::Option::Some(#index)) if #bind.is_none() => {
+                        #ns_core::json::input::Name::Plain(#lit) |
+                        #ns_core::json::input::Name::Field(::core::option::Option::Some(#index)) if #bind.is_none() => {
                             #bind = ::core::option::Option::Some(#decode);
                         },
                     })
@@ -101,7 +101,7 @@ impl Plan<'_> {
     }
 
     pub(super) fn finals(&self, paths: &Paths) -> Vec<proc_macro2::TokenStream> {
-        let ns_json = &paths.json;
+        let ns_core = &paths.core;
         self.fields
             .iter()
             .map(|field| {
@@ -116,7 +116,7 @@ impl Plan<'_> {
                     quote::quote! {
                         #ident: #bind
                             .ok_or_else(|| {
-                                #ns_json::parsing::Error::Missing(#name)
+                                #ns_core::json::parsing::Error::Missing(#name)
                             })?
                     }
                 }
@@ -125,7 +125,7 @@ impl Plan<'_> {
     }
 
     pub(super) fn borrowed(&self, paths: &Paths) -> proc_macro2::TokenStream {
-        let ns_json = &paths.json;
+        let ns_core = &paths.core;
         let [v_raw, v_view] = ["__raw", "__view"].map(tokens::local);
         if self.fields.iter().any(|field| {
             field.mode.nested
@@ -140,45 +140,45 @@ impl Plan<'_> {
         });
         quote::quote! {
             fn decode_ref<'__a>(#v_raw: &'__a [::core::primitive::u8]) ->
-                ::core::result::Result<Self, #ns_json::parsing::Error<'__a>> {
-                let #v_view = <Self as #ns_json::parsing::Request>::decode(#v_raw)?;
+                ::core::result::Result<Self, #ns_core::json::parsing::Error<'__a>> {
+                let #v_view = <Self as #ns_core::json::parsing::Request>::decode(#v_raw)?;
                 ::core::result::Result::Ok(Self { #(#fields,)* })
             }
         }
     }
 
     pub(super) fn decode_body(&self, paths: &Paths) -> syn::Result<proc_macro2::TokenStream> {
-        let ns_json = &paths.json;
+        let ns_core = &paths.core;
         let [v_raw, v_idx, v_depth] = ["__raw", "__idx", "__depth"].map(tokens::local);
         let body = match self.mode.kind {
             mode::JsonKind::Ordered => {
                 let steps = self.decoders::<true>(paths)?;
                 quote::quote! {
                     #steps
-                    #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
-                    #ns_json::input::Input::expect_byte(#v_raw, &mut #v_idx, b'}')?;
+                    #ns_core::json::input::Input::ws(#v_raw, &mut #v_idx);
+                    #ns_core::json::input::Input::expect_byte(#v_raw, &mut #v_idx, b'}')?;
                 }
             }
             mode::JsonKind::Unordered => {
                 let arms = self.decoders::<false>(paths)?;
                 quote::quote! {
-                    #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
-                    if #ns_json::input::Input::take_byte(#v_raw, &mut #v_idx, b'}')
-                        == #ns_json::input::Taken::No
+                    #ns_core::json::input::Input::ws(#v_raw, &mut #v_idx);
+                    if #ns_core::json::input::Input::take_byte(#v_raw, &mut #v_idx, b'}')
+                        == #ns_core::json::input::Taken::No
                     {
                         loop {
-                            match #ns_json::segment::Schema::name(<Self as #ns_json::segment::Decode>::SCHEMA, #v_raw, &mut #v_idx)? {
+                            match #ns_core::json::segment::Schema::name(<Self as #ns_core::json::segment::Decode>::SCHEMA, #v_raw, &mut #v_idx)? {
                                 #arms
-                                _ => #ns_json::input::Input::skip_depth(#v_raw, &mut #v_idx, #v_depth)?,
+                                _ => #ns_core::json::input::Input::skip_depth(#v_raw, &mut #v_idx, #v_depth)?,
                             }
-                            #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
-                            if #ns_json::input::Input::take_byte(#v_raw, &mut #v_idx, b',')
-                                == #ns_json::input::Taken::Yes
+                            #ns_core::json::input::Input::ws(#v_raw, &mut #v_idx);
+                            if #ns_core::json::input::Input::take_byte(#v_raw, &mut #v_idx, b',')
+                                == #ns_core::json::input::Taken::Yes
                             {
-                                #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
+                                #ns_core::json::input::Input::ws(#v_raw, &mut #v_idx);
                                 continue;
                             }
-                            #ns_json::input::Input::expect_byte(#v_raw, &mut #v_idx, b'}')?;
+                            #ns_core::json::input::Input::expect_byte(#v_raw, &mut #v_idx, b'}')?;
                             break;
                         }
                     }
@@ -236,8 +236,7 @@ impl Plan<'_> {
         names: &encoding::Names,
         [object, first]: [&syn::Ident; 2],
     ) -> syn::Result<TokenStream> {
-        let ns_json = &paths.json;
-        let ns_http = &paths.http;
+        let ns_core = &paths.core;
         let sink = &names.sink;
         let writer = &names.writer;
         let fields = self.encoding(paths, Scope::Framed { object, first }, names)?;
@@ -254,19 +253,19 @@ impl Plan<'_> {
             &st.generics,
             quote!(#name #ty),
             names,
-            quote!(#ns_json::writing::Members::fields_size::<true>(self)),
-            quote!(#ns_json::writing::Members::write_fields::<_, true, true>(self, #writer)),
+            quote!(#ns_core::json::writing::Members::fields_size::<true>(self)),
+            quote!(#ns_core::json::writing::Members::write_fields::<_, true, true>(self, #writer)),
         );
         Ok(quote! {
-            impl #imp #ns_json::writing::Members for #name #ty #bounds {
-                fn fields_size<const #object: ::core::primitive::bool>(&self) -> ::core::result::Result<::core::primitive::usize, #ns_http::payload::response::exact::Overflow> {
+            impl #imp #ns_core::json::writing::Members for #name #ty #bounds {
+                fn fields_size<const #object: ::core::primitive::bool>(&self) -> ::core::result::Result<::core::primitive::usize, #ns_core::http::payload::response::exact::Overflow> {
                     #size
                 }
 
-                fn write_fields<#sink: #ns_json::o3::buffer::write::Init, const #object: ::core::primitive::bool, const #first: ::core::primitive::bool>(
+                fn write_fields<#sink: #ns_core::o3::buffer::write::Init, const #object: ::core::primitive::bool, const #first: ::core::primitive::bool>(
                     &self,
                     #writer: &mut #sink,
-                ) -> ::core::result::Result<(), <#sink as #ns_json::o3::buffer::write::Sink>::Error> {
+                ) -> ::core::result::Result<(), <#sink as #ns_core::o3::buffer::write::Sink>::Error> {
                     #write
                 }
             }
@@ -342,7 +341,7 @@ impl JsonField {
         scope: Scope<'_>,
         names: &encoding::Names,
     ) -> syn::Result<(Option<TokenStream>, encoding::Encoding)> {
-        let ns_http = &paths.http;
+        let ns_core = &paths.core;
         let head = self.head(if index == 0 { b"{" } else { b"," });
         let len = head.value().len();
         let (head, head_len) = if let (0, Scope::Framed { object, first }) = (index, scope) {
@@ -364,7 +363,8 @@ impl JsonField {
             names,
         )?;
         let len = value.len;
-        value.len = quote!(#ns_http::payload::response::exact::Overflow::try_add(#head_len, #len)?);
+        value.len =
+            quote!(#ns_core::http::payload::response::exact::Overflow::try_add(#head_len, #len)?);
         Ok(((!self.mode.seq).then_some(head), value))
     }
 
@@ -375,11 +375,10 @@ impl JsonField {
         scope: Scope<'_>,
         names: &encoding::Names,
     ) -> (Option<TokenStream>, encoding::Encoding) {
-        let ns_json = &paths.json;
-        let ns_http = &paths.http;
+        let ns_core = &paths.core;
         let ident = &self.ident;
         let writer = &names.writer;
-        let members = |first: TokenStream| quote!(#ns_json::writing::Members::write_fields::<_, false, #first>(&self.#ident, #writer)?;);
+        let members = |first: TokenStream| quote!(#ns_core::json::writing::Members::write_fields::<_, false, #first>(&self.#ident, #writer)?;);
         let (head, write, extra) = match (index, scope) {
             (0, Scope::Object) => (Some(quote!(b"{")), members(quote!(true)), quote!(1usize)),
             (0, Scope::Framed { object, first }) => {
@@ -397,9 +396,9 @@ impl JsonField {
             _ => (None, members(quote!(false)), quote!(1usize)),
         };
         let value = encoding::Encoding::new(
-            quote!(#ns_http::payload::response::exact::Overflow::try_add(
+            quote!(#ns_core::http::payload::response::exact::Overflow::try_add(
                 #extra,
-                #ns_json::writing::Members::fields_size::<false>(&self.#ident)?,
+                #ns_core::json::writing::Members::fields_size::<false>(&self.#ident)?,
             )?),
             write,
         );

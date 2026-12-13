@@ -21,6 +21,7 @@ fn response_arms(
 ) -> [TokenStream; 2] {
     let names = &context.plan.spec.state_generics;
     let h1 = &context.paths.h1;
+    let fiber = &context.paths.fiber;
     let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
     let drive = quote!(#identity, #wire, #mode, Self);
     let route = task.route();
@@ -39,8 +40,8 @@ fn response_arms(
         let (prepare, take, deferred, denied, poll) = if fresh {
             (
                 quote! {
-                    let (#reply, (#id, #response)) = match #output.poll_future::<#activate, #drive, _, _>(
-                        #arm, #exchange, #turn, #polling,
+                    let (#reply, (#id, #response)) = match #output.poll_future::<#activate, #drive, _>(
+                        #fiber::task::Slot(#arm), #exchange, #turn, #polling,
                     ) {
                         ::core::ops::ControlFlow::Break(#result) => return #result,
                         ::core::ops::ControlFlow::Continue(#result) => #result,
@@ -87,6 +88,7 @@ fn response_arms(
 fn selected(paths: &Paths, context: &Context<'_, '_, '_>, flat: &Flat) -> [TokenStream; 2] {
     let names = &context.plan.spec.state_generics;
     let h1 = &paths.h1;
+    let fiber = &paths.fiber;
     let core = &paths.core;
     let state = context.plan.spec.state.ty();
     let phase = &flat.name;
@@ -99,8 +101,8 @@ fn selected(paths: &Paths, context: &Context<'_, '_, '_>, flat: &Flat) -> [Token
         "output",
         "turn",
     ]);
-    let [activate, arm, polling] = names.idents(["__ACTIVATE_ONLY", "__arm", "polling"]);
-    let progress = names.ident("progress");
+    let [activate, arm, polling, progress] =
+        names.idents(["__ACTIVATE_ONLY", "__arm", "polling", "progress"]);
     let drive = quote!(#h1::session::output::Turn);
     let mut poll = Vec::new();
     let mut cancel = Vec::new();
@@ -136,7 +138,7 @@ fn selected(paths: &Paths, context: &Context<'_, '_, '_>, flat: &Flat) -> [Token
             quote! {
                 ::core::mem::drop(#polling);
                 let #progress = #drive::poll_stream::<#activate, #route::Stream<'d>, #route::Kind, _, _>(
-                    #output, #arm, #exchange, #turn,
+                    #output, #fiber::task::Slot(#arm), #exchange, #turn,
                 );
                 #drive::stream_done::<#fresh, _, _, _>(#progress, #member, #case, #quota, #exchange, #turn)
             },
@@ -163,14 +165,10 @@ pub(super) fn methods(
 ) -> TokenStream {
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
-    let http = &paths.http;
     let fiber = &paths.fiber;
     let h1 = &paths.h1;
-    let identity = names.ident("__ID");
-    let wire = names.ident("__W");
-    let mode = names.ident("__M");
-    let activate = names.ident("__ACTIVATE_ONLY");
-    let polling = names.ident("polling");
+    let [identity, wire, mode, activate, polling] =
+        names.idents(["__ID", "__W", "__M", "__ACTIVATE_ONLY", "polling"]);
     let [
         this,
         output,
@@ -195,52 +193,35 @@ pub(super) fn methods(
         "id",
     ]);
     let [f_tasks, f_quotas] = ["tasks", "quotas"].map(local);
-    let enabled = plan.has_tasks(context.exec);
     let count = context.plan.quotas.len();
-    let credits = if count == 0 {
-        quote!(())
+    let (credits, quota) = if count == 0 {
+        (quote!(()), quote!(&mut ()))
     } else {
-        quote!([u32; #count])
+        (quote!([u32; #count]), quote!(#this.#f_quotas))
     };
-    let slot = if enabled {
-        flat.ty.clone()
-    } else {
-        quote!(::core::convert::Infallible)
-    };
-    let quota = if count == 0 {
-        quote!(&mut ())
-    } else {
-        quote!(#this.#f_quotas)
-    };
-    let poll = if enabled {
-        quote! {
+    let (slot, poll, close, [selected, canceled]) = if plan.has_tasks(context.exec) {
+        let pool = quote! {
             let mut #this = self.project();
-            let mut #tasks = #this.#f_tasks.as_mut().reborrow();
-            #output.poll::<
-                #activate, { ::core::primitive::u32::MAX as ::core::primitive::usize },
-                #identity, #wire, #mode, Self,
-            >(&mut #tasks, #quota, #turn, #polling)
-        }
-    } else {
-        quote!({ ::core::mem::drop(#polling); ::core::ops::ControlFlow::Continue(()) })
-    };
-    let close = if enabled {
-        quote! {
-            let mut #this = self.project();
-            let mut #tasks = #this.#f_tasks.as_mut().reborrow();
-            #output.cancel::<
-                { ::core::primitive::u32::MAX as ::core::primitive::usize },
-                #wire, #mode, Self,
-            >(&mut #tasks, #quota, #life, #id_value);
-        }
-    } else {
-        TokenStream::new()
-    };
-    let [selected, canceled] = if enabled {
-        selected(paths, context, flat)
+            let mut #tasks = #fiber::task::Slot(#this.#f_tasks.as_mut().reborrow());
+        };
+        let drive = quote!(#identity, #wire, #mode, Self);
+        let poll = quote! {
+            #pool
+            #output.poll::<#activate, #drive>(&mut #tasks, #quota, #turn, #polling)
+        };
+        let close = quote! {
+            #pool
+            #output.cancel::<#drive>(&mut #tasks, #quota, #life, #id_value);
+        };
+        (flat.ty.clone(), poll, close, selected(paths, context, flat))
     } else {
         let empty = quote!(match *#member.value() {});
-        [quote!({ ::core::mem::drop(#polling); #empty }), empty]
+        (
+            quote!(::core::convert::Infallible),
+            quote!({ ::core::mem::drop(#polling); ::core::ops::ControlFlow::Continue(()) }),
+            TokenStream::new(),
+            [quote!({ ::core::mem::drop(#polling); #empty }), empty],
+        )
     };
     let id = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
     let ex_id = quote!(#core::life::exchange::Id<#id, u64>);
@@ -263,14 +244,14 @@ pub(super) fn methods(
         ) { #close }
 
         fn poll_slot<#work, const #activate: bool>(
-            mut #member: #http::o3::depot::arena::slab::raw::Anchored<'_, Self::Task, #identity>,
+            mut #member: #core::o3::depot::arena::slab::raw::Anchored<'_, Self::Task, #identity>,
             #output: &mut #response,
             #quotas: &mut Self::Quotas, #turn: &mut #turn_ty,
             #polling: #h1::session::output::Polling<#work, 'd>, #exchange: #ex_id,
         ) -> ::core::ops::ControlFlow<()> { #selected }
 
         fn cancel_slot(
-            mut #member: #http::o3::depot::arena::slab::raw::Anchored<'_, Self::Task, #identity>,
+            mut #member: #core::o3::depot::arena::slab::raw::Anchored<'_, Self::Task, #identity>,
             #active: &mut Self::Activity, #quotas: &mut Self::Quotas,
             #life: &mut #mode, #exchange: Option<#ex_id>,
         ) { #canceled }

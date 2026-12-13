@@ -5,7 +5,7 @@ use sark_client::{
     Error, Failure, Safety,
     protocol::redirect::{self, Machine, State, Target},
 };
-use sark_http::{method::Method, payload::response::status::Code, uri::target};
+use sark_core::http::{method::Method, payload::response::status::Code, uri::target};
 
 use crate::common::redirect::{
     ALIAS_FIELD, BAD_UTF8, BASE, INITIAL_TARGETS, INVALID, METHOD_CHAIN, NEXT_FIELD, PAYLOAD,

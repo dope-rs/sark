@@ -4,7 +4,7 @@ use std::ops;
 
 use syn::parse;
 
-use crate::runtime::paths::{Path, Paths};
+use crate::runtime::paths::Paths;
 
 pub(super) fn name(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::LitStr>> {
     let mut found = None;
@@ -51,7 +51,7 @@ pub(super) fn build(
     if vars.is_empty() && fixed.is_empty() {
         return quote::quote!(::core::marker::PhantomData::<()>);
     }
-    let ns_http = &paths.http;
+    let ns_core = &paths.core;
     let sink = names.ident("sink");
     let out = names.ident("__SarkSink");
     let source = names.ident("__SarkFields");
@@ -64,7 +64,7 @@ pub(super) fn build(
         emits.push(quote::quote! {
             let #sink = #sink.field(
                 #name,
-                #ns_http::field::AsValue::as_value(&self.#index),
+                #ns_core::http::field::AsValue::as_value(&self.#index),
             )?;
         });
     }
@@ -75,7 +75,7 @@ pub(super) fn build(
         .collect::<Vec<_>>();
     let args = (!params.is_empty()).then(|| quote::quote!(<#(#params),*>));
     let bounds =
-        (!params.is_empty()).then(|| quote::quote!(<#(#params: #ns_http::field::AsValue),*>));
+        (!params.is_empty()).then(|| quote::quote!(<#(#params: #ns_core::http::field::AsValue),*>));
     let (group, writes) = if fixed.is_empty() {
         (quote::quote!(), quote::quote!())
     } else {
@@ -89,7 +89,7 @@ pub(super) fn build(
                 quote::quote!(#source #args),
             ),
             quote::quote! {
-                let #sink = #ns_http::field::Sink::<#ns_http::payload::response::headers::Application>
+                let #sink = #ns_core::http::field::Sink::<#ns_core::http::payload::response::headers::Application>
                     ::declared::<Self>(#sink)?;
             },
         )
@@ -105,10 +105,10 @@ pub(super) fn build(
         struct #source #args (#(#params,)*);
         #group
 
-        impl #bounds #ns_http::field::Source<#ns_http::payload::response::headers::Application>
+        impl #bounds #ns_core::http::field::Source<#ns_core::http::payload::response::headers::Application>
             for #source #args
         {
-            fn emit<#lifetime, #out: #ns_http::field::Sink<#lifetime, #ns_http::payload::response::headers::Application>>(
+            fn emit<#lifetime, #out: #ns_core::http::field::Sink<#lifetime, #ns_core::http::payload::response::headers::Application>>(
                 &#lifetime self,
                 #sink: #out,
             ) -> ::core::result::Result<#out, #out::Error> {
@@ -129,10 +129,10 @@ pub(super) fn declaration(
     params: proc_macro2::TokenStream,
     source: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let ns_http = &paths.http;
+    let ns_core = &paths.core;
     let mut fields = Vec::with_capacity(fixed.len());
     let mut huffman = Vec::with_capacity(fixed.len());
-    let codec = quote::quote!(#ns_http::field::metadata::hpack::huffman::source);
+    let codec = quote::quote!(#ns_core::http::field::metadata::hpack::huffman::source);
     let mut wire = Vec::new();
     for (name, value) in fixed {
         let (lower, key) = super::name(paths, name);
@@ -143,13 +143,13 @@ pub(super) fn declaration(
         wire.extend_from_slice(b"\r\n");
         let value = syn::LitByteStr::new(text.as_bytes(), value.span());
         let content = quote::quote_spanned! {value.span()=>
-            #ns_http::literal!(#ns_http::field::Value::try_bytes(#value))
+            #ns_core::literal!(#ns_core::http::field::Value::try_bytes(#value))
         };
         fields.push(quote::quote! {
-            #ns_http::field::Entry::new(#key, #content)
+            #ns_core::http::field::Entry::new(#key, #content)
         });
         huffman.push(quote::quote! {
-            (&const { #ns_http::literal!(
+            (&const { #ns_core::literal!(
                 #codec::Literal::<{ #codec::Source::new(#value).shorter_len() }>
                     ::try_new(#value)
             ) }).shorter()
@@ -157,12 +157,12 @@ pub(super) fn declaration(
     }
     let wire = syn::LitByteStr::new(&wire, name.span());
     let entries = names.ident("__SARK_FIELDS");
-    let lines = lines(ns_http, 0..fields.len());
+    let lines = lines(ns_core, 0..fields.len());
     quote::quote! {
-        impl #params #ns_http::payload::response::headers::Fields for #source {
-            const FIELDS: #ns_http::payload::response::headers::Group<'static> = {
-                const #entries: &[#ns_http::field::Entry<'static, #ns_http::payload::response::headers::Application>] = &[#(#fields),*];
-                #ns_http::literal!(#ns_http::payload::response::headers::Group::try_new(#entries, #wire))
+        impl #params #ns_core::http::payload::response::headers::Fields for #source {
+            const FIELDS: #ns_core::http::payload::response::headers::Group<'static> = {
+                const #entries: &[#ns_core::http::field::Entry<'static, #ns_core::http::payload::response::headers::Application>] = &[#(#fields),*];
+                #ns_core::literal!(#ns_core::http::payload::response::headers::Group::try_new(#entries, #wire))
             };
             const HUFFMAN: &'static [#codec::Shorter<'static>] = &[#(#huffman),*];
             type Lines = #lines;
@@ -170,14 +170,14 @@ pub(super) fn declaration(
     }
 }
 
-fn lines(http: &Path, range: ops::Range<usize>) -> proc_macro2::TokenStream {
+fn lines(core: &proc_macro2::TokenStream, range: ops::Range<usize>) -> proc_macro2::TokenStream {
     if range.is_empty() {
         return quote::quote!(());
     }
     let mid = range.start + range.len() / 2;
-    let left = lines(http, range.start..mid);
-    let right = lines(http, mid + 1..range.end);
-    quote::quote!(#http::payload::response::headers::Line<Self, #mid, #left, #right>)
+    let left = lines(core, range.start..mid);
+    let right = lines(core, mid + 1..range.end);
+    quote::quote!(#core::http::payload::response::headers::Line<Self, #mid, #left, #right>)
 }
 
 pub(super) fn status(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::Expr>> {
@@ -220,11 +220,11 @@ pub(crate) fn success(
         quote::quote!(),
         quote::quote!(#name),
     );
-    let http = &paths.http;
+    let core = &paths.core;
     Ok(Some(quote::quote! {
         #fields
-        impl #http::payload::response::dispatch::Success for #name {
-            const STATUS: #http::payload::response::status::Code = #status;
+        impl #core::http::payload::response::dispatch::Success for #name {
+            const STATUS: #core::http::payload::response::status::Code = #status;
         }
     }))
 }

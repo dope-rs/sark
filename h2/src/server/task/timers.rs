@@ -1,12 +1,14 @@
 use core::convert::Infallible;
 use dope::core::driver::schedule::clock;
 use o3::buffer::{resident, storage::Shared};
-use sark_core::deadline::{
-    Phase, Scheduled,
-    control::{self, Change, Extra},
-    timeline::Transition,
+use sark_core::{
+    http::field::metadata::section::rules,
+    manifold::deadline::{
+        Phase, Scheduled,
+        control::{self, Change, Extra},
+        timeline::Transition,
+    },
 };
-use sark_http::field::metadata::section::rules;
 
 use crate::{
     Key,

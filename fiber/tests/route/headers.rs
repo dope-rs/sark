@@ -1,20 +1,22 @@
 use core::convert::Infallible;
-use sark_core::{request::binding::Parsed, route::Project};
-use sark_http::{
-    field::{
-        head::{Error, Qualities},
-        metadata::map::record,
-    },
-    h1::{
-        field::Cursor,
-        head::{
-            self,
-            line::{Request, Version},
-            request::{self, Coding},
+use sark_core::{
+    http::{
+        field::{
+            head::{Error, Qualities},
+            metadata::map::record,
+        },
+        h1::{
+            field::Cursor,
+            head::{
+                self,
+                line::{Request, Version},
+                request::{self, Coding},
+            },
         },
     },
     request::{Fields, Form, Layout, Slot as _, Target, span::Span},
 };
+use sark_core::{request::binding::Parsed, route::Project};
 
 use crate::common::{
     h1::fields,
@@ -139,7 +141,7 @@ fn validates_header_value() {
 #[test]
 fn distinguishes_long_names() {
     use crate::common::route::glue::hygiene::headers;
-    use sark_http::request::Prefix;
+    use sark_core::request::Prefix;
 
     let block = b"X-ToKeN-aBc: a\r\nx-token-AbcDeFg: b\r\n\r\n";
     for (wire, name) in [
@@ -195,8 +197,10 @@ fn rejects_fold_aliases() {
 fn reports_field_span() {
     use o3::buffer::pool;
     use sark_core::decode::FieldError;
-    use sark_http::field::metadata::block;
-    use sark_http::request::{query::Entries, span};
+    use sark_core::{
+        http::field::metadata::block,
+        request::{query::Entries, span},
+    };
 
     let storage = pool::Span::try_new(1).expect("field storage");
     let target = Entries::target(&storage, 0..0).expect("empty request target");

@@ -31,7 +31,7 @@ use sark_client::{
     process::{self, Process as _},
     protocol::{self, response, retry::Policy},
 };
-use sark_http::{
+use sark_core::http::{
     h1::{field::syntax, head},
     method::Method,
 };

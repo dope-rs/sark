@@ -6,12 +6,12 @@ use crate::common::{
         session::{Frame, Wire},
     },
 };
+use sark_core::http::field::metadata::{block::Response, map::record::Entry};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::event::Event,
     frame::{Block, numbers::ErrorCode},
 };
-use sark_http::field::metadata::{block::Response, map::record::Entry};
 
 #[test]
 fn response_headers() {

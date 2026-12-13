@@ -3,8 +3,8 @@ use std::marker;
 use dope::core::driver::schedule::clock::timer;
 use dope_fiber::task::{Fiber, storage::Scope, storage::fixed, storage::fixed::schedule};
 use o3::depot::arena::slab::Heap;
+use sark_core::http::payload::response::dispatch;
 use sark_core::{manifold, route};
-use sark_http::payload::response::dispatch;
 
 /// Selects generated route storage without changing its task identity.
 #[doc(hidden)]

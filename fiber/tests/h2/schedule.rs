@@ -27,12 +27,18 @@ use dope_test::{
     turn,
 };
 use o3::base::cell::region::Seed;
-use sark_core::{deadline, deadline::config::Config, life::mode, manifold::stream::Boundary};
+use sark_core::http::field::metadata::block::Response;
+use sark_core::{
+    life::mode,
+    manifold::{
+        deadline::{self, config::Config},
+        stream::Boundary,
+    },
+};
 use sark_h2::conn::{
     config::{self, capacity},
     machine::Connection,
 };
-use sark_http::field::metadata::block::Response;
 
 #[test]
 fn pre_fin_yields() {
@@ -375,16 +381,16 @@ fn burst_wakes_siblings() {
 fn renewals_precede_tasks() {
     use common::h2::events::{Probe, Rejection, Renewals, Wait};
     use common::h2::tls::{Rpc, UNARY_HEAD};
+    use sark_core::{
+        http::field::{Entry, Lower, Value},
+        literal,
+    };
     use sark_grpc::server::{Bank, config::Limits};
     use sark_h2::frame::{
         self, Block,
         layout::Headers,
         numbers::{ErrorCode, Increment},
         payload::Continuation,
-    };
-    use sark_http::{
-        field::{Entry, Lower, Value},
-        literal,
     };
     use std::{io::Write as _, time::Instant};
 

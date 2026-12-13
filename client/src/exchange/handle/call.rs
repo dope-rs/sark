@@ -3,7 +3,7 @@ use std::{num::NonZero, result, time::Duration};
 use crate::{Error, Failure, Safety, exchange::timeout::Phase, reply};
 use dope::core::driver::schedule::clock::{Check, Moment};
 use dope_fiber::task::{Fiber, time::budget, time::clock};
-use sark_http::method::Method;
+use sark_core::http::method::Method;
 
 use crate::exchange::{
     Dispatch,

@@ -5,6 +5,10 @@ use crate::common::{
     hpack::{Fields, MALFORMED_DROPPED},
     protocol::{Session, rules::Stable},
 };
+use sark_core::http::field::metadata::{
+    block::Plan,
+    section::rules::{Policy, RetainRaw},
+};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{
@@ -13,10 +17,6 @@ use sark_h2::{
     },
     hpack::encode::{Encoder, Mode},
     stream::Id,
-};
-use sark_http::field::metadata::{
-    block::Plan,
-    section::rules::{Policy, RetainRaw},
 };
 
 #[test]

@@ -1,5 +1,5 @@
 use o3::buffer::write;
-use sark_http::field::metadata::{
+use sark_core::http::field::metadata::{
     block,
     hpack::huffman::{decoder, source},
     integer,

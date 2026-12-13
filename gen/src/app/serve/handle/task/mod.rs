@@ -38,7 +38,6 @@ pub(super) fn build(
     use quote::quote;
 
     let ns_core = &paths.core;
-    let ns_http = &paths.http;
 
     let spec = ctx.plan.spec;
     let name = &ctx.name;
@@ -66,14 +65,14 @@ pub(super) fn build(
     let app_b = quote! {
         #ctor_b
         #(#ctor_f)*
-        #raw: #ns_core::duplex::Session<'d>,
+        #raw: #ns_core::manifold::duplex::Session<'d>,
     };
     let Schema {
         requests, heads, ..
     } = &ctx.plan.schema;
     let ext = match duplex.connect() {
-        Connect::Enabled => quote!(#ns_http::field::metadata::block::Connect::Enabled),
-        Connect::Disabled => quote!(#ns_http::field::metadata::block::Connect::Disabled),
+        Connect::Enabled => quote!(#ns_core::http::field::metadata::block::Connect::Enabled),
+        Connect::Disabled => quote!(#ns_core::http::field::metadata::block::Connect::Disabled),
     };
     let fibers = disp.shape.core.queued;
     let f_core = local("core");
@@ -95,12 +94,12 @@ pub(super) fn build(
 
         #ctors
 
-        impl #def #ns_core::duplex::Application<'d> for #name #args
+        impl #def #ns_core::manifold::duplex::Application<'d> for #name #args
         where
             #app_b
         {
             type Duplex = #raw;
-            const CONNECT: #ns_http::field::metadata::block::Connect = #ext;
+            const CONNECT: #ns_core::http::field::metadata::block::Connect = #ext;
 
         }
 
@@ -209,7 +208,6 @@ fn h3(
     let shape = &dispatch.shape;
     let base = &shape.base_bounds;
     let brand = names.lifetime("brand");
-    let full = &context.exec.fiber;
     let turn = names.lifetime("__turn");
     let [work, driver, conns, life, parent] =
         names.idents(["__work", "__driver", "__conns", "__life", "__parent"]);
@@ -223,9 +221,11 @@ fn h3(
         names.idents(["__Origin", "__H3_ID", "__X", "__Lifetime", "__Auth"]);
     let [loan, scope] = names.lives(["__loan", "__scope"]);
     let params = shape.parameters(quote!(const #id: u8,));
+    let key = quote!(#fiber::dope::core::driver::route::KeyTag<#id>);
+    let task_id = tasks::key(paths, &brand, &key, fibers);
     let call_a = shape.core.with_native(
         quote!(#fiber::manifold::runtime::Prepared<#h3::manifold::server::Handle<'d, #id>>),
-        quote!(#fiber::dope::core::driver::route::KeyTag<#id>),
+        key,
         quote!(#fiber::dope::manifold::network::wire::Identity),
         &h3_queue.ty,
     );
@@ -237,16 +237,15 @@ fn h3(
         cancel,
     } = tasks::Tasks::build(context, h3_queue, h3, fibers);
     let (queued, mutable) = if fibers {
-        (h3_queue.ty.clone(), Some(quote!(mut)))
+        (&h3_queue.ty, Some(quote!(mut)))
     } else {
-        (quote!(::core::convert::Infallible), None)
+        (&task_id, None)
     };
     let task = names.ident("__task");
     let begin = ingress::build(paths, context, parser, h3);
     let push = route::h3_update(paths, context, true);
     let poll = route::h3_poll(paths, context, h3, &h3_queue.name);
     let finish = route::h3_update(paths, context, false);
-    let http = &paths.http;
     let [
         root,
         ledger,
@@ -285,7 +284,7 @@ fn h3(
     quote! {
         impl #params #h3::manifold::server::run::Application<'d, #id> for #request
         where #actual_b {
-            type Task = #full<#brand, 'd, #fiber::dope::core::driver::route::KeyTag<#id>>;
+            type Task = #task_id;
             type Incoming<#origin: #core::body::credit::Origin> = #incoming;
             type Queued = #queued;
             fn release<#origin: #core::body::credit::Origin>(
@@ -300,7 +299,7 @@ fn h3(
             fn discard_task(self: ::core::pin::Pin<&mut Self>, #task: Self::Task) -> ::core::ops::ControlFlow<()> { #cancel }
             fn h3_begin<#inputs>(
                 &self,
-                #head: #http::field::metadata::section::state::decode::Head<Self::Plan>,
+                #head: #core::http::field::metadata::section::state::decode::Head<Self::Plan>,
                 #root: #h3::manifold::server::run::Input<
                     #loan, 'd, #lane, #origin, #id, true,
                 >,

@@ -1,6 +1,8 @@
+use sark_core::http::{
+    field::metadata::block::{Initial, Plan, Response},
+    preface::CLIENT,
+};
 use sark_h2::conn::{self, config, event::Event, machine::Connection};
-use sark_http::field::metadata::block::{Initial, Plan, Response};
-use sark_http::preface::CLIENT;
 
 use crate::common::protocol::Session;
 

@@ -1,4 +1,4 @@
-use sark_http::request::span::Span;
+use crate::request::span::Span;
 
 pub mod capture;
 #[doc(hidden)]

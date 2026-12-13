@@ -13,7 +13,7 @@ use dope_test::harness::server::Pair;
 use sark_client::Client as _;
 use sark_client::protocol::response::Event;
 use sark_client::{Ready, config};
-use sark_http::{method::Method, payload::response::status};
+use sark_core::http::{method::Method, payload::response::status};
 
 #[test]
 fn payload_has_no_prefix() {

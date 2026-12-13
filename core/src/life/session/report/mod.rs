@@ -3,7 +3,7 @@ use std::{convert::Infallible, fmt};
 use dope_manifold::network::conn;
 use o3::buffer::hold;
 
-use crate::{deadline, life::exchange};
+use crate::{life::exchange, manifold::deadline};
 
 mod sink;
 

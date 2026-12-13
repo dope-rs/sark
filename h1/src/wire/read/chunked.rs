@@ -1,15 +1,16 @@
+use crate::http::chunk;
 use crate::wire::{
     body::{Complete, Decode, Payload},
     read::Flow,
 };
 use core::mem;
 use o3::{buffer::hold, mem::slot};
+use sark_core::body::ingress::Boundary;
 use sark_core::body::{
     Intake,
     flow::{Buffer, Codec, Flushed, Ingress},
     ingress::{Ranges, Shape},
 };
-use sark_http::h1::chunk::{self, Boundary};
 
 type Decoded<'pages, 'd, C, G> = Result<
     (

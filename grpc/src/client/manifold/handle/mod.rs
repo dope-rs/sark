@@ -1,19 +1,22 @@
-use std::task;
+use std::{
+    pin::Pin,
+    task::{Poll, ready},
+};
 
 use dope::{
     core::client,
     core::driver::{
+        Local,
         route::Identity,
-        schedule::ready::wake::{self, queue, table},
+        schedule::ready::wake::{Address, queue, table},
     },
     manifold::client::{close, conn},
 };
-use dope_fiber::task::{Fiber, context};
 use o3::{
     base::cell::region,
     depot::{arena::linked::fifo, queue::resident::Fixed},
 };
-use sark_core::manifold::stream::Boundary;
+use sark_core::manifold::{client::Operation, stream::Boundary};
 
 use crate::client::{
     manifold::{
@@ -62,7 +65,7 @@ impl<'app, 'd, P: ?Sized + 'app, const SEND: bool, ID: Identity>
     pub fn recv<'a, D: crate::Codec + 'a>(
         &'a mut self,
         codec: D,
-    ) -> impl Fiber<
+    ) -> impl Operation<
         'd,
         Output = Result<Delivery<'app, 'd, P, receive::Decoded<D::Decode<'d>>>, error::Error>,
     > + 'a
@@ -73,40 +76,36 @@ impl<'app, 'd, P: ?Sized + 'app, const SEND: bool, ID: Identity>
     }
 }
 
-impl<'app, 'life, 'd, P: ?Sized + 'app, K: Ticket<'d> + Unpin, ID: Identity> Fiber<'d>
+impl<'app, 'life, 'd, P: ?Sized + 'app, K: Ticket<'d> + Unpin, ID: Identity> Operation<'d>
     for Call<'app, 'life, 'd, P, K, true, ID>
 where
     cancels::Key: From<(crate::Key, K)>,
 {
     type Output = Result<Call<'app, 'life, 'd, P, K, false, ID>, error::Error>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.get_mut();
-        match this.poll_finish(context.driver().state_token())? {
-            task::Poll::Ready(()) => task::Poll::Ready(Ok(Call {
-                port: this.port,
-                connection: this.connection,
-                rows: this.rows,
-                bound: this.bound,
-                call: this.call.take(),
-            })),
-            task::Poll::Pending => task::Poll::Pending,
-        }
+    fn poll(self: Pin<&mut Self>, driver: &mut Local<'d>, _: Address<'d>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        ready!(this.poll_finish(driver.state_token()))?;
+        Poll::Ready(Ok(Call {
+            port: this.port,
+            connection: this.connection,
+            rows: this.rows,
+            bound: this.bound,
+            call: this.call.take(),
+        }))
     }
 }
 
-impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Fiber<'d> for Call<'app, '_, 'd, P, (), true, ID> {
+impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Operation<'d>
+    for Call<'app, '_, 'd, P, (), true, ID>
+{
     type Output = Result<(), error::Error>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.get_mut();
-        let task::Poll::Ready(()) = this.poll_finish(context.driver().state_token())? else {
-            return task::Poll::Pending;
-        };
+    fn poll(self: Pin<&mut Self>, driver: &mut Local<'d>, _: Address<'d>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        ready!(this.poll_finish(driver.state_token()))?;
         this.call = None;
-        task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -118,7 +117,7 @@ where
         &'a mut self,
         codec: D,
         message: &'a D::Encode,
-    ) -> impl Fiber<'d, Output = Result<(), error::Error>> + 'a
+    ) -> impl Operation<'d, Output = Result<(), error::Error>> + 'a
     where
         'd: 'a,
     {
@@ -135,7 +134,7 @@ where
         token: &mut region::Token<region::Identity<'d, 1>>,
         codec: &mut C,
         message: &C::Encode,
-    ) -> task::Poll<Result<(), error::Error>> {
+    ) -> Poll<Result<(), error::Error>> {
         let stream = self
             .call
             .as_ref()
@@ -168,15 +167,15 @@ where
         &mut self,
         token: &mut region::Token<region::Identity<'d, 1>>,
         lease: &mut Option<table::Registration<'target, 'd>>,
-        wake: &wake::Address<'d>,
+        wake: &Address<'d>,
         decoder: D,
-    ) -> task::Poll<Result<Delivery<'app, 'd, P, K::Output>, error::Error>>
+    ) -> Poll<Result<Delivery<'app, 'd, P, K::Output>, error::Error>>
     where
         'life: 'target,
         K: Consume<'d, D>,
     {
         let Some((_, key)) = self.call else {
-            return task::Poll::Ready(Err(error::Error::Protocol(crate::Status::new(
+            return Poll::Ready(Err(error::Error::Protocol(crate::Status::new(
                 crate::Code::Internal,
                 K::consumed::<SEND>(),
             ))));
@@ -205,18 +204,16 @@ where
                         break 'pending slot;
                     }
                     Ok(receive::Progress::Disconnected) => {
-                        return task::Poll::Ready(Err(error::Error::Disconnected(
-                            close::Reason::Remote,
-                        )));
+                        return Poll::Ready(Err(error::Error::Disconnected(close::Reason::Remote)));
                     }
                     Ok(receive::Progress::Missing) => {
-                        return task::Poll::Ready(Err(state.phase.missing(self.connection)));
+                        return Poll::Ready(Err(state.phase.missing(self.connection)));
                     }
                     Err(status) => {
                         if let Some((_, active)) = active {
                             active.ready.wake();
                         }
-                        return task::Poll::Ready(Err(error::Error::Protocol(status)));
+                        return Poll::Ready(Err(error::Error::Protocol(status)));
                     }
                 }
             };
@@ -226,15 +223,15 @@ where
                     .refill(&mut state.input, &shared.completion_waiters);
                 active.ready.wake();
             }
-            return task::Poll::Ready(Ok(Delivery::new(value?, &shared.cancels.ready, self.bound)));
+            return Poll::Ready(Ok(Delivery::new(value?, &shared.cancels.ready, self.bound)));
         };
         if let Some(error) = state.terminal() {
-            return task::Poll::Ready(Err(error));
+            return Poll::Ready(Err(error));
         }
         pending
             .try_keep(lease, wake)
             .map_err(error::Error::Completion)?;
-        task::Poll::Pending
+        Poll::Pending
     }
 }
 
@@ -245,9 +242,9 @@ where
     fn poll_finish(
         &mut self,
         token: &mut region::Token<region::Identity<'d, 1>>,
-    ) -> task::Poll<Result<(), error::Error>> {
+    ) -> Poll<Result<(), error::Error>> {
         let Some((stream, _)) = self.call.as_ref() else {
-            return task::Poll::Pending;
+            return Poll::Pending;
         };
         let shared = &self.port.shared;
         let state = shared.get_mut(token);
@@ -273,7 +270,7 @@ where
         {
             target.wake();
         }
-        task::Poll::Ready(result)
+        Poll::Ready(result)
     }
 }
 
@@ -288,10 +285,10 @@ use write::Write;
 /// Registration stores the wake target without changing the admission result.
 pub(super) fn poll_sender<'target, 'life, 'd, T, ID: Identity>(
     port: &'life channel::Port<'d, ID>,
-    wake: &wake::Address<'d>,
+    wake: &Address<'d>,
     lease: &mut queue::Registration<'target, 'd, Fixed<1>>,
-    result: task::Poll<Result<T, error::Error>>,
-) -> task::Poll<Result<T, error::Error>>
+    result: Poll<Result<T, error::Error>>,
+) -> Poll<Result<T, error::Error>>
 where
     'life: 'target,
     'd: 'target,
@@ -307,7 +304,7 @@ where
 impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Call<'app, '_, 'd, P, receive::UnaryKey, false, ID> {
     pub fn recv_raw(
         &mut self,
-    ) -> impl Fiber<
+    ) -> impl Operation<
         'd,
         Output = Result<Delivery<'app, 'd, P, receive::UnaryResult<'d>>, error::Error>,
     > + '_ {
@@ -349,7 +346,7 @@ impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Call<'app, '_, 'd, P, receive::Un
     pub fn finish<'a, D: crate::Codec + 'a>(
         self,
         codec: D,
-    ) -> impl Fiber<'d, Output = Result<Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>> + 'a
+    ) -> impl Operation<'d, Output = Result<Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>> + 'a
     where
         'd: 'a,
         Self: 'a,
@@ -369,28 +366,25 @@ struct Finish<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::C
     response: Option<table::Registration<'life, 'd>>,
 }
 
-impl<'app, 'd, P: ?Sized + 'app, ID: Identity, D: crate::Codec> Fiber<'d>
+impl<'app, 'd, P: ?Sized + 'app, ID: Identity, D: crate::Codec> Operation<'d>
     for Finish<'app, '_, 'd, P, ID, D>
 {
     type Output = Result<Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.project();
+    fn poll(self: Pin<&mut Self>, driver: &mut Local<'d>, wake: Address<'d>) -> Poll<Self::Output> {
+        let this = self.project();
         let Some(owner) = this.call.as_mut() else {
-            return task::Poll::Ready(Err(error::Error::Protocol(crate::Status::new(
+            return Poll::Ready(Err(error::Error::Protocol(crate::Status::new(
                 crate::Code::Internal,
                 crate::Reason::RequestConsumed,
             ))));
         };
-        let wake = context.completion();
-        let driver = context.driver();
         let token = driver.state_token();
         if this.response.is_none()
-            && let Err(error) = task::ready!(owner.poll_finish(token))
+            && let Err(error) = ready!(owner.poll_finish(token))
         {
             *this.call = None;
-            return task::Poll::Ready(Err(error));
+            return Poll::Ready(Err(error));
         }
         let result = owner.poll_receive(token, this.response, &wake, this.codec);
         if result.is_ready() {

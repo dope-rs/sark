@@ -2,7 +2,7 @@ use crate::{
     conn::{Error, event},
     frame::numbers,
     server::{
-        ParsedHead, RequestHead, Vacant,
+        ParsedHead, RequestHead, Target, Vacant,
         lane::Plan,
         response::opening::Duplex,
         task::{
@@ -20,7 +20,6 @@ use dope::{
     },
     manifold::network::listener::conn,
 };
-use dope_fiber::task::{Fiber, storage::fixed::schedule::entry};
 use o3::depot::{array::Index, map::keyed::exact::Refusal};
 use sark_core::{
     body::{
@@ -28,22 +27,18 @@ use sark_core::{
         credit::{self, Origin},
         flow,
     },
-    deadline::{control::Transitions, timeline::Transition},
+    http::method::Method,
     life::Mode as _,
     manifold::{
         self,
+        deadline::{control::Transitions, timeline::Transition},
         schedule::{Runtime, WorkClass},
         stream::Boundary,
-        task::{Charge, Handler},
+        task::{Charge, Handler, Storage, StreamSlot, entry},
     },
-    request,
+    request::{self, Id, Seq},
     route::{self, guard::Guard},
 };
-use sark_http::{
-    method::Method,
-    request::{Id, Seq},
-};
-use sark_task::{Storage, StreamSlot};
 use std::{convert::Infallible, ops::ControlFlow};
 
 /// Exclusive connection and request store while dispatching one admitted HEAD.
@@ -136,19 +131,7 @@ where
             .then_some(permit)
     }
 
-    pub fn start<
-        'task,
-        'brand,
-        'env,
-        Q,
-        Flat,
-        Case,
-        Future,
-        S,
-        K,
-        const TOTAL: usize,
-        const QUOTA: usize,
-    >(
+    pub fn start<'task, 'env, Q, P, Case, Future, S, K, const TOTAL: usize, const QUOTA: usize>(
         &mut self,
         head: RequestHead<Q>,
         start: Start,
@@ -157,18 +140,16 @@ where
             impl FnOnce(credit::Loan<Product<'d, Q, Open>, O>) -> I,
             impl FnOnce(credit::Loan<Product<'d, Q, Finished>, O>) -> I,
         ),
-        storage: Tasks<'task, 'brand, 'd, Flat, ID, Case, TOTAL>,
+        storage: Tasks<'task, 'd, P, ID, Case, TOTAL>,
         handler: Handler<'_, 'env, 'd, K, S>,
     ) -> Result<ControlFlow<numbers::ErrorCode>, Error>
     where
         I: super::Incoming<'d>,
         'd: 'env,
         Q: route::Own<'d, Infallible, Infallible>,
-        Flat: Storage<'d, Quotas = [u32; TOTAL]>,
-        Case: Copy
-            + entry::Variant<Flat, Value = entry::Future<Case, Future, Id<'d>>>
-            + Charge<[u32; TOTAL], QUOTA>,
-        Future: Fiber<'d>,
+        P: entry::Scope<'d, Target = Target<'d, ID>>,
+        P::Value: Storage<Quotas = [u32; TOTAL]> + From<entry::Future<Case, Future, Id<'d>>>,
+        Case: Charge<[u32; TOTAL], QUOTA>,
         K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
     {
         let Ok(id) = ids.try_next() else {
@@ -251,11 +232,10 @@ where
 
     pub fn guarded<
         'task,
-        'brand,
         'env,
         Q,
         G,
-        Flat,
+        P,
         Case,
         Future,
         S,
@@ -274,7 +254,7 @@ where
             impl FnOnce(credit::Loan<Product<'d, Q, Open>, O>) -> I,
             impl FnOnce(credit::Loan<Product<'d, Q, Finished>, O>) -> I,
         ),
-        storage: Tasks<'task, 'brand, 'd, Flat, ID, Case, TOTAL>,
+        storage: Tasks<'task, 'd, P, ID, Case, TOTAL>,
         handler: Handler<'_, 'env, 'd, K, S>,
     ) -> Result<ControlFlow<numbers::ErrorCode>, Error>
     where
@@ -283,11 +263,9 @@ where
         Q: route::Own<'d, Infallible, Infallible>,
         Q::Head: request::Read<Q>,
         G: Guard<S>,
-        Flat: Storage<'d, Quotas = [u32; TOTAL]>,
-        Case: Copy
-            + entry::Variant<Flat, Value = entry::Future<Case, Future, Id<'d>>>
-            + Charge<[u32; TOTAL], QUOTA>,
-        Future: Fiber<'d>,
+        P: entry::Scope<'d, Target = Target<'d, ID>>,
+        P::Value: Storage<Quotas = [u32; TOTAL]> + From<entry::Future<Case, Future, Id<'d>>>,
+        Case: Charge<[u32; TOTAL], QUOTA>,
         K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
     {
         let (row, head, start) = match guard::select::<I, Q, task::Buffer<'d, Q>, G, S, O, _>(

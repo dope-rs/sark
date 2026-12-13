@@ -1,5 +1,5 @@
 use crate::Cursor;
-use sark_http::h1::head::line;
+use sark_core::http::h1::head::line;
 
 pub trait Sealed {}
 

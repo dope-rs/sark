@@ -8,9 +8,9 @@ use crate::{
 };
 use o3::depot::map::keyed::exact::phase::Vacant;
 use sark_core::{
-    deadline::control::Transitions,
     life::{self, owners},
     manifold::{
+        deadline::control::Transitions,
         schedule::{ControlTurn, DataTurn, WorkClass},
         stream::Boundary,
     },

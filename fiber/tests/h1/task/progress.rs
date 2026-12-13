@@ -21,13 +21,13 @@ use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors::Claim;
 use dope::manifold::network::{listener::Watch, wire};
 use dope_test::harness::{peer, server::Pair};
+use sark_core::http::field::date;
 use sark_core::life::mode::Disabled;
 use sark_fiber::{
     Throughput,
     driver::{self, settings::Config},
 };
 use sark_h1::server::run::prepare::Error;
-use sark_http::field::date;
 
 #[test]
 fn waits_after_eof() {
