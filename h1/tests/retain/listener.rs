@@ -1,7 +1,6 @@
-use std::{cell::Cell, net::Shutdown, time::Instant};
+use std::{cell::Cell, net::Shutdown};
 
 use crate::common::{
-    Probe as _, Yield,
     app::{App, Facts, PADDED, PREFIX},
     session::handoffs,
 };
@@ -20,14 +19,10 @@ use dope::{
     net::{link::egress, tcp},
     runtime::random::HashState,
 };
-use dope_test::setup::Value;
 use dope_test::{
-    harness::{
-        Executor, GUARD,
-        peer::{self, Peer},
-        signals::Progress as _,
-    },
-    turn,
+    harness::{Executor, GUARD, peer::Peer, signals::Progress as _},
+    setup::Value,
+    turn::{self, Reach as _},
 };
 use sark_h1::switch;
 use sark_http::h1::switch::Kind;
@@ -109,9 +104,7 @@ fn finishes_outputs() {
                                     Peer::try_read_all(socket).expect("read response")
                                 },
                                 |peer| {
-                                    turn::TEST
-                                        .try_wait(app, &facts.closed.handle(), closed.into())
-                                        .expect("listener progress");
+                                    app.reach(&facts.closed.handle(), closed.into());
                                     let reply = peer.finish().expect("listener operation");
                                     if rejected {
                                         assert!(reply.is_empty());
@@ -199,7 +192,6 @@ fn switch_moves_tail_once() {
             let result = PROPAGATE.run(session, native, GUARD, |app| {
                 let addr = Listener::local_addr(app.inspect().get_ref());
                 let socket = Peer::at(addr).try_connect().expect("handoff peer");
-                socket.read_wait(Some(GUARD)).expect("read deadline");
                 socket.write_wait(Some(GUARD)).expect("write deadline");
                 socket.write_all(b"Rtail").expect("listener operation");
                 let ready = turn::TEST.try_wait(app, &facts.sent.handle(), 1);
@@ -216,27 +208,9 @@ fn switch_moves_tail_once() {
                     .shutdown(Shutdown::Write)
                     .expect("listener operation");
                 socket.nonblock(true);
-                let deadline = Instant::now() + GUARD;
-                let mut reply = Vec::new();
-                loop {
-                    let result = socket.read_to_end(&mut reply);
-                    if !matches!(&result, Err(peer::Error::Syscall(error))
-                        if error.is_block() || error.is_intr())
-                    {
-                        result.expect("listener operation");
-                        break;
-                    }
-                    let left = deadline
-                        .checked_duration_since(Instant::now())
-                        .expect("listener deadline");
-                    turn::Harness::new(left)
-                        .try_run(app, Yield::new())
-                        .expect("listener progress");
-                }
+                let reply = app.drain(&socket);
                 for gate in [&facts.moved, &facts.closed] {
-                    turn::TEST
-                        .try_wait(app, &gate.handle(), 1)
-                        .expect("listener progress");
+                    app.reach(&gate.handle(), 1);
                 }
                 assert_eq!(reply.as_slice(), handoffs::SWITCH_BYTES.as_slice());
                 assert!(facts.error.take().is_none(), "handoff callback failure");
