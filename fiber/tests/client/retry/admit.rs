@@ -18,13 +18,12 @@ use crate::common::client::{
         peer::Response as _,
     },
 };
-use sark::client::protocol::retry::Policy;
 use sark_client::{
     Error, Request as _, RequestError, Safety,
     config::Config,
     conn::connect,
     exchange::capacity,
-    protocol::{self, redirect},
+    protocol::{self, redirect, retry::Policy},
 };
 use sark_http::{field, h1::switch, method::Method};
 
