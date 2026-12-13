@@ -1,3 +1,4 @@
+use crate::common::Probe as _;
 use dope::core::dope_sys::io::reactor::event;
 use dope_tls::rustls;
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, net::SocketAddr, rc::Rc, time};
@@ -12,48 +13,33 @@ use dope::core::{client::provider, driver};
 use dope::core::topology::lending;
 use dope::manifold::app::env;
 use dope::manifold::client::attempt;
-use dope::manifold::client::conn::engine::Machine;
 use dope::manifold::network::wire::{domain, failure, open};
 use dope::manifold::service::bindings::failures::start;
-use dope::manifold::service::{bindings::failures, discover, health, sync};
+use dope::manifold::service::{bindings::failures, health, sync};
 use dope::manifold::{service, timing};
 use dope::net;
 use dope::net::tcp;
 use dope::runtime::random::HashState;
 use dope_test::{
-    fibers,
     harness::{GUARD, observe::VecCellExt as _},
+    turn,
 };
 use dope_tls::{tls, tls::endpoint};
 use sark_client::{Ready, channel, config, config::report, session::Connector};
 
-use crate::common::client::runtime::{Failure, Handle, MAX_CONNECTIONS, WaitError};
+use crate::common::client::runtime::{Failure, Fixed, Handle, WaitError};
+use crate::common::client::tls::KEYS;
 use crate::common::server;
 
 type Network = env::Bundle<tcp::Tcp, tls::Tls<rustls::ClientConnection>, timing::Balanced>;
-type Provider<'s, 'w, 'd> = Connector<
+type Provider<'s, 'r, 'w, 'd> = Connector<
     's,
     KeyTag<0>,
-    channel::Port<'w, 'd, KeyTag<0>, tls::Tls<rustls::ClientConnection>, report::Retain>,
+    channel::Port<'w, 'd, KeyTag<0>, tls::Tls<rustls::ClientConnection>, &'r report::Retain>,
     OpenFailures,
 >;
 
-type Owner<'s, 'w, 'd> = Machine<
-    'w,
-    'd,
-    KeyTag<0>,
-    Provider<'s, 'w, 'd>,
-    service::Pool<
-        'd,
-        KeyTag<0>,
-        tcp::Tcp,
-        sync::Preserve,
-        SocketAddr,
-        16,
-        discover::Silent<MAX_CONNECTIONS>,
-    >,
-    Network,
->;
+type Owner<'s, 'r, 'w, 'd> = Fixed<'w, 'd, Provider<'s, 'r, 'w, 'd>, Network>;
 
 const BACKOFF: (time::Duration, time::Duration) = (
     time::Duration::from_millis(1),
@@ -105,6 +91,7 @@ impl<'w, 'd: 'w>
 
 #[derive(Debug)]
 pub enum Build {
+    Keys(dope_tls::Error),
     Config(config::Error),
     Capacity(table::Invalid),
     Wire(net::Resource),
@@ -135,11 +122,11 @@ impl Plan {
     pub fn new(
         address: SocketAddr,
         config: config::Config,
-        endpoint: endpoint::Config<rustls::ClientConnection>,
         capacity: usize,
         timers: usize,
         target: usize,
     ) -> Result<Self, Build> {
+        let endpoint = endpoint::Config::from(KEYS.try_plan().map_err(Build::Keys)?);
         let http = channel::Plan::new(
             config,
             channel::Topology::new(capacity, timers).with_target(target),
@@ -157,8 +144,8 @@ impl Plan {
 
     pub fn enter<R, Report: event::Report<Event = crate::common::Reported>>(
         self,
-        run: impl for<'borrow, 'app, 'env, 's, 'w, 'd> FnOnce(
-            Scope<'borrow, 'app, 'env, 's, 'w, 'd, Report>,
+        run: impl for<'borrow, 'app, 'env, 's, 'r, 'w, 'd> FnOnce(
+            Scope<'borrow, 'app, 'env, 's, 'r, 'w, 'd, Report>,
         ) -> R,
         report: &mut Report,
     ) -> Result<R, Error<R>> {
@@ -182,10 +169,11 @@ impl Plan {
              (domain, inner): &mut (_, _),
              root| {
                 let (outer, routes) = root.split();
-                let (origin, leaf) = routes.split().1.rank::<0>().split();
+                let key = routes.split().1.rank::<0>();
+                let mut reports = None;
                 let mut place = MaybeUninit::uninit();
                 let port = http
-                    .try_build(core.driver(), &mut place, outer, domain)
+                    .try_build(core.driver(), &mut place, outer, domain, &mut reports)
                     .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
                 let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
                 let snapshot = service::Snapshot::from_one(
@@ -198,7 +186,7 @@ impl Plan {
                 };
                 let (limits, app) = port.bind_with(consumer);
                 let pool = plan
-                    .bind(wire, hash, origin, leaf, inner)
+                    .bind(wire, hash, key, inner)
                     .prepare::<_, _, _, sync::Preserve, _, Network, 16>(
                         limits,
                         failures::Root,
@@ -228,22 +216,23 @@ pub struct Scope<
     'app: 'borrow,
     'env: 'd,
     's,
-    'w,
+    'r,
+    'w: 'r,
     'd: 'app + 'w,
     Report: event::Report<Event = crate::common::Reported>,
 > {
-    pub app: &'borrow mut session::App<'app, 'env, 'd, Owner<'s, 'w, 'd>, Report>,
-    pub handle: Handle<'app, 'd, Provider<'s, 'w, 'd>>,
+    pub app: &'borrow mut session::App<'app, 'env, 'd, Owner<'s, 'r, 'w, 'd>, Report>,
+    pub handle: Handle<'app, 'd, Provider<'s, 'r, 'w, 'd>>,
 }
 
-impl<'s, 'w, 'd, Report: event::Report<Event = crate::common::Reported>>
-    Scope<'_, '_, '_, 's, 'w, 'd, Report>
+impl<'s, 'r, 'w, 'd, Report: event::Report<Event = crate::common::Reported>>
+    Scope<'_, '_, '_, 's, 'r, 'w, 'd, Report>
 where
-    Owner<'s, 'w, 'd>: executor::raw::App<'d>,
+    Owner<'s, 'r, 'w, 'd>: executor::raw::App<'d>,
 {
     pub fn wait(&mut self) -> Result<(), WaitError> {
         let handle = self.handle;
-        fibers::TEST
+        turn::TEST
             .try_run(self.app, handle.wait_active())
             .map_err(WaitError::Drive)?
             .map_err(WaitError::Connector)

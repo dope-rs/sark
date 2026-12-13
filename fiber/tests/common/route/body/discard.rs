@@ -13,9 +13,7 @@ pub struct UpReq {
 #[sark_fiber::handler]
 #[max_body(16 * 1024 * 1024)]
 pub(crate) fn up(req: UpReq) -> Reply {
-    let mut body = Vec::new();
-    body.extend_from_slice(req.payload.len().to_string().as_bytes());
-    Reply::ok(body)
+    Reply::ok(req.payload.len().to_string().into_bytes())
 }
 
 sark_fiber::define_route! {

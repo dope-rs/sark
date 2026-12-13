@@ -8,11 +8,13 @@ use dope_quic::{
     stream::RecvBuffer,
 };
 use dope_test::harness::peer::{self, udp::Socket};
-use sark_core::life::Event;
-use sark_h3::manifold::{self, Phase, server};
+use sark_h3::manifold::{
+    self, Phase,
+    server::{self, run},
+};
 
 use crate::common::h3::{
-    Client,
+    Client, Host,
     proof::{DIALER, Dispatch, Failure, LISTENER, Shared},
 };
 
@@ -22,15 +24,15 @@ use crate::common::h3::{
 #[coordinate]
 pub(crate) struct Native<'a, 'd, A, O>
 where
-    A: server::raw::Application<'d, LISTENER>,
+    A: run::Application<'d, LISTENER>,
     O: server::Mode<'d, LISTENER>,
 {
     #[pin]
     #[app(control)]
-    pub(crate) client: endpoint::Endpoint<'d, DIALER, Client<'a>>,
+    pub(crate) client: Host<'d, DIALER, Client<'a>>,
     #[pin]
     #[app(control)]
-    pub(crate) server: endpoint::Endpoint<
+    pub(crate) server: Host<
         'd,
         LISTENER,
         server::Handler<'d, A, O>,
@@ -53,7 +55,7 @@ where
 
 impl<'a, 'd, A, O> Native<'a, 'd, A, O>
 where
-    A: server::raw::Application<'d, LISTENER>,
+    A: run::Application<'d, LISTENER>,
     O: server::Mode<'d, LISTENER>,
 {
     fn coordinate(mut this: native_coord::Fields<'_, 'a, 'd, A, O>) -> control::Flow {
@@ -111,53 +113,65 @@ where
             .server
             .sole()
             .ok_or_else(|| Failure::Scenario("same server connection missing".to_owned()))?;
-        if *this.phase == 1
-            && this.proof.read()?.trace.events.iter().any(
-                |event| matches!(event, Event::ExchangeRetired(exchange) if exchange.stream() == stream),
-            )
-        {
+        if *this.phase == 1 && this.proof.read()?.facts.rows[0].order.retired.is_some() {
             this.server.connections(now).run(server, |conn| {
-                    let (state, mut quic) = conn.map_err(Failure::Access)?;
-                    assert!(matches!(state.phase(&mut quic, stream).map_err(Failure::Receive)?, Phase::Missing));
-                    let recv = quic.registry().resolve_recv(stream).map_err(Failure::Stream)?;
-                    assert!(!quic.registry().is_recv_eof(recv), "request FIN was not sent");
-                    Ok::<_, Failure>(())
-                },
-            )?;
+                let (state, mut quic) = conn.map_err(Failure::Access)?;
+                assert!(matches!(
+                    state.phase(&mut quic, stream).map_err(Failure::Receive)?,
+                    Phase::Missing
+                ));
+                let recv = quic
+                    .registry()
+                    .resolve_recv(stream)
+                    .map_err(Failure::Stream)?;
+                assert!(
+                    !quic.registry().is_recv_eof(recv),
+                    "request FIN was not sent"
+                );
+                Ok::<_, Failure>(())
+            })?;
             this.client.connections(now).run(client, |conn| {
-                    let (link, mut quic) = conn.map_err(Failure::Access)?;
-                    assert!(quic.view().try_stopped(stream).map_err(Failure::Stream)?.is_none());
-                    let (id, data) = this.proof.write()?.tail(0)?.ok_or_else(|| {
-                        Failure::Scenario("unsent tail missing".to_owned())
-                    })?;
-                    link.h3.send().data(id, data.bytes, data.end()).map_err(Failure::Send)?;
-                    link.h3.egress().settle_scope(&mut quic).map_err(Failure::Flush)?;
-                    Ok::<_, Failure>(())
-                },
-            )?;
+                let (link, mut quic) = conn.map_err(Failure::Access)?;
+                assert!(
+                    quic.view()
+                        .try_stopped(stream)
+                        .map_err(Failure::Stream)?
+                        .is_none()
+                );
+                link.try_send(this.proof, &mut quic, Dispatch::Tail(0))
+            })?;
             *this.phase = 2;
         } else if *this.phase == 2 {
             let eof = this.server.connections(now).run(server, |conn| {
-                    let (state, mut quic) = conn.map_err(Failure::Access)?;
-                    assert!(!quic.view().output().lifecycle.state.is_closing(), "late DATA closed the connection");
-                    let recv = quic.registry().resolve_recv(stream).map_err(Failure::Stream)?;
-                    if !quic.registry().is_recv_eof(recv) || quic.view().has_events() {
-                        return Ok(false);
-                    }
-                    assert!(matches!(state.phase(&mut quic, stream).map_err(Failure::Receive)?, Phase::Missing));
-                    if let Some(handle) = quic.registry().handle(stream) {
-                        let released = handle.try_release(&mut quic)
-                            .map_err(|error| Failure::Receive(manifold::Error::Stale(error)))?;
-                        assert!(
-                            matches!(released, resident::Release::Vacant),
-                            "request EOF binding: unbound={}, slot={:?}",
-                            matches!(released, resident::Release::Unbound),
-                            released.slot(),
-                        );
-                    }
-                    Ok::<_, Failure>(true)
-                },
-            )?;
+                let (state, mut quic) = conn.map_err(Failure::Access)?;
+                assert!(
+                    !quic.view().output().lifecycle.state.is_closing(),
+                    "late DATA closed the connection"
+                );
+                let recv = quic
+                    .registry()
+                    .resolve_recv(stream)
+                    .map_err(Failure::Stream)?;
+                if !quic.registry().is_recv_eof(recv) || quic.view().has_events() {
+                    return Ok(false);
+                }
+                assert!(matches!(
+                    state.phase(&mut quic, stream).map_err(Failure::Receive)?,
+                    Phase::Missing
+                ));
+                if let Some(handle) = quic.registry().handle(stream) {
+                    let released = handle
+                        .try_release(&mut quic)
+                        .map_err(|error| Failure::Receive(manifold::Error::Stale(error)))?;
+                    assert!(
+                        matches!(released, resident::Release::Vacant),
+                        "request EOF binding: unbound={}, slot={:?}",
+                        matches!(released, resident::Release::Unbound),
+                        released.slot(),
+                    );
+                }
+                Ok::<_, Failure>(true)
+            })?;
             if eof {
                 *this.delivered = true;
                 this.client.connections(now).run(client, |conn| {

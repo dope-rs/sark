@@ -1,14 +1,15 @@
 use common::client::runtime::{cases::Flavor, origins, peer, peer::Conn, pools};
 use dope::core::executor::drive;
+use dope_fiber::session::Drive as _;
 use dope_test::harness::peer::AcceptScript;
 pub mod common;
 
-use std::time::Duration;
+use std::{assert_matches, time::Duration};
 
 use common::client::response::Pending;
 use common::client::{Sockets, config::FLAVORS, retry::AGGRESSIVE, runtime::cases::Request};
-use dope::core::executor::task::time::budget;
 use dope_fiber::reply::usage::{Capacity, Resource};
+use dope_fiber::task::time::budget::Elapsed;
 use o3::buffer::{hold, raw::Chunks as _, storage::provided::account};
 use sark_client::config::{Config, Stage};
 use sark_client::{Error, Failure, Safety, exchange::capacity, exchange::timeout, protocol};
@@ -16,14 +17,15 @@ use sark_http::method::Method;
 
 #[test]
 fn response_at_cap_succeeds() -> Result<(), peer::Run> {
-    peer::Reply::body("", b"Hello, World!", |addr| {
+    let body = b"Hello, World!";
+    peer::Reply::body("", body, |addr| {
         for flavor in FLAVORS {
-            let config = Config::new(addr.to_string()).wire_limit("Hello, World!".len());
+            let config = Config::new(addr.to_string()).wire_limit(body.len());
             Request::get(flavor, addr, config, "/")
                 .run(|result| {
                     let response = result.expect("HTTP response");
                     assert_eq!(response.status().as_u16(), 200);
-                    assert!(response.chunks().flatten().eq(b"Hello, World!"));
+                    assert!(response.chunks().flatten().eq(body));
                 })
                 .expect("drive request fixture");
         }
@@ -31,73 +33,53 @@ fn response_at_cap_succeeds() -> Result<(), peer::Run> {
 }
 
 #[test]
-fn response_over_cap_errors() -> Result<(), peer::Run> {
-    peer::Reply::body("", &[b'x'; 4096], |addr| {
-        for flavor in FLAVORS {
-            let config = Config::new(addr.to_string()).wire_limit(1024);
-            Request::get(flavor, addr, config, "/")
-                .run(|outcome| {
-                    let error = outcome.err().expect("over-cap response must fail");
-                    assert!(matches!(
-                        error.cause(),
-                        Error::Protocol(protocol::Error::BodyLimit)
-                    ));
-                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                })
-                .expect("drive request fixture");
-        }
-    })
-}
+fn response_limits() -> Result<(), peer::Run> {
+    enum Limit {
+        Wire,
+        Delivery,
+        Ingress,
+    }
 
-#[test]
-fn queue_limit_at_delivery() -> Result<(), peer::Run> {
     peer::Reply::body("", &[b'x'; 4096], |addr| {
         for flavor in FLAVORS {
-            let config = Config::new(addr.to_string())
-                .wire_limit(4096)
-                .queue_bytes(64);
-            Request::get(flavor, addr, config, "/")
-                .run(|outcome| {
-                    let error = outcome.err().expect("response queue must reject an oversized live reply");
-                    assert!(matches!(
-                        error.cause(),
-                        Error::Capacity(capacity::Error::ResponseCapacity(Capacity::Limit {
-                            resource: Resource::Bytes,
-                            limit: 64,
-                            ..
-                        }))
-                    ));
-                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                })
-                .expect("drive request fixture");
-        }
-    })
-}
-
-#[test]
-fn wire_memory_at_ingress() -> Result<(), peer::Run> {
-    peer::Reply::body("", &[b'x'; 4096], |addr| {
-        for flavor in FLAVORS {
-            let config = Config::new(addr.to_string())
-                .wire_limit(4096)
-                .wire_memory(256)
-                .queue_bytes(8192);
-            Request::get(flavor, addr, config, "/")
-                .run(|outcome| {
-                    let error = outcome.err().expect("response ingress must honor its resident capacity");
-                    let budget = match error.cause() {
-                        Error::Protocol(protocol::Error::Retention(hold::Error::Account(
-                            account::Cause::Budget(budget),
-                        ))) => Some(budget),
-                        _ => None,
-                    }
-                    .expect("response retention must report its exact budget failure");
-                    let (need, spare) = budget.into_parts();
-                    assert!(need.get() > 256);
-                    assert!(spare <= 256);
-                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                })
-                .expect("drive request fixture");
+            for limit in [Limit::Wire, Limit::Delivery, Limit::Ingress] {
+                let config = Config::new(addr.to_string());
+                let config = match limit {
+                    Limit::Wire => config.wire_limit(1024),
+                    Limit::Delivery => config.wire_limit(4096).queue_bytes(64),
+                    Limit::Ingress => config.wire_limit(4096).wire_memory(256).queue_bytes(8192),
+                };
+                Request::get(flavor, addr, config, "/")
+                    .run(|outcome| {
+                        let error = outcome.err().expect("oversized response");
+                        assert_eq!(error.safety(), Safety::PossiblyCommitted);
+                        let cause = error.cause();
+                        match limit {
+                            Limit::Wire => {
+                                assert_matches!(cause, Error::Protocol(protocol::Error::BodyLimit))
+                            }
+                            Limit::Delivery => assert_matches!(
+                                cause,
+                                Error::Capacity(capacity::Error::ResponseCapacity(
+                                    Capacity::Limit {
+                                        resource: Resource::Bytes,
+                                        limit: 64,
+                                        ..
+                                    }
+                                ))
+                            ),
+                            Limit::Ingress => assert_matches!(cause,
+                                Error::Protocol(protocol::Error::Retention(hold::Error::Account(
+                                    account::Cause::Budget(budget)
+                                ))) if {
+                                    let (need, spare) = budget.into_parts();
+                                    need.get() > 256 && spare <= 256
+                                }
+                            ),
+                        }
+                    })
+                    .expect("drive request fixture");
+            }
         }
     })
 }
@@ -148,7 +130,7 @@ fn staging_ceiling_closes() {
                                     ).await;
                                     Pending::staging(response.map_err(Failure::widen), checked).await;
                                 }));
-                                std::assert_matches!(result, Err(drive::Error::Shutdown));
+                                assert_matches!(result, Err(drive::Error::Shutdown));
 
                             },
                             &mut Sockets,
@@ -166,7 +148,7 @@ fn staging_ceiling_closes() {
                                     ).await;
                                     Pending::staging(response, checked).await;
                                 }));
-                                std::assert_matches!(result, Err(drive::Error::Shutdown));
+                                assert_matches!(result, Err(drive::Error::Shutdown));
 
                             },
                             &mut Sockets,
@@ -188,27 +170,18 @@ fn timeout_retry() {
     let short = Duration::from_millis(50);
     let long = Duration::from_secs(3);
     for flavor in FLAVORS {
-        for (post, total, head) in [
-            (false, long, short),
-            (false, short, long),
-            (true, long, short),
+        for (method, wire, total, head, elapsed) in [
+            (Method::GET, "GET", long, short, None),
+            (Method::GET, "GET", short, long, Some(Elapsed::Budget)),
+            (Method::POST, "POST", long, short, Some(Elapsed::Limit)),
         ] {
-            let retry = !post && head < total;
-            let elapsed = if head < total {
-                budget::Elapsed::Limit
-            } else {
-                budget::Elapsed::Budget
-            };
             AcceptScript::with(
                 move |acceptor| {
                     let accepted = acceptor.accept()?;
                     let mut first = peer::Conn::new(&accepted);
-                    assert_eq!(
-                        first.try_request()?.expect("first request").method(),
-                        if post { "POST" } else { "GET" }
-                    );
+                    assert_eq!(first.try_request()?.expect("first request").method(), wire);
                     first.closed()?;
-                    if retry {
+                    if elapsed.is_none() {
                         let accepted = acceptor.accept()?;
                         let mut second = peer::Conn::new(&accepted);
                         assert_eq!(second.try_request()?.expect("retried get").method(), "GET");
@@ -225,21 +198,17 @@ fn timeout_retry() {
                         .retry(AGGRESSIVE)
                         .timeout(total)
                         .limit(Stage::Head, head);
-                    let method = if post { Method::POST } else { Method::GET };
                     Request::new(flavor, addr, config, method, "/", &[], &[])
                         .run(|outcome| {
-                            if retry {
-                                assert_eq!(
-                                    outcome.expect("retried response").status().as_u16(),
-                                    200
-                                );
-                            } else {
+                            if let Some(elapsed) = elapsed {
                                 let failure = outcome.err().expect("terminal timeout");
                                 assert!(matches!(failure.cause(), Error::Timeout(error)
                                     if error.phase() == timeout::Phase::Head
                                         && error.elapsed() == elapsed));
                                 assert_eq!(failure.attempt(), 1);
                                 assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                            } else {
+                                assert_eq!(outcome.expect("retry").status().as_u16(), 200);
                             }
                         })
                         .expect("drive request fixture");

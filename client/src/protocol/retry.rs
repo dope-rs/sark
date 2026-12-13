@@ -1,12 +1,12 @@
 use std::{num::NonZero, time};
 
 use dope::core::driver::result::SubmitCause;
-use dope::core::executor::task::time::budget;
 use dope::manifold::client::attempt;
 use dope::manifold::client::close::LocalOrigin;
 use dope::manifold::client::conn::Transmit;
 use dope::manifold::client::port::error::Open;
 use dope::manifold::network::conn::event;
+use dope_fiber::task::time::budget;
 use sark_http::method::Method;
 
 use crate::{Error, Failure, Safety, conn::connect, exchange::timeout};
@@ -25,11 +25,11 @@ impl Class {
             Error::Transport(crate::conn::Error::Park(event::ParkError::Submit(error)))
             | Error::Connect(connect::Error::Attempt(attempt::ConnectFault::Transport(
                 event::ConnectError::Admission(error),
-            ))) if error.cause() == SubmitCause::IdentityExhausted => Self::Never,
+            ))) if error.cause() != SubmitCause::Full => Self::Never,
             Error::Transport(crate::conn::Error::Transmit {
                 error: Transmit::Rejected(failure),
                 ..
-            }) if failure.into_error().cause() == SubmitCause::IdentityExhausted => Self::Never,
+            }) if failure.into_error().cause() != SubmitCause::Full => Self::Never,
             Error::Transport(error) => match error.kind() {
                 crate::conn::Kind::RemoteEof
                 | crate::conn::Kind::Receive

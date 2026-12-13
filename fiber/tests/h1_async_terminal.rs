@@ -1,4 +1,3 @@
-use dope_test::harness::Executor;
 use dope::core::{
     Errno,
     dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
@@ -6,18 +5,19 @@ use dope::core::{
     executor::session::PROPAGATE,
     io::event::net::accept,
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
 use sark_fiber::server::Place;
 pub mod common;
 
 use o3::base::Either;
-use std::{cell::Cell, convert::Infallible, time::Duration};
+use std::{cell::Cell, convert::Infallible, env::consts, time::Duration};
 
 use common::{
     h1::terminal::{__W, App, CASES},
     server::{
         self, HTTP_LISTENER_ID, Plan,
-        accept::{Listener as _, Listeners},
+        accept::{Fault as _, Listeners},
         peer::Endpoint as _,
     },
 };
@@ -75,7 +75,6 @@ fn terminal_stops_pipeline() {
 }
 
 #[test]
-#[ignore = "requires Linux native listener shutdown"]
 fn accept_failure_finishes() {
     use std::{net::SocketAddr, os::fd::AsFd as _};
 
@@ -83,31 +82,22 @@ fn accept_failure_finishes() {
         core::{
             Backend,
             client::provider,
-            dope_sys::io::{
-                file::Dir,
-                socket::{How, Socket as _},
+            dope_sys::{
+                io::socket::{How, Socket as _},
+                thread,
             },
             io::socket::Listener,
-            platform::thread,
         },
         manifold::network::listener::{AcceptError, ExecutionError},
         runtime::process::{self, control},
     };
     use dope_test::harness::{GUARD, scenario::process::Deadline};
 
-    assert_eq!(
-        std::env::consts::OS,
-        "linux",
-        "listener shutdown requires Linux"
-    );
+    if consts::OS != "linux" {
+        return;
+    }
     let listener = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
-    let fault = {
-        let mut fds = Dir::<Backend>::open::<Errno>(c"/proc/self/fd").expect("process descriptors");
-        fds.entries()
-            .1
-            .try_dup(listener.local_addr())
-            .expect("fault descriptor")
-    };
+    let fault = listener.try_dup().expect("fault descriptor");
     let plan = Plan::new(listener.local_addr(), Duration::from_secs(10)).build();
     Deadline::with(GUARD, |_| {
         let (main, worker) = control::Main::try_pair().expect("worker lifecycle");
@@ -148,17 +138,13 @@ fn accept_failure_finishes() {
 }
 
 #[test]
-#[ignore = "requires Linux native listener shutdown"]
 fn observes_both_listeners() {
     use std::{net::SocketAddr, ops::ControlFlow, os::fd::AsFd as _};
 
     use common::h2::{server::CONFIG, tls};
-    use dope::core::dope_sys::io::{
-        file::Dir,
-        socket::{How, Socket as _},
-    };
-    use dope::core::driver::route::{FrameworkTag, kind};
-    use dope::core::executor::task::{PollFn, Race};
+    use dope::core::dope_sys::io::socket::{How, Socket as _};
+    use dope_fiber::session::Drive as _;
+    use dope_fiber::task::{PollFn, Race};
 
     use dope::core::Backend;
     use dope::core::io::socket::Listener;
@@ -168,29 +154,26 @@ fn observes_both_listeners() {
     use dope::manifold::timing::interval::Interval;
     use dope::runtime::random::HashState;
     use dope_test::harness::{GUARD, scenario::process::Deadline};
-    use o3::base::cell::region::Token;
+    use o3::base::cell::region::Seed;
     use sark_core::life::mode::Disabled;
     use sark_h1::server::run::Root;
     use sark_h2::server::runtime;
     use sark_http::field::date;
 
-    assert_eq!(std::env::consts::OS, "linux");
+    if consts::OS != "linux" {
+        return;
+    }
     for selected in 0..2 {
         Deadline::with(GUARD, |_| {
             let first =
                 Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("first listener");
             let second =
                 Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("second listener");
-            let address = if selected == 0 {
-                first.local_addr()
-            } else {
-                second.local_addr()
-            };
-            let mut fault = Some({
-                let mut fds =
-                    Dir::<Backend>::open::<Errno>(c"/proc/self/fd").expect("process descriptors");
-                fds.entries().1.try_dup(address).expect("fault descriptor")
-            });
+            let mut fault = Some(
+                [&first, &second][selected]
+                    .try_dup()
+                    .expect("fault descriptor"),
+            );
             let first = Plan::new(first.local_addr(), Duration::from_secs(10))
                 .build()
                 .with_bound(first);
@@ -207,7 +190,7 @@ fn observes_both_listeners() {
 
             let clock = date::Clock::new().expect("Date clock");
             let layout = first.layout(&(&first, &second)).expect("combined claims");
-            let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+            let mut reports = Plan::reports(layout);
             let calls = Cell::new(0);
             let state = __W(&calls);
             Executor((), layout)
@@ -217,8 +200,10 @@ fn observes_both_listeners() {
                     let mut h1_watch = Watch::new();
                     let mut h2_watch = Watch::new();
                     let expected = AcceptError::Completion(FAILURE);
-                    Token::scope(|h1_brand| {
-                        Token::scope(|h2_brand| {
+                    Seed::scope(&mut (), |seed, ()| {
+                        let h1_brand = seed.token();
+                        Seed::scope(&mut (), |seed, ()| {
+                            let h2_brand = seed.token();
                             let driver = session.driver();
                             let (install, deadline) = first.into_install(wire::Identity);
                             let hash = HashState::new(driver, Domain::for_listener(0));
@@ -271,7 +256,7 @@ fn observes_both_listeners() {
                             });
                             let done =
                                 PROPAGATE.run(session, Listeners::new(first, second), (), |app| {
-                                    app.drive_until((), Race::new(h1_wait, h2_wait))
+                                    app.drive_until((), app.bind(Race::new(h1_wait, h2_wait)))
                                 });
                             let result = done
                                 .as_ref()

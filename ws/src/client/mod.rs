@@ -3,17 +3,13 @@ use std::{num, task};
 use dope::core::Errno;
 use dope::core::client;
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::executor::task::{
-    Fiber,
-    context::PollCall,
-    wait::{self, Waiter},
-};
 use dope::manifold::app::receive;
 use dope::manifold::client::{close, conn, conn::open, deadline};
 use dope::manifold::network::conn::egress::metadata::batch;
 use dope::manifold::network::conn::egress::reserve::exact;
 use dope::manifold::network::conn::event;
 use dope::net::link::egress::{self, lane, load};
+use dope_fiber::task::{Fiber, context::PollCall, wait, wait::Waiter};
 use o3::{
     alloc,
     base::cell::region,

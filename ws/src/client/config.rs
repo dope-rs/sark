@@ -1,6 +1,6 @@
 use std::{borrow::Cow, num};
 
-use o3::{alloc, base::time::Positive};
+use o3::{alloc::Global, base::time::Positive};
 use sark_http::{field, uri::target};
 
 use crate::client::{self, headers};
@@ -87,7 +87,8 @@ impl Config {
         let header = headers::Field::new(name.into(), value.into())?
             .try_owned()
             .map_err(|cause| client::Error::Allocation(cause.into()))?;
-        alloc::VecExt::try_reserve(&mut self.handshake.headers, 1)
+        Global
+            .try_reserve(&mut self.handshake.headers, 1)
             .map_err(client::Error::Allocation)?;
         self.handshake.headers.push(header);
         Ok(self)

@@ -1,257 +1,166 @@
-use std::mem;
+pub mod common;
 
+use common::protocol::{Payload as _, SPLIT_TEXT, TEXT_PREFIX, TEXT_SUFFIX};
 use dope_test::alloc::Tracker;
 use o3::alloc;
-use sark_ws::{fragment, inbound};
+use sark_ws::{
+    fragment::{Message, Utf8},
+    inbound::{ClientPeer, Decode, Event, Fault, Inbound, Peer, Prepared, ServerPeer},
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-pub mod common;
-
-use common::protocol::{self, Prepare as _};
-
 #[test]
 fn pending_size() {
+    assert_eq!(size_of::<Inbound<ClientPeer>>(), size_of::<[usize; 6]>());
+}
+
+#[test]
+fn oversized_control() {
+    control::<ClientPeer>(&[0x89, 0xfe, 0, 126, 1, 2, 3, 4]);
+    control::<ServerPeer>(&[0x89, 0x7e, 0, 126]);
+}
+
+fn control<P: Peer>(head: &[u8]) {
+    let mut input = Inbound::<P>::new(usize::MAX);
     assert_eq!(
-        mem::size_of::<inbound::Inbound<inbound::ClientPeer>>(),
-        6 * mem::size_of::<usize>()
+        input.decode(head, usize::MAX).err(),
+        Some(Fault::Control {
+            fin: true,
+            length: 126
+        })
     );
 }
 
 #[test]
-fn client_ctl() {
-    let mut input = inbound::Inbound::<inbound::ClientPeer>::new(usize::MAX);
-    let head = [0x89, 0xfe, 0x00, 0x7e, 1, 2, 3, 4];
-    assert!(matches!(
-        input.decode(&head, usize::MAX),
-        Err(inbound::Fault::Control {
-            fin: true,
-            length: 126
-        })
-    ));
-}
-
-#[test]
-fn server_ctl() {
-    let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
-    let head = [0x89, 0x7e, 0x00, 0x7e];
-    assert!(matches!(
-        input.decode(&head, usize::MAX),
-        Err(inbound::Fault::Control {
-            fin: true,
-            length: 126
-        })
-    ));
-}
-
-#[test]
 fn pending_work() {
-    let mut input = inbound::Inbound::<inbound::ClientPeer>::new(usize::MAX);
+    let mut input = Inbound::<ClientPeer>::new(usize::MAX);
     let head = [0x82, 0xfe, 0x01, 0x00, 1, 2, 3, 4];
-    let (more, alloc) = Tracker::usage(|| {
-        matches!(
+    Tracker::no_alloc(|| {
+        assert!(matches!(
             input.decode(&head, usize::MAX),
-            Ok(inbound::Decode::NeedMore)
-        )
+            Ok(Decode::NeedMore)
+        ));
     });
-    assert!(more);
-    assert_eq!(alloc, (0, 0));
     assert!(matches!(
         input.decode(&[0xff, 0xff], usize::MAX),
-        Ok(inbound::Decode::NeedMore)
+        Ok(Decode::NeedMore)
     ));
 }
 
 #[test]
 fn direct_borrow() {
-    let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
-    let wire = [0x81, 2, b'o', b'k'];
-    let want = wire[2..].as_ptr();
-    let ready = match input.try_prepare(&wire) {
-        Ok(Some(inbound::Prepared::Message(ready))) => Some(ready),
-        _ => None,
-    }
-    .expect("data frame cannot require a reply");
-    let data = match ready.commit() {
-        fragment::Message::WholeText(data) => Some(data),
-        _ => None,
-    }
-    .expect("complete text must remain direct");
-    assert_eq!(data.as_ptr(), want);
+    let mut input = Inbound::<ServerPeer>::new(usize::MAX);
+    let wire = b"\x81\x02ok";
+    let Some(Prepared::Message(ready)) = wire.try_prepare(&mut input).expect("frame") else {
+        panic!("message");
+    };
+    assert!(matches!(
+        ready.commit(),
+        Message::WholeText(data) if data.as_ptr() == wire[2..].as_ptr()
+    ));
 }
 
 #[test]
-fn ping_retry() -> Result<(), &'static str> {
-    let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
-    let wire = [0x89, 2, b'o', b'k'];
-    let Some(inbound::Prepared::Required(_)) =
-        input.try_prepare(&wire).map_err(|_| "ping admission")?
-    else {
-        return Err("ping kind");
-    };
-    if input.required() != Some(wire.len()) {
-        return Err("ping pending");
+fn reply_retry() {
+    for wire in [b"\x89\x02ok".as_slice(), b"\x88\x05\x03\xe8bye"] {
+        let mut input = Inbound::<ServerPeer>::new(usize::MAX);
+        assert!(matches!(
+            wire.try_prepare(&mut input),
+            Ok(Some(Prepared::Required(_)))
+        ));
+        assert_eq!(input.required(), Some(wire.len()));
+        let Some(Prepared::Required(reply)) = wire.try_prepare(&mut input).expect("retry") else {
+            panic!("reply");
+        };
+        match (wire[0], reply.commit()) {
+            (0x89, Event::Ping(b"ok")) => {}
+            (0x88, Event::Close(close)) => {
+                assert_eq!((close.code(), close.reason()), (Some(1000), "bye"));
+            }
+            _ => panic!("event"),
+        }
+        assert_eq!(input.required(), None);
     }
-    let Some(inbound::Prepared::Required(need)) =
-        input.try_prepare(&wire).map_err(|_| "ping retry")?
-    else {
-        return Err("ping retry kind");
-    };
-    if !matches!(need.commit(), inbound::Event::Ping(b"ok")) || input.required().is_some() {
-        return Err("ping commit");
-    }
-    Ok(())
-}
-
-#[test]
-fn close_retry() -> Result<(), &'static str> {
-    let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
-    let wire = [0x88, 5, 0x03, 0xe8, b'b', b'y', b'e'];
-    let Some(inbound::Prepared::Required(_)) =
-        input.try_prepare(&wire).map_err(|_| "close admission")?
-    else {
-        return Err("close kind");
-    };
-    if input.required() != Some(wire.len()) {
-        return Err("close pending");
-    }
-    let Some(inbound::Prepared::Required(need)) =
-        input.try_prepare(&wire).map_err(|_| "close retry")?
-    else {
-        return Err("close retry kind");
-    };
-    let inbound::Event::Close(close) = need.commit() else {
-        return Err("close event");
-    };
-    if close.code() != Some(1000) || close.reason() != "bye" || input.required().is_some() {
-        return Err("close commit");
-    }
-    Ok(())
 }
 
 #[test]
 fn split_text() {
-    for (first, last, expected) in protocol::SPLIT_TEXT {
-        let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
-        let ready = match input.try_prepare(first) {
-            Ok(Some(inbound::Prepared::Fragment(ready))) => Some(ready),
-            _ => None,
-        }
-        .expect("text fragment cannot require a reply");
-        ready.commit();
-
-        let Ok(expected) = expected else {
-            assert_eq!(
-                input.try_prepare(last).err(),
-                expected.err().map(inbound::Fault::Text)
-            );
-            continue;
+    for (first, last, expected) in SPLIT_TEXT {
+        let mut input = Inbound::<ServerPeer>::new(usize::MAX);
+        let Some(Prepared::Fragment(part)) = first.try_prepare(&mut input).expect("start") else {
+            panic!("fragment");
         };
-        drop(input.try_prepare(last));
-        let ready = match input.try_prepare(last) {
-            Ok(Some(inbound::Prepared::Message(ready))) => Some(ready),
-            _ => None,
-        }
-        .expect("continuation cannot require a reply");
-        let text = match ready.commit() {
-            fragment::Message::JoinedText(text) => Some(text),
-            _ => None,
-        }
-        .expect("final text must assemble");
-        assert_eq!(text, expected);
-    }
-}
-
-#[test]
-fn bad_text() {
-    let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
-    let first = [0x01, 1, b'a'];
-    let ready = match input.try_prepare(&first) {
-        Ok(Some(inbound::Prepared::Fragment(ready))) => Some(ready),
-        _ => None,
-    }
-    .expect("text fragment cannot require a reply");
-    ready.commit();
-
-    let bad = [0x80, 1, 0xff];
-    for pass in 0..2 {
-        let frame = match input
-            .decode(&bad, usize::MAX)
-            .expect("invalid continuation retry must decode")
-        {
-            inbound::Decode::Ready(frame) => Some(frame),
-            inbound::Decode::NeedMore => None,
-        }
-        .expect("invalid continuation retry must be admitted for validation");
-        let range = frame.range();
-        let error = (frame.prepare(&bad[range])).err().expect("invalid continuation retry must be rejected");
-        assert!(
-            error
-                == inbound::Fault::Text(fragment::Utf8 {
-                    valid: 1,
-                    error: Some(1),
-                }),
-            "retry {pass}"
-        );
+        part.commit();
+        let expected = match expected {
+            Ok(text) => text,
+            Err(error) => {
+                assert_eq!(last.try_prepare(&mut input).err(), Some(Fault::Text(error)));
+                continue;
+            }
+        };
+        assert!(matches!(
+            last.try_prepare(&mut input),
+            Ok(Some(Prepared::Message(_)))
+        ));
+        let Some(Prepared::Message(done)) = last.try_prepare(&mut input).expect("retry") else {
+            panic!("message");
+        };
+        assert!(matches!(done.commit(), Message::JoinedText(text) if text == expected));
     }
 }
 
 #[test]
 fn invalid_split_tail() {
-    use inbound::{Decode, Fault, Inbound, Prepared, ServerPeer};
-    let mut input = Inbound::<ServerPeer>::new(usize::MAX);
-    let first = match input.try_prepare(&[0x01, 1, 0xe2]).expect("frame") {
-        Some(Prepared::Fragment(first)) => Some(first),
-        _ => None,
+    for (head, tail, valid, attempts) in [(b'a', 0xff, 1, 2), (0xe2, b'A', 0, 1)] {
+        let mut input = Inbound::<ServerPeer>::new(usize::MAX);
+        let first = [0x01, 1, head];
+        let Some(Prepared::Fragment(part)) = first.try_prepare(&mut input).expect("start") else {
+            panic!("fragment");
+        };
+        part.commit();
+        let wire = [0x80, 1, tail];
+        let error = Fault::Text(Utf8 {
+            valid,
+            error: Some(1),
+        });
+        for _ in 0..attempts {
+            let Decode::Ready(frame) = input.decode(&wire, usize::MAX).expect("decode") else {
+                panic!("frame");
+            };
+            let range = frame.range();
+            assert_eq!(frame.prepare(&wire[range]).err(), Some(error));
+        }
     }
-    .expect("text");
-    first.commit();
-    let last = match input.decode(&[0x80, 1, b'A'], usize::MAX).expect("frame") {
-        Decode::Ready(last) => Some(last),
-        Decode::NeedMore => None,
-    }
-    .expect("frame");
-    let error = fragment::Utf8 {
-        valid: 0,
-        error: Some(1),
-    };
-    assert_eq!(last.prepare(b"A").err(), Some(Fault::Text(error)));
 }
 
 #[test]
 fn fragment_retry() {
-    use common::protocol::{TEXT_PREFIX, TEXT_SUFFIX};
-
-    let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
-    let error = inbound::Fault::Allocation(alloc::Error::Exhausted);
-    assert_eq!(
-        Tracker::fail_after(0, || input.try_prepare(TEXT_PREFIX)).err(),
-        Some(error),
-    );
+    let mut input = Inbound::<ServerPeer>::new(usize::MAX);
+    let error = Fault::Allocation(alloc::Error::Exhausted);
     assert_eq!(error.close_code(), 1011);
-    let first = match input.try_prepare(TEXT_PREFIX).expect("retry") {
-        Some(inbound::Prepared::Fragment(first)) => Some(first),
-        _ => None,
+    for (finale, wire) in [(false, TEXT_PREFIX), (true, TEXT_SUFFIX)] {
+        assert_eq!(
+            Tracker::fail_after(0, || wire.try_prepare(&mut input)).err(),
+            Some(error)
+        );
+        if finale {
+            assert!(matches!(
+                wire.try_prepare(&mut input),
+                Ok(Some(Prepared::Message(_)))
+            ));
+        }
+        let ready = wire.try_prepare(&mut input).expect("retry");
+        match (finale, ready) {
+            (false, Some(Prepared::Fragment(first))) => {
+                Tracker::no_alloc(|| first.commit());
+            }
+            (true, Some(Prepared::Message(last))) => {
+                let event = Tracker::no_alloc(|| last.commit());
+                assert!(matches!(event, Message::JoinedText(text) if text == "€abcdefghijklmnop"));
+            }
+            _ => panic!("fragment"),
+        }
     }
-    .expect("fragment");
-    Tracker::no_alloc(|| first.commit());
-
-    assert_eq!(
-        Tracker::fail_after(0, || input.try_prepare(TEXT_SUFFIX)).err(),
-        Some(error),
-    );
-    if let Err(error) = input.try_prepare(TEXT_SUFFIX) {
-        panic!("reserve without commit: {error:?}");
-    }
-    let last = match input.try_prepare(TEXT_SUFFIX).expect("retry") {
-        Some(inbound::Prepared::Message(last)) => Some(last),
-        _ => None,
-    }
-    .expect("message");
-    let event = Tracker::no_alloc(|| last.commit());
-    assert!(matches!(
-        event,
-        fragment::Message::JoinedText(text) if text == "€abcdefghijklmnop"
-    ));
 }

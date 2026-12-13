@@ -1,7 +1,7 @@
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use dope_test::{harness::Executor, reclaim::Events};
 use o3::buffer::resident::Domain;
 use std::pin::pin;
-use dope::core::executor::{Build as _, session::PROPAGATE};
 pub mod common;
 
 use std::{
@@ -13,7 +13,7 @@ use std::{
 };
 
 use common::h2::{
-    apps::H2TaskApp,
+    apps::{H2TaskApp, REFUSALS, REFUSE_BODY},
     events::{Credit, CreditLog, Faults, Log},
     facts::State,
     peer::Peer,
@@ -30,7 +30,7 @@ use dope::manifold::network::{
 use dope::manifold::timing;
 use dope::runtime::random::HashState;
 use dope_test::{alloc::Tracker, harness::server::Pair};
-use o3::base::cell::region::Token;
+use o3::base::cell::region::Seed;
 use sark_core::{
     life::{mode::Observed, session::report::On},
     manifold::stream::Boundary,
@@ -38,7 +38,6 @@ use sark_core::{
 use sark_h2::{
     conn::{self, event::Rejected},
     frame::numbers,
-    stream::Id,
 };
 use sark_http::field::metadata::{block::Validation, hpack::decode::Admission};
 
@@ -56,43 +55,41 @@ fn construction_owns_alloc() {
         .expect("calibration layout");
     let mut reports = Events::default();
     let allocs = Executor((), layout)
-        .try_run(
-            &mut reports,
-            |core, domain: &mut Domain, root| {
-                use dope::core::driver::{Binding, schedule::ready::task::owner};
-                let budget = domain
-                    .try_budget(0, root.split().1.split().1.rank::<0>())
-                    .expect("calibration budget");
-                let binding = Binding::new(
-                    core.driver_ref().timer(),
-                    owner::Capacity::from(plan.connections()),
-                );
-                let events = Cell::new(Vec::new());
-                let mut causes = Vec::new();
-                let (pending, _) = plan
-                    .tasks(1)
-                    .observe(Log(&events, &mut causes))
-                    .into_install::<wire::Identity, _>(wire::Identity);
-                Token::scope(|brand| {
-                    let handler = H2TaskApp::try_h2::<KeyTag<0>, wire::Identity, _, _>(
-                        brand,
-                        &server.state,
-                        sark_fiber::Config::new(1),
-                        pending,
-                        binding,
-                    )
-                    .expect("H2 calibration");
-                    let handler = pin!(handler);
-                    let seed = core.driver_ref().random_seed();
-                    Tracker::count(|| {
-                        Application::<KeyTag<0>>::connection(handler.as_ref(), seed, (), &budget)
-                            .map(drop)
-                            .expect("connection")
-                    })
-                    .1
+        .try_run(&mut reports, |core, domain: &mut Domain, root| {
+            use dope::core::driver::{Binding, schedule::ready::node::owner};
+            let budget = domain
+                .try_budget(0, root.split().1.split().1.rank::<0>())
+                .expect("calibration budget");
+            let binding = Binding::new(
+                core.driver_ref().timer(),
+                owner::Capacity::from(plan.connections()),
+            );
+            let events = Cell::new(Vec::new());
+            let mut causes = Vec::new();
+            let (pending, _) = plan
+                .tasks(1)
+                .observe(Log(&events, &mut causes))
+                .into_install::<wire::Identity, _>(wire::Identity);
+            Seed::scope(&mut (), |seed, ()| {
+                let brand = seed.token();
+                let handler = H2TaskApp::try_h2::<KeyTag<0>, wire::Identity, _, _>(
+                    brand,
+                    &server.state,
+                    sark_fiber::Config::new(1),
+                    pending,
+                    binding,
+                )
+                .expect("H2 calibration");
+                let handler = pin!(handler);
+                let seed = core.driver_ref().random_seed();
+                Tracker::count(|| {
+                    Application::<KeyTag<0>>::connection(handler.as_ref(), seed, (), &budget)
+                        .map(drop)
+                        .expect("connection")
                 })
-            },
-        )
+                .1
+            })
+        })
         .expect("calibration");
     reports.assert_empty();
     for (left, expected) in [(2, "Book(Exhausted)"), (1, "Tasks(Exhausted)")] {
@@ -113,7 +110,8 @@ fn construction_owns_alloc() {
                     let mut reports = Plan::reports(layout);
                     Executor(context, layout)
                         .try_run(&mut reports, |session, domains, root| {
-                            Token::scope(|brand| {
+                            Seed::scope(&mut (), |seed, ()| {
+                                let brand = seed.token();
                                 let driver = session.driver();
                                 {
                                     let watch = listener::Watch::new();
@@ -200,7 +198,8 @@ fn stream_failure_isolated() {
                 let mut causes = Vec::new();
                 Executor(context, layout)
                     .try_run(&mut reports, |session, domains, root| {
-                        Token::scope(|brand| {
+                        Seed::scope(&mut (), |seed, ()| {
+                            let brand = seed.token();
                             let driver = session.driver();
                             {
                                 let watch = listener::Watch::new();
@@ -257,89 +256,78 @@ fn stream_failure_isolated() {
                         .request(fields, Boundary::End)
                         .expect("request")
                 });
-                Peer::new(&mut socket, &mut client)
-                    .try_flush()
-                    .expect("flush");
-                let mut bodies = [Vec::new(), Vec::new()];
+                let mut peer = Peer::new(&mut socket, &mut client);
+                peer.try_flush().expect("flush");
+                let mut rest = [b"before-error".as_slice(), b"next"];
                 let mut headers = [false; 2];
                 let mut done = [false; 2];
                 let mut input = [0; 4096];
                 while !done.iter().all(|done| *done) {
-                    let read = socket.read(&mut input).expect("responses");
+                    let read = peer.socket.read(&mut input).expect("responses");
                     assert_ne!(read, 0, "connection remains open");
-                    let _ = client.ingress().ingest(&input[..read]).expect("ingress");
-                    while let Some(event) = Peer::try_event(&mut client).expect("decode input") {
-                        match event {
+                    let _ = peer
+                        .client
+                        .ingress()
+                        .ingest(&input[..read])
+                        .expect("ingress");
+                    while let Some(event) = Peer::try_event(peer.client).expect("decode input") {
+                        let (id, boundary) = match &event {
                             Event::Head {
                                 stream_id: id,
-                                head,
                                 boundary,
                                 ..
-                            } => {
-                                let slot = streams
-                                    .iter()
-                                    .position(|stream| *stream == id)
-                                    .expect("stream");
-                                headers[slot] = head
-                                    .fields()
-                                    .iter()
-                                    .any(|field| field.name == b":status" && field.value == b"200");
-                                if boundary == Boundary::End {
-                                    assert_eq!(slot, 1, "failed stream cannot end successfully");
-                                    done[slot] = true;
-                                }
                             }
-                            Event::Data {
+                            | Event::Data {
                                 stream_id: id,
-                                data,
                                 boundary,
-                            } => {
-                                let slot = streams
-                                    .iter()
-                                    .position(|stream| *stream == id)
-                                    .expect("stream");
-                                for part in data.chunks() {
-                                    bodies[slot].extend_from_slice(part);
-                                }
-                                if boundary == Boundary::End {
-                                    assert_eq!(slot, 1, "failed stream cannot end successfully");
-                                    done[slot] = true;
-                                }
-                            }
+                                ..
+                            } => (*id, *boundary),
                             Event::StreamReset {
                                 stream_id: id,
                                 error,
                                 ..
                             } => {
-                                assert_eq!(id, streams[0]);
-                                assert_eq!(error, numbers::ErrorCode::InternalError);
+                                assert_eq!(*id, streams[0]);
+                                assert_eq!(*error, numbers::ErrorCode::InternalError);
                                 assert!(!done[0], "one reset");
                                 done[0] = true;
+                                continue;
                             }
-                            event => assert!(
-                                !matches!(event, Event::GoAway { .. }),
-                                "sibling must survive"
-                            ),
+                            Event::GoAway { .. } => panic!("sibling must survive"),
+                            _ => continue,
+                        };
+                        let slot = streams
+                            .iter()
+                            .position(|stream| *stream == id)
+                            .expect("stream");
+                        if let Event::Head { head, .. } = event {
+                            headers[slot] = head
+                                .fields()
+                                .iter()
+                                .any(|field| field.name == b":status" && field.value == b"200");
+                        } else if let Event::Data { data, .. } = event {
+                            for part in data.chunks() {
+                                rest[slot] = rest[slot].strip_prefix(part).expect("body segment");
+                            }
+                        }
+                        if boundary == Boundary::End {
+                            assert_eq!(slot, 1, "failed stream cannot end successfully");
+                            done[slot] = true;
                         }
                     }
-                    Peer::new(&mut socket, &mut client)
-                        .try_flush()
-                        .expect("flush control");
+                    peer.try_flush().expect("flush control");
                 }
                 assert_eq!(headers, [true; 2]);
-                assert_eq!(bodies, [b"before-error".to_vec(), b"next".to_vec()]);
+                assert_eq!(rest, [b"".as_slice(); 2]);
                 let mut fields = Request::new(b"/later").try_headers().expect("HEAD fields");
                 fields[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"HEAD")));
-                let head = client
+                let head = peer
+                    .client
                     .egress()
                     .request(fields, Boundary::End)
                     .expect("HEAD");
-                Peer::new(&mut socket, &mut client)
-                    .try_flush()
-                    .expect("flush HEAD");
-                let (headers, body) = Peer::new(&mut socket, &mut client)
-                    .try_response(head)
-                    .expect("reused task slot");
+                peer.try_flush().expect("flush HEAD");
+                let (headers, body) = peer.try_response(head).expect("reused task slot");
                 assert!(
                     headers
                         .iter()
@@ -399,94 +387,69 @@ fn response_cause_once() {
                             storage,
                             (),
                             |(), storage, session, domains, root| {
-                                Token::scope(|brand| {
+                                Seed::scope(&mut (), |seed, ()| {
+                                    let brand = seed.token();
                                     let driver = session.driver();
                                     let wire = wire::Identity;
+                                    let watch = listener::Watch::new();
+                                    let hash =
+                                        HashState::new(driver, listener::Domain::for_listener(0));
+                                    let tasks = plan.tasks(2);
+                                    let grant = root.split().1.split().1.rank::<0>();
+                                    let fiber = sark_fiber::Config::new(2);
                                     if mixed {
                                         let bank = storage.pinned().get_ref();
-                                        {
-                                            let watch = listener::Watch::new();
-                                            let hash = HashState::new(
-                                                driver,
-                                                listener::Domain::for_listener(0),
-                                            );
-                                            let (pending, prepared) = plan
-                                                .tasks(2)
-                                                .report(On(Faults(&mut causes)))
-                                                .prepare_in(
-                                                    wire,
-                                                    hash,
-                                                    driver,
-                                                    root.split().1.split().1.rank::<0>(),
-                                                )
-                                                .expect("prepare");
+                                        let (pending, prepared) = tasks
+                                            .report(On(Faults(&mut causes)))
+                                            .prepare_in(wire, hash, driver, grant)
+                                            .expect("prepare");
 
-                                            let router = H2TaskApp::try_h2_grpc(
-                                                brand,
-                                                &server.state,
-                                                sark_fiber::Config::new(2),
-                                                pending,
-                                                prepared.binding(driver.driver_ref()),
-                                                bank,
-                                            )
-                                            .expect("H2 application");
-                                            let listener = prepared
-                                                .build(router, &watch, driver, domains)
-                                                .expect("mixed listener");
-                                            PROPAGATE
-                                                .run(
-                                                    session,
-                                                    listener,
-                                                    Duration::from_secs(2),
-                                                    |app| app.run(()).map(|_| ()),
-                                                )
-                                                .expect("runtime")
-                                                .expect("drive");
-                                        };
+                                        let router = H2TaskApp::try_h2_grpc(
+                                            brand,
+                                            &server.state,
+                                            fiber,
+                                            pending,
+                                            prepared.binding(driver.driver_ref()),
+                                            bank,
+                                        )
+                                        .expect("H2 application");
+                                        let listener = prepared
+                                            .build(router, &watch, driver, domains)
+                                            .expect("mixed listener");
+                                        PROPAGATE
+                                            .run(session, listener, Duration::from_secs(2), |app| {
+                                                app.run(()).map(|_| ())
+                                            })
+                                            .expect("runtime")
+                                            .expect("drive");
                                     } else {
-                                        {
-                                            let watch = listener::Watch::new();
-                                            let hash = HashState::new(
-                                                driver,
-                                                listener::Domain::for_listener(0),
-                                            );
-                                            let (pending, prepared) = plan
-                                                .tasks(2)
-                                                .observe(CreditLog {
-                                                    log: Log(&events, &mut causes),
-                                                    state: &credit,
-                                                })
-                                                .report(On(Faults(&mut stray)))
-                                                .prepare_in(
-                                                    wire,
-                                                    hash,
-                                                    driver,
-                                                    root.split().1.split().1.rank::<0>(),
-                                                )
-                                                .expect("H2 storage");
+                                        let (pending, prepared) = tasks
+                                            .observe(CreditLog {
+                                                log: Log(&events, &mut causes),
+                                                state: &credit,
+                                            })
+                                            .report(On(Faults(&mut stray)))
+                                            .prepare_in(wire, hash, driver, grant)
+                                            .expect("H2 storage");
 
-                                            let router = H2TaskApp::try_h2(
-                                                brand,
-                                                &server.state,
-                                                sark_fiber::Config::new(2),
-                                                pending,
-                                                prepared.binding(driver.driver_ref()),
-                                            )
-                                            .expect("H2 application");
-                                            let listener = prepared
-                                                .build(router, &watch, driver, domains)
-                                                .expect("H2 listener");
+                                        let router = H2TaskApp::try_h2(
+                                            brand,
+                                            &server.state,
+                                            fiber,
+                                            pending,
+                                            prepared.binding(driver.driver_ref()),
+                                        )
+                                        .expect("H2 application");
+                                        let listener = prepared
+                                            .build(router, &watch, driver, domains)
+                                            .expect("H2 listener");
 
-                                            PROPAGATE
-                                                .run(
-                                                    session,
-                                                    listener,
-                                                    Duration::from_secs(2),
-                                                    |app| app.run(()).map(|_| ()),
-                                                )
-                                                .expect("runtime")
-                                                .expect("drive");
-                                        };
+                                        PROPAGATE
+                                            .run(session, listener, Duration::from_secs(2), |app| {
+                                                app.run(()).map(|_| ())
+                                            })
+                                            .expect("runtime")
+                                            .expect("drive");
                                     }
                                 })
                             },
@@ -498,6 +461,7 @@ fn response_cause_once() {
                     assert!(stray.is_empty(), "{stray:?}");
                     assert_eq!(server.state.stream.polls.get(), 0);
                     assert_eq!(server.state.stream.drops.get(), 1);
+                    assert_eq!(server.state.duplex_drops.get(), 1);
                     assert!(server.state.body.take().is_none());
                     let guard = server.state.guard.as_ref().expect("guard");
                     assert_eq!(guard.checks.get(), 1);
@@ -508,9 +472,11 @@ fn response_cause_once() {
                     );
                     if !mixed {
                         let events = events.into_inner();
+                        let mut rejected = 0;
                         for stream in events.iter().filter_map(|&(kind, stream)| {
                             (kind == "exchange-rejected").then_some(stream)
                         }) {
+                            rejected += 1;
                             assert!(
                                 events
                                     .iter()
@@ -527,13 +493,7 @@ fn response_cause_once() {
                                     .eq(["terminal", "exchange-retired"])
                             );
                         }
-                        assert_eq!(
-                            events
-                                .iter()
-                                .filter(|event| event.0 == "exchange-rejected")
-                                .count(),
-                            6
-                        );
+                        assert_eq!(rejected, 6);
                         assert!(
                             credit.into_inner().audit.expect("final audit").is_zero(
                                 audit::Capability::RESPONSE_STAGING_OWNER_BYTES
@@ -550,15 +510,14 @@ fn response_cause_once() {
                 |address| {
                     let (mut socket, mut client) =
                         Peer::try_connect(address, Duration::from_secs(3)).expect("peer");
-                    Peer::new(&mut socket, &mut client)
-                        .try_flush()
-                        .expect("preface");
+                    let mut peer = Peer::new(&mut socket, &mut client);
+                    peer.try_flush().expect("preface");
                     let mut setting = Vec::new();
                     Settings::new(frame::Ack::Required, &[0, 6, 0, 0, 0, 1])
                         .expect("header limit")
                         .encode(&mut setting)
                         .expect("setting frame");
-                    socket
+                    peer.socket
                         .write_all(&setting)
                         .expect("restrict response headers");
                     for path in [
@@ -570,20 +529,18 @@ fn response_cause_once() {
                         None,
                     ] {
                         let stream = match path {
-                            Some(path) => client.egress().request(
-                                Request::new(path).try_headers().expect("fields"),
-                                Boundary::End,
-                            ),
-                            None => client.egress().request(CONNECT, Boundary::More),
-                        }
-                        .expect("request");
-                        Peer::new(&mut socket, &mut client)
-                            .try_flush()
-                            .expect("flush");
+                            Some(path) => Request::new(path)
+                                .try_start(peer.client, Boundary::End)
+                                .expect("request"),
+                            None => peer
+                                .client
+                                .egress()
+                                .request(CONNECT, Boundary::More)
+                                .expect("CONNECT"),
+                        };
+                        peer.try_flush().expect("flush");
                         assert_eq!(
-                            Peer::new(&mut socket, &mut client)
-                                .try_reset(stream)
-                                .expect("response reset"),
+                            peer.try_reset(stream).expect("response reset"),
                             numbers::ErrorCode::EnhanceYourCalm
                         );
                     }
@@ -592,20 +549,15 @@ fn response_cause_once() {
                         .expect("restore header limit")
                         .encode(&mut setting)
                         .expect("setting frame");
-                    socket
+                    peer.socket
                         .write_all(&setting)
                         .expect("restore response headers");
                     let next = Request::new(b"/quick")
-                        .try_start(&mut client, Boundary::End)
+                        .try_start(peer.client, Boundary::End)
                         .expect("follow-up");
-                    Peer::new(&mut socket, &mut client)
-                        .try_flush()
-                        .expect("flush follow-up");
+                    peer.try_flush().expect("flush follow-up");
                     assert_eq!(
-                        Peer::new(&mut socket, &mut client)
-                            .try_response(next)
-                            .expect("surviving connection")
-                            .1,
+                        peer.try_response(next).expect("surviving connection").1,
                         b"quick"
                     );
                 },
@@ -645,6 +597,7 @@ fn preserves_preface_cause() {
 
 #[test]
 fn keeps_queued_rejection() {
+    use sark_h2::stream::Id;
     let harness = Pair::bind().expect("H2 harness");
     let (mut socket, mut client) =
         Peer::try_connect(harness.addr(), Duration::from_secs(3)).expect("H2 peer connection");
@@ -699,22 +652,14 @@ fn json_fails_before_data() {
     let stream = Request::new(b"/large")
         .try_start(&mut client, Boundary::More)
         .expect("start JSON request");
-    for index in 0..2 * schedule::LIMIT {
-        Peer::new(&mut socket, &mut client)
-            .try_send(
-                stream,
-                b"!",
-                if index + 1 == 2 * schedule::LIMIT {
-                    Boundary::End
-                } else {
-                    Boundary::More
-                },
-            )
+    let mut peer = Peer::new(&mut socket, &mut client);
+    for _ in 1..2 * schedule::LIMIT {
+        peer.try_send(stream, b"!", Boundary::More)
             .expect("queue JSON DATA");
     }
-    Peer::new(&mut socket, &mut client)
-        .try_flush()
-        .expect("flush queued JSON DATA");
+    peer.try_send(stream, b"!", Boundary::End)
+        .expect("JSON FIN");
+    peer.try_flush().expect("flush queued JSON DATA");
     harness
         .run(
             |context, listener| {
@@ -741,22 +686,139 @@ fn json_fails_before_data() {
             },
             |_| {
                 assert_eq!(
-                    Peer::new(&mut socket, &mut client)
-                        .try_reset(stream)
-                        .expect("JSON request reset"),
+                    peer.try_reset(stream).expect("JSON request reset"),
                     numbers::ErrorCode::ProtocolError,
                 );
                 let followup = Request::new(b"/quick")
-                    .try_start(&mut client, Boundary::End)
+                    .try_start(peer.client, Boundary::End)
                     .expect("start follow-up request");
-                Peer::new(&mut socket, &mut client)
-                    .try_flush()
-                    .expect("flush follow-up request");
-                let (_, bodies) = Peer::new(&mut socket, &mut client)
+                peer.try_flush().expect("flush follow-up");
+                let (_, bodies) = peer
                     .try_statuses(&[followup], b"200")
                     .expect("follow-up response after JSON reset");
-                assert_eq!(bodies, [b"quick".to_vec()]);
+                assert_eq!(bodies, [b"quick".as_slice()]);
             },
         )
         .expect("H2 JSON cleanup runtime");
+}
+
+#[test]
+fn refuses_admitted_resp() {
+    use o3::depot::array;
+    use sark_h2::conn::event::Event;
+    use sark_http::field::{Entry, Pseudo, Value};
+    use sark_http::literal;
+
+    Pair::bind()
+        .expect("listener")
+        .run(
+            |context, listener| {
+                let meter = Tracker::begin();
+                {
+                    let server = Server::new(CONFIG, 1, State::default());
+                    let plan = server
+                        .try_plan(listener.local_addr())
+                        .expect("plan")
+                        .with_bound(listener);
+                    let layout = Needs::from_tree(&plan)
+                        .and_then(|needs| needs.exact::<timing::Throughput>())
+                        .expect("resources");
+                    let mut reports = Plan::reports(layout);
+                    let mut calls = array::Vec::<u32, 2>::default();
+                    Executor(context, layout)
+                        .try_run(&mut reports, |session, domains, root| {
+                            Seed::scope(&mut (), |seed, ()| {
+                                let brand = seed.token();
+                                let driver = session.driver();
+                                let watch = listener::Watch::new();
+                                let hash =
+                                    HashState::new(driver, listener::Domain::for_listener(0));
+                                let (pending, prepared) = plan
+                                    .tasks(1)
+                                    .report(On(Faults(&mut calls)))
+                                    .prepare_in(
+                                        wire::Identity,
+                                        hash,
+                                        driver,
+                                        root.split().1.split().1.rank::<0>(),
+                                    )
+                                    .expect("H2 storage");
+                                let router = H2TaskApp::try_h2(
+                                    brand,
+                                    &server.state,
+                                    sark_fiber::Config::new(1),
+                                    pending,
+                                    prepared.binding(driver.driver_ref()),
+                                )
+                                .expect("H2 application");
+                                let listener = prepared
+                                    .build(router, &watch, driver, domains)
+                                    .expect("H2 listener");
+                                PROPAGATE
+                                    .run(session, listener, Duration::from_secs(3), |app| {
+                                        app.run(()).map(|_| ())
+                                    })
+                                    .expect("runtime")
+                                    .expect("drive");
+                            })
+                        })
+                        .expect("native lifecycle");
+                    reports.assert_empty();
+                    assert_eq!(calls.as_slice(), &[1, 5]);
+                    assert_eq!(REFUSALS.take(), (4, 2, 2));
+                }
+                let activity = meter.finish();
+                assert_eq!(activity.allocations, activity.deallocations);
+                assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
+                Ok::<_, Infallible>(())
+            },
+            |address| {
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("peer");
+                let mut peer = Peer::new(&mut socket, &mut client);
+                for mode in [b"0".as_slice(), b"control", b"1", b"control"] {
+                    let mut fields = Request::new(b"/refuse")
+                        .try_named(mode)
+                        .expect("request fields");
+                    fields[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET")));
+                    let stream = peer
+                        .client
+                        .egress()
+                        .request(fields, Boundary::End)
+                        .expect("request");
+                    peer.try_flush().expect("flush");
+                    if mode != b"control" {
+                        let mut input = [0; 16 << 10];
+                        loop {
+                            match peer.try_next(&mut input).expect("event") {
+                                Event::StreamReset {
+                                    stream_id: id,
+                                    error,
+                                    ..
+                                } if id == stream => {
+                                    assert_eq!(error, numbers::ErrorCode::InternalError);
+                                    break;
+                                }
+                                Event::Head { stream_id: id, .. }
+                                | Event::Data { stream_id: id, .. }
+                                | Event::Trailers { stream_id: id, .. }
+                                    if id == stream =>
+                                {
+                                    panic!("response before reset")
+                                }
+                                Event::GoAway { .. } => panic!("connection shutdown"),
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        let (_, bodies) = peer
+                            .try_statuses(&[stream], b"200")
+                            .expect("control response");
+                        assert_eq!(bodies.len(), 1);
+                        assert_eq!(bodies[0].as_slice(), &REFUSE_BODY[..]);
+                    }
+                }
+            },
+        )
+        .expect("pair");
 }

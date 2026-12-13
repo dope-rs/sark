@@ -1,6 +1,6 @@
 use dope::core::driver::storage::Value;
-use std::mem::MaybeUninit;
 use dope_tls::rustls;
+use std::mem::MaybeUninit;
 use std::{convert::Infallible, fmt::Debug, net, ops::ControlFlow, time};
 
 use dope::{
@@ -195,6 +195,28 @@ impl Plan {
         Ok(faults)
     }
 
+    pub fn record<T: Recorded>(
+        plan: Topology,
+        context: process::Shutdown<'_>,
+        listener: Listener,
+        events: &mut Vec<T>,
+    ) -> Result<(), Infallible> {
+        let outcome = Self::try_observe(plan, context, listener, Cell::from_mut(events));
+        std::assert_matches!(outcome, Ok(faults) if faults.is_empty());
+        Ok(())
+    }
+
+    pub fn serve<A: Serve<(), Config = Config>>(
+        plan: Topology,
+        context: process::Shutdown<'_>,
+        listener: Listener,
+    ) -> Result<(), Infallible> {
+        let bound = plan.with_bound(listener);
+        let outcome = Self::try_serve::<A, _>(bound, context, (), Config::new(MAX_CONNECTIONS));
+        std::assert_matches!(outcome, Ok(()), "server claims and reclamation");
+        Ok(())
+    }
+
     pub fn try_serve<A: Serve<S>, S>(
         plan: Topology,
         context: process::Shutdown<'_>,
@@ -213,15 +235,10 @@ impl Plan {
     ) -> Result<Reports<1>, Error> {
         let mut reports = Self::try_reports(&plan)?;
         let mut place = Place::default();
-        let _done = place.run::<A, _, _, _>(
-            plan,
-            context,
-            state,
-            config,
-            &mut reports,
-        )
-        .map_err(Self::failure)
-        .map_err(Error::Execute)?;
+        let _done = place
+            .run::<A, _, _, _>(plan, context, state, config, &mut reports)
+            .map_err(Self::failure)
+            .map_err(Error::Execute)?;
         Ok(reports)
     }
 

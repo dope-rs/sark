@@ -1,45 +1,43 @@
 pub mod common;
 use common::upgrade::client::{
-    ACCEPT, Admit as _, Error, INVALID_FIELDS, REJECTED_FIELD, RETAINED_FIELDS,
+    ACCEPT, Admit as _, INVALID_FIELDS, REJECTED_FIELD, RETAINED_FIELDS,
 };
 use dope_test::alloc::Tracker;
 use sark_http::{
     h1::{
-        codec::decode::response,
-        field::Connection,
+        field::{Connection, syntax},
         head::{ParseError, line::Version},
     },
     payload::response::status,
 };
-use sark_ws::{upgrade, upgrade::response::Admission};
+use sark_ws::{client::Fault, upgrade, upgrade::response::Admission};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn list_fields_merge() {
-    for fields in [
-        b"Connection: Upgrade\r\nConnection: keep-alive\r\nUpgrade: h2c/1\r\nUpgrade: websocket\r\n"
-            .as_slice(),
-        b"Upgrade: websocket, h2c/1\r\nConnection: keep-alive\r\nConnection: Upgrade\r\n",
+fn admits_upgrade_lists() {
+    for (head, expected) in [
+        (b"HTTP/1.1 101 upgraded\r\nConnection: Upgrade\r\nConnection: keep-alive\r\nUpgrade: h2c/1\r\nUpgrade: websocket\r\n".as_slice(), Ok(*ACCEPT)),
+        (b"HTTP/1.1 101 upgraded\r\nUpgrade: websocket, h2c/1\r\nConnection: keep-alive\r\nConnection: Upgrade\r\n", Ok(*ACCEPT)),
+        (b"HTTP/1.1 101 opaque reason\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Opaque: \xff\r\n", Ok(*ACCEPT)),
+        (b"HTTP/1.1 101 upgraded\r\nUpgrade: h2c/1, websocket\r\nUpgrade: custom/2\r\nConnection: keep-alive, Upgrade\r\n", Ok(*ACCEPT)),
+        (
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket/1\r\nConnection: Upgrade\r\n",
+            Err(upgrade::Error::Protocol),
+        ),
+        (
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: close, Upgrade\r\n",
+            Err(upgrade::Error::Close),
+        ),
     ] {
-        let mut head = b"HTTP/1.1 101 upgraded\r\n".to_vec();
-        head.extend_from_slice(fields);
-        head.extend_from_slice(b"Sec-WebSocket-Accept: ");
-        head.extend_from_slice(ACCEPT);
-        head.extend_from_slice(b"\r\n\r\n");
-
-        assert!(matches!(head.try_admit(), Ok(accept) if accept == *ACCEPT));
+        let wire = [head, b"Sec-WebSocket-Accept: ", ACCEPT, b"\r\n\r\n"].concat();
+        match Tracker::no_alloc(|| wire.try_admit()) {
+            Ok(key) => assert_eq!(Ok(key), expected),
+            Err(Fault::Handshake(error)) => assert_eq!(Err(error), expected),
+            Err(_) => panic!("unexpected opening error"),
+        }
     }
-}
-
-#[test]
-fn rejects_versioned_token() {
-    let head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket/1\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-    assert!(matches!(
-        head.try_admit(),
-        Err(Error::Handshake(upgrade::Error::Protocol))
-    ));
 }
 
 #[test]
@@ -77,37 +75,28 @@ fn failed_field_keeps_state() {
 }
 
 #[test]
-fn opaque_obs_rejects_nul() {
-    let mut valid = b"HTTP/1.1 101 opaque reason\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Opaque: \xff\r\nSec-WebSocket-Accept: ".to_vec();
-    valid.extend_from_slice(ACCEPT);
-    valid.extend_from_slice(b"\r\n\r\n");
-    assert!(matches!(valid.try_admit(), Ok(accept) if accept == *ACCEPT));
-
-    let mut bad = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Nul: safe\0shadow\r\nSec-WebSocket-Accept: ".to_vec();
-    bad.extend_from_slice(ACCEPT);
-    bad.extend_from_slice(b"\r\n\r\n");
-    assert!(matches!(bad.try_admit(), Err(Error::Decode(_))));
-}
-
-#[test]
-fn accept_is_unique() {
-    let mut head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ".to_vec();
-    head.extend_from_slice(ACCEPT);
-    head.extend_from_slice(b"\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+fn rejects_malformed_fields() {
+    let prefix =
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
+    let accept = b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+    let bad = [
+        prefix.as_slice(),
+        b"X-Nul: safe\0shadow\r\n",
+        accept,
+        b"\r\n",
+    ]
+    .concat();
     assert!(matches!(
-        head.try_admit(),
-        Err(Error::Decode(response::Error::Head(ParseError::Sink(
-            upgrade::Error::Duplicate(upgrade::Header::Accept),
-        ))))
+        bad.try_admit(),
+        Err(Fault::Head(ParseError::Field(syntax::Error::Value { offset, actual: 0 })))
+            if bad.get(offset) == Some(&0)
     ));
-}
-
-#[test]
-fn close_blocks_upgrade() {
-    let head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: close, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    let twice = [prefix.as_slice(), accept, accept, b"\r\n"].concat();
     assert!(matches!(
-        head.try_admit(),
-        Err(Error::Handshake(upgrade::Error::Close))
+        twice.try_admit(),
+        Err(Fault::Head(ParseError::Sink(upgrade::Error::Duplicate(
+            upgrade::Header::Accept
+        ))))
     ));
 }
 
@@ -117,7 +106,6 @@ fn splits_keep_admission() {
         h1::head::{Limit, response::State},
         payload::response::Method,
     };
-    use std::slice;
     let head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c/1, websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
     let mut parser = State::new(
         Vec::new(),
@@ -125,47 +113,24 @@ fn splits_keep_admission() {
         Limit::RESPONSE.with_bytes(16 * 1024),
     );
     let mut fields = Admission::default();
-    for (split, byte) in head.iter().enumerate() {
+    let mut bytes = head.chunks(1);
+    let done = loop {
         let mut progress = parser.progress();
-        while let Some(field) = progress
-            .read::<upgrade::Error>()
-            .expect("response fragment")
-        {
-            fields
-                .push(field.name(), field.value())
-                .expect("upgrade field");
+        while let Some(field) = progress.read::<upgrade::Error>().expect("response") {
+            fields.push(field.name(), field.value()).expect("field");
         }
-        assert!(progress.parts().is_none(), "split {split}");
-        parser
-            .try_extend(slice::from_ref(byte))
-            .expect("append head");
-    }
-    let mut progress = parser.progress();
-    while let Some(field) = progress
-        .read::<upgrade::Error>()
-        .expect("complete response")
-    {
-        fields
-            .push(field.name(), field.value())
-            .expect("upgrade field");
-    }
-    let head = progress
-        .parts()
-        .expect("complete response")
-        .admit()
-        .expect("response framing");
-    assert!(
-        matches!(fields.finish(head.version(), head.status(), head.control().connection()),
-        Ok(accept) if accept == *ACCEPT)
+        let Some(byte) = bytes.next() else {
+            break progress
+                .parts()
+                .expect("complete response")
+                .admit()
+                .expect("framing");
+        };
+        assert!(progress.parts().is_none());
+        parser.try_extend(byte).expect("append head");
+    };
+    assert_eq!(
+        fields.finish(done.version(), done.status(), done.control().connection()),
+        Ok(*ACCEPT)
     );
-}
-
-#[test]
-fn admission_has_no_alloc() {
-    let head = b"HTTP/1.1 101 upgraded\r\nUpgrade: h2c/1, websocket\r\nUpgrade: custom/2\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-
-    let (result, alloc) = Tracker::usage(|| head.try_admit());
-
-    assert!(matches!(result, Ok(accept) if accept == *ACCEPT));
-    assert_eq!(alloc, (0, 0));
 }

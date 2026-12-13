@@ -96,8 +96,7 @@ where
                     });
                     current = Some(found);
                     if let Some(request) = request {
-                        storage.head =
-                            Some(response::raw::State::new(request, codec.limits().head()));
+                        storage.head = Some(response::Cursor::new(request, codec.limits().head()));
                     }
                 }
                 let (consumed, parts, fields) = match storage.read_head(budget) {
@@ -127,7 +126,7 @@ where
                 };
                 consumed.commit();
                 conn.direct();
-                let reuse = conn.as_mut();
+                let reuse = conn.parts().2;
                 net.observe_head(&current, reuse, control);
                 net.publish(&current, [Some(event)], done, reuse, close, driver);
                 return Ok(true);
@@ -180,7 +179,7 @@ where
                 };
                 consumed.commit();
                 conn.direct();
-                net.publish(&current, events, done, conn.as_mut(), close, driver);
+                net.publish(&current, events, done, conn.parts().2, close, driver);
                 return Ok(true);
             }
         };
@@ -211,7 +210,7 @@ where
             &current,
             [Some(Ok(Event::Data(data)))],
             done,
-            conn.as_mut(),
+            conn.parts().2,
             close,
             driver,
         );
@@ -243,7 +242,7 @@ where
                         &current,
                         [data.map(|data| Ok(Event::Data(data)))],
                         Completion::Complete,
-                        conn.as_mut(),
+                        conn.parts().2,
                         close,
                         driver,
                     );
@@ -262,7 +261,7 @@ where
                         &current,
                         [Some(Err(error))],
                         Completion::Complete,
-                        conn.as_mut(),
+                        conn.parts().2,
                         close,
                         driver,
                     );

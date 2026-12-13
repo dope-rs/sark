@@ -1,40 +1,33 @@
-use sark::core::body::flow;
-use std::{mem::MaybeUninit, num::NonZero, task::Poll};
+use std::{num::NonZero, task::Poll};
 
-use dope::core::driver::{self, schedule::ready::task::owner};
+use dope::core::driver::{self, schedule::ready::node::owner};
 use dope_test::harness::Executor;
-use o3::{
-    buffer::{resident, segments, storage::Shared},
-    mem::slot,
-};
+use o3::buffer::{resident, segments, storage::Shared};
 use sark::{
-    core::{body::admit::Finished, route},
+    core::{
+        body::{Contiguous, flow::Codec as _},
+        route,
+    },
     http::{
         h1::target::Target,
         request,
         request::{Form, Layout},
     },
-    request::raw::Head,
 };
 
 pub mod common;
 
-use common::router::{ParamReq, ParamReqParamsRaw};
+use common::router::ParamReq;
 use sark::core::body::admit::{Length, Plan, Retention};
 
 #[test]
 fn retained_metadata() {
-    use sark::core::{
-        request::{Read, raw::Parsed},
-        route::raw::PathCapture,
-    };
+    use sark::core::request::{Read, binding::Parsed};
 
     let wire = b"POST http://origin.example/echo/item-42?q=1 HTTP/1.1\r\nHost: ignored.example\r\nContent-Length: 13\r\n\r\nborrowed-body";
-    let hlen = wire
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|offset| offset + 4)
-        .expect("complete request head");
+    let payload = b"borrowed-body";
+    let hlen = wire.len() - payload.len();
+    assert!(wire[..hlen].ends_with(b"\r\n\r\n"));
     let start = b"POST ".len();
     let end = wire[start..]
         .iter()
@@ -58,59 +51,43 @@ fn retained_metadata() {
                 owner::Capacity::new(NonZero::<u32>::MIN),
             );
             let ids = request::Seq::new(binding.sequence());
-            let blen = wire.len() - hlen;
+            let blen = payload.len();
             let track = Plan::new(Retention::Retained, blen, Length::Known(blen))
                 .try_admit(blen, blen)
                 .expect("test body admission");
-            let request = owner;
-            let tail = request
+            let tail = owner
                 .try_clone()
                 .expect("body owner reference")
                 .project(hlen..wire.len())
                 .expect("body range");
-            let head = Head::bind(request.project(0..hlen).expect("head range"), layout)
-                .expect("request layout");
+            let head = owner.project(0..hlen).expect("head range");
+            let matched = path.get(head.as_ref()).expect("request path");
+            let capture = route::PathCapture::new(matched, 6..13).expect("item capture");
+            let parsed =
+                Parsed::<_, ParamReq<'static>>::try_bind(head, layout, [capture].into(), ())
+                    .expect("request layout");
             let body = track
                 .try_body(
                     segments::raw::Data::new(Shared::<resident::State<'_>>::from(tail))
                         .expect("nonempty body"),
                 )
                 .expect("body admission");
-            // SAFETY: this head retains the validated wire; ParamReq has no headers,
-            // and its only capture is `item-42` at 6..13 within `/echo/item-42`.
-            let parsed = unsafe {
-                Parsed::<_, ParamReq<'static>>::new(
-                    head,
-                    <ParamReqParamsRaw as route::Params>::from_match((PathCapture::new(6, 13),)),
-                    (),
-                )
-            };
             let head =
                 <<ParamReq<'static> as route::Schema>::Head as Read<ParamReq<'static>>>::project(
                     parsed,
                 );
-            let mut storage = MaybeUninit::uninit();
             let id = ids.try_next().expect("request id");
             let fields = <ParamReq<'static> as route::Own<'_>>::fields(head, id)
                 .expect("retained request fields");
-            let mut body = flow::raw::Receiver::<
-                <ParamReq<'static> as route::Own<'_>>::Codec,
-                (),
-                (),
-                Finished,
-                _,
-            >::buffered(slot::Vacant::new(&mut storage), id, body)
-            .expect("retained request body");
-            let part = match body.get_mut().poll(NonZero::<usize>::MAX) {
-                Poll::Ready(output) => Some(output),
-                Poll::Pending => None,
-            }
-            .expect("non-JSON request must be immediately ready")
-            .expect("retained body conversion");
+            let mut body = Contiguous::try_load(id, body).expect("retained request body");
+            let Poll::Ready(part) = body.poll(NonZero::<usize>::MAX) else {
+                unreachable!("pending")
+            };
+            let part = part.expect("retained body conversion");
             let req = <ParamReq<'static> as route::Own<'_>>::finish(fields, body, part, id);
 
             assert_eq!(req.id.as_slice(), b"item-42");
-            assert_eq!(req.payload.as_slice(), b"borrowed-body");
+            assert_eq!(req.payload.as_slice(), payload);
             assert_eq!(
                 req.id.as_slice().as_ptr(),
                 ptr.wrapping_add(path.start() + 6)

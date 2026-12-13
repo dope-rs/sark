@@ -1,6 +1,5 @@
 use std::{
     io::{self, ErrorKind, Read as _},
-    mem,
     net::TcpStream,
 };
 
@@ -14,31 +13,11 @@ pub enum Read {
 }
 
 pub trait Peer: Sized {
-    fn try_head(&self, buf: &mut Vec<u8>) -> io::Result<(Vec<u8>, Vec<u8>)>;
     fn try_next(&self, buf: &mut Vec<u8>) -> Result<(u8, Vec<u8>), Read>;
     fn try_client(&self, buf: &mut Vec<u8>) -> Result<(bool, u8, Vec<u8>), Read>;
 }
 
 impl Peer for TcpStream {
-    fn try_head(&self, buf: &mut Vec<u8>) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        let mut sock = self;
-        let mut tmp = [0u8; 1024];
-        loop {
-            if let Some(end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-                let tail = buf.split_off(end + 4);
-                return Ok((mem::take(buf), tail));
-            }
-            let read = sock.read(&mut tmp)?;
-            if read == 0 {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "HTTP response head",
-                ));
-            }
-            buf.extend_from_slice(&tmp[..read]);
-        }
-    }
-
     fn try_next(&self, buf: &mut Vec<u8>) -> Result<(u8, Vec<u8>), Read> {
         let (head, payload) = read_frame::<4096>(self, buf)?;
         Ok((head.opcode, payload))

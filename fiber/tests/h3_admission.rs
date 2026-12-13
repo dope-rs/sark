@@ -1,60 +1,71 @@
 pub mod common;
 
 use common::h3::{
-    proof::{CancelAction, Dispatch, Proof, RAW_INPUT, Readiness, request::Spec},
+    apps::DUPLEX_INITIAL,
+    proof::{
+        CancelAction, Dispatch, Proof, RAW_INPUT, Readiness, ledger::Admission, request::Spec,
+    },
     sessions::Scenario,
 };
-use o3::buffer::hold;
-use sark_core::life::{Event, Outcome, audit::Capability};
-use sark_h3::{conn::options, frame};
-use sark_http::owner::{Change, cause::Staging};
+use sark_core::{life::audit::Capability, route::fault::Full};
+use sark_h3::{
+    conn::{self, options},
+    frame,
+};
 
-const TASK: [&str; 7] = ["open", "head", "input", "task", "commit", "done", "retire"];
-
-fn steps(proof: &Proof<'_>, stream: u64) -> Vec<&'static str> {
-    proof
-        .trace
-        .events
-        .iter()
-        .filter_map(|event| {
-            let (id, step) = match event {
-                Event::ExchangeOpened(id) => (id, "open"),
-                Event::HeadAdmitted(id) => (id, "head"),
-                Event::InputFinished(id) => (id, "input"),
-                Event::TaskAdmitted(id) => (id, "task"),
-                Event::ResponseCommitted { exchange, .. } => (exchange, "commit"),
-                Event::Terminal { exchange, outcome } => (
-                    exchange,
-                    match outcome {
-                        Outcome::Completed => "done",
-                        Outcome::Cancelled => "cancelled",
-                        Outcome::Rejected => "rejected",
-                    },
-                ),
-                Event::ExchangeRetired(id) => (id, "retire"),
-                _ => return None,
-            };
-            (id.stream().get() == stream).then_some(step)
-        })
-        .collect()
+fn admission(proof: &Proof<'_>, slot: usize, expected: Admission) {
+    let stream = proof.exchange(slot).expect("submitted request").stream();
+    assert_eq!(stream.get(), 4 * slot as u64);
+    assert_eq!(proof.facts.rows[slot].admission(), Some(expected));
 }
 
 #[test]
-fn sync_pressure_refused() {
-    let mut request = Spec::new(b"/body", &[b'w'; 64]);
-    request.dispatch = Dispatch::Established;
-    request.expect.error = Some(frame::ErrorCode::ExcessiveLoad);
-    let (proof, errors) = Scenario::new("sync-response-egress-pressure", [request])
-        .throttle(2, 64, usize::MAX)
-        .expect("H3 scenario");
-    assert_eq!(
-        errors,
-        ["QueueRegular { queued: 0, additional: 2, limit: 1 }"]
-    );
-    assert_eq!(
-        steps(&proof, 0),
-        ["open", "head", "input", "rejected", "retire"]
-    );
+fn egress_pressure() {
+    use conn::Error::{BudgetRegularResident, BudgetRegularWire, QueueRegular};
+
+    fn full(added: usize, limit: usize) -> Full {
+        Full {
+            used: 0,
+            added,
+            limit,
+        }
+    }
+
+    let sync = Spec::new(b"/body", &[b'w'; 64]);
+    let wire = Spec::new(b"/async/stream/wire", &[b'w'; 64]);
+    let resident = Spec::new(b"/async/stream/resident", &[b'r'; 8192]);
+    let duplex = Spec::classic(DUPLEX_INITIAL);
+    let max = usize::MAX;
+    for (mut request, slots, bytes, cap, fault) in [
+        (sync, 2, 64, max, QueueRegular(full(2, 1))),
+        (wire, 2, 64, max, BudgetRegularWire(full(67, 60))),
+        (
+            resident,
+            8,
+            16,
+            8192,
+            BudgetRegularResident(full(8192, 7680)),
+        ),
+        (duplex, 2, 64, max, BudgetRegularWire(full(71, 60))),
+    ] {
+        request.dispatch = Dispatch::Established;
+        request.expect.error = Some(frame::ErrorCode::ExcessiveLoad);
+        let (proof, errors) = Scenario::new("response pressure", [request])
+            .throttle(slots, bytes, cap)
+            .expect("H3 scenario");
+        assert_eq!(errors, [format!("{fault:?}")]);
+        if matches!(fault, QueueRegular(_)) {
+            admission(&proof, 0, Admission::Cancelled);
+            continue;
+        }
+        assert_eq!(proof.facts.rows[0].reply.status_ok, None);
+        assert_eq!(proof.facts.commits(), 1);
+        let streams = usize::from(request.head.method != b"CONNECT");
+        proof.stream_count(2 * streams, streams);
+        if cap != max {
+            assert_eq!(proof.stream.resident.get(), cap);
+        }
+    }
 }
 
 #[test]
@@ -77,25 +88,111 @@ fn row_limit_refuses() {
     .diagnostics(protocol)
     .expect("H3 scenario");
     assert_eq!(errors, ["ExcessiveLoad"]);
-    assert_eq!(steps(&proof, 0), TASK);
-    assert_eq!(steps(&proof, 4), ["open", "rejected", "retire"]);
-    assert_eq!(steps(&proof, 8), TASK);
+    admission(&proof, 0, Admission::Task);
+    admission(&proof, 1, Admission::Refused);
+    admission(&proof, 2, Admission::Task);
 }
 
 #[test]
-fn stop_before_task() {
-    let proof = Scenario::new(
-        "stop-sending-in-request-flight",
-        [Spec::new(b"/async/raw", RAW_INPUT)],
+fn task_pressure() {
+    use common::h3::apps::RESIDENT;
+    let mut protocol = options::Config::default();
+    protocol.egress.write_capacity = 2;
+    let mut before = Spec::new(b"/async/cancel", b"");
+    before.expect.error = Some(frame::ErrorCode::RequestRejected);
+    let mut after = Spec::new(b"/resident", b"");
+    after.expect.error = Some(frame::ErrorCode::ExcessiveLoad);
+    let (proof, errors) = Scenario::new(
+        "held task and resident spill",
+        [
+            Spec::new(b"/async/cancel", b"").after(Dispatch::Established),
+            before,
+            after,
+            Spec::new(b"/resident", b"")
+                .serves(RESIDENT)
+                .after(Dispatch::AfterCancellation),
+        ],
     )
-    .cancel(CancelAction::StopSending, Readiness::Sent, true)
-    .run()
-    .expect("H3 scenario");
-    assert_eq!(
-        steps(&proof, 0),
-        ["open", "head", "input", "cancelled", "retire"]
-    );
-    assert_eq!(steps(&proof, 4), TASK);
+    .tasks(1)
+    .cancel(CancelAction::StopSending, Readiness::Refused, false)
+    .diagnostics(protocol)
+    .expect("task pressure");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(proof.facts.rows[0].tasks.pending);
+    assert_eq!(proof.cancel.dropped.get(), 1);
+    assert_eq!(proof.stream.calls.get(), 2);
+    admission(&proof, 1, Admission::Rejected);
+    admission(&proof, 2, Admission::Cancelled);
+    assert_eq!(proof.facts.rows[2].reply.status_ok, None);
+    assert!(proof.replies.bodies[2].is_empty());
+    assert!(proof.cancel.retired && proof.cancel.followup);
+    admission(&proof, 3, Admission::Task);
+}
+
+#[test]
+fn retained_sibling() {
+    use o3::base::time::Positive;
+    use sark_core::{
+        deadline::{Phase, config::Config},
+        life::session::Disabled,
+    };
+
+    let mut input = Spec::new(b"/async/raw", RAW_INPUT)
+        .split(1)
+        .serves(RAW_INPUT);
+    input.data.defer_tail = true;
+    for enabled in [false, true] {
+        let sibling = Scenario::new(
+            "cancel with sibling prefix retained",
+            [Spec::new(b"/async/cancel", b""), input],
+        )
+        .cancel(CancelAction::StopSending, Readiness::Retained(1), false)
+        .linked(1);
+        let proof = if enabled {
+            sibling.policies(
+                Disabled,
+                Config::new(Phase::Total, Positive::from_secs::<5>()),
+            )
+        } else {
+            sibling.run()
+        }
+        .expect("retained sibling");
+        assert!(proof.is_cancelled() && proof.cancel.followup);
+        assert_eq!(proof.cancel.dropped.get(), 1);
+        let rows = &proof.facts.rows;
+        let retired = rows[0].order.retired.expect("sibling retired");
+        assert!(retired < rows[1].order.input.expect("suffix received"));
+        assert!(rows.iter().all(|row| row.expiry.count == 0));
+        admission(&proof, 1, Admission::Task);
+    }
+}
+
+#[test]
+fn cancel_in_flight() {
+    use CancelAction::{RequestCancelled, StopSending};
+
+    let raw = Spec::new(b"/async/raw", RAW_INPUT);
+    let post = Spec::new(b"/direct/stream", b"");
+    let mut head = post;
+    head.head.method = b"HEAD";
+    for (action, request) in [
+        (RequestCancelled, raw),
+        (StopSending, raw),
+        (StopSending, post),
+        (StopSending, head),
+    ] {
+        let proof = Scenario::new("cancel in request flight", [request])
+            .cancel(action, Readiness::Sent, true)
+            .run()
+            .expect("H3 scenario");
+        if action == RequestCancelled {
+            assert!(!proof.facts.rows[0].observed);
+        } else {
+            admission(&proof, 0, Admission::Cancelled);
+            proof.stream_count(0, 0);
+        }
+        admission(&proof, 1, Admission::Task);
+    }
 }
 
 #[test]
@@ -114,67 +211,16 @@ fn stop_after_sync_commit() {
     .diagnostics(protocol)
     .expect("H3 scenario");
     assert_eq!(errors, [""; 0]);
-    assert_eq!(
-        steps(&proof, 0),
-        ["open", "head", "input", "commit", "done", "retire"]
-    );
-    let mut staged = hold::Charge::default();
-    let owned: Vec<_> = proof
-        .trace
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            Event::ResponseCommitted {
-                exchange,
-                charge,
-                linked,
-                ..
-            } if exchange.stream().get() == 0 => {
-                staged = *charge;
-                Some(if linked.is_empty() {
-                    "unlinked"
-                } else {
-                    "commit"
-                })
-            }
-            Event::Terminal { exchange, .. } if exchange.stream().get() == 0 => Some("done"),
-            Event::ExchangeRetired(id) if id.stream().get() == 0 => Some("retire"),
-            Event::ResponseOwnership(effect) if effect.key().stream().get() == 0 => Some(
-                if effect.change() == Change::StagingReleased(Staging::PeerRetired)
-                    && effect.charge() == staged
-                {
-                    "released"
-                } else {
-                    "other"
-                },
-            ),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(owned, ["commit", "done", "retire", "released"]);
-    assert!(!proof.trace.audits.is_empty());
-    proof
-        .trace
-        .owners(
-            Capability::REQUEST_BOOK_ENTRIES
-                .union(Capability::REQUEST_OWNERS)
-                .union(Capability::H3_RESPONSE_OWNER_BYTES),
-        )
-        .expect("owners retired");
-    assert_eq!(steps(&proof, 4), TASK);
-}
-
-#[test]
-fn reset_opens_nothing() {
-    let proof = Scenario::new(
-        "reset-in-request-flight",
-        [Spec::new(b"/async/raw", RAW_INPUT)],
-    )
-    .cancel(CancelAction::RequestCancelled, Readiness::Sent, true)
-    .run()
-    .expect("H3 scenario");
-    assert_eq!(steps(&proof, 0), [""; 0]);
-    assert_eq!(steps(&proof, 4), TASK);
+    admission(&proof, 0, Admission::Immediate);
+    let response = &proof.facts.rows[0].response;
+    assert!(!response.linked.is_empty());
+    assert_eq!(response.ownership.changes, 1);
+    assert!(response.ownership.peer_release);
+    let snapshot = proof.facts.closed().expect("connection close");
+    let reported = snapshot.capabilities().bits() & Capability::QUIESCENT.bits();
+    let required = Capability::from_bits(reported).expect("reported capabilities");
+    assert!(snapshot.is_zero(required), "{snapshot:?}");
+    admission(&proof, 1, Admission::Task);
 }
 
 #[test]
@@ -189,10 +235,112 @@ fn stream_credit_returns() {
     .linked(2)
     .run()
     .expect("H3 scenario");
-    for stream in [0, 4] {
-        assert_eq!(
-            steps(&proof, stream),
-            ["open", "head", "input", "commit", "done", "retire"]
-        );
+    for slot in 0..2 {
+        admission(&proof, slot, Admission::Immediate);
     }
+}
+
+#[test]
+fn parks_credit() {
+    use sark_http::field::Entry;
+
+    let [method, scheme, host, path] = Spec::POST_BODY;
+    let fields = [method, scheme, host, path, Entry::fixed_len::<2>()];
+    let mut wire = [0x21, 0].repeat(32);
+    for piece in [b"x", b"y"] {
+        frame::Payload::encode(frame::TYPE_DATA, piece, &mut wire).expect("DATA");
+    }
+    let mut held = Spec::echo(b"xy");
+    held.head.fields = Some(&fields);
+    held.head.wire = Some(&wire);
+    let mut protocol = options::Config::default();
+    protocol.ingress.event_capacity = 1;
+    let (proof, errors) = Scenario::new("held DATA credit", [held, Spec::echo(b"other")])
+        .linked(2)
+        .diagnostics(protocol)
+        .expect("competing streams");
+    assert!(errors.is_empty(), "{errors:?}");
+    let credit = &proof.facts.rows[0].credit;
+    assert_eq!((credit.reservations, credit.unit_reservations), (2, 2));
+    assert!(proof.is_immediate(0));
+    assert!(proof.is_immediate(1));
+}
+
+#[test]
+fn blocked_head_credit() {
+    use common::h3::proof::{Network, request::HeadTimer};
+    use dope_quic::conn::life::options::{Config, Options};
+    use sark_core::life::{mode::Observed, session::Disabled};
+    use sark_h3::qpack::encoder::Encoder;
+    use sark_http::{
+        field::{Entry, Lower, Value},
+        literal,
+    };
+    use std::cell::Cell;
+
+    const UNI: u64 = 14;
+    const BODY: &[u8] = b"after-progress";
+    let [method, scheme, host, path] = Spec::POST_BODY;
+    let field = Entry::new(
+        literal!(Lower::try_bytes(b"x-held-credit")),
+        literal!(Value::try_bytes(b"retained-until-encoder-progress")),
+    );
+    let fields = [
+        method,
+        scheme,
+        host,
+        path,
+        Entry::fixed_len::<{ BODY.len() }>(),
+        field,
+        field,
+    ];
+    let mut encoder = Encoder::try_bounded(256, 8).expect("QPACK capacity");
+    encoder.set_blocked(1);
+    let mut block = Vec::new();
+    encoder
+        .encode(0, fields, &mut block)
+        .expect("field section");
+    assert_ne!(block[0], 0);
+    assert!(encoder.take_wire().len() as u64 > UNI);
+    let mut head = Vec::new();
+    frame::Payload::encode(frame::TYPE_HEADERS, &block, &mut head).expect("HEADERS");
+    let credit = head.len() as u64;
+
+    let mut request = Spec::echo(BODY);
+    request.head.fields = Some(&fields);
+    let mut scenario = Scenario::new("blocked HEADERS and final DATA", [request]).linked(1);
+    scenario.config.protocol.qpack.decoder = options::Decode {
+        table_bytes: 256,
+        blocked_streams: 1,
+    };
+    let opening = Cell::new(None);
+    let fault = Cell::new(None);
+    let proof = scenario.try_run_with(
+        |bind, tls, options, endpoint| {
+            let mut server = Config::from(options);
+            server.path.params = server
+                .path
+                .params
+                .to_builder()
+                .remote_bidi(credit)
+                .stream_uni(UNI)
+                .initial_data(credit + 2 * UNI)
+                .try_build()
+                .expect("QUIC receive windows");
+            Network::plain(
+                bind,
+                tls,
+                Options::try_from(server).expect("limits"),
+                endpoint,
+            )
+        },
+        Disabled,
+        HeadTimer(&opening),
+        |cause| fault.set(Some(format!("{cause:?}"))),
+        |probe| Ok(Observed::new(probe)),
+        |result| result.expect("blocked request"),
+    );
+    assert_eq!(fault.take(), None);
+    assert!(opening.get().is_some());
+    assert!(proof.is_immediate(0));
 }

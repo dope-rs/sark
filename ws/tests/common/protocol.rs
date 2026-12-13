@@ -1,7 +1,16 @@
 //! Protocol conformance over the real server loop: close-code handling and
 //! malformed-frame rejection.
 
-use sark_ws::{fragment, frame, inbound};
+use std::convert::Infallible;
+
+use o3::buffer::{segments, storage};
+use sark_ws::{
+    fragment, frame,
+    inbound::{self, Decode, Inbound, Prepared, ServerPeer},
+};
+
+type Input<'d> = segments::raw::Data<'d, (), Infallible>;
+type Ready<'s, 'd> = Result<Option<Prepared<'s, 'd, ServerPeer>>, inbound::Fault>;
 
 pub const TEXT_PREFIX: &[u8] = b"\x01\x01\xe2";
 pub const TEXT_SUFFIX: &[u8] = b"\x80\x12\x82\xacabcdefghijklmnop";
@@ -50,6 +59,8 @@ pub enum Build {
 pub trait Payload {
     fn try_masked(&self, opcode: u8, fin: bool) -> Result<Vec<u8>, Build>;
     fn close_code(&self) -> Option<u16>;
+    fn try_input<'d>(&self) -> Result<Option<Input<'d>>, storage::AllocError>;
+    fn try_prepare<'s>(&self, input: &'s mut Inbound<ServerPeer>) -> Ready<'s, '_>;
 }
 
 impl Payload for [u8] {
@@ -67,26 +78,16 @@ impl Payload for [u8] {
     fn close_code(&self) -> Option<u16> {
         self.first_chunk().copied().map(u16::from_be_bytes)
     }
-}
 
-pub trait Prepare {
-    fn try_prepare<'state, 'data>(
-        &'state mut self,
-        wire: &'data [u8],
-    ) -> Result<Option<inbound::Prepared<'state, 'data, inbound::ServerPeer>>, inbound::Fault>;
-}
+    fn try_input<'d>(&self) -> Result<Option<Input<'d>>, storage::AllocError> {
+        Ok(Input::new(storage::Shared::try_copy(self)?.into()))
+    }
 
-impl Prepare for inbound::Inbound<inbound::ServerPeer> {
-    fn try_prepare<'state, 'data>(
-        &'state mut self,
-        wire: &'data [u8],
-    ) -> Result<Option<inbound::Prepared<'state, 'data, inbound::ServerPeer>>, inbound::Fault> {
-        match self.decode(wire, usize::MAX)? {
-            inbound::Decode::Ready(frame) => {
-                let range = frame.range();
-                frame.prepare(&wire[range]).map(Some)
-            }
-            inbound::Decode::NeedMore => Ok(None),
-        }
+    fn try_prepare<'s>(&self, input: &'s mut Inbound<ServerPeer>) -> Ready<'s, '_> {
+        let Decode::Ready(frame) = input.decode(self, usize::MAX)? else {
+            return Ok(None);
+        };
+        let range = frame.range();
+        frame.prepare(&self[range]).map(Some)
     }
 }

@@ -12,7 +12,7 @@ use dope::{
     net::link::egress,
 };
 use o3::{
-    alloc::{self, StrExt as _},
+    alloc,
     buffer::{pool, segments},
     depot::capacity,
 };
@@ -99,7 +99,7 @@ impl Config {
     }
 
     pub fn try_new(host: &str) -> Result<Self, alloc::Exhausted> {
-        Ok(Self::new(host.try_to_owned()?))
+        Ok(Self::new(alloc::Global.try_string(host)?))
     }
 
     pub fn decode(mut self, policy: Policy) -> Self {

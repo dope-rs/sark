@@ -1,67 +1,72 @@
 use dope::core::driver::schedule;
-use dope_test::{harness::Executor, reclaim::Events};
+use dope_test::harness::Executor;
 use std::convert::Infallible;
 
 use dope::core::Errno;
 use dope::manifold::client::conn::Transmit;
 use dope::manifold::network::conn::event::SendFailure;
 use dope::manifold::network::conn::slot::transmit::Invalid;
-use dope_fiber::reply::{self, Progress, layout, recv, usage};
+use dope_fiber::reply::{Progress, layout, recv, store, usage};
 
 use common::report::Error;
 use o3::{
     base::cell::region,
     depot::{arena::slab::Vacancy, capacity::Count},
 };
-use sark_client::config::report::{self, Arm, Disarm, Failure, Never, Retain};
+use sark_client::config::report::{Arm, Disarm, Failure, Never, Policy, Retain};
 use sark_client::conn::{self, Kind};
 
 pub mod common;
 
 #[test]
 fn retains_first_native() {
-    for expected in [
-        Transmit::Io(SendFailure::Queued(Errno::BAD_DESCRIPTOR)),
-        Transmit::Rejected(SendFailure::WriteShutdown(Vacancy::Full.into())),
-        Transmit::Invalid(Invalid::SettleStale),
-    ] {
-        region::Token::scope(|mut token| {
-            let state = <Never as report::raw::Policy<Infallible>>::vacant(&token);
-            // SAFETY: Never stores no pool edge; this token owns the local state.
-            <Never as report::raw::Policy<Infallible>>::failed(
-                &state,
-                &mut token,
-                Failure::Transmit(expected),
-            );
-            <Never as report::raw::Policy<Infallible>>::failed(
-                &state,
-                &mut token,
-                Failure::Receive(Errno::CANCELED),
-            );
-            <Never as report::raw::Policy<Infallible>>::failed(
-                &state,
-                &mut token,
-                Failure::Transmit(Transmit::Io(SendFailure::Terminal(Errno::CANCELED))),
-            );
-            <Never as report::raw::Policy<Infallible>>::failed(
-                &state,
-                &mut token,
-                Failure::Receive(Errno::BAD_DESCRIPTOR),
-            );
+    let bad = Errno::BAD_DESCRIPTOR;
+    let cancel = Errno::CANCELED;
+    let queued = Transmit::Io(SendFailure::Queued(bad));
+    let full = Transmit::Rejected(SendFailure::WriteShutdown(Vacancy::Full.into()));
+    let stale = Transmit::Invalid(Invalid::SettleStale);
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
+        let state = <Never as Policy<Infallible>>::vacant(&token);
+        for (send, first, next) in [
+            (Some(queued), cancel, bad),
+            (Some(full), cancel, bad),
+            (Some(stale), cancel, bad),
+            (None, bad, cancel),
+            (None, cancel, bad),
+        ] {
+            if let Some(send) = send {
+                <Never as Policy<Infallible>>::failed(&state, &mut token, Failure::Transmit(send));
+            }
+            <Never as Policy<Infallible>>::failed(&state, &mut token, Failure::Receive(first));
+            if send.is_some() {
+                let last = Transmit::Io(SendFailure::Terminal(cancel));
+                <Never as Policy<Infallible>>::failed(&state, &mut token, Failure::Transmit(last));
+            }
+            <Never as Policy<Infallible>>::failed(&state, &mut token, Failure::Receive(next));
+            let Arm::Failed(error) = <Never as Policy<Infallible>>::arm(&Never, &state, &mut token)
+            else {
+                unreachable!("native")
+            };
+            match error {
+                conn::Error::Transmit {
+                    error,
+                    receive,
+                    wire: None,
+                } => {
+                    assert_eq!(send, Some(error));
+                    assert_eq!(receive, Some(first));
+                }
+                conn::Error::Receive { errno } => assert_eq!((send, errno), (None, first)),
+                _ => unreachable!("cause"),
+            }
+            <Never as Policy<Infallible>>::clear(&state, &mut token);
             assert!(matches!(
-                unsafe { <Never as report::raw::Policy<Infallible>>::arm(&Never, &state, &mut token) },
-                Arm::Failed(conn::Error::Transmit { error, receive: Some(errno), wire: None })
-                    if error == expected && errno == Errno::CANCELED
-            ));
-            <Never as report::raw::Policy<Infallible>>::clear(&state, &mut token);
-            assert!(matches!(
-                unsafe {
-                    <Never as report::raw::Policy<Infallible>>::arm(&Never, &state, &mut token)
-                },
+                <Never as Policy<Infallible>>::arm(&Never, &state, &mut token),
                 Arm::Ready,
             ));
-        });
-    }
+        }
+    });
 }
 
 #[test]
@@ -74,73 +79,57 @@ fn retains_wire_borrow() {
     };
 
     let text = String::from("original wire failure");
-    let expected = Transmit::Rejected(SendFailure::Direct(Vacancy::IdentityExhausted.into()));
+    let expected = Transmit::Rejected(SendFailure::Direct(Vacancy::NoIdentity.into()));
+    let mut reports = None;
     let pool =
-        <Retain as report::raw::Policy<&str>>::try_pool(Count::new(1)).expect("failure store");
-    let mut retired = Events::default();
-    Executor((), settings::Config::for_profile::<Balanced>()).try_run(
-        &mut retired,
-        |core, _: &mut (), _| {
+        <&Retain as Policy<&str>>::try_pool(Count::new(1), &mut reports).expect("failure store");
+    Executor((), settings::Config::for_profile::<Balanced>()).try_clean(
+        |core, _: &mut (), seed| {
             let (_, life, control) = core.split();
             let driver = life.context();
-            let layout = layout::Layout::new(
-                layout::Capacity::new(
-                    layout::Lanes::new(1),
-                    layout::Entries::new(2),
-                    layout::Data::new(1),
-                    usage::Bytes::new(1),
-                    1,
-                ),
-                layout::Limit::new(
-                    layout::Data::new(1),
-                    usage::Bytes::new(1),
-                    1,
-                ),
-            )
+            let layout = layout::Layout::bounded(layout::Capacity::new(
+                layout::Lanes::new(1),
+                layout::Entries::new(2),
+                layout::Data::new(1),
+                usage::Bytes::new(1),
+                1,
+            ))
             .expect("reply layout");
-            // SAFETY: every armed state and published cause ends before the enclosing pool.
+            let arena = store::Arena::<(), usage::Usage, Error>::try_new(
+                layout,
+                driver.state_token(),
+                seed,
+            )
+            .expect("reply arena");
+            let lane = arena.try_lane(store::LaneIndex::ZERO).expect("reply lane");
             for is_wire in [false, true] {
-                let arena = reply::raw::Storage::<(), usage::Usage>::try_new(
-                    layout, driver.region_token().proof(),
-                )
-                    .expect("reply storage")
-                    .try_arena::<Error, ()>()
-                    .expect("reply arena");
-                let lane = arena.try_lane(reply::raw::LaneIndex::ZERO).expect("reply lane");
                 let (io, issue) = driver.regions_mut();
-                let first = reply::raw::Receiver::try_new(lane, io, issue, [recv::Accepted::Unit], ())
-                    .expect("first reply");
-                let second = reply::raw::Receiver::try_new(lane, io, issue, [recv::Accepted::Unit], ())
-                    .expect("second reply");
-                let state = <Retain as report::raw::Policy<&str>>::vacant(driver.region_token());
+                let replies = [(); 2].map(|()| {
+                    lane.try_register(io, issue, [recv::Accepted::Unit], ((), None))
+                        .expect("reply")
+                });
+                let state = <&Retain as Policy<&str>>::vacant(io);
                 assert!(matches!(
-                    unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &state, driver.region_token()) },
+                    <&Retain as Policy<&str>>::arm(&pool, &state, io),
                     Arm::Ready,
                 ));
-                <Retain as report::raw::Policy<&str>>::failed(
-                    &state,
-                    driver.region_token(),
-                    Failure::Receive(Errno::BAD_DESCRIPTOR),
-                );
+                let recv = Failure::Receive(Errno::BAD_DESCRIPTOR);
                 let wire = Failure::Wire(text.as_str());
                 let send = Failure::Transmit(expected);
-                for cause in if is_wire { [wire, send] } else { [send, wire] } {
-                    <Retain as report::raw::Policy<&str>>::failed(&state, driver.region_token(), cause);
+                for cause in if is_wire { [recv, wire, send] } else { [recv, send, wire] } {
+                    <&Retain as Policy<&str>>::failed(&state, io, cause);
                 }
-                let retained = match unsafe {
-                    <Retain as report::raw::Policy<&str>>::arm(&pool, &state, driver.region_token())
-                } {
-                    Arm::Failed(cause) => Some(cause),
-                    _ => None,
-                }.expect("original wire and native causes");
+                let Arm::Failed(retained) = <&Retain as Policy<&str>>::arm(&pool, &state, io) else {
+                    unreachable!("retained")
+                };
                 for pending in [true, false] {
                     let progress = {
                         let turn = control.begin();
                         let work = turn.turn().app();
                         let _share = work.share::<{ schedule::LIMIT }>();
-                        <Retain as report::raw::Policy<&str>>::retire(
+                        <&Retain as Policy<&str>>::retire(
                             &state,
-                            driver.region_token(),
+                            io,
                             lane,
                             work,
                             close::Reason::Transport,
@@ -151,154 +140,99 @@ fn retains_wire_borrow() {
                     assert_eq!(depth.get(), usize::from(pending));
                     if pending {
                         assert!(matches!(
-                            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &state, driver.region_token()) },
+                            <&Retain as Policy<&str>>::arm(&pool, &state, io),
                             Arm::Failed(conn::Error::Transmit { error, receive: Some(errno), wire: Some(_) })
                                 if error == expected && errno == Errno::BAD_DESCRIPTOR
                         ));
                     }
                 }
-                for entry in [first, second] {
-                    assert!(matches!(
-                        entry.poll_unit(driver.region_token(), None),
-                        Poll::Ready(Err(Error::Connection(Kind::Wire)))
-                    ));
-                    assert!(matches!(
-                        entry.poll_unit(driver.region_token(), None),
-                        Poll::Ready(Ok(()))
-                    ));
-                    entry.retire();
+                for entry in replies {
+                    for result in [Err(Error::Connection(Kind::Wire)), Ok(())] {
+                        assert_eq!(entry.poll_unit(io, None), Poll::Ready(result));
+                    }
+                    entry.retire_in(io).expect("retire reply");
                 }
-                assert!(retained.kind() == Kind::Wire);
-                let (error, receive, detail) = match retained {
-                    conn::Error::Transmit { error, receive, wire: Some(detail) } => Some((error, receive, detail)),
-                    _ => None,
-                }.expect("published connection causes");
+                assert_eq!(retained.kind(), Kind::Wire);
+                let conn::Error::Transmit { error, receive, wire: Some(detail) } = retained else {
+                    unreachable!("transmit")
+                };
                 assert_eq!(error, expected);
                 assert_eq!(receive, Some(Errno::BAD_DESCRIPTOR));
                 assert_eq!(*detail, text);
                 assert!(std::ptr::eq((*detail).as_ptr(), text.as_ptr()));
                 assert!(matches!(
-                    unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &state, driver.region_token()) },
+                    <&Retain as Policy<&str>>::arm(&pool, &state, io),
                     Arm::Exhausted,
                 ));
                 drop(detail);
                 assert!(matches!(
-                    unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &state, driver.region_token()) },
+                    <&Retain as Policy<&str>>::arm(&pool, &state, io),
                     Arm::Ready,
                 ));
-                <Retain as report::raw::Policy<&str>>::clear(&state, driver.region_token());
+                <&Retain as Policy<&str>>::clear(&state, io);
             }
         },
     ).expect("native life");
-    assert!(
-        retired.0.is_empty(),
-        "unexpected retired operations: {:?}",
-        retired.0
-    );
 }
 
 #[test]
 fn slot_reuses_and_retains() {
     let text = String::from("borrowed");
-    let pool = <Retain as report::raw::Policy<&str>>::try_pool(Count::new(1));
-    let pool = pool.expect("test operation must succeed");
-    region::Token::scope(|mut token| {
-        // SAFETY: both states and their retained views use this one enclosing pool.
-        let first = <Retain as report::raw::Policy<&str>>::vacant(&token);
-        let second = <Retain as report::raw::Policy<&str>>::vacant(&token);
+    let mut reports = None;
+    let pool = <&Retain as Policy<&str>>::try_pool(Count::new(1), &mut reports).expect("pool");
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
+        let first = <&Retain as Policy<&str>>::vacant(&token);
+        let second = <&Retain as Policy<&str>>::vacant(&token);
+        for _ in 0..2 {
+            assert!(matches!(
+                <&Retain as Policy<&str>>::arm(&pool, &first, &mut token),
+                Arm::Ready
+            ));
+        }
         assert!(matches!(
-            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &first, &mut token) },
-            Arm::Ready
-        ));
-        assert!(matches!(
-            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &first, &mut token) },
-            Arm::Ready
-        ));
-        assert!(matches!(
-            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &second, &mut token) },
+            <&Retain as Policy<&str>>::arm(&pool, &second, &mut token),
             Arm::Exhausted
         ));
         assert!(matches!(
-            <Retain as report::raw::Policy<&str>>::disarm(&first, &mut token),
+            <&Retain as Policy<&str>>::disarm(&first, &mut token),
             Disarm::Vacant
         ));
         assert!(matches!(
-            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &second, &mut token) },
+            <&Retain as Policy<&str>>::arm(&pool, &second, &mut token),
             Arm::Ready
         ));
-        <Retain as report::raw::Policy<&str>>::failed(
-            &second,
-            &mut token,
-            Failure::Wire(text.as_str()),
-        );
-        let detailed =
-            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &second, &mut token) };
-        assert!(matches!(&detailed, Arm::Failed(conn::Error::Wire { .. })));
-        let Arm::Failed(error) = detailed else { return };
-        <Retain as report::raw::Policy<&str>>::clear(&second, &mut token);
-        let (detail, receive) = match error {
-            conn::Error::Wire { detail, receive } => Some((detail, receive)),
-            _ => None,
-        }
-        .expect("retained wire report");
+        <&Retain as Policy<&str>>::failed(&second, &mut token, Failure::Wire(text.as_str()));
+        let Arm::Failed(conn::Error::Wire { detail, receive }) =
+            <&Retain as Policy<&str>>::arm(&pool, &second, &mut token)
+        else {
+            unreachable!("wire")
+        };
+        <&Retain as Policy<&str>>::clear(&second, &mut token);
         assert_eq!(*detail, text);
         assert_eq!(receive, None);
         assert!(matches!(
-            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &first, &mut token) },
+            <&Retain as Policy<&str>>::arm(&pool, &first, &mut token),
             Arm::Exhausted
         ));
         drop(detail);
         assert!(matches!(
-            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &first, &mut token) },
+            <&Retain as Policy<&str>>::arm(&pool, &first, &mut token),
             Arm::Ready
         ));
-        <Retain as report::raw::Policy<&str>>::failed(
+        <&Retain as Policy<&str>>::failed(
             &second,
             &mut token,
             Failure::Receive(Errno::BAD_DESCRIPTOR),
         );
         assert!(matches!(
-            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &second, &mut token) },
+            <&Retain as Policy<&str>>::arm(&pool, &second, &mut token),
             Arm::Failed(conn::Error::Receive { errno }) if errno == Errno::BAD_DESCRIPTOR
         ));
-        <Retain as report::raw::Policy<&str>>::clear(&second, &mut token);
+        <&Retain as Policy<&str>>::clear(&second, &mut token);
         assert!(matches!(
-            unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &second, &mut token) },
+            <&Retain as Policy<&str>>::arm(&pool, &second, &mut token),
             Arm::Exhausted
         ));
-    });
-}
-
-#[test]
-fn receive_survives_turns() {
-    region::Token::scope(|mut token| {
-        let state = <Never as report::raw::Policy<Infallible>>::vacant(&token);
-        // SAFETY: Never stores no pool edge; this token owns the local state.
-        for (first, next) in [
-            (Errno::BAD_DESCRIPTOR, Errno::CANCELED),
-            (Errno::CANCELED, Errno::BAD_DESCRIPTOR),
-        ] {
-            <Never as report::raw::Policy<Infallible>>::failed(
-                &state,
-                &mut token,
-                Failure::Receive(first),
-            );
-            <Never as report::raw::Policy<Infallible>>::failed(
-                &state,
-                &mut token,
-                Failure::Receive(next),
-            );
-            assert!(matches!(
-                unsafe { <Never as report::raw::Policy<Infallible>>::arm(&Never, &state, &mut token) },
-                Arm::Failed(conn::Error::Receive { errno }) if errno == first
-            ));
-            <Never as report::raw::Policy<Infallible>>::clear(&state, &mut token);
-            assert!(matches!(
-                unsafe {
-                    <Never as report::raw::Policy<Infallible>>::arm(&Never, &state, &mut token)
-                },
-                Arm::Ready,
-            ));
-        }
     });
 }

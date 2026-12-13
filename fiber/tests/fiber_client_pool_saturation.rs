@@ -1,3 +1,5 @@
+use crate::common::{Probe as _, Yield};
+use dope_fiber::session::Drive as _;
 use std::{
     os::fd::AsFd as _,
     time::{Duration, Instant},
@@ -19,11 +21,11 @@ use dope::core::{
     dope_sys::io::poll::{self, Poll as _},
 };
 use dope_test::{
-    fibers,
     harness::{
         GUARD,
         peer::{AcceptScript, Error},
     },
+    turn,
 };
 use sark_client::Client as _;
 use sark_client::{Ready, config::Config};
@@ -41,36 +43,60 @@ fn fresh_reply_full() {
             {
                 let first = acceptor.accept()?;
                 let mut conn = Conn::new(&first);
-                conn.try_request()?.ok_or(peer::Error::UnexpectedEof)?;
+                let request = conn.try_request()?.ok_or(peer::Error::UnexpectedEof)?;
+                assert_eq!((request.method(), request.target()), ("GET", "/first"));
                 conn.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
             }
             let next = acceptor.accept_in(Some(GUARD))?;
             next.read_wait(Some(GUARD))?;
-            Conn::new(&next).closed()
+            Conn::new(&next).closed()?;
+            let reused = acceptor.accept_in(Some(GUARD))?;
+            reused.read_wait(Some(GUARD))?;
+            let mut conn = Conn::new(&reused);
+            let request = conn.try_request()?.ok_or(peer::Error::UnexpectedEof)?;
+            assert_eq!((request.method(), request.target()), ("GET", "/reuse"));
+            conn.write_all(SATURATION_LAST_RESPONSE)?;
+            conn.closed()
         },
         |server| {
             let config = Config::new(server.addr().to_string()).inflight(1);
             origins::Plan::new(config, 1, 1, 1)
                 .expect("one response slot")
-                .enter(
+                .enter_at(
                     (),
-                    |app| {
+                    Duration::ZERO,
+                    |app, at| {
                         let client = app.handle;
-                        let dispatch = app.app.drive((),client.stream_get("/first")).expect("first dispatch");
-                        let mut first = dispatch.expect("first stream");
-                        let event = app.app.drive((),&mut first).expect("first response");
-                        assert!(matches!(event, Some(Ok(response::Event::Head(head))) if head.status().as_u16() == 204));
-                        let dispatch = app.app.drive((),client.stream_get("/denied")).expect("replacement dispatch");
-                        let failure = dispatch.err().expect("occupied reply slot");
+                        let mut first = app
+                            .app
+                            .drive(at, client.stream_get("/first"))
+                            .expect("first dispatch")
+                            .expect("first stream");
+                        let event = app.app.drive(at, &mut first).expect("first response");
+                        assert!(matches!(event, Some(Ok(response::Event::Head(head)))
+                            if head.status().as_u16() == 204));
+                        let failure = app
+                            .app
+                            .drive(at, client.stream_get("/denied"))
+                            .expect("replacement dispatch")
+                            .err()
+                            .expect("occupied reply slot");
+                        assert_eq!(failure.attempt(), 1);
                         assert_eq!(failure.safety(), Safety::BeforeSubmit);
                         assert!(matches!(failure.cause(), Error::Reply(attach::Error::Full { len, capacity })
                             if len.get() == 1 && capacity.get() == 1));
-                        assert!(app.app.drive((),&mut first).expect("first completion").is_none());
+                        assert!(app.app.drive(at, &mut first).expect("first completion").is_none());
+                        let reply = app
+                            .app
+                            .drive(at, client.get("/reuse"))
+                            .expect("reuse dispatch")
+                            .expect("released reply slot");
+                        assert_eq!(reply.status().as_u16(), 200);
                     },
                     &mut Shutdown,
                 )
                 .expect("dynamic client");
-            server.finish().expect("peer thread").expect("empty replacement connection");
+            server.finish().expect("peer thread").expect("reply slot reuse");
         },
     )
     .expect("spawn saturation peer");
@@ -170,7 +196,7 @@ fn saturates_each_lane() {
                                 "all client lanes must become active"
                             );
                             app.app
-                                .drive((),fibers::Yield::new())
+                                .drive((), Yield::new())
                                 .expect("lane readiness driver");
                         }
 
@@ -178,8 +204,9 @@ fn saturates_each_lane() {
                         for _ in 0..SATURATION_WAVES {
                             let streams = app
                                 .app
-                                .drive((),fibers::TEST.poll_once(
-                                    dope_fiber::fiber!('_ => async move {
+                                .drive(
+                                    (),
+                                    turn::TEST.poll_once(dope_fiber::fiber!('_ => async move {
                                         let mut streams = Vec::with_capacity(batch);
                                         for _ in 0..batch {
                                             streams.push(
@@ -188,16 +215,16 @@ fn saturates_each_lane() {
                                                     .expect("saturation response stream"),
                                             );
                                         }
-                                        let overflow = fibers::TEST
-                                            .poll_once(client.stream_get(SATURATION_PATH))
+                                        let overflow = turn::TEST
+                                            .poll_once(client.stream_get("/cancel-overflow"))
                                             .await;
                                         assert!(
                                             overflow.is_none(),
                                             "saturated response lane must keep overflow pending"
                                         );
-                                        dope::core::executor::task::Ready::new(streams).await
-                                    }),
-                                ))
+                                        dope_fiber::task::Ready::new(streams).await
+                                    })),
+                                )
                                 .expect("saturation admission driver")
                                 .expect("batch and overflow must complete before driving I/O");
                             for mut stream in streams {
@@ -210,7 +237,7 @@ fn saturates_each_lane() {
 
                         let mut tail = app
                             .app
-                            .drive((),fibers::TEST.poll_once(client.stream_get(SATURATION_PATH)))
+                            .drive((), turn::TEST.poll_once(client.stream_get(SATURATION_PATH)))
                             .expect("tail admission driver")
                             .expect("released response lane must admit immediately")
                             .expect("tail response stream");

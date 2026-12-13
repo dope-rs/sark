@@ -1,14 +1,15 @@
 use std::convert::Infallible;
 
+use dope::core::driver::result::SubmitError;
 use dope::manifold::client::{attempt, close, conn::open, port::error};
 use dope::manifold::network::conn::event;
-use dope_fiber::reply;
+use dope_fiber::reply::store;
 use sark_http::uri;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {
     Transport(error::Open),
-    Reply(reply::raw::Error),
+    Reply(store::Error),
 }
 
 impl Open {
@@ -31,7 +32,7 @@ pub enum Error<M = Infallible> {
     Resolve(uri::Host),
     IdentityExhausted,
     Activation(error::Open),
-    Reply(reply::raw::Error),
+    Reply(store::Error),
     Mailbox(M),
     Attempt(attempt::ConnectFault),
 }
@@ -60,4 +61,12 @@ impl Error<Infallible> {
     }
 }
 
-const _: () = assert!(size_of::<Error>() <= 5 * size_of::<u32>());
+const _: () = {
+    if size_of::<SubmitError>() == 1 {
+        assert!(size_of::<Error>() <= 5 * size_of::<u32>());
+    } else {
+        assert!(size_of::<SubmitError>() == 3 * size_of::<usize>());
+        assert!(size_of::<attempt::ConnectFault>() == 4 * size_of::<usize>());
+        assert!(size_of::<Error>() == size_of::<attempt::ConnectFault>());
+    }
+};

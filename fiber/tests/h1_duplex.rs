@@ -28,10 +28,8 @@ use common::{
 use dope::{
     core::io::socket::Listener,
     core::{
-        driver::route::{FrameworkTag, KeyTag, Tag, kind},
-        executor::{
-            session::{OBSERVE, PROPAGATE},
-        },
+        driver::route::KeyTag,
+        executor::session::{OBSERVE, PROPAGATE},
     },
     manifold::app::receive::limits::Budget,
     manifold::{
@@ -41,17 +39,23 @@ use dope::{
     runtime::random::HashState,
 };
 use dope_test::{
-    fibers,
     harness::{
         peer::{self, Peer, Stream},
         server::Pair,
     },
-    reclaim::Reports,
+    turn,
 };
-use o3::{base::cell::region::Token, buffer::hold::limits::Bound};
+use o3::{base::cell::region::Seed, buffer::hold::limits::Bound};
 use sark_core::life::{audit, mode};
 use sark_fiber::Config;
 use sark_h1::server::run;
+
+const CONFIG: Config<Budget> =
+    Config::new(server::MAX_CONNECTIONS).with_budget(Budget::new(Bound::new(4096), 0));
+const CONNECT: &[u8] =
+    b"CONNECT upstream.example:443 HTTP/1.1\r\nHost: upstream.example:443\r\n\r\n";
+const TAIL: &[u8] =
+    b"CONNECT upstream.example:443 HTTP/1.1\r\nHost: upstream.example:443\r\n\r\ntail-before-fin";
 
 fn serve(
     end: bool,
@@ -71,10 +75,11 @@ fn serve(
     };
     let events = Cell::new(Vec::new());
     let audit = Cell::new(None);
-    let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Plan::reports(layout);
     Executor((), layout)
         .try_run(&mut reports, |session, domains, root| {
-            Token::scope(|brand| {
+            Seed::scope(&mut (), |seed, ()| {
+                let brand = seed.token();
                 let (install, deadline) = plan.into_install(wire::Identity);
                 let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                 let prepared = install
@@ -84,8 +89,7 @@ fn serve(
                 let router = ConnectDispatch::try_new::<wire::Identity, _, _, _, _>(
                     brand,
                     &state,
-                    Config::new(server::MAX_CONNECTIONS)
-                        .with_budget(Budget::new(Bound::new(4096), 0)),
+                    CONFIG,
                     mode::Observed::new(Log::<stacks::Step>(
                         &events,
                         &audit,
@@ -107,7 +111,7 @@ fn serve(
                     .run(session, root, Duration::from_secs(5), |app| {
                         Peer::at(address)
                             .with(client, |peer| {
-                                fibers::TEST
+                                turn::TEST
                                     .try_wait(
                                         app,
                                         &stacks::Count {
@@ -153,30 +157,35 @@ fn drain_writes_response() {
 
 #[test]
 fn connect_keeps_ownership() {
-    for (version, header) in [
-        ("HTTP/1.0", "Connection: keep-alive\r\n"),
-        ("HTTP/1.1", ""),
-        ("HTTP/1.1", "Connection: upgrade\r\n"),
+    for (version, header, early) in [
+        ("HTTP/1.0", "Connection: keep-alive\r\n", true),
+        ("HTTP/1.1", "", true),
+        ("HTTP/1.1", "Connection: upgrade\r\n", true),
+        ("HTTP/1.1", "", false),
     ] {
         let (seen, ..) = serve(false, move |socket| {
-            let request = format!(
-                "CONNECT upstream.example:443 {version}\r\nHost: upstream.example:443\r\n{header}\r\nearly"
-            );
-            socket.write_all(request.as_bytes())?;
             let mut received = Vec::new();
-            socket.read_until(&mut received, b"\r\n\r\nearlyready")?;
-            assert!(
-                received.starts_with(
-                    format!("{version} 200 Connection Established\r\n\r\n").as_bytes()
-                ),
-                "unexpected CONNECT response: {:?}",
-                String::from_utf8_lossy(&received),
-            );
-            socket.write_all(b"later")?;
-            socket.read_until(&mut received, b"earlyreadylater")?;
+            let suffix = if early {
+                let request = format!(
+                    "CONNECT upstream.example:443 {version}\r\nHost: upstream.example:443\r\n{header}\r\nearly"
+                );
+                socket.write_all(request.as_bytes())?;
+                socket.read_until(&mut received, b"\r\n\r\nearlyready")?;
+                socket.write_all(b"later")?;
+                socket.read_until(&mut received, b"earlyreadylater")?;
+                b"finished".as_slice()
+            } else {
+                socket.write_all(TAIL)?;
+                b"tail-before-finreadyfinished"
+            };
             socket.shutdown(Shutdown::Write)?;
             socket.read_to_end(&mut received)?;
-            assert!(received.ends_with(b"finished"));
+            assert!(
+                received
+                    .strip_prefix(version.as_bytes())
+                    .is_some_and(|rest| rest.starts_with(b" 200 Connection Established\r\n\r\n"))
+            );
+            assert!(received.ends_with(suffix));
             Ok(())
         });
         assert_eq!(seen.capability, 1);
@@ -293,33 +302,9 @@ fn upgrade_rejects_once() {
 }
 
 #[test]
-fn tail_precedes_finish() {
-    let (seen, ..) = serve(false, |socket| {
-        socket.write_all(
-            b"CONNECT upstream.example:443 HTTP/1.1\r\n\
-                  Host: upstream.example:443\r\n\
-                  \r\n\
-                  tail-before-fin",
-        )?;
-        socket.shutdown(Shutdown::Write)?;
-
-        let mut received = Vec::new();
-        socket.read_to_end(&mut received)?;
-        assert!(received.starts_with(b"HTTP/1.1 200 Connection Established\r\n\r\n"));
-        assert!(received.ends_with(b"tail-before-finreadyfinished"));
-        Ok(())
-    });
-    assert_eq!(seen.input_finished, 1);
-}
-
-#[test]
 fn input_outlives_output() {
     let (seen, ..) = serve(true, |socket| {
-        socket.write_all(
-            b"CONNECT upstream.example:443 HTTP/1.1\r\n\
-                  Host: upstream.example:443\r\n\
-                  \r\n",
-        )?;
+        socket.write_all(CONNECT)?;
 
         let mut received = Vec::new();
         socket.read_until(&mut received, b"\r\n\r\nready")?;
@@ -356,10 +341,10 @@ fn tls_finish_after_switch() {
                         plan.with_bound(listener),
                         context,
                         state,
-                        Config::new(server::MAX_CONNECTIONS)
-                            .with_budget(Budget::new(Bound::new(4096), 0)),
+                        CONFIG,
                         support::KEYS,
-                    ).expect("TLS server execution and reclamation");
+                    )
+                    .expect("TLS server execution and reclamation");
                     assert_eq!(counters.snapshot().input_finished, 1);
                     assert!(counters.failures.take().is_empty());
                     assert!(counters.timer_failures.take().is_empty());
@@ -371,10 +356,7 @@ fn tls_finish_after_switch() {
                         support::KEYS.try_client([]).expect("TLS client config"),
                     )
                     .expect("TLS duplex connect");
-                    let mut input = prefix.to_vec();
-                    input.extend_from_slice(
-                        b"CONNECT upstream.example:443 HTTP/1.1\r\nHost: upstream.example:443\r\n\r\ntail-before-fin",
-                    );
+                    let input = [prefix, TAIL].concat();
                     let received = client.close_after(&input).expect("TLS duplex close");
                     assert!(
                         received.ends_with(b"tail-before-finreadyfinished"),
@@ -411,8 +393,7 @@ fn drain_stops_input() {
                     plan.with_bound(listener),
                     context,
                     state,
-                    Config::new(server::MAX_CONNECTIONS)
-                        .with_budget(Budget::new(Bound::new(4096), 0)),
+                    CONFIG,
                 )
                 .expect("server claims and reclamation");
                 let seen = counters.snapshot();
@@ -425,15 +406,13 @@ fn drain_stops_input() {
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .expect("drain timeout");
-                socket.write_all(
-                    b"CONNECT upstream.example:443 HTTP/1.1\r\nHost: upstream.example:443\r\n\r\n",
-                ).expect("draining CONNECT");
-                let expected = b"HTTP/1.1 200 Connection Established\r\n\r\nreadyfinished";
-                let mut received = vec![0; expected.len()];
+                socket.write_all(CONNECT).expect("draining CONNECT");
+                const EXPECTED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\nreadyfinished";
+                let mut received = [0; EXPECTED.len()];
                 socket
                     .read_exact(&mut received)
                     .expect("duplex input finish");
-                assert_eq!(received, expected);
+                assert_eq!(received.as_slice(), EXPECTED);
                 socket
                     .write_all(b"after-finish")
                     .expect("late duplex input");
@@ -455,79 +434,98 @@ fn drain_stops_input() {
 fn runs_scoped_duplex() {
     for kind in [Kind::Single, Kind::Multiple, Kind::Conditional] {
         let harness = Pair::bind().expect("bind scoped duplex listener");
-        let plan = server::Plan::new(harness.addr(), Duration::from_secs(5))
-            .build()
-            .gated_scoped();
+        let plan = Plan::new(harness.addr(), Duration::from_secs(5)).build();
         harness
             .run(
                 |context, listener| {
-                    let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("server resources");
-                    let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-                    Executor(context, layout).try_run(&mut reports, |session, domains, root| {
-                                    let state = DUPLEX_STATE;
-                                    let config = Config::new(server::MAX_CONNECTIONS)
-                                        .with_budget(Budget::new(Bound::new(4096), 0));
+                    let plan = plan.with_bound(listener);
+                    match kind {
+                        Kind::Single => Plan::try_serve::<SingleDuplexApplication<_, _>, _>(
+                            plan,
+                            context,
+                            DUPLEX_STATE,
+                            CONFIG,
+                        ),
+                        Kind::Multiple => Plan::try_serve::<MultiDuplexApplication<_, _>, _>(
+                            plan,
+                            context,
+                            DUPLEX_STATE,
+                            CONFIG,
+                        ),
+                        Kind::Conditional => {
+                            let (plan, clock, layout) =
+                                plan.gated_scoped().prepare().expect("server resources");
+                            let mut reports = Plan::reports(layout);
+                            Executor(context, layout)
+                                .try_run(&mut reports, |session, domains, root| {
                                     let (install, deadline) = plan.into_install(wire::Identity);
-                                    let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
-                                    let prepared = install.prepare(hash, session.driver(), root.split().1.split().1.rank::<0>()).expect("listener preparation");
+                                    let hash = HashState::new(
+                                        session.driver(),
+                                        listener::Domain::for_listener(0),
+                                    );
+                                    let prepared = install
+                                        .prepare(
+                                            hash,
+                                            session.driver(),
+                                            root.split().1.split().1.rank::<0>(),
+                                        )
+                                        .expect("listener preparation");
                                     let binding = prepared.binding(session.driver().driver_ref());
                                     let mut watch = listener::Watch::new();
                                     let (watcher, wait) = watch.split();
-                                    match kind {
-                                        Kind::Multiple => {
-                                                let app = MultiDuplexApplication::try_new(&state, config, mode::Disabled(()), binding, deadline, &clock).expect("duplex app");
-                                                let listener = prepared.build(app, watcher, session.driver(), domains).expect("listener build");
-                                                let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
-                                                let root = run::Root::new(listener, &clock, date);
-                                                let done = OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
-                                                let (drive, shutdown) = watch.finish(done).expect("session");
-                                                assert!(shutdown.is_none(), "{shutdown:?}");
-                                                let _ = drive.expect("drive");
-                                        }
-                                        Kind::Single => {
-                                                let app = SingleDuplexApplication::try_new(&state, config, mode::Disabled(()), binding, deadline, &clock).expect("duplex app");
-                                                let listener = prepared.build(app, watcher, session.driver(), domains).expect("listener build");
-                                                let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
-                                                let root = run::Root::new(listener, &clock, date);
-                                                let done = OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
-                                                let (drive, shutdown) = watch.finish(done).expect("session");
-                                                assert!(shutdown.is_none(), "{shutdown:?}");
-                                                let _ = drive.expect("drive");
-                                        }
-                                        Kind::Conditional => {
-                                            let bytes = String::from("borrowed");
-                                            let state = branches::State {
-                                                bytes: bytes.as_bytes(), source: Cell::new(0), driver: PhantomData,
-                                            };
-                                                let app = branches::App::try_new(&state, config, mode::Disabled(()), binding, deadline, &clock).expect("duplex app");
-                                                let listener = prepared.build(app, watcher, session.driver(), domains).expect("listener build");
-                                                let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
-                                                let root = run::Root::new(listener, &clock, date);
-                                                let done = OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
-                                                let (drive, shutdown) = watch.finish(done).expect("session");
-                                                assert!(shutdown.is_none(), "{shutdown:?}");
-                                                let _ = drive.expect("drive");
-                                                assert_eq!(state.source.get(), bytes.len());
-                                        }
-                                    }
-                                },
-                    ).expect("driver retirement");
-                            client::Shutdown.try_observe(reports).expect("native reclamation");
+                                    let bytes = String::from("borrowed");
+                                    let state = branches::State {
+                                        bytes: bytes.as_bytes(),
+                                        source: Cell::new(0),
+                                        driver: PhantomData,
+                                    };
+                                    let app = branches::App::try_new(
+                                        &state,
+                                        CONFIG,
+                                        mode::Disabled(()),
+                                        binding,
+                                        deadline,
+                                        &clock,
+                                    )
+                                    .expect("duplex app");
+                                    let listener = prepared
+                                        .build(app, watcher, session.driver(), domains)
+                                        .expect("listener build");
+                                    let date =
+                                        Interval::<KeyTag<1>>::every_second(session.driver())
+                                            .expect("Date interval");
+                                    let root = run::Root::new(listener, &clock, date);
+                                    let done = OBSERVE
+                                        .run(session, root, (), |app| app.drive_until((), wait));
+                                    let (drive, shutdown) = watch.finish(done).expect("session");
+                                    assert!(shutdown.is_none(), "{shutdown:?}");
+                                    let _ = drive.expect("drive");
+                                    assert_eq!(state.source.get(), bytes.len());
+                                })
+                                .expect("driver retirement");
+                            client::Shutdown
+                                .try_observe(reports)
+                                .expect("native reclamation");
+                            Ok(())
+                        }
+                    }
+                    .expect("scoped duplex");
                     Ok::<(), Infallible>(())
                 },
                 |address| {
-                    let mut socket = TcpStream::connect(address).expect("connect scoped duplex client");
+                    let mut socket =
+                        TcpStream::connect(address).expect("connect scoped duplex client");
                     socket
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .expect("set response deadline");
+                    socket.write_all(CONNECT).expect("write CONNECT request");
                     socket
-                        .write_all(
-                            b"CONNECT upstream.example:443 HTTP/1.1\r\nHost: upstream.example:443\r\n\r\n",
-                        )
-                        .expect("write CONNECT request");
-                    socket.shutdown(Shutdown::Write).expect("finish duplex input");
+                        .shutdown(Shutdown::Write)
+                        .expect("finish duplex input");
                     let mut response = Vec::new();
-                    socket.read_to_end(&mut response).expect("read CONNECT response");
+                    socket
+                        .read_to_end(&mut response)
+                        .expect("read CONNECT response");
                     assert!(response.starts_with(b"HTTP/1.1 200 Connection Established\r\n\r\n"));
                 },
             )

@@ -18,10 +18,10 @@ use crate::{
     exchange::{net, request},
 };
 
-pub(crate) struct Protocol<'d, ID: Identity, Tag = (), E = Infallible, F = report::Never>
+pub(crate) struct Protocol<'d, ID: Identity, Tag, E = Infallible, F = report::Never>
 where
     Tag: net::PoolTag<'d, ID>,
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
 {
     pub(crate) io: port::Port<'d, pool::Cursor, ID>,
     pub(crate) codec: Codec,

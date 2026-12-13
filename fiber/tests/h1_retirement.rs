@@ -1,5 +1,4 @@
 use dope_test::harness::Executor;
-use std::convert::Infallible;
 pub mod common;
 
 use std::{
@@ -20,34 +19,71 @@ use common::{
             events::{Log, MALFORMED_CHUNK, PENDING, Reservation},
         },
     },
-    server::{self, Plan},
+    server::{self, Plan, peer::Endpoint as _},
 };
 use dope::core::driver::route::KeyTag;
-use dope::core::executor::{session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 use dope::core::io::socket::Listener;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::timing::interval::Interval;
 use dope::runtime::random::HashState;
 use dope_test::{
-    fibers,
-    harness::{peer, server::Pair, signals::LocalGate},
+    alloc::Tracker,
+    harness::{peer, signals::LocalGate},
+    turn,
 };
-use o3::base::{cell::region::Token, time::Positive};
+use o3::base::{cell::region::Seed, time::Positive};
 use sark_core::{
     body,
     deadline::{self, config},
     life::{mode, session::Config},
 };
-use sark_h1::server::run;
+use sark_h1::{
+    server::run,
+    wire::{Failure, body::Decode},
+};
+
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn retires_body() {
+    use o3::{alloc, buffer::segments::assembly};
+    use sark_core::body::ingress;
+    use sark_http::h1::chunk;
+
+    reject_body(
+        MALFORMED_CHUNK,
+        Failure::Chunk(Decode::Wire(chunk::Error::Syntax {
+            offset: b"4000\r\n\r\n".len() + PENDING[1].len(),
+            syntax: chunk::Syntax::Size,
+            actual: MALFORMED_CHUNK[0],
+        })),
+    );
+    reject_body(
+        b"1\r\nx\r\n0\r\n\r\n",
+        Failure::Assembly(assembly::Error::Metadata(alloc::Error::Exhausted)),
+    );
+    reject_body(
+        b"1\r\nx\r\n1\r\ny\r\n0\r\n\r\n",
+        Failure::Chunk(Decode::Ingress(ingress::Error::Metadata(
+            alloc::Error::Exhausted,
+        ))),
+    );
+}
+
+fn reject_body(tail: &[u8], cause: Failure) {
+    let admitted = match cause {
+        Failure::Assembly(_) => Some(1),
+        Failure::Chunk(Decode::Ingress(_)) => Some(2),
+        _ => None,
+    };
     let listener = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let address = listener.local_addr();
     let plan = Plan::new(address, Duration::from_secs(10)).build();
     let mut reports = Plan::try_reports(&plan).expect("retirement plan");
     let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
-    let events = Cell::new(Vec::new());
+    let events = Cell::new(Vec::with_capacity(16));
     let audits = Cell::new(None);
     let mut faults = Vec::new();
     let balance = Cell::new(None);
@@ -89,24 +125,31 @@ fn retires_body() {
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .expect("timeout");
                     socket.write_all(&PENDING.concat()).expect("first chunk");
-                    fibers::TEST
+                    turn::TEST
                         .try_wait(app, &ready.handle(), 1)
                         .expect("body admission");
                     let recorded = events.take();
                     let released = recorded.contains(&"pre-admission-released");
                     events.set(recorded);
                     assert!(!released);
-                    socket
-                        .write_all(MALFORMED_CHUNK)
-                        .expect("invalid next chunk");
-                    fibers::TEST
+                    socket.write_all(tail).expect("finish chunked input");
+                    let refusal = admitted.map(Tracker::refuse);
+                    turn::TEST
                         .try_wait(app, &closed.handle(), 1)
                         .expect("session close");
+                    if let Some(refusal) = refusal {
+                        assert!(refusal.is_taken());
+                    }
                     let mut response = String::new();
                     socket
                         .read_to_string(&mut response)
                         .expect("closed response");
-                    assert!(response.starts_with("HTTP/1.1 400 "));
+                    let status = if admitted.is_some() {
+                        "HTTP/1.1 503 "
+                    } else {
+                        "HTTP/1.1 400 "
+                    };
+                    assert!(response.starts_with(status));
                 })
                 .expect("runtime");
             assert!(watch.error().is_none(), "listener accept");
@@ -116,16 +159,17 @@ fn retires_body() {
         .try_observe(reports)
         .expect("native reclamation");
     assert_eq!(audits.get(), None);
-    use sark_h1::wire::{Failure, body::Decode};
-    use sark_http::h1::chunk;
-    let cause = Failure::Chunk(Decode::Wire(chunk::Error::Syntax {
-        offset: b"4000\r\n\r\n".len() + PENDING[1].len(),
-        syntax: chunk::Syntax::Size,
-        actual: MALFORMED_CHUNK[0],
-    }));
     assert_eq!(faults, [format!("{cause:?}")]);
-    assert_eq!(balance.get(), None);
+    let pages = balance.take().expect("discarded before retirement");
+    if let Some(admitted) = admitted {
+        let spare = (admitted - 1) * size_of::<[(u16, u16); 2]>();
+        assert_eq!((pages.allocations, pages.deallocations), (admitted, 2));
+        let page = pages.allocated_bytes - spare;
+        assert!(page >= PENDING[1].len());
+        assert_eq!(pages.deallocated_bytes, 2 * page);
+    }
     let events = events.into_inner();
+    assert!(!events.contains(&"request-owner-acquired"));
     for expected in [
         "pre-admission-released",
         "request-owner-scope-closed",
@@ -151,16 +195,7 @@ fn retires_idle_generation() {
 
     harness
         .run(
-            |context, listener| {
-                Plan::try_serve::<ClOverflowDispatch, _>(
-                    server.with_bound(listener),
-                    context,
-                    (),
-                    sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                )
-                .expect("server claims and reclamation");
-                Ok::<(), Infallible>(())
-            },
+            |context, listener| Plan::serve::<ClOverflowDispatch>(server, context, listener),
             |bind| {
                 let request = b"GET /ping HTTP/1.1\r\nHost: lifetime\r\n\r\n";
                 let address = peer::Peer::at(bind);
@@ -194,38 +229,23 @@ fn retires_idle_generation() {
 
 #[test]
 fn completes_in_order() {
-    let pair = Pair::bind().expect("listener");
-    let address = pair.addr();
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
     let mut events = Vec::new();
     pair.run(
         |context, listener| {
-            let log = Cell::new(Vec::new());
-            let audits = Cell::new(None);
-            let mut faults = Vec::new();
             let state = stacks::State {
-                challenge: b"completion".to_vec(), admitted: Cell::new(false),
-                invalid: Cell::new(false), sleep: Cell::new(None),
+                challenge: b"completion".to_vec(),
+                ..Default::default()
             };
-            let plan = Plan::new(address, Duration::from_secs(10)).build();
-            state.run(
-                plan,
-                context,
-                listener,
-                Log::<Step>(&log, &audits, Cell::from_mut(&mut faults)),
-            )?;
-            assert!(!state.invalid.get());
-            assert_eq!(state.sleep.get(), None);
-            assert_eq!(audits.get(), None);
+            let faults = state.run::<Step>(plan, context, listener, &mut events)?;
             assert!(faults.is_empty(), "{faults:?}");
-            events = log.into_inner();
             Ok::<(), String>(())
         },
         |address| {
-            let mut socket = TcpStream::connect(address).expect("connect");
-            socket.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
-            socket.write_all(b"GET /complete HTTP/1.1\r\nHost: proof\r\nX-Proof-Challenge: completion\r\nConnection: close\r\n\r\n").expect("request");
-            let mut response = Vec::new();
-            socket.read_to_end(&mut response).expect("response");
+            let response = address.try_eof(
+                b"GET /complete HTTP/1.1\r\nHost: proof\r\nX-Proof-Challenge: completion\r\nConnection: close\r\n\r\n",
+                Duration::from_secs(3),
+            ).expect("completion");
             assert!(response.windows(6).any(|part| part == b"200 OK"));
             assert!(response.ends_with(b"completion"));
         },
@@ -262,12 +282,11 @@ fn deadline_after_eof() {
     let mut faults = Vec::new();
     let state = stacks::State {
         challenge: b"cancellation".to_vec(),
-        admitted: Cell::new(false),
-        invalid: Cell::new(false),
-        sleep: Cell::new(None),
+        ..Default::default()
     };
     Executor((), layout).try_run(&mut reports, |session, domains, root| {
-            Token::scope(|brand| {
+            Seed::scope(&mut (), |seed, ()| {
+                let brand = seed.token();
                 let (install, deadline) = plan.into_install(wire::Identity);
                 let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                 let prepared = install
@@ -296,14 +315,14 @@ fn deadline_after_eof() {
                 PROPAGATE.run(session, root, Duration::from_secs(3), |app| {
                         let mut socket = TcpStream::connect(address).expect("connect");
                         socket.write_all(b"GET /cancel HTTP/1.1\r\nHost: proof\r\nX-Proof-Challenge: cancellation\r\n\r\n").expect("request");
-                        let waiting = fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Pending }, 1);
+                        let waiting = turn::TEST.try_wait(app, &Count { events: &events, step: Step::Pending }, 1);
                         assert!(!state.invalid.get());
                         assert_eq!(state.sleep.get(), None);
                         waiting.expect("pending task");
                         assert!(state.admitted.get());
                         socket.shutdown(Shutdown::Write).expect("finish request input");
-                        fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Cancelled }, 1).expect("cancelled task");
-                        fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Closed }, 1).expect("closed session");
+                        turn::TEST.try_wait(app, &Count { events: &events, step: Step::Cancelled }, 1).expect("cancelled task");
+                        turn::TEST.try_wait(app, &Count { events: &events, step: Step::Closed }, 1).expect("closed session");
                         let recorded = events.take();
                         let retired = recorded.contains(&Step::Retired);
                         events.set(recorded);
@@ -321,13 +340,10 @@ fn deadline_after_eof() {
     assert_eq!(state.sleep.get(), None);
     assert_eq!(audits.get(), None);
     assert!(faults.is_empty(), "{faults:?}");
-    let events = events.into_inner();
-    assert!(events.contains(&Step::Pending));
-    let events: Vec<_> = events
-        .iter()
-        .copied()
-        .filter(|step| *step != Step::Pending)
-        .collect();
+    let mut events = events.into_inner();
+    let count = events.len();
+    events.retain(|step| *step != Step::Pending);
+    assert!(events.len() < count);
     assert_eq!(
         events,
         [
@@ -347,32 +363,12 @@ fn deadline_after_eof() {
 #[test]
 fn resume_failure() {
     let mut events = Vec::new();
-    let pair = Pair::bind().expect("listener");
-    let bind = pair.addr();
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-                let log = Cell::new(Vec::new());
-                let audits = Cell::new(None);
-                let mut faults = Vec::new();
-                let state = stacks::State {
-                    challenge: Vec::new(),
-                    admitted: Cell::new(false),
-                    invalid: Cell::new(false),
-                    sleep: Cell::new(None),
-                };
-                let plan = Plan::new(bind, Duration::from_secs(10)).build();
-                state.run(
-                    plan,
-                    context,
-                    listener,
-                    Log::<&str>(&log, &audits, Cell::from_mut(&mut faults)),
-                )?;
-                assert!(!state.invalid.get());
-                assert_eq!(state.sleep.get(), None);
-                assert_eq!(audits.get(), None);
-                assert!(faults.is_empty(), "{faults:?}");
-                events = log.into_inner();
-                Ok::<(), String>(())
+            let faults = stacks::State::default().run::<&str>(plan, context, listener, &mut events)?;
+            assert!(faults.is_empty(), "{faults:?}");
+            Ok::<(), String>(())
         },
         |bind| {
             let mut socket = TcpStream::connect(bind).expect("connect");
@@ -410,9 +406,11 @@ fn resume_failure() {
         .rposition(|event| *event == "pre-admission-released")
         .expect("released body credit");
     assert!(input < released);
+    assert!(!events[..released].contains(&"input-failed"));
     assert_eq!(
         &events[released + 1..],
         [
+            "input-failed",
             "request-owner-scope-closed",
             "terminal",
             "exchange-retired",

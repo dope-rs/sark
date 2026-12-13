@@ -1,9 +1,6 @@
 use o3::buffer::write::{self, consume};
 
-use crate::{
-    frame::{Plan, sealed},
-    server::Message,
-};
+use crate::{frame::Plan, server::Message};
 
 /// One frame in its initially reserved output.
 pub struct Single<'a, B = Plan> {
@@ -17,10 +14,6 @@ impl<'a> Single<'a> {
             Message::Text(text) => (0x1, text.as_bytes()),
             Message::Binary(bytes) => (0x2, bytes),
         };
-        sealed::write_server(self, opcode, data)
-    }
-
-    pub(crate) fn into_parts(self) -> (Plan, write::raw::Slice<'a, &'a mut usize>) {
-        (self.budget, self.write)
+        self.budget.try_send(self.write, opcode, data)
     }
 }

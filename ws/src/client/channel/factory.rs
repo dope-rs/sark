@@ -4,12 +4,12 @@ use std::time;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::settings::{claim, errors};
 use dope::core::driver::{settings, storage};
-use dope::core::executor::task::wait;
 use dope::manifold::client::port;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::conn::egress::metadata::arena;
 use dope::manifold::service::health;
 use dope::net::link::egress;
+use dope_fiber::task::wait;
 use o3::{alloc, buffer::storage::Shared};
 
 use crate::client::{

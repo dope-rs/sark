@@ -1,15 +1,14 @@
-use dope::core::{
-    dope_sys::{io::reactor::event::Report, table::token::host},
-    driver::{retained::flight::Arena, route::KeyTag},
-    executor::{self, session, task::time::budget},
-    platform::thread,
+use dope::{core::dope_sys::thread, runtime::process::STACK};
+use dope_fiber::{
+    session::Drive,
+    task::{Fiber, time::budget},
 };
-use dope::runtime::process::STACK;
 use dope_test::harness::peer::{AcceptScript, TcpAcceptor};
 pub mod common;
 
 use std::{
     convert::Infallible,
+    fmt::Debug,
     net::{SocketAddr, TcpListener},
     time::Duration,
 };
@@ -26,14 +25,14 @@ use common::client::{
 use dope::manifold::client::attempt;
 use dope::manifold::network::conn::event;
 use sark::client::protocol::retry::Policy;
-use sark_client::Client as _;
 use sark_client::{
-    Error, Failure, RequestError, Safety, conn, conn::connect, exchange::Stream, exchange::timeout,
-    protocol,
-};
-use sark_client::{
-    config::{Config, report},
+    Client, Error, Failure, RequestError, Safety,
+    config::Config,
+    conn,
+    conn::connect,
+    exchange::{capacity, timeout},
     process::{self, Process as _},
+    protocol::{self, response},
 };
 use sark_http::{
     h1::{field::syntax, head},
@@ -52,32 +51,17 @@ fn effect<'a>(flavor: Flavor, address: SocketAddr, config: Config) -> Request<'a
     )
 }
 
-fn assert_timeout<T, E, M>(result: Result<T, Failure<E, M>>) {
-    assert!(
-        matches!(result, Err(failure)
-        if failure.safety() == Safety::PossiblyCommitted
-            && matches!(failure.cause(), Error::Timeout(error)
-                if error.phase() == timeout::Phase::Head
-                    && error.elapsed() == budget::Elapsed::Budget)),
-        "POST must time out after commitment"
-    );
-}
-
-fn assert_invalid_head<'d, B: ?Sized, E>(
-    app: &mut session::App<
-        '_,
-        '_,
-        'd,
-        impl executor::raw::App<'d>,
-        impl Report<Event = <Arena as host::raw::Drain>::Reported>,
-        impl executor::Startup,
-    >,
-    mut response: Stream<'_, 'd, B, KeyTag<0>, E>,
-) where
-    report::Never: report::raw::Policy<E>,
+fn assert_invalid_head<'app, 'd: 'app, C: Client<'app, 'd>>(app: &mut impl Drive<'d>, client: C)
+where
+    C::Error: Debug,
+    for<'a> &'a mut C::Stream: Fiber<'d, Output = Option<Result<response::Event<'d>, Failure>>>,
 {
+    let mut response = app
+        .drive((), client.stream(Method::POST, "/effect", b"effect"))
+        .expect("stream driver")
+        .expect("response stream");
     let result = loop {
-        match app.drive((),&mut response) {
+        match app.drive((), &mut response) {
             Ok(Some(Ok(_))) => {}
             result => break result,
         }
@@ -94,6 +78,16 @@ fn assert_invalid_head<'d, B: ?Sized, E>(
         "invalid field must fail before completion; driver error: {:?}",
         result.as_ref().err()
     );
+}
+
+fn assert_refused<E, M>(failure: &Failure<E, M>, expected: u8) {
+    assert_eq!(failure.attempt(), expected);
+    assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+    assert!(matches!(failure.cause(), Error::Connect(
+        connect::Error::Attempt(attempt::ConnectFault::Transport(
+            event::ConnectError::Connect(errno)
+        ))
+    ) if errno.is_refused()));
 }
 
 #[test]
@@ -113,50 +107,45 @@ fn retains_commitment() {
             let mut server = Some(server);
             origins::Plan::new(config, 1, 1, 1)
                 .expect("reconnect plan")
-                .enter((),
-|app| {
+                .enter(
+                    (),
+                    |app| {
                         let handle = app.handle;
                         let mut observed = 0;
                         let result = app
                             .app
-                            .drive((),handle.observed(
-                                Method::GET,
-                                "/retry",
-                                &[],
-                                &[],
-                                |failure| {
-                                    observed += 1;
-                                    assert_eq!(failure.attempt(), observed);
-                                    assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                                    if let Some(server) = server.take() {
-                                        assert!(matches!(
-                                            failure.cause(),
-                                            Error::Transport(conn::Error::Classified(
-                                                conn::Kind::RemoteEof
-                                            ))
-                                        ));
-                                        server.finish().expect("peer thread").expect("first GET");
-                                    } else {
-                                        assert!(matches!(failure.cause(), Error::Connect(
-                                            connect::Error::Attempt(attempt::ConnectFault::Transport(
-                                                event::ConnectError::Connect(errno)
-                                            ))
-                                        ) if errno.is_refused()));
-                                    }
-                                },
-                                |_, _, _| Ok::<_, process::Error<Infallible>>(()),
-                            ))
+                            .drive(
+                                (),
+                                handle.observed(
+                                    Method::GET,
+                                    "/retry",
+                                    &[],
+                                    &[],
+                                    |failure| {
+                                        observed += 1;
+                                        if let Some(server) = server.take() {
+                                            assert_eq!(failure.attempt(), observed);
+                                            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                                            assert!(matches!(
+                                                failure.cause(),
+                                                Error::Transport(conn::Error::Classified(
+                                                    conn::Kind::RemoteEof
+                                                ))
+                                            ));
+                                            server
+                                                .finish()
+                                                .expect("peer thread")
+                                                .expect("first GET");
+                                        } else {
+                                            assert_refused(failure, observed);
+                                        }
+                                    },
+                                    |_, _, _| Ok::<_, process::Error<Infallible>>(()),
+                                ),
+                            )
                             .expect("drive reconnect");
                         assert_eq!(observed, 2);
-                        assert!(result.as_ref().is_err_and(|failure| {
-                            assert_eq!(failure.attempt(), 3);
-                            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                            matches!(failure.cause(), Error::Connect(
-                            connect::Error::Attempt(attempt::ConnectFault::Transport(
-                                event::ConnectError::Connect(errno)
-                            ))
-                            ) if errno.is_refused())
-                        }), "closed listener");
+                        assert_refused(&result.err().expect("closed listener"), 3);
                     },
                     &mut Shutdown,
                 )
@@ -168,55 +157,49 @@ fn retains_commitment() {
 
 #[test]
 fn post_is_not_replayed() {
+    let large = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlarge";
     for flavor in FLAVORS {
-        for policy in [Policy::default(), AGGRESSIVE] {
+        for (policy, post) in [
+            (Policy::default(), Post::Disconnect),
+            (AGGRESSIVE, Post::Disconnect),
+            (AGGRESSIVE, Post::Timeout),
+            (AGGRESSIVE, Post::Reply(large)),
+        ] {
             let mut acceptor =
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
             let address = acceptor.local_addr().expect("peer address");
             let (served, ()) = thread::Join::scope(
                 move || {
-                    let config = Config::new(address.to_string())
-                        .retry(policy)
-                        .timeout(Duration::from_secs(3));
+                    let config = Config::new(address.to_string()).retry(policy);
+                    let long = Duration::from_secs(3);
+                    let config = match post {
+                        Post::Timeout => config.timeout(Duration::from_millis(50)),
+                        Post::Reply(_) => config.wire_limit(4).timeout(long),
+                        Post::Disconnect => config.timeout(long),
+                    };
                     effect(flavor, address, config)
                         .run(|result| {
-                            let failure = result.err().expect("a response-free close must fail");
-                            assert!(failure.safety() == Safety::PossiblyCommitted);
-                            assert!(matches!(failure.cause(),
-                            Error::Transport(error) if error.kind() == conn::Kind::RemoteEof));
+                            let failure = result.err().expect("committed POST must fail");
+                            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                            assert!(match post {
+                                Post::Disconnect => matches!(failure.cause(),
+                                    Error::Transport(error) if error.kind() == conn::Kind::RemoteEof),
+                                Post::Timeout => matches!(failure.cause(), Error::Timeout(error)
+                                    if error.phase() == timeout::Phase::Head
+                                        && error.elapsed() == budget::Elapsed::Budget),
+                                Post::Reply(_) => matches!(failure.cause(),
+                                    Error::Protocol(protocol::Error::BodyLimit)),
+                            });
                         })
                         .expect("drive request fixture");
                 },
                 STACK,
-                |join| (Post::Disconnect.serve(&mut acceptor), join.finish()),
+                |join| (post.serve(&mut acceptor), join.finish()),
             )
             .expect("client worker");
             served.expect("peer exchange");
             peer::Conn::empty(&mut acceptor).expect("no replayed requests");
         }
-    }
-}
-
-#[test]
-fn scoped_timeouts_commit() {
-    for flavor in FLAVORS {
-        let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
-        let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = thread::Join::scope(
-            move || {
-                let config = Config::new(address.to_string())
-                    .retry(AGGRESSIVE)
-                    .timeout(Duration::from_millis(50));
-                effect(flavor, address, config)
-                    .run(|result| assert_timeout(result))
-                    .expect("drive request fixture");
-            },
-            STACK,
-            |join| (Post::Timeout.serve(&mut acceptor), join.finish()),
-        )
-        .expect("client worker");
-        served.expect("peer exchange");
-        peer::Conn::empty(&mut acceptor).expect("no replayed requests");
     }
 }
 
@@ -237,12 +220,7 @@ fn stream_failure_commits() {
                             (),
                             |mut app| {
                                 app.wait().expect("fixed stream failure readiness");
-                                let response = app
-                                    .app
-                                    .drive((),app.handle.stream(Method::POST, "/effect", b"effect"))
-                                    .expect("fixed stream failure driver")
-                                    .expect("fixed response stream");
-                                assert_invalid_head(app.app, response);
+                                assert_invalid_head(app.app, app.handle);
                             },
                             &mut Shutdown,
                         ),
@@ -250,14 +228,7 @@ fn stream_failure_commits() {
                         .expect("on-demand stream failure topology")
                         .enter(
                             (),
-                            |app| {
-                                let response = app
-                                    .app
-                                    .drive((),app.handle.stream(Method::POST, "/effect", b"effect"))
-                                    .expect("on-demand stream failure driver")
-                                    .expect("on-demand response stream");
-                                assert_invalid_head(app.app, response);
-                            },
+                            |app| assert_invalid_head(app.app, app.handle),
                             &mut Shutdown,
                         ),
                 }
@@ -280,78 +251,94 @@ fn stream_failure_commits() {
 #[test]
 fn redirect_failure_commits() {
     for flavor in FLAVORS {
-        let target = {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("unavailable redirect target");
-            listener.local_addr().expect("redirect target address")
-        };
-        let response = format!(
-            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/next\r\nContent-Length: 0\r\n\r\n"
-        );
-        let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
-        let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = thread::Join::scope(
-            move || {
-                let config = Config::new(address.to_string())
-                    .retry(AGGRESSIVE)
-                    .timeout(Duration::from_millis(200));
-                effect(flavor, address, config)
-                    .run(|result| {
-                        let failure = result.err().expect("redirect follow must fail");
-                        assert!(failure.safety() == Safety::PossiblyCommitted);
-                        assert!(matches!(
-                            failure.cause(),
-                            Error::Request(RequestError::CrossOrigin)
-                        ));
-                    })
-                    .expect("drive request fixture");
-            },
-            STACK,
-            |join| {
-                (
-                    Post::Reply(response.as_bytes()).serve(&mut acceptor),
-                    join.finish(),
-                )
-            },
-        )
-        .expect("client worker");
-        served.expect("peer exchange");
-        peer::Conn::empty(&mut acceptor).expect("no replayed requests");
+        for local in [false, true] {
+            let mut acceptor =
+                TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
+            let address = acceptor.local_addr().expect("peer address");
+            let target = if local {
+                format!("/{}", "x".repeat(128))
+            } else {
+                let listener =
+                    TcpListener::bind("127.0.0.1:0").expect("unavailable redirect target");
+                let addr = listener.local_addr().expect("redirect target address");
+                format!("http://{addr}/next")
+            };
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"
+            );
+            let (served, ()) = thread::Join::scope(
+                move || {
+                    let config = Config::new(address.to_string())
+                        .request_pool(2, 128)
+                        .retry(AGGRESSIVE)
+                        .timeout(Duration::from_millis(200));
+                    effect(flavor, address, config)
+                        .run(|result| {
+                            let failure = result.err().expect("redirect follow must fail");
+                            assert_eq!(failure.attempt(), 1);
+                            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                            if local {
+                                assert!(matches!(
+                                    failure.cause(),
+                                    Error::Capacity(capacity::Error::RequestBytes(gap))
+                                        if gap.into_parts().1 == 128
+                                ));
+                            } else {
+                                assert!(matches!(
+                                    failure.cause(),
+                                    Error::Request(RequestError::CrossOrigin)
+                                ));
+                            }
+                        })
+                        .expect("drive request fixture");
+                },
+                STACK,
+                |join| {
+                    (
+                        Post::Reply(response.as_bytes()).serve(&mut acceptor),
+                        join.finish(),
+                    )
+                },
+            )
+            .expect("client worker");
+            served.expect("peer exchange");
+            peer::Conn::empty(&mut acceptor).expect("no replayed requests");
+        }
     }
 }
 
 #[test]
-fn scoped_capacity_commits() {
-    for flavor in FLAVORS {
-        let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
-        let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = thread::Join::scope(
+fn redirect_retry_boundary() {
+    use dope_test::harness::GUARD;
+
+    for (status, attempts) in [(303, 3), (307, 1)] {
+        let acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("redirect listener");
+        let address = acceptor.local_addr().expect("redirect address");
+        thread::Join::scope(
             move || {
-                let config = Config::new(address.to_string())
-                    .retry(AGGRESSIVE)
-                    .wire_limit(4)
-                    .timeout(Duration::from_secs(3));
-                effect(flavor, address, config)
+                let config = Config::new(address.to_string()).timeout(Duration::from_secs(3));
+                effect(Flavor::OnDemand, address, config)
                     .run(|result| {
-                        let failure = result.err().expect("scoped request must fail");
-                        assert!(failure.safety() == Safety::PossiblyCommitted);
-                        assert!(matches!(
-                            failure.cause(),
-                            Error::Protocol(protocol::Error::BodyLimit)
-                        ));
+                        assert_refused(&result.err().expect("closed redirect target"), attempts);
                     })
-                    .expect("drive request fixture");
+                    .expect("drive redirect");
             },
             STACK,
             |join| {
-                let result = Post::Reply(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlarge",
-                )
-                .serve(&mut acceptor);
-                (result, join.finish())
+                let first = acceptor.accept_in(Some(GUARD)).expect("initial connection");
+                drop(acceptor);
+                first.read_wait(Some(GUARD)).expect("read deadline");
+                let mut conn = peer::Conn::new(&first);
+                let request = conn.try_request().expect("initial request").expect("POST");
+                assert!(request.is_effect());
+                let reply = format!(
+                    "HTTP/1.1 {status} Redirect\r\nLocation: /next\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+                conn.write_all(reply.as_bytes()).expect("redirect reply");
+                conn.closed().expect("no replay on initial connection");
+                join.finish()
             },
         )
         .expect("client worker");
-        served.expect("peer exchange");
-        peer::Conn::empty(&mut acceptor).expect("no replayed requests");
     }
 }

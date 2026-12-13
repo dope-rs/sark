@@ -1,12 +1,13 @@
-use std::collections::BTreeMap;
-
 use dope_quic::wire::stream::Id;
 use o3::buffer::{hold, segments};
 use sark_core::{
     deadline::Phase,
     life::{Event, Outcome, audit},
 };
-use sark_http::owner::{Change, cause::Staging};
+use sark_http::owner::{
+    Change,
+    cause::{Acquire, Staging, Transport},
+};
 
 use crate::common::h3::proof::{ConnKey, Endpoint, Metric, charge};
 
@@ -15,21 +16,26 @@ pub enum Error {
     Add(Metric, usize, usize),
     Remove(Metric, usize, usize),
     Charge(hold::Overflow),
+    Repeated {
+        previous: usize,
+        incoming: usize,
+    },
     Terminal {
         previous: Outcome,
         incoming: Outcome,
     },
 }
 
-#[derive(Default)]
-pub(super) struct Request {
-    pub opened: usize,
-    pub head_admitted: usize,
-    pub scope_closed: usize,
-    pub input_finished: usize,
+fn mark(position: &mut Option<usize>, incoming: usize) -> Result<(), Error> {
+    if let Some(previous) = position.replace(incoming) {
+        return Err(Error::Repeated { previous, incoming });
+    }
+    Ok(())
 }
 
-pub(super) struct Credit {
+pub struct Credit {
+    pub reservations: usize,
+    pub unit_reservations: usize,
     pub reserved_bytes: usize,
     pub reserved_chunks: segments::Count,
     pub owner_bytes: usize,
@@ -39,6 +45,8 @@ pub(super) struct Credit {
 impl Default for Credit {
     fn default() -> Self {
         Self {
+            reservations: 0,
+            unit_reservations: 0,
             reserved_bytes: 0,
             reserved_chunks: segments::Count::EMPTY,
             owner_bytes: 0,
@@ -48,38 +56,146 @@ impl Default for Credit {
 }
 
 #[derive(Default)]
-pub(super) struct Tasks {
-    pub task_admitted: usize,
-    pub task_ready: usize,
-    pub task_cancelled: usize,
-}
-
-#[derive(Default)]
-pub(super) struct Response {
+pub struct Response {
+    pub charge: hold::Charge,
+    pub body_bytes: usize,
+    pub ownership: Ownership,
     pub staging: hold::Charge,
     pub transport: hold::Charge,
-    pub handed: hold::Charge,
-    pub discarded: hold::Charge,
+    pub settled: hold::Charge,
     pub linked: hold::Charge,
-    pub materialized: usize,
 }
 
 #[derive(Default)]
-pub(super) struct Entry {
-    pub request: Request,
+pub struct Ownership {
+    pub copies: usize,
+    pub materialized: usize,
+    pub changes: usize,
+    pub chunks: usize,
+    pub peer_release: bool,
+    pub discarded: hold::Charge,
+    pub stopped: hold::Charge,
+}
+
+impl Response {
+    fn settle(&mut self, charge: hold::Charge) -> Result<(), Error> {
+        self.settled = self.settled.try_add(charge).map_err(Error::Charge)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    Refused,
+    Rejected,
+    Cancelled,
+    Immediate,
+    Task,
+}
+
+#[derive(Default)]
+pub struct Reply {
+    pub(crate) tails_sent: bool,
+    pub status_ok: Option<bool>,
+}
+
+#[derive(Default)]
+pub struct Order {
+    pub opened: Option<usize>,
+    pub head: Option<usize>,
+    pub input: Option<usize>,
+    scope: Option<usize>,
+    pub task: Option<usize>,
+    pub commit: Option<usize>,
+    done: Option<usize>,
+    pub retired: Option<usize>,
+}
+
+#[derive(Default)]
+pub struct Tasks {
+    pub pending: bool,
+    pub ready: usize,
+    pub pending_after_ready: bool,
+    cancelled: usize,
+}
+
+#[derive(Default)]
+pub struct Expiry {
+    pub count: usize,
+    pub phase: Option<Phase>,
+    pub admission_timeout: bool,
+}
+
+#[derive(Default)]
+pub struct Entry {
+    pub reply: Reply,
     pub credit: Credit,
-    pub tasks: Tasks,
     pub response: Response,
+    pub order: Order,
+    pub tasks: Tasks,
+    pub expiry: Expiry,
     pub terminal: Option<Outcome>,
-    pub retired: usize,
+    pub observed: bool,
 }
 
 impl Entry {
-    fn apply(&mut self, event: Event<ConnKey, Id>) -> Result<(), Error> {
-        let ledger = self;
+    pub fn admission(&self) -> Option<Admission> {
+        let order = [
+            self.order.opened,
+            self.order.head,
+            self.order.input,
+            self.order.task,
+            self.order.commit,
+            self.order.done,
+            self.order.retired,
+        ];
+        if !order.into_iter().flatten().is_sorted() {
+            return None;
+        }
+        Some(
+            match (
+                self.order.head,
+                self.order.input,
+                self.order.task,
+                self.order.commit,
+                self.terminal?,
+            ) {
+                (None, None, None, None, Outcome::Rejected) => Admission::Refused,
+                (Some(_), Some(_), None, None, Outcome::Rejected) => Admission::Rejected,
+                (Some(_), Some(_), None, None, Outcome::Cancelled) => Admission::Cancelled,
+                (Some(_), Some(_), None, Some(_), Outcome::Completed) => Admission::Immediate,
+                (Some(_), Some(_), Some(_), Some(_), Outcome::Completed) => Admission::Task,
+                _ => return None,
+            },
+        )
+    }
+
+    pub fn is_immediate(&self) -> bool {
+        let order = [
+            self.order.opened,
+            self.order.head,
+            self.order.input,
+            self.order.commit,
+            self.order.scope,
+            self.order.done,
+            self.order.retired,
+        ];
+        self.terminal == Some(Outcome::Completed)
+            && order.iter().all(Option::is_some)
+            && order.is_sorted()
+    }
+
+    pub(crate) fn apply<C: Copy>(
+        &mut self,
+        event: Event<C, Id>,
+        order: usize,
+    ) -> Result<(), Error> {
+        self.observed = true;
         match event {
             Event::PreAdmissionReserved { bytes, chunks, .. } => {
-                let credit = &mut ledger.credit;
+                self.credit.reservations += 1;
+                self.credit.unit_reservations += usize::from(bytes == 1);
+                let credit = &mut self.credit;
                 credit.reserved_bytes = credit.reserved_bytes.checked_add(bytes).ok_or(
                     Error::Add(Metric::ReservedBytes, credit.reserved_bytes, bytes),
                 )?;
@@ -94,7 +210,7 @@ impl Entry {
                         ))?;
             }
             Event::PreAdmissionReleased { bytes, chunks, .. } => {
-                let credit = &mut ledger.credit;
+                let credit = &mut self.credit;
                 credit.reserved_bytes =
                     credit
                         .reserved_bytes
@@ -115,7 +231,7 @@ impl Entry {
                         ))?;
             }
             Event::RequestOwnerAcquired { charge, .. } => {
-                let credit = &mut ledger.credit;
+                let credit = &mut self.credit;
                 credit.owner_bytes =
                     credit
                         .owner_bytes
@@ -135,69 +251,77 @@ impl Entry {
                             charge.owners.into_raw() as usize,
                         ))?;
             }
-            Event::ExchangeOpened(_) => ledger.request.opened += 1,
-            Event::HeadAdmitted(_) => ledger.request.head_admitted += 1,
+            Event::ExchangeOpened(_) => mark(&mut self.order.opened, order)?,
+            Event::HeadAdmitted(_) => mark(&mut self.order.head, order)?,
             Event::RequestOwnerScopeClosed(_) => {
-                ledger.request.scope_closed += 1;
-                ledger.credit.owner_bytes = 0;
-                ledger.credit.owner_count = segments::Count::EMPTY;
+                mark(&mut self.order.scope, order)?;
+                self.credit.owner_bytes = 0;
+                self.credit.owner_count = segments::Count::EMPTY;
             }
-            Event::InputFinished(_) => ledger.request.input_finished += 1,
-            Event::TaskAdmitted(_) => ledger.tasks.task_admitted += 1,
-            Event::TaskPollReady(_) => ledger.tasks.task_ready += 1,
-            Event::TaskCancelled(_) => ledger.tasks.task_cancelled += 1,
-            Event::ResponseCommitted { charge, linked, .. } => {
-                ledger.response.staging = ledger
-                    .response
-                    .staging
-                    .try_add(charge)
-                    .map_err(Error::Charge)?;
-                ledger.response.linked = ledger
-                    .response
-                    .linked
-                    .try_add(linked)
-                    .map_err(Error::Charge)?;
+            Event::InputFinished(_) => mark(&mut self.order.input, order)?,
+            Event::TaskAdmitted(_) => mark(&mut self.order.task, order)?,
+            Event::TaskPollReady(_) => self.tasks.ready += 1,
+            Event::TaskPollPending(_) => {
+                self.tasks.pending = true;
+                self.tasks.pending_after_ready |= self.tasks.ready != 0;
             }
-            Event::ResponseOwnership(effect) => match effect.change() {
-                Change::StagingAcquired(_) => {
-                    ledger.response.staging = ledger
-                        .response
-                        .staging
-                        .try_add(effect.charge())
-                        .map_err(Error::Charge)?
-                }
-                Change::Handoff => {
-                    charge::remove(&mut ledger.response.staging, effect.charge())?;
-                    ledger.response.transport = ledger
-                        .response
-                        .transport
-                        .try_add(effect.charge())
-                        .map_err(Error::Charge)?;
-                    ledger.response.handed = ledger
-                        .response
-                        .handed
-                        .try_add(effect.charge())
-                        .map_err(Error::Charge)?;
-                }
-                Change::StagingReleased(cause) => {
-                    charge::remove(&mut ledger.response.staging, effect.charge())?;
-                    match cause {
-                        Staging::Reset | Staging::Closed | Staging::PeerRetired => {
-                            ledger.response.discarded = ledger
-                                .response
-                                .discarded
-                                .try_add(effect.charge())
-                                .map_err(Error::Charge)?
+            Event::TaskCancelled(_) => self.tasks.cancelled += 1,
+            Event::ResponseCommitted {
+                charge,
+                linked,
+                body_bytes: bytes,
+                ..
+            } => {
+                mark(&mut self.order.commit, order)?;
+                let response = &mut self.response;
+                response.staging = response.staging.try_add(charge).map_err(Error::Charge)?;
+                response.charge = charge;
+                response.linked = linked;
+                response.body_bytes = bytes;
+            }
+            Event::ResponseOwnership(effect) => {
+                let response = &mut self.response;
+                response.ownership.changes += 1;
+                let charge = effect.charge();
+                match effect.change() {
+                    Change::StagingAcquired(cause) => {
+                        response.ownership.chunks += usize::from(cause == Acquire::StreamChunk);
+                        response.staging =
+                            response.staging.try_add(charge).map_err(Error::Charge)?;
+                    }
+                    Change::Handoff => {
+                        charge::remove(&mut response.staging, charge)?;
+                        response.transport =
+                            response.transport.try_add(charge).map_err(Error::Charge)?;
+                        response.settle(charge)?;
+                    }
+                    Change::StagingReleased(cause) => {
+                        response.ownership.peer_release |= cause == Staging::PeerRetired
+                            && self.order.retired.is_some()
+                            && charge == response.charge;
+                        charge::remove(&mut response.staging, charge)?;
+                        match cause {
+                            Staging::Reset | Staging::PeerRetired => {
+                                let dropped = &mut response.ownership.discarded;
+                                *dropped = dropped.try_add(charge).map_err(Error::Charge)?;
+                                response.settle(charge)?;
+                            }
+                            Staging::Closed => response.settle(charge)?,
+                            Staging::TransportAccepted | Staging::Buffered => {}
                         }
-                        Staging::TransportAccepted | Staging::Buffered => {}
+                    }
+                    Change::TransportReleased(cause) => {
+                        charge::remove(&mut response.transport, charge)?;
+                        if cause == Transport::Stopped {
+                            let stopped = &mut response.ownership.stopped;
+                            *stopped = stopped.try_add(charge).map_err(Error::Charge)?;
+                        }
                     }
                 }
-                Change::TransportReleased(_) => {
-                    charge::remove(&mut ledger.response.transport, effect.charge())?
-                }
-            },
+            }
             Event::ResponseBodyCopied { written, .. } => {
-                let copied = &mut ledger.response.materialized;
+                self.response.ownership.copies += 1;
+                let copied = &mut self.response.ownership.materialized;
                 *copied = copied.checked_add(written).ok_or(Error::Add(
                     Metric::CopiedBytes,
                     *copied,
@@ -205,21 +329,26 @@ impl Entry {
                 ))?;
             }
             Event::Terminal { outcome, .. } => {
-                if let Some(previous) = ledger.terminal.replace(outcome) {
+                self.order.done = Some(order);
+                if let Some(previous) = self.terminal.replace(outcome) {
                     return Err(Error::Terminal {
                         previous,
                         incoming: outcome,
                     });
                 }
             }
-            Event::ExchangeRetired(_) => ledger.retired += 1,
+            Event::ExchangeRetired(_) => mark(&mut self.order.retired, order)?,
+            Event::ExchangeDeadlineExpired { phase, .. } => {
+                self.expiry.count += 1;
+                self.expiry.phase = Some(phase);
+                self.expiry.admission_timeout |= phase == Phase::ResponseAdmission;
+            }
             Event::SessionOpened(_)
             | Event::SessionEstablished(_)
             | Event::SessionClosing(_)
             | Event::SessionClosed(_)
-            | Event::ExchangeDeadlineExpired { .. }
-            | Event::BuildReady(_)
-            | Event::TaskPollPending(_) => {}
+            | Event::InputFailed { .. }
+            | Event::BuildReady(_) => {}
         }
         Ok(())
     }
@@ -227,7 +356,6 @@ impl Entry {
 
 #[derive(Debug)]
 pub enum Verification {
-    Ledger(Error),
     Count {
         property: Metric,
         actual: usize,
@@ -237,11 +365,9 @@ pub enum Verification {
     ReceiveBacking,
     EndpointClosure,
     MissingAudit,
-    RepeatedHead,
     StagingOwners,
     TransportOwners,
     MissingTerminal,
-    RepeatedTask,
     UnhandedOwner,
     NoExchanges,
     ExtraExchanges,
@@ -253,148 +379,52 @@ pub enum Verification {
     Fairness,
 
     Unsubmitted(usize),
-    Missing {
-        index: u32,
-        generation: u32,
-        stream: Id,
-    },
 }
 
-pub struct Trace {
-    pub events: Vec<Event<ConnKey, Id>>,
-    pub(crate) audits: Vec<(ConnKey, audit::Snapshot)>,
+pub struct Observations {
+    pub rows: Vec<Entry>,
+    pub(crate) sequence: usize,
+    pub(crate) close: Option<(ConnKey, audit::Snapshot)>,
 }
 
-impl Trace {
-    pub fn deadlines(&self) -> impl Iterator<Item = (Id, Phase)> + '_ {
-        self.events.iter().filter_map(|event| match event {
-            Event::ExchangeDeadlineExpired { exchange, phase } => Some((exchange.stream(), *phase)),
-            _ => None,
-        })
-    }
-
-    pub fn polls(&self, stream: Id) -> impl Iterator<Item = bool> + '_ {
-        self.events.iter().filter_map(move |event| match event {
-            Event::TaskPollReady(exchange) if exchange.stream() == stream => Some(true),
-            Event::TaskPollPending(exchange) if exchange.stream() == stream => Some(false),
-            _ => None,
-        })
-    }
-
-    pub fn scalar_fin(&self, stream: Id) {
-        let finished = self
-            .events
-            .iter()
-            .position(|event| matches!(event, Event::InputFinished(id) if id.stream() == stream));
-        let commit = self.events.iter().position(|event| {
-            matches!(event,
-                Event::ResponseCommitted { exchange, .. } if exchange.stream() == stream
-            )
-        });
-        assert!(
-            finished
-                .zip(commit)
-                .is_some_and(|(fin, commit)| fin < commit)
-        );
-        assert!(!self.events.iter().any(|event| matches!(event,
-            Event::PreAdmissionReserved { exchange, .. } if exchange.stream() == stream
-        )));
-    }
-
-    pub fn is_immediate(&self, stream: Id) -> bool {
-        self.events
-            .iter()
-            .filter_map(|event| match event {
-                Event::ExchangeOpened(id) if id.stream() == stream => Some(0),
-                Event::HeadAdmitted(id) if id.stream() == stream => Some(1),
-                Event::InputFinished(id) if id.stream() == stream => Some(2),
-                Event::ResponseCommitted { exchange, .. } if exchange.stream() == stream => Some(3),
-                Event::RequestOwnerScopeClosed(id) if id.stream() == stream => Some(4),
-                Event::Terminal {
-                    exchange,
-                    outcome: Outcome::Completed,
-                } if exchange.stream() == stream => Some(5),
-                Event::ExchangeRetired(id) if id.stream() == stream => Some(6),
-                Event::Terminal { exchange, .. } if exchange.stream() == stream => Some(7),
-                _ => None,
-            })
-            .eq(0..7)
-    }
-
-    pub fn owners(&self, required: audit::Capability) -> Result<(), Verification> {
-        if self
-            .audits
-            .iter()
-            .any(|(_, snapshot)| !snapshot.is_zero(required))
-        {
-            return Err(Verification::ConnectionOwners);
-        }
-        Ok(())
-    }
-    pub fn retired(&self) -> impl Iterator<Item = Id> + '_ {
-        self.events.iter().filter_map(|event| match event {
-            Event::ExchangeRetired(id) => Some(id.stream()),
-            _ => None,
-        })
-    }
-
+impl Observations {
     pub fn commits(&self) -> usize {
-        self.events
+        self.rows
             .iter()
-            .filter(|event| matches!(event, Event::ResponseCommitted { .. }))
+            .filter(|row| row.order.commit.is_some())
             .count()
+    }
+
+    pub fn closed(&self) -> Result<audit::Snapshot, Verification> {
+        self.close
+            .map(|(_, snapshot)| snapshot)
+            .ok_or(Verification::MissingAudit)
     }
 
     pub(crate) fn verify(
         &self,
         endpoint: &Endpoint,
         expected: usize,
+        unseen: usize,
         inputs: impl IntoIterator<Item = (Option<(ConnKey, Id)>, bool)>,
     ) -> Result<(), Verification> {
-        let Self { events, audits } = self;
-        use sark_core::life::{Event, audit::Capability};
+        use sark_core::life::audit::Capability;
 
-        let mut ledgers = BTreeMap::new();
-        for &event in events {
-            let exchange = match event {
-                Event::ExchangeOpened(exchange)
-                | Event::HeadAdmitted(exchange)
-                | Event::RequestOwnerScopeClosed(exchange)
-                | Event::InputFinished(exchange)
-                | Event::BuildReady(exchange)
-                | Event::TaskAdmitted(exchange)
-                | Event::TaskPollPending(exchange)
-                | Event::TaskPollReady(exchange)
-                | Event::TaskCancelled(exchange)
-                | Event::ExchangeRetired(exchange) => Some(exchange),
-                Event::PreAdmissionReserved { exchange, .. }
-                | Event::PreAdmissionReleased { exchange, .. }
-                | Event::RequestOwnerAcquired { exchange, .. }
-                | Event::ResponseCommitted { exchange, .. }
-                | Event::ResponseBodyCopied { exchange, .. }
-                | Event::Terminal { exchange, .. } => Some(exchange),
-                Event::ResponseOwnership(effect) => Some(*effect.key()),
-                _ => None,
-            };
-            if let Some(exchange) = exchange {
-                let conn = exchange.connection();
-                ledgers
-                    .entry((conn.index, conn.generation, exchange.stream().get()))
-                    .or_insert_with(Entry::default)
-                    .apply(event)
-                    .map_err(Verification::Ledger)?;
-            }
-        }
         let required = Capability::REQUEST_BOOK_ENTRIES
             .union(Capability::PRE_ADMISSION_BYTES)
             .union(Capability::PRE_ADMISSION_CHUNKS)
             .union(Capability::REQUEST_READY_NODES)
             .union(Capability::LIVE_TASKS)
+            .union(Capability::TASK_COMPLETION_SLOTS)
             .union(Capability::REQUEST_OWNER_BYTES)
             .union(Capability::REQUEST_OWNERS)
             .union(Capability::CONNECTION_READY_ENTRIES)
-            .union(Capability::H3_RESPONSE_OWNER_BYTES);
-        self.owners(required)?;
+            .union(Capability::H3_RESPONSE_OWNER_BYTES)
+            .union(Capability::TRANSPORT_RESPONSE_OWNER_BYTES);
+        let (closed, snapshot) = self.close.ok_or(Verification::MissingAudit)?;
+        if !snapshot.is_zero(required) {
+            return Err(Verification::ConnectionOwners);
+        }
         for (property, actual) in [
             (Metric::EndpointOwners, endpoint.owners),
             (Metric::EndpointBytes, endpoint.bytes),
@@ -416,41 +446,57 @@ impl Trace {
                 endpoint.opened && endpoint.audited && endpoint.closed,
                 Verification::EndpointClosure,
             ),
-            (!audits.is_empty(), Verification::MissingAudit),
         ] {
             if !valid {
                 return Err(property);
             }
         }
+        if self.rows[..unseen].iter().any(|row| row.observed) {
+            return Err(Verification::ExtraExchanges);
+        }
+        if self.rows.len() == unseen {
+            return Err(Verification::NoExchanges);
+        }
         let mut linked = 0;
-        for ledger in ledgers.values() {
-            let settled = ledger
-                .response
-                .handed
-                .try_add(ledger.response.discarded)
-                .map_err(|error| Verification::Ledger(Error::Charge(error)))?;
+        for (index, ((target, finished), row)) in
+            inputs.into_iter().zip(&self.rows).enumerate().skip(unseen)
+        {
+            let (conn, _) = target.ok_or(Verification::Unsubmitted(index))?;
+            if conn != closed {
+                return Err(Verification::MissingAudit);
+            }
+            let settled = row.response.settled;
             for (property, actual, expected) in [
-                (Metric::Opened, ledger.request.opened, 1),
-                (Metric::ReservedBytes, ledger.credit.reserved_bytes, 0),
+                (Metric::Opened, usize::from(row.order.opened.is_some()), 1),
+                (
+                    Metric::InputFinished,
+                    usize::from(row.order.input.is_some()),
+                    usize::from(finished),
+                ),
+                (Metric::ReservedBytes, row.credit.reserved_bytes, 0),
                 (
                     Metric::ReservedChunks,
-                    ledger.credit.reserved_chunks.into_raw() as usize,
+                    row.credit.reserved_chunks.into_raw() as usize,
                     0,
                 ),
-                (Metric::OwnerBytes, ledger.credit.owner_bytes, 0),
+                (Metric::OwnerBytes, row.credit.owner_bytes, 0),
                 (
                     Metric::OwnerCount,
-                    ledger.credit.owner_count.into_raw() as usize,
+                    row.credit.owner_count.into_raw() as usize,
                     0,
                 ),
-                (Metric::ScopeClosed, ledger.request.scope_closed, 1),
-                (Metric::Retired, ledger.retired, 1),
+                (
+                    Metric::ScopeClosed,
+                    usize::from(row.order.scope.is_some()),
+                    1,
+                ),
+                (Metric::Retired, usize::from(row.order.retired.is_some()), 1),
                 (
                     Metric::TaskEdges,
-                    ledger.tasks.task_ready + ledger.tasks.task_cancelled,
-                    ledger.tasks.task_admitted,
+                    row.tasks.ready + row.tasks.cancelled,
+                    usize::from(row.order.task.is_some()),
                 ),
-                (Metric::CopiedBytes, ledger.response.materialized, 0),
+                (Metric::CopiedBytes, row.response.ownership.materialized, 0),
             ] {
                 if actual != expected {
                     return Err(Verification::Count {
@@ -461,29 +507,16 @@ impl Trace {
                 }
             }
             for (valid, property) in [
+                (row.response.staging.is_empty(), Verification::StagingOwners),
                 (
-                    ledger.request.head_admitted <= 1,
-                    Verification::RepeatedHead,
-                ),
-                (
-                    ledger.response.staging.is_empty(),
-                    Verification::StagingOwners,
-                ),
-                (
-                    ledger.response.transport.is_empty(),
+                    row.response.transport.is_empty(),
                     Verification::TransportOwners,
                 ),
-                (ledger.terminal.is_some(), Verification::MissingTerminal),
+                (row.terminal.is_some(), Verification::MissingTerminal),
                 (
-                    ledger.tasks.task_admitted <= 1
-                        && ledger.tasks.task_ready <= 1
-                        && ledger.tasks.task_cancelled <= 1,
-                    Verification::RepeatedTask,
-                ),
-                (
-                    ledger.response.linked.logical_bytes <= settled.logical_bytes
-                        && ledger.response.linked.resident_bytes <= settled.resident_bytes
-                        && ledger.response.linked.owners <= settled.owners,
+                    row.response.linked.logical <= settled.logical
+                        && row.response.linked.resident <= settled.resident
+                        && row.response.linked.owners <= settled.owners,
                     Verification::UnhandedOwner,
                 ),
             ] {
@@ -491,7 +524,7 @@ impl Trace {
                     return Err(property);
                 }
             }
-            linked += usize::from(!ledger.response.linked.is_empty());
+            linked += usize::from(!row.response.linked.is_empty());
         }
         if linked != expected {
             return Err(Verification::Count {
@@ -499,32 +532,6 @@ impl Trace {
                 actual: linked,
                 expected,
             });
-        }
-        let mut checked = false;
-        for (index, (target, finished)) in inputs.into_iter().enumerate() {
-            let (conn, stream) = target.ok_or(Verification::Unsubmitted(index))?;
-            let ledger = ledgers
-                .remove(&(conn.index, conn.generation, stream.get()))
-                .ok_or(Verification::Missing {
-                    index: conn.index,
-                    generation: conn.generation,
-                    stream,
-                })?;
-            let expected = usize::from(finished);
-            if ledger.request.input_finished != expected {
-                return Err(Verification::Count {
-                    property: Metric::InputFinished,
-                    actual: ledger.request.input_finished,
-                    expected,
-                });
-            }
-            checked = true;
-        }
-        if !checked {
-            return Err(Verification::NoExchanges);
-        }
-        if !ledgers.is_empty() {
-            return Err(Verification::ExtraExchanges);
         }
         Ok(())
     }

@@ -1,3 +1,4 @@
+use dope_fiber::session::Drive as _;
 use std::net::SocketAddr;
 
 use sark_client::Client as _;

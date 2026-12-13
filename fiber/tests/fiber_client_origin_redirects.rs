@@ -7,12 +7,9 @@ use o3::buffer::raw::Chunks as _;
 use common::client::{
     config::FLAVORS,
     routes::*,
-    runtime::{
-        cases::Request,
-        peer,
-    },
+    runtime::{cases::Request, peer},
 };
-use dope::{core::platform::thread, runtime::process};
+use dope::{core::dope_sys::thread, runtime::process};
 use dope_test::harness::{GUARD, peer::TcpAcceptor};
 use sark_client::config::Config;
 use sark_client::{Error, Safety, protocol::redirect};
@@ -31,6 +28,8 @@ fn follows_origin_redirects() -> Result<(), peer::Run> {
         ("/dir/next", b"HTTP/1.1 301 Moved Permanently\r\nLocation: /item?step=1\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
         ("/item?step=1", b"HTTP/1.1 302 Found\r\nLocation: ?step=2\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
         ("/item?step=2", KEEP_OK),
+        ("/a", TO_B),
+        ("/b", b"HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
     ];
     peer::Reply::Get(routes, MISSING).run(|addr| {
         for flavor in FLAVORS {
@@ -42,20 +41,11 @@ fn follows_origin_redirects() -> Result<(), peer::Run> {
                     assert!(response.chunks().flatten().eq(b"ok"));
                 })
                 .expect("drive request fixture");
-        }
-    })
-}
-
-#[test]
-fn redirect_loop_rejected() -> Result<(), peer::Run> {
-    let to_a = b"HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
-    peer::Reply::Get(&[("/a", TO_B), ("/b", to_a)], MISSING).run(|addr| {
-        for flavor in FLAVORS {
             flavor
                 .get(addr, "/a")
                 .run(|outcome| {
                     let failure = outcome.err().expect("redirect loop must be rejected");
-                    assert!(failure.safety() == Safety::PossiblyCommitted);
+                    assert_eq!(failure.safety(), Safety::PossiblyCommitted);
                     assert!(matches!(
                         failure.cause(),
                         Error::Redirect(redirect::Error::Loop)
@@ -64,46 +54,6 @@ fn redirect_loop_rejected() -> Result<(), peer::Run> {
                 .expect("drive request fixture");
         }
     })
-}
-
-#[test]
-fn accepts_terminal_304() {
-    for flavor in FLAVORS {
-        let mut acceptor =
-            TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("terminal listener");
-        let addr = acceptor.local_addr().expect("listener address");
-        let (served, ()) = thread::Join::scope(
-            move || {
-                flavor
-                    .get(addr, "/start")
-                    .run(|result| {
-                        assert_eq!(
-                            result.expect("terminal response").status(),
-                            status::Code::NOT_MODIFIED
-                        );
-                    })
-                    .expect("drive request fixture");
-            },
-            process::STACK,
-            |join| {
-                let result = (|| {
-                    let accepted = acceptor.accept_for(GUARD)?.expect("terminal connection");
-                    accepted.read_wait(Some(GUARD))?;
-                    accepted.write_wait(Some(GUARD))?;
-                    accepted.set_nodelay(true)?;
-                    let mut conn = peer::Conn::new(&accepted);
-                    let request = conn.try_request()?.expect("terminal request");
-                    assert_eq!(request.target(), "/start");
-                    conn.write_all(TERMINAL)?;
-                    conn.closed()
-                })();
-                (result, join.finish())
-            },
-        )
-        .expect("client worker");
-        served.expect("terminal connection closes");
-        peer::Conn::empty(&mut acceptor).expect("304 must not trigger another request");
-    }
 }
 
 #[test]
@@ -120,67 +70,100 @@ fn preserves_method_policy() {
         ("Content-Range", "bytes 0-6/7"),
         ("X-Metadata", "retained"),
     ];
+    let found: &[u8] = b"HTTP/1.1 302 Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+    let keep: &[u8] = b"HTTP/1.1 307 Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+    let after: &[u8] = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+    let terminal = [("/start", "GET", false, TERMINAL)];
+    let rewrite = [
+        ("/start", "POST", true, found),
+        ("/final", "GET", false, after),
+        ("/after", "GET", false, OK),
+    ];
+    let post = [("/start", "POST", true, keep), ("/final", "POST", true, OK)];
+    let get = [("/start", "GET", true, keep), ("/final", "GET", true, OK)];
     for flavor in FLAVORS {
-        for (status, initial, expected, retain) in [
-            (302, Known::Post, "GET", false),
-            (307, Known::Post, "POST", true),
-            (307, Known::Get, "GET", true),
+        for (initial, steps) in [
+            (None, &terminal[..]),
+            (Some(Known::Post), &rewrite[..]),
+            (Some(Known::Post), &post[..]),
+            (Some(Known::Get), &get[..]),
         ] {
             let mut acceptor =
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("policy listener");
             let addr = acceptor.local_addr().expect("listener address");
-            let (served, ()) = thread::Join::scope(move || {
-                Request::new(
-                    flavor,
-                    addr,
-                    Config::new(addr.to_string()),
-                    initial.into(),
-                    "/start",
-                    &headers,
-                    b"payload",
-                )
-                .run(|result| assert_eq!(result.expect("redirect response").status(), status::Code::OK),
-).expect("drive request fixture");
-            }, process::STACK, |join| {
-                let result = (|| {
-                let redirect = format!("HTTP/1.1 {status} Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
-                let mut count = 0;
-                loop {
-                    let accepted = acceptor.accept_for(GUARD)?.expect("policy connection");
-                    accepted.read_wait(Some(GUARD))?;
-                    accepted.write_wait(Some(GUARD))?;
-                    accepted.set_nodelay(true)?;
-                    let mut conn = peer::Conn::new(&accepted);
-                    while let Some(request) = conn.try_request()? {
-                        let wire = str::from_utf8(request.wire()).expect("ASCII request");
-                        for (name, _) in headers {
-                            assert_eq!(
-                                wire.contains(&format!("\r\n{name}: ")),
-                                count == 0 || retain || name == "X-Metadata",
-                                "redirect content policy for {name}",
-                            );
+            let (served, ()) = thread::Join::scope(
+                move || {
+                    let (request, code) = match initial {
+                        None => (flavor.get(addr, "/start"), status::Code::NOT_MODIFIED),
+                        Some(method) => (
+                            Request::new(
+                                flavor,
+                                addr,
+                                Config::new(addr.to_string()),
+                                method.into(),
+                                "/start",
+                                &headers,
+                                b"payload",
+                            ),
+                            status::Code::OK,
+                        ),
+                    };
+                    request
+                        .run(|result| assert_eq!(result.expect("response").status(), code))
+                        .expect("drive request fixture");
+                },
+                process::STACK,
+                |join| {
+                    let result = (|| {
+                        let mut steps = steps.iter();
+                        loop {
+                            let socket = acceptor.accept_in(Some(GUARD))?;
+                            socket.read_wait(Some(GUARD))?;
+                            socket.write_wait(Some(GUARD))?;
+                            socket.set_nodelay(true)?;
+                            let mut conn = peer::Conn::new(&socket);
+                            while let Some(request) = conn.try_request()? {
+                                let &(path, method, retain, reply) =
+                                    steps.next().expect("expected hop");
+                                assert_eq!(request.target(), path);
+                                assert_eq!(request.method(), method);
+                                assert_eq!(
+                                    request.body(),
+                                    if retain { &b"payload"[..] } else { &[] }
+                                );
+                                if initial.is_some() {
+                                    let wire =
+                                        str::from_utf8(request.wire()).expect("ASCII request");
+                                    let names = wire.split("\r\n").skip(1).filter_map(|line| {
+                                        line.split_once(": ").map(|(key, _)| key)
+                                    });
+                                    let mut seen = headers.map(|(name, _)| (name, false));
+                                    for key in names {
+                                        if let Some((_, found)) =
+                                            seen.iter_mut().find(|(name, _)| *name == key)
+                                        {
+                                            *found = true;
+                                        }
+                                    }
+                                    for (name, found) in seen {
+                                        assert_eq!(
+                                            found,
+                                            retain || name == "X-Metadata",
+                                            "redirect content policy for {name}",
+                                        );
+                                    }
+                                }
+                                conn.write_all(reply)?;
+                                if steps.len() == 0 {
+                                    return conn.closed();
+                                }
+                            }
+                            assert!(initial.is_some(), "terminal request");
                         }
-                        let first = count == 0;
-                        let method = if first { initial.as_str() } else { expected };
-                        assert_eq!(request.method(), method);
-                        assert_eq!(request.body(), if first || retain { b"payload".as_slice() } else { &[] });
-                        let (target, reply) = match count {
-                            0 => ("/start", redirect.as_bytes()),
-                            1 if !retain => ("/final", b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".as_slice()),
-                            1 => ("/final", OK),
-                            _ => ("/after", OK),
-                        };
-                        assert_eq!(request.target(), target);
-                        conn.write_all(reply)?;
-                        count += 1;
-                        if count == if retain { 2 } else { 3 } {
-                            return conn.closed();
-                        }
-                    }
-                }
-            })();
-                (result, join.finish())
-            })
+                    })();
+                    (result, join.finish())
+                },
+            )
             .expect("client worker");
             served.expect("redirect policy must finish");
             peer::Conn::empty(&mut acceptor).expect("no extra redirect requests");

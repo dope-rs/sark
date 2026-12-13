@@ -1,9 +1,9 @@
 use dope::core::dope_sys::io::reactor::event::Report;
 use std::{iter, num};
 
-use dope::core::executor::task::time::sleep;
+use dope::core::driver::schedule::clock::timer::delay;
 use o3::{alloc, buffer::storage::range};
-use sark_core::life::{Event, Outcome, exchange};
+use sark_core::life::{Outcome, exchange};
 use sark_h3::qpack::stream::Error;
 use sark_h3::{conn, conn::options, manifold};
 use sark_http::field::{self, metadata::block};
@@ -39,10 +39,10 @@ use dope_quic::{
     wire::stream::Id,
 };
 use dope_test::{
-    fibers,
     harness::{observe::VecCellExt as _, peer, signals::Progress},
+    turn,
 };
-use ledger::{Trace, Verification};
+use ledger::{Entry, Observations, Verification};
 
 pub(crate) const LISTENER: u8 = 17;
 
@@ -83,6 +83,7 @@ pub enum Dispatch {
     AfterFailure,
     AfterGoAway,
     AfterResponse,
+    Tail(usize),
 }
 
 pub(crate) struct Connect {
@@ -98,6 +99,7 @@ pub enum CancelAction {
     RequestCancelled,
     StopSending,
     Qpack,
+    QpackLateInsert,
     QpackAcknowledgment,
     QpackIncrement,
     KeyClose,
@@ -110,8 +112,11 @@ pub enum Readiness {
     ExchangeOpened,
     HeadAdmitted,
     TaskPollPending,
+    Retained(usize),
     TaskPollReady(usize),
     StreamPending,
+    Parked,
+    Refused,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,7 +141,7 @@ pub(crate) fn connection_key<I: Copy, const ID: u8>(handle: id::Handle<I, ID>) -
 pub struct Proof<'a> {
     pub(crate) requests: Vec<Spec<'a>>,
     pub replies: Replies,
-    pub trace: Trace,
+    pub facts: Observations,
     pub cancel: Cancel,
     pub network: Network,
     pub stream: Rc<chunks::Trace>,
@@ -206,8 +211,8 @@ impl Failures {
             impl Report<Event = crate::common::Reported>,
             impl executor::Startup,
         >,
-    ) -> Result<(), fibers::Run> {
-        fibers::TEST.try_wait(app, self, 1)
+    ) -> Result<(), turn::Run> {
+        turn::TEST.try_wait(app, self, 1)
     }
 }
 
@@ -220,11 +225,32 @@ impl Progress for Failures {
 pub struct Replies {
     pub streams: Vec<Option<(ConnKey, Id)>>,
     pub(crate) bodies: Vec<Vec<u8>>,
-    pub(crate) tails_sent: Vec<bool>,
-    pub(crate) status_ok: Vec<bool>,
+    slots: Vec<Option<usize>>,
     pub(crate) error_ok: Vec<bool>,
     pub(crate) finished: Vec<bool>,
     pub completion_order: Vec<usize>,
+}
+
+impl Replies {
+    /// Index this connection's client-bidirectional streams in dispatch order.
+    pub(crate) fn register(
+        &mut self,
+        slot: usize,
+        conn: ConnKey,
+        stream: Id,
+    ) -> Result<(), Failure> {
+        let index = usize::try_from(stream.number()).map_err(Failure::Index)?;
+        let entry = self
+            .slots
+            .get_mut(index)
+            .ok_or(Failure::UnknownStream(stream))?;
+        if entry.is_some() || self.streams[slot].is_some() {
+            return Err(Failure::RepeatedStream(stream));
+        }
+        *entry = Some(slot);
+        self.streams[slot] = Some((conn, stream));
+        Ok(())
+    }
 }
 
 impl CancelAction {
@@ -248,11 +274,13 @@ pub struct Cancel {
     pub(crate) ready: bool,
     pub issued: bool,
     pub retired: bool,
+    pub(crate) feedback: Option<usize>,
     pub followup: bool,
     pub dropped: rc::Rc<cell::Cell<usize>>,
 }
 
 pub struct Network {
+    pub retried: bool,
     pub goaway: Option<u64>,
     pub(crate) protocol: options::Config,
     pub(crate) connect: Vec<Connect>,
@@ -350,8 +378,7 @@ impl Proof<'_> {
     }
 
     pub fn is_immediate(&self, slot: usize) -> bool {
-        self.exchange(slot)
-            .is_some_and(|id| self.trace.is_immediate(id.stream()))
+        self.facts.rows[slot].is_immediate()
     }
 
     pub fn exchange(&self, slot: usize) -> Option<exchange::Id<ConnKey, Id>> {
@@ -359,16 +386,10 @@ impl Proof<'_> {
     }
 
     pub fn is_pre_task(&self, slot: usize, head: bool, outcome: Outcome) -> bool {
-        let Some(id) = self.exchange(slot) else {
-            return false;
-        };
-        let events = &self.trace.events;
-        events.contains(&Event::HeadAdmitted(id)) == head
-            && !events.contains(&Event::TaskAdmitted(id))
-            && events.contains(&Event::Terminal {
-                exchange: id,
-                outcome,
-            })
+        let row = &self.facts.rows[slot];
+        row.order.head.is_some() == head
+            && row.order.task.is_none()
+            && row.terminal == Some(outcome)
     }
 }
 
@@ -378,7 +399,7 @@ impl<'a> Proof<'a> {
         for (slot, request) in self.requests.iter().enumerate() {
             match request.expect.body {
                 Some(body) => {
-                    if !self.replies.status_ok[slot]
+                    if self.facts.rows[slot].reply.status_ok != Some(true)
                         || !self.replies.finished[slot]
                         || self.replies.bodies[slot] != body
                     {
@@ -432,7 +453,7 @@ impl<'a> Proof<'a> {
             }
         }
         if !observed {
-            return if self.trace.events.is_empty() && self.trace.audits.is_empty() {
+            return if self.facts.sequence == 0 && self.facts.close.is_none() {
                 Ok(())
             } else {
                 Err(Error::Proof(Failure::Scenario(
@@ -443,14 +464,14 @@ impl<'a> Proof<'a> {
         let unseen = usize::from(self.cancel.request.is_some_and(|cancel| {
             cancel.readiness == Readiness::Sent && cancel.action != CancelAction::StopSending
         }));
-        self.trace
+        self.facts
             .verify(
                 &self.network.endpoint,
                 linked,
+                unseen,
                 self.requests
                     .iter()
                     .zip(&self.replies.streams)
-                    .skip(unseen)
                     .map(|(request, stream)| (*stream, request.expect.input_finished)),
             )
             .map_err(Error::Verification)?;
@@ -477,25 +498,29 @@ impl<'a> Proof<'a> {
             replies: Replies {
                 streams: vec![None; count],
                 bodies: iter::repeat_with(Vec::new).take(count).collect(),
-                tails_sent: vec![false; count],
-                status_ok: vec![false; count],
+                slots: vec![None; count],
                 error_ok: vec![false; count],
                 finished: vec![false; count],
                 completion_order: Vec::with_capacity(count),
             },
-            trace: Trace {
-                events: Vec::new(),
-                audits: Vec::new(),
+            facts: Observations {
+                rows: iter::repeat_with(Entry::default).take(count).collect(),
+                sequence: 0,
+                close: None,
             },
             cancel: Cancel {
                 request: cancel,
                 ready: cancel.is_some_and(|cancel| cancel.readiness == Readiness::ClientOpened),
                 issued: false,
                 retired: false,
+                feedback: cancel
+                    .is_some_and(|cancel| cancel.action == CancelAction::QpackLateInsert)
+                    .then_some(0),
                 followup: false,
                 dropped: Rc::new(Cell::new(0)),
             },
             network: Network {
+                retried: false,
                 goaway: None,
                 protocol: options::Config {
                     protocol: options::Protocol {
@@ -514,15 +539,14 @@ impl<'a> Proof<'a> {
     }
 
     pub(crate) fn slot(&self, conn: ConnKey, stream: Id) -> Option<usize> {
-        self.replies
-            .streams
-            .iter()
-            .position(|item| *item == Some((conn, stream)))
+        let index = usize::try_from(stream.number()).ok()?;
+        let slot = self.replies.slots.get(index).copied().flatten()?;
+        (self.replies.streams[slot] == Some((conn, stream))).then_some(slot)
     }
 
     pub(crate) fn tail(&mut self, slot: usize) -> Result<Option<(Id, request::Data<'a>)>, Failure> {
         let request = self.requests[slot];
-        if !request.data.defer_tail || self.replies.tails_sent[slot] {
+        if !request.data.defer_tail || self.facts.rows[slot].reply.tails_sent {
             return Ok(None);
         }
         let Some((split, (_, stream))) = request.data.split.zip(self.replies.streams[slot]) else {
@@ -532,7 +556,7 @@ impl<'a> Proof<'a> {
             length: request.data.bytes.len(),
             at: split,
         })?;
-        self.replies.tails_sent[slot] = true;
+        self.facts.rows[slot].reply.tails_sent = true;
         Ok(Some((
             stream,
             request::Data {
@@ -620,6 +644,11 @@ pub enum Metric {
 
 #[derive(Debug)]
 pub enum Failure {
+    Ledger(ledger::Error),
+    UnknownStream(Id),
+    RepeatedStream(Id),
+    MissingTail(usize),
+    RepeatedAudit,
     Params(param::Error),
     Allocation(alloc::Error),
     Borrow(cell::BorrowError),
@@ -641,7 +670,7 @@ pub enum Failure {
     Stream(stream::Error),
     Index(num::TryFromIntError),
     Counter(Metric, usize, usize),
-    Sleep(sleep::Error),
+    Sleep(delay::Error),
     Guard {
         method: Vec<u8>,
         path: Option<Vec<u8>>,

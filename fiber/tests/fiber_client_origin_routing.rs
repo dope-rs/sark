@@ -2,17 +2,18 @@ pub mod common;
 
 use std::{io, net::TcpListener, str, time::Duration};
 
-use common::client::Shutdown;
 use common::client::{
+    Shutdown,
     routes::*,
     runtime::{
         origins,
         peer::{self, Response as _},
     },
 };
-use dope_test::harness::peer::{AcceptScript, Stream};
+use dope_fiber::session::Drive as _;
+use dope_test::harness::peer::AcceptScript;
 use o3::buffer::raw::Chunks as _;
-use sark_client::{Request as _, config::Config};
+use sark_client::{Error, OriginError, Request as _, RequestError, config::Config};
 use sark_http::method::Method;
 
 #[test]
@@ -24,30 +25,26 @@ fn rejects_secret_replay() {
     );
     AcceptScript::with(
         move |acceptor| {
-            peer::Conn::serve::<false, _>(
-                acceptor,
-                move |stream: &Stream<'_>, request: peer::Request<'_>| {
-                    assert_eq!(request.target(), "/start");
-                    assert_eq!(request.body(), SECRET_BODY);
-                    assert!(String::from_utf8_lossy(request.wire()).contains("X-Api-Key: secret"));
-                    stream.write_all(
-                        &"HTTP/1.1 307 Temporary Redirect".response(
-                            &[("Location", &location), ("Content-Length", "0")],
-                            &[],
-                        ),
-                    )
-                },
-            )
+            peer::Conn::serve::<false, _>(acceptor, |stream, request| {
+                assert_eq!(request.target(), "/start");
+                assert_eq!(request.body(), SECRET_BODY);
+                assert!(String::from_utf8_lossy(request.wire()).contains("X-Api-Key: secret"));
+                stream.write_all(&"HTTP/1.1 307 Temporary Redirect".response(
+                    &[("Location", &location), ("Content-Length", "0")],
+                    &[],
+                ))
+            })
         },
         |redirect| {
             origins::Plan::new(Config::new(redirect.addr().to_string()), 2, 1, 2)
                 .expect("dynamic client plan")
-                .enter((),
+                .enter(
+                    (),
                     |app| {
-                        let failure = app.app
-                            .drive((),app.handle.send_with(Method::POST, "/start", &SECRETS, SECRET_BODY))
-                            .expect("drive HTTP request").err().expect("cross-origin redirect must fail");
-                        assert!(matches!(failure.cause(), sark_client::Error::Request(sark_client::RequestError::CrossOrigin)));
+                        let call = app.handle.send_with(Method::POST, "/start", &SECRETS, SECRET_BODY);
+                        let failure = app.app.drive((), call).expect("drive HTTP request")
+                            .err().expect("cross-origin redirect must fail");
+                        assert!(matches!(failure.cause(), Error::Request(RequestError::CrossOrigin)));
                     },
                     &mut Shutdown,
                 )
@@ -82,11 +79,13 @@ fn rejects_before_dial() {
             for (headers, body) in [(&SECRETS[2..], &[][..]), (&[][..], SECRET_BODY)] {
                 let failure = app
                     .app
-                    .drive((),app.handle.send_with(Method::POST, &path, headers, body))
-                    .expect("drive HTTP request").err().expect("cross-origin request must fail");
+                    .drive((), app.handle.send_with(Method::POST, &path, headers, body))
+                    .expect("drive HTTP request")
+                    .err()
+                    .expect("cross-origin request must fail");
                 assert!(matches!(
                     failure.cause(),
-                    sark_client::Error::Request(sark_client::RequestError::CrossOrigin)
+                    Error::Request(RequestError::CrossOrigin)
                 ));
             }
         },
@@ -133,7 +132,7 @@ fn alias_reuses_origin() {
                 |app| {
                     let response = app
                         .app
-                        .drive((),app.handle.send(Method::GET, &path, &[]))
+                        .drive((), app.handle.send(Method::GET, &path, &[]))
                         .expect("drive HTTP request")
                         .expect("same-origin redirect response");
                     assert!(response.chunks().flatten().eq(b"arrived"));
@@ -148,71 +147,41 @@ fn alias_reuses_origin() {
 }
 
 #[test]
-fn routes_each_origin() {
-    AcceptScript::with(
-        move |acceptor| {
-            peer::Conn::serve::<false, _>(
-                acceptor,
-                |stream: &Stream<'_>, request: peer::Request<'_>| {
-                    std::assert_matches!(request.target(), "/first" | "/again");
-                    stream.write_all(FIRST)
-                },
-            )
-        },
-        |first| {
-            AcceptScript::with(
-                move |acceptor| {
-                    peer::Conn::serve::<false, _>(
-                        acceptor,
-                        |stream: &Stream<'_>, request: peer::Request<'_>| {
-                            assert_eq!(request.target(), "/second");
-                            stream.write_all(SECOND)
-                        },
-                    )
-                },
-                |second| {
-                    let paths = [
-                        format!("http://{}/first", first.addr()),
-                        format!("http://{}/second", second.addr()),
-                        format!("http://{}/again", first.addr()),
-                    ];
-                    origins::Plan::new(Config::new(first.addr().to_string()), 2, 1, 2)
-                        .expect("dynamic client plan")
-                        .enter(
-                            (),
-                            |app| {
-                                for (path, expected) in paths.iter().zip([b"A", b"B", b"A"]) {
-                                    let response = app
-                                        .app
-                                        .drive((),app.handle.send(Method::GET, path, &[]))
-                                        .expect("drive HTTP request")
-                                        .expect("HTTP response");
-                                    assert!(response.chunks().flatten().eq(expected));
-                                }
-                                let full = app
+fn routes_each_origin() -> Result<(), peer::Run> {
+    peer::Reply::Wire(&["/first", "/again"], FIRST).run(|first| {
+        peer::Reply::Wire(&["/second"], SECOND)
+            .run(|second| {
+                let paths = [
+                    (first, "/first", b"A"),
+                    (second, "/second", b"B"),
+                    (first, "/again", b"A"),
+                ];
+                origins::Plan::new(Config::new(first.to_string()), 2, 1, 2)
+                    .expect("dynamic client plan")
+                    .enter(
+                        (),
+                        |app| {
+                            for (addr, path, expected) in paths {
+                                let path = format!("http://{addr}{path}");
+                                let response = app
                                     .app
-                                    .drive((),app.handle.get("http://third.invalid/"))
-                                    .expect("drive origin admission").err().expect("third origin exceeds capacity");
-                                assert!(matches!(
-                                    full.cause(),
-                                    sark_client::Error::Origin(sark_client::OriginError::Capacity)
-                                ));
-                            },
-                            &mut Shutdown,
-                        )
-                        .expect("HTTP client execution");
-                    first
-                        .stop()
-                        .expect("peer thread")
-                        .expect("stop first origin");
-                    second
-                        .stop()
-                        .expect("peer thread")
-                        .expect("stop second origin");
-                },
-            )
-            .expect("spawn second origin");
-        },
-    )
-    .expect("spawn first origin");
+                                    .drive((), app.handle.send(Method::GET, &path, &[]))
+                                    .expect("drive HTTP request")
+                                    .expect("HTTP response");
+                                assert!(response.chunks().flatten().eq(expected));
+                            }
+                            let full = app
+                                .app
+                                .drive((), app.handle.get("http://third.invalid/"))
+                                .expect("drive origin admission")
+                                .err()
+                                .expect("third origin exceeds capacity");
+                            assert!(matches!(full.cause(), Error::Origin(OriginError::Capacity)));
+                        },
+                        &mut Shutdown,
+                    )
+                    .expect("HTTP client execution");
+            })
+            .expect("second origin");
+    })
 }

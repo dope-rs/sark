@@ -1,10 +1,8 @@
 //! Fiber application, transport, and scheduling over Sark protocol crates.
 
-pub use dope;
+pub use dope_fiber::{self, dope};
 #[doc(hidden)]
 pub use o3;
-#[doc(hidden)]
-pub extern crate pin_project;
 
 #[doc(hidden)]
 pub use sark_core;
@@ -30,13 +28,12 @@ pub use dope::{
     manifold::timing::{Balanced, Policy, Throughput},
     net::{tcp, tcp::Tcp},
 };
-pub use dope_gen::fiber;
+pub use dope_fiber::fiber;
 pub use sark_gen::{
     define_cleartext_route, define_route, define_router, define_task_route, duplex, handler,
     header_name, request, response, serve, static_response,
 };
 
-use dope::core::dope_sys::table::token::host;
-use dope::core::driver::retained::flight::Arena;
+use dope::core::ring::{Engine, Spec};
 
-type Reported = <Arena as host::raw::Drain>::Reported;
+type Reported = <Engine as Spec>::Reported;

@@ -1,10 +1,10 @@
-use std::{convert::Infallible, mem, mem::MaybeUninit};
+use std::{convert::Infallible, marker::PhantomData, mem, mem::MaybeUninit};
 
 use crate::{
     Error,
     config::report,
     exchange::{
-        Stream, capacity,
+        Admission, Delivery, Stream, capacity,
         net::{self, pools, reuse},
         request::Encoded,
         timeout,
@@ -15,7 +15,6 @@ use dope::{
         client, driver,
         driver::route::{Identity, KeyTag},
         driver::schedule::clock::Check,
-        executor::task::time::budget,
     },
     manifold::client::{
         close,
@@ -24,16 +23,12 @@ use dope::{
         port::{self, Slot, error::Write},
     },
 };
-use dope_fiber::reply::{
-    self,
-    recv::{self, attach, groups},
-};
-use o3::{
-    base::cell::region,
-    buffer::pool,
-    depot::{self, arena::slab},
-    mem::slot,
-};
+use dope_fiber::reply::recv::{self, attach, groups};
+use dope_fiber::task::time::budget;
+use o3::{base::cell::region, buffer::pool, depot::arena::slab, mem::slot};
+
+type Submitted<'s, 'd, B, ID, E, F, P> =
+    Delivery<Stream<'s, 'd, B, ID, E, F, P>, <F as report::Policy<E>>::Detail<'s>>;
 
 /// One connection owned for exactly one application poll.
 #[repr(C)]
@@ -42,29 +37,25 @@ pub(crate) struct Claim<
     'turn,
     'd,
     ID: Identity,
-    Tag = (),
+    Tag,
     E = Infallible,
     F = report::Never,
     const POOLED: bool = false,
 > where
     Tag: net::PoolTag<'d, ID>,
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
     E: 's,
 {
     token: &'turn mut region::Token<region::Identity<'d>>,
     owner: &'s net::Transport<'d, ID, Tag, E, F>,
     route: (Id<'d, ID>, Tag),
-    admission: groups::raw::Registration<
-        net::Lane<'s, 'd, F::Stored>,
-        groups::raw::Issuer<'turn, 'd>,
-        POOLED,
-    >,
+    admission: Admission<'turn, 's, 'd, net::Outcome<'d, F::Stored>, Tag::Path, POOLED>,
 }
 
 impl<'s, 'turn, 'd, ID: Identity, Tag, E, F> Claim<'s, 'turn, 'd, ID, Tag, E, F, true>
 where
     Tag: net::PoolTag<'d, ID>,
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
     E: 's,
 {
     pub(crate) fn try_acquire(
@@ -72,32 +63,22 @@ where
         driver: &'turn mut driver::Local<'d>,
         tag: Tag,
         io: &port::Port<'d, pool::Cursor, ID>,
-    ) -> Result<Option<Self>, Error<F::Detail<'s>>> {
+    ) -> Delivery<Option<Self>, F::Detail<'s>> {
         let pool = &owner.pool;
         let clock = driver.driver_ref().clock();
         let (token, issue) = driver.regions_mut();
-        let mut vacant = match groups::raw::Registration::try_new(&pool.responses, issue) {
+        let mut vacant = match pool.responses.try_ready(issue) {
             Ok(vacant) => Some(vacant),
-            Err(slab::Vacancy::IdentityExhausted) => return Err(Self::exhausted(owner)),
+            Err(slab::Vacancy::NoIdentity) => return Err(Self::exhausted(owner)),
             Err(slab::Vacancy::Full) => None,
         };
         let mut now = None;
         let mut first = None;
-        let head = tag.head(&pool.origins);
-        while let Some(index) = head.first() {
-            if first == Some(index) {
-                break;
-            }
-            let entry = unsafe { pool.entries.get_unchecked(index.get()) };
-            unsafe { head.detach_hook::<true, 0, _>(&pool.entries[..], index, entry.hook()) }
-                .0
-                .idle();
-            // SAFETY: the FIFO links only admitted rows in the original reply arena extent.
-            let lane = unsafe { depot::raw::Compact::from_raw(index.raw()) };
+        while let Some((index, entry)) = pool.entries.pop_before(tag.head(), first) {
             let Some((id, tag)) = entry.ready() else {
                 continue;
             };
-            let current = pool.bind(lane, tag);
+            let current = pool.bind(index, tag);
             match entry.admission.get().claim(&mut now, clock) {
                 reuse::Claim::Ready => {}
                 reuse::Claim::Expired => {
@@ -115,10 +96,7 @@ where
             let Some(ready) = vacant else {
                 continue;
             };
-            // SAFETY: this pool owns the selected FIFO row and the arena that admitted it.
-            let grant = match groups::raw::Registration::probe(unsafe {
-                depot::raw::Proof::new((ready, lane))
-            }) {
+            let grant = match ready.probe(index) {
                 Ok(grant) => grant,
                 Err(ready) => {
                     vacant = Some(ready);
@@ -153,23 +131,24 @@ where
 impl<'s, 'turn, 'd, ID: Identity, Tag, E, F> Claim<'s, 'turn, 'd, ID, Tag, E, F, false>
 where
     Tag: net::PoolTag<'d, ID>,
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
     E: 's,
 {
     pub(crate) fn try_new(
         owner: &'s net::Transport<'d, ID, Tag, E, F>,
         driver: &'turn mut driver::Local<'d>,
         conn: Id<'d, ID>,
-    ) -> Result<Self, Error<F::Detail<'s>>> {
+    ) -> Delivery<Self, F::Detail<'s>> {
         let pool = &owner.pool;
         if pool.responses.is_exhausted() {
             return Err(Self::exhausted(owner));
         }
-        let index = reply::raw::LaneIndex::from_conn(conn.lane());
-        let (_, tag) = pool
+        let (index, entry) = pool
             .entries
-            .get(index.get())
-            .and_then(|row| row.ready())
+            .select(conn.index().into_usize())
+            .ok_or(Error::NotConnected)?;
+        let (_, tag) = entry
+            .ready()
             .filter(|(id, _tag)| *id == conn)
             .ok_or(Error::NotConnected)?;
         let current = pool.bind(index, tag);
@@ -180,7 +159,7 @@ where
                 owner,
                 token,
                 route: (conn, tag),
-                admission: groups::raw::Registration::new(current.lane(), issue),
+                admission: groups::Registration::new(current.lane(), issue),
             }),
             report::Arm::Exhausted => {
                 let access = &current.entry().admission;
@@ -197,7 +176,7 @@ impl<'s, 'turn, 'd, ID: Identity, Tag, E, F, const POOLED: bool>
     Claim<'s, 'turn, 'd, ID, Tag, E, F, POOLED>
 where
     Tag: net::PoolTag<'d, ID>,
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
     E: 's,
 {
     pub(crate) fn submit<B: ?Sized>(
@@ -206,9 +185,9 @@ where
         bound: client::Bound<'s, 'd, B>,
         req: Encoded,
         check: Check<'d, budget::Elapsed>,
-    ) -> Result<Stream<'s, 'd, B, ID, E, F>, Error<F::Detail<'s>>> {
+    ) -> Submitted<'s, 'd, B, ID, E, F, Tag::Path> {
         let (conn, tag) = self.route;
-        let current = self.owner.pool.bind(self.admission.index(), tag);
+        let current = self.owner.pool.bind(self.admission.key(), tag);
         let error = 'submit: {
             let (wire, kind) = req.into_parts();
             let mut storage = MaybeUninit::uninit();
@@ -244,7 +223,7 @@ where
             };
             Slot::publish(item);
             if let Some(tag) = current.submit(self.owner.idle_policy) {
-                self.owner.waiters.wake(tag);
+                tag.wake(&self.owner.waiters);
             }
             return Ok(Stream::new(conn, reply, io, bound));
         };
@@ -264,18 +243,18 @@ where
 
 const _: () = {
     assert!(
-        mem::size_of::<pools::Bound<'static, 'static, KeyTag<0>, ()>>()
+        mem::size_of::<pools::Bound<'static, 'static, KeyTag<0>, PhantomData<()>>>()
             == 2 * mem::size_of::<&()>()
     );
     assert!(
-        mem::size_of::<Option<pools::Bound<'static, 'static, KeyTag<0>, ()>>>()
-            == mem::size_of::<pools::Bound<'static, 'static, KeyTag<0>, ()>>()
+        mem::size_of::<Option<pools::Bound<'static, 'static, KeyTag<0>, PhantomData<()>>>>()
+            == mem::size_of::<pools::Bound<'static, 'static, KeyTag<0>, PhantomData<()>>>()
     );
     assert!(
-        mem::size_of::<Claim<'static, 'static, 'static, KeyTag<0>>>()
+        mem::size_of::<Claim<'static, 'static, 'static, KeyTag<0>, PhantomData<()>>>()
             == mem::size_of::<&mut region::Token<region::Identity<'static>>>()
                 + mem::size_of::<Id<'static, KeyTag<0>>>()
-                + mem::size_of::<&net::Transport<'static, KeyTag<0>>>()
-                + mem::size_of::<net::Lane<'static, 'static, Infallible>>()
+                + mem::size_of::<&net::Transport<'static, KeyTag<0>, PhantomData<()>>>()
+                + mem::size_of::<net::Lane<'static, 'static, Infallible, ()>>()
     );
 };

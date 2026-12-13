@@ -1,8 +1,8 @@
-use dope_test::harness::Executor;
 use dope::core::executor::{
     Build as _,
-    session::{Completed, OBSERVE, Session},
+    session::{Completed, Install, OBSERVE},
 };
+use dope_test::harness::Executor;
 pub mod common;
 
 use std::{mem, net::SocketAddr, num::NonZero, time};
@@ -15,7 +15,7 @@ use dope::core::driver::{route, settings};
 use dope::manifold::app::creation;
 use dope::manifold::timing::Balanced;
 use dope::net::link::egress;
-use dope_test::alloc::Tracker;
+use dope_test::{alloc::Tracker, setup::profile::Minimal};
 use driver::settings::claim::Needs;
 use o3::buffer::{pool::LayoutError, resident::Reuse};
 use sark_client::{
@@ -73,7 +73,7 @@ fn retains_provider_state() {
     use dope::runtime::random::HashState;
     use dope_test::harness::server::Pair;
     use dope_test::reclaim::Reports;
-    use o3::base::cell::region::Token;
+    use o3::base::cell::region::Seed;
     use sark_core::{life::mode, manifold::stream::Boundary};
     use sark_fiber::{Config, Throughput};
     use sark_h1::server::run::prepare;
@@ -148,21 +148,20 @@ fn retains_provider_state() {
                                 let clock = storage.pinned().get_ref();
                                 let mut parser = Default::default();
                                 let (port, pending) = provider
-                                    .prepare(&mut parser, session.driver())
+                                    .prepare(&mut parser, session.driver(), cli_key.rank::<2>())
                                     .map_err(BuildError::Factory)?;
                                 let owner = port
-                                    .bind(
-                                        (pending, source, cli_key.rank::<2>()),
-                                        session.driver(),
-                                    )
+                                    .bind((pending, source), session.driver())
                                     .map_err(BuildError::Create)?;
                                 let mut watch = Watch::new();
                                 let h2_watch = Watch::new();
                                 let (observer, wait) = watch.split();
                                 let (result, ()) = OBSERVE.lend(session, owner, |session, head| {
                                     let client = head.root_client();
-                                    Token::scope(|brand| {
-                                        Token::scope(|h2_brand| {
+                                    Seed::scope(&mut (), |seed, ()| {
+                                        let brand = seed.token();
+                                        Seed::scope(&mut (), |seed, ()| {
+                                            let h2_brand = seed.token();
                                             let (prepared, deadline) = match plan.prepare_in(
                                                 Identity,
                                                 clock,
@@ -208,7 +207,7 @@ fn retains_provider_state() {
                                                 }
                                             };
                                             let mut session =
-                                                match Session::admit(session, head, ()) {
+                                                match Install::admit(session, head, ()) {
                                                     Ok(session) => session,
                                                     Err(failed) => return (failed, ()),
                                                 };
@@ -407,14 +406,16 @@ fn http_requires_resident() {
         .plain_memory(1);
     let plan = channel::Plan::<KeyTag<0>>::new(config, Topology::new(1, 1))
         .expect("test operation must succeed");
-    let native = Executor((), settings::Config::for_profile::<Balanced>())
-        .try_run(&mut Shutdown, |session, domain, seed| {
+    let native = Executor((), settings::Config::for_profile::<Balanced>()).try_run(
+        &mut Shutdown,
+        |session, domain, seed| {
             Failure::exhaust(domain).expect("retain the last byte");
             let mut place = mem::MaybeUninit::uninit();
             let port = plan.try_build(session.driver(), &mut place, seed.split().0, domain)?;
             drop(port);
             Ok::<(), creation::Error>(())
-        });
+        },
+    );
     assert!(matches!(
         native.expect("HTTP driver"),
         Err(creation::Error::Resident(cause)) if cause == refusal
@@ -424,14 +425,16 @@ fn http_requires_resident() {
         .expect("HTTP host allocation")
         .plain_memory(1);
     let plan = Plan::<KeyTag<0>>::new(config, 1, 1, 1).expect("test operation must succeed");
-    let native = Executor((), settings::Config::for_profile::<Balanced>())
-        .try_run(&mut Shutdown, |session, domain, seed| {
+    let native = Executor((), settings::Config::for_profile::<Balanced>()).try_run(
+        &mut Shutdown,
+        |session, domain, seed| {
             Failure::exhaust(domain).expect("retain the last byte");
             let mut place = mem::MaybeUninit::uninit();
             let port = plan.try_build(session.driver(), &mut place, seed.split().0, domain)?;
             drop(port);
             Ok::<(), CreateError>(())
-        });
+        },
+    );
     assert!(matches!(
         native.expect("HTTP driver"),
         Err(CreateError::Manifold(creation::Error::Resident(cause))) if cause == refusal
@@ -495,123 +498,80 @@ fn host_borrows_authority() {
 
 #[test]
 fn rejects_request_layout() {
-    assert!(matches!(
-        channel::Plan::<KeyTag<0>>::new(
-            Config::try_new("127.0.0.1")
-                .expect("HTTP host allocation")
-                .request_pool(0, 1),
-            Topology::new(1, 1)
-        ),
-        Err(Error::RequestSlots)
-    ));
-    assert!(matches!(
-        channel::Plan::<KeyTag<0>>::new(
-            Config::try_new("127.0.0.1")
-                .expect("HTTP host allocation")
-                .request_pool(1, 0),
-            Topology::new(1, 1)
-        ),
-        Err(Error::RequestLayout(LayoutError::ZeroCapacity))
-    ));
-    assert!(matches!(
-        channel::Plan::<KeyTag<0>>::new(
-            Config::new(String::from("127.0.0.1")).request_pool(65_536, 65_536),
-            Topology::new(1, 1)
-        ),
-        Err(Error::RequestResidentCapacity)
-    ));
+    let errors = [(0, 1), (1, 0), (65_536, 65_536)].map(|(slots, capacity)| {
+        let config = Config::try_new("127.0.0.1")
+            .expect("HTTP host allocation")
+            .request_pool(slots, capacity);
+        channel::Plan::<KeyTag<0>>::new(config, Topology::new(1, 1)).err()
+    });
+    std::assert_matches!(
+        errors,
+        [
+            Some(Error::RequestSlots),
+            Some(Error::RequestLayout(LayoutError::ZeroCapacity)),
+            Some(Error::RequestResidentCapacity)
+        ]
+    );
 }
 
 #[test]
 fn rejects_invalid_host() {
-    assert!(matches!(
-        channel::Plan::<KeyTag<0>>::new(
-            Config::try_new("bad\nhost").expect("HTTP host allocation"),
-            Topology::new(1, 1)
-        ),
-        Err(Error::HostAuthority(_))
-    ));
-}
-
-#[test]
-fn rejects_userinfo() {
     let host = "user:secret@127.0.0.1:80";
+    let errors = ["bad\nhost", host].map(|host| {
+        let config = Config::try_new(host).expect("HTTP host allocation");
+        channel::Plan::<KeyTag<0>>::new(config, Topology::new(1, 1)).err()
+    });
+    std::assert_matches!(
+        errors,
+        [Some(Error::HostAuthority(_)), Some(Error::HostUserInfo)]
+    );
+    let config = Config::try_new(host).expect("HTTP host allocation");
     assert!(matches!(
-        channel::Plan::<KeyTag<0>>::new(
-            Config::try_new(host).expect("HTTP host allocation"),
-            Topology::new(1, 1)
-        ),
-        Err(Error::HostUserInfo)
-    ));
-    assert!(matches!(
-        Plan::<KeyTag<0>>::new(
-            Config::try_new(host).expect("HTTP host allocation"),
-            1,
-            1,
-            1
-        ),
+        Plan::<KeyTag<0>>::new(config, 1, 1, 1),
         Err(CreateError::Config(Error::HostUserInfo))
     ));
 }
 
 #[test]
-fn supports_default_plan() {
+fn sizes_each_lane() {
     for capacity in 1..=5 {
-        (channel::Plan::<KeyTag<0>>::new(
-            Config::try_new("127.0.0.1").expect("HTTP host allocation"),
-            Topology::new(capacity, 1),
-        ))
-        .as_ref()
-        .expect("test operation must succeed");
-        (Plan::<KeyTag<0>>::new(
-            Config::try_new("127.0.0.1").expect("HTTP host allocation"),
-            capacity,
-            1,
-            capacity,
-        ))
-        .as_ref()
-        .expect("test operation must succeed");
+        let topology = Topology::new(capacity, 1);
+        for (lanes, bounded) in [(topology, false), (topology.with_target(capacity), true)] {
+            let config = || {
+                let config = Config::try_new("127.0.0.1").expect("HTTP host allocation");
+                if bounded {
+                    config.queue_bytes(64).inflight(1)
+                } else {
+                    config
+                }
+            };
+            channel::Plan::<KeyTag<0>>::new(config(), lanes).expect("fixed plan");
+            Plan::<KeyTag<0>>::new(config(), capacity, 1, capacity).expect("dynamic plan");
+        }
     }
 }
 
 #[test]
 fn bounds_connection_target() {
     let topology = Topology::new(5, 1);
-    assert_eq!(topology.lanes(), 5);
-    assert_eq!(topology.target(), 1);
-    assert_eq!(topology.timers(), 1);
     let plan = channel::Plan::<KeyTag<0>>::new(
         Config::try_new("127.0.0.1").expect("HTTP host allocation"),
         topology,
     );
     let plan = plan.expect("one connection can use five response lanes");
-    assert_eq!(plan.target(), 1);
+    let node = plan
+        .plan(time::Duration::from_millis(1), time::Duration::from_secs(1))
+        .expect("valid backoff");
+    let layout = Needs::from_tree(&node)
+        .and_then(|needs| needs.resolve::<Minimal>())
+        .expect("connector layout");
+    assert_eq!(layout.file_slots().outbound().count().get(), 1);
     for count in [0, 6] {
-        assert!(
-            matches!(channel::Plan::<KeyTag<0>>::new(Config::try_new("127.0.0.1").expect("HTTP host allocation"),
-            Topology::new(5, 1).with_target(count)),
-            Err(Error::ConnectorConnections { connections: actual, response_lanes: 5 }) if actual == count)
+        let config = Config::try_new("127.0.0.1").expect("HTTP host allocation");
+        let plan = channel::Plan::<KeyTag<0>>::new(config, topology.with_target(count));
+        std::assert_matches!(
+            plan.err(),
+            Some(Error::ConnectorConnections { connections, response_lanes: 5 }) if connections == count
         );
-    }
-}
-
-#[test]
-fn sizes_each_lane() {
-    for capacity in 1..=5 {
-        let config = || {
-            Config::try_new("127.0.0.1")
-                .expect("HTTP host allocation")
-                .queue_bytes(64)
-                .inflight(1)
-        };
-        (channel::Plan::<KeyTag<0>>::new(
-            config(),
-            Topology::new(capacity, 1).with_target(capacity),
-        ))
-        .as_ref()
-        .expect("test operation must succeed");
-        (Plan::<KeyTag<0>>::new(config(), capacity, 1, capacity))
-            .as_ref()
-            .expect("test operation must succeed");
     }
 }

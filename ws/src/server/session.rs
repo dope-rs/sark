@@ -17,6 +17,10 @@ pub struct Session<H: Sink> {
 }
 
 impl<H: Sink> Session<H> {
+    pub fn standard(user: H) -> Self {
+        Self::new(user, WS_MAX_FRAME, WS_MAX_FRAME)
+    }
+
     pub fn new(user: H, frame: usize, message: usize) -> Self {
         Self {
             user,

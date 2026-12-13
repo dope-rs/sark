@@ -1,7 +1,6 @@
 use common::client::Failure;
 use common::client::Goal;
-use dope::core::platform::thread;
-use dope::runtime::process;
+use dope::{core::dope_sys::thread, runtime::process};
 use dope_test::reclaim;
 pub mod common;
 

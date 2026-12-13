@@ -49,7 +49,7 @@ impl<'a> Peer<'a> {
     pub fn try_bounded(bind: SocketAddr) -> Result<Self, peer::Error> {
         use dope::core::{Backend, dope_sys::io::socket::option};
         let peer = Self::try_connect(bind)?;
-        for kind in [option::Kind::RecvBuffer, option::Kind::SendBuffer] {
+        for kind in [option::Kind::RECV_BUFFER, option::Kind::SEND_BUFFER] {
             <Backend as option::Source>::set(
                 peer.socket.as_fd(),
                 kind,
@@ -67,6 +67,24 @@ impl<'a> Peer<'a> {
     pub fn try_exchange(&mut self, wire: &[u8]) -> Result<(u16, Vec<u8>), Error> {
         self.socket.write_all(wire)?;
         self.try_response()
+    }
+
+    pub fn try_quota(bind: SocketAddr, request: &[u8]) -> Result<(u16, Self), Error> {
+        let mut peer = Self::try_connect(bind)?;
+        let (status, _) = peer.try_exchange(request)?;
+        Ok((status, peer))
+    }
+
+    pub fn try_ok(&mut self, expected: &[u8]) -> Result<(), Error> {
+        let (status, body) = self.try_response()?;
+        assert_eq!((status, body.as_slice()), (200, expected));
+        Ok(())
+    }
+
+    pub fn try_closed(&mut self) -> Result<(), Error> {
+        assert!(self.buffered.is_empty());
+        assert_eq!(self.socket.read(&mut [0; 1])?, 0);
+        Ok(())
     }
 
     pub fn try_response(&mut self) -> Result<(u16, Vec<u8>), Error> {

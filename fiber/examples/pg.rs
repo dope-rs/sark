@@ -1,6 +1,7 @@
 use std::{
-    mem::MaybeUninit,
+    cell::Cell,
     io,
+    mem::MaybeUninit,
     net::SocketAddr,
     process::{ExitCode, Termination},
     time::Duration,
@@ -12,9 +13,7 @@ mod error;
 mod text;
 use error::Error;
 pub mod input;
-mod output;
 mod provider;
-use output::Output;
 
 use cartel_pg::{
     Config,
@@ -25,7 +24,7 @@ use dope::core::{BranchError, client::provider::Failure, executor};
 use dope::manifold::{app::env, network::wire::Identity, service, service::health};
 use dope::net::tcp::Tcp;
 use dope::runtime::process;
-use sark_fiber::{Throughput, server::Place};
+use sark_fiber::{Throughput, run::Log, server::Place};
 use sark_h1::server::listener;
 
 const MAX_CONNECTIONS: usize = 1024;
@@ -109,7 +108,7 @@ fn serve<'run>(
         addr,
         server,
     } = input;
-    let auth = Config::new(user, secret, database)
+    let auth = Config::try_new(user, secret, database)
         .map_err(|error| BranchError::First(BranchError::First(error)))?;
     let port = Port::<(Schema, _), PG_CONNECTOR_ID>::plan(auth, limits);
     let snapshot = service::Snapshot::from_one(
@@ -127,7 +126,8 @@ fn serve<'run>(
     let mut place = Default::default();
     let mut close = MaybeUninit::uninit();
     let mut failure = None;
-    let mut output = Output::default();
+    let errors = Cell::new(None);
+    let mut output = Log(&errors);
     let result =
         provider::prepare(&plan, &assembly, context, &mut place).and_then(|(clock, native)| {
             let result = native.run(
@@ -198,7 +198,7 @@ fn serve<'run>(
             );
             Failure::resolve(result, &mut close)
         });
-    output.finish(result).map_err(BranchError::Second)
+    output.resolve(result).map_err(BranchError::Second)
 }
 
 fn prepare(
@@ -217,7 +217,7 @@ fn prepare(
         conn::Capacity::fixed::<MAX_CONNECTIONS>(),
         Duration::from_secs(10),
     );
-    Output::try_write(format_args!(
+    Log::try_write(format_args!(
         "sark pg: listening on http://{bind}, upstream pg {addr}, pick={policy:?}"
     ))
     .map_err(Error::Output)?;

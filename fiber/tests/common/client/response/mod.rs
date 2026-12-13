@@ -1,7 +1,7 @@
 use std::{convert::Infallible, task::Poll};
 
-use dope::core::executor::task::{Fiber, context::PollCall};
 use dope::manifold::client::attempt::queue::mailbox;
+use dope_fiber::task::{Fiber, context::PollCall};
 use sark_client::{Error, Failure, Safety, exchange::capacity, reply};
 
 pub struct Pending;

@@ -1,9 +1,14 @@
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
-use dope_test::fibers::Yield;
+use crate::common::Yield;
+use dope_test::alloc::{Refusal, Tracker};
 use o3::{
     base::Either,
-    buffer::{resident::bound, segments, storage},
+    buffer::{
+        resident::bound,
+        segments, storage,
+        write::{Sink, consume},
+    },
 };
 use sark_http::{
     field::Value,
@@ -12,7 +17,10 @@ use sark_http::{
     payload::{
         fixed,
         response::{
+            Encode, Encoded, Output,
             dispatch::{Stream, chunk::Chunk},
+            exact,
+            headers::Application,
             status,
         },
     },
@@ -23,6 +31,7 @@ use crate::common::h2::{facts::*, *};
 use crate::common::{
     chunks::Chunks,
     h1,
+    route::body::stream,
     support::{Fixed, Reply},
 };
 
@@ -116,6 +125,10 @@ impl Guard<State> for RejectHead {
         }
         match (head.method() == &Method::POST, head.path()) {
             (true, Some(b"/guarded/body" | b"/guarded/task/denied")) => {}
+            (false, Some(b"/guarded/duplex")) if head.method() == &Method::CONNECT => {
+                return ControlFlow::Continue(());
+            }
+            (true, Some(b"/guarded/sync" | b"/guarded/stream")) => return ControlFlow::Continue(()),
             (true, Some(path)) if path.starts_with(b"/guarded/task/") => {
                 return ControlFlow::Continue(());
             }
@@ -157,7 +170,7 @@ pub(crate) async fn nested<'d>(
 
 #[sark_fiber::handler]
 pub(crate) fn segmented<#[body] B>(request: SegmentReq, state: &State) -> Reply<B> {
-    if request.payload.count() != segments::Count::TWO
+    if request.payload.count() != segments::Count::new(2)
         || request.payload.segment(0) != Some(b"first-".as_slice())
         || request.payload.segment(1) != Some(b"second".as_slice())
         || request.payload.as_slice().is_some()
@@ -181,6 +194,12 @@ pub(crate) async fn quick() -> Fixed<'d> {
 }
 
 #[sark_fiber::handler]
+pub(crate) fn direct(state: &State) -> Stream<Chunks<Chunk<'d>>, [Entry<'d, Application>; 1]> {
+    state.stream.calls.set(state.stream.calls.get() + 1);
+    stream::pending()
+}
+
+#[sark_fiber::handler]
 pub(crate) async fn stream_hold(state: &State) -> Stream<Chunks<Chunk<'d>>> {
     Yield::new().await;
     Stream::new(Some(
@@ -195,7 +214,7 @@ pub(crate) fn guarded(state: &State) -> Fixed<'d> {
     } else {
         state.invalid.set(true);
     }
-    Fixed::ok(b"unreachable")
+    Fixed::ok(b"allowed")
 }
 
 #[sark_fiber::handler]
@@ -296,7 +315,19 @@ pub(crate) async fn retained_header<'d>(
     Reply::ok(request.name)
 }
 
-pub struct DuplexEcho(pub(super) u8);
+pub enum DuplexEcho<'a> {
+    Echo(&'a Cell<usize>),
+    Late,
+    Wait,
+}
+
+impl Drop for DuplexEcho<'_> {
+    fn drop(&mut self) {
+        if let Self::Echo(drops) = self {
+            drops.set(drops.get() + 1);
+        }
+    }
+}
 
 pub const STATIC_DUPLEX_INPUT: &[u8] = b"static-duplex";
 
@@ -309,9 +340,109 @@ pub struct DuplexReq {
 }
 
 #[sark_fiber::duplex]
-pub(crate) fn duplex_echo(request: DuplexReq, state: &State) -> DuplexEcho {
+pub(crate) fn duplex_echo<'state>(request: DuplexReq, state: &'state State) -> DuplexEcho<'state> {
     state.header.set(request.marker.try_into().ok());
-    DuplexEcho(0)
+    DuplexEcho::Echo(&state.duplex_drops)
+}
+
+pub const REFUSE_BODY_LEN: usize = 256;
+pub static REFUSE_BODY: [u8; REFUSE_BODY_LEN] = [b'r'; REFUSE_BODY_LEN];
+
+thread_local! {
+    pub static REFUSALS: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+}
+
+enum RefuseSource<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+pub(crate) struct RefuseBody<'a> {
+    source: RefuseSource<'a>,
+    guard: Option<Refusal>,
+}
+
+impl exact::Body for RefuseBody<'_> {
+    fn encoded_len(&self) -> usize {
+        REFUSE_BODY_LEN
+    }
+}
+
+impl Encode for RefuseBody<'_> {
+    fn encode<W: Sink<Error = consume::Error>>(self, out: &mut W) -> Result<(), consume::Error> {
+        match &self.source {
+            RefuseSource::Borrowed(bytes) => out.write_slice(bytes),
+            RefuseSource::Owned(bytes) => out.write_slice(bytes),
+        }
+    }
+}
+
+impl Drop for RefuseBody<'_> {
+    fn drop(&mut self) {
+        let (bodies, guards, taken) = REFUSALS.get();
+        REFUSALS.set((
+            bodies + 1,
+            guards + usize::from(self.guard.is_some()),
+            taken + usize::from(self.guard.as_ref().is_some_and(Refusal::is_taken)),
+        ));
+    }
+}
+
+#[sark_fiber::request]
+pub struct RefuseReq {
+    #[header("x-name", default = "control")]
+    pub mode: storage::Shared,
+}
+
+enum RefuseMode {
+    Zero,
+    One,
+    Control,
+}
+
+#[sark_fiber::handler]
+pub(crate) async fn refuse<'d>(request: RefuseReq) -> Output<(), RefuseBody<'d>, Encoded<true>> {
+    Yield::new().await;
+    let mode = match request.mode.as_slice() {
+        b"0" => RefuseMode::Zero,
+        b"1" => RefuseMode::One,
+        _ => RefuseMode::Control,
+    };
+    drop(request);
+    match mode {
+        RefuseMode::Zero => Output::new(
+            status::Code::OK,
+            (),
+            RefuseBody {
+                source: RefuseSource::Borrowed(&REFUSE_BODY),
+                guard: Some(Tracker::refuse(0)),
+            },
+        ),
+        RefuseMode::One => {
+            let guard = Tracker::refuse(1);
+            let mut bytes = Vec::new();
+            let Ok(()) = bytes.try_reserve_exact(REFUSE_BODY_LEN) else {
+                unreachable!("reserve")
+            };
+            bytes.extend_from_slice(&REFUSE_BODY);
+            Output::new(
+                status::Code::OK,
+                (),
+                RefuseBody {
+                    source: RefuseSource::Owned(bytes),
+                    guard: Some(guard),
+                },
+            )
+        }
+        RefuseMode::Control => Output::new(
+            status::Code::OK,
+            (),
+            RefuseBody {
+                source: RefuseSource::Borrowed(&REFUSE_BODY),
+                guard: None,
+            },
+        ),
+    }
 }
 
 sark_fiber::define_task_route! {
@@ -343,12 +474,18 @@ sark_fiber::define_task_route! {
         POST "/tree7" => async(capacity = 1, body = discarded) quick,
         scope "/guarded" guard (RejectHead,) => [
             POST "/body" => guarded,
+            POST "/sync" => guarded,
+            POST "/stream" => stream(capacity = 1) direct,
+            CONNECT("sark-echo") "/duplex" => request(header) duplex_echo,
             POST "/task/:req" => request(path) async(capacity = 1, body = discarded) guarded_task,
         ],
         CONNECT "*" => request(header) duplex_echo,
         CONNECT("sark-echo") "/duplex" => request(header) duplex_echo,
+        GET "/refuse" => request(header) async(capacity = 1, body = discarded) refuse,
         POST "/stream" => async stream(capacity = 2, body = discarded) stream_hold,
-        POST "/direct/stream" => stream(capacity = 1) crate::common::route::body::stream::pending,
+        POST "/direct/stream" => stream(capacity = 1) direct,
+        POST "/direct/count" => request(query) stream(capacity = 1) crate::common::route::body::stream::counted,
+        HEAD "/direct/count" => request(query) stream(capacity = 1) crate::common::route::body::stream::counted,
         HEAD "/count" => request(query) async stream(capacity = 1, body = discarded) crate::common::route::body::stream::counted_later,
     }
 }

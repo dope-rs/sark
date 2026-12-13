@@ -1,5 +1,9 @@
-use std::process::{ExitCode, Termination};
+use std::{
+    process::{ExitCode, Termination},
+    str,
+};
 
+use cartel_redis::client::ops::Sorted as _;
 use cartel_redis::protocol::parser::frame::Groups;
 use o3::buffer::write::Init;
 use sark::http::request::Bytes;
@@ -15,7 +19,6 @@ const REDIS_CONNECTOR_ID: u8 = 2;
 
 mod error;
 pub mod input;
-mod output;
 mod provider;
 mod scores;
 pub mod store;
@@ -121,16 +124,12 @@ sark::define_route! {
             if user.is_empty() {
                 return Err(Error::from(store::Failure::EmptyUser));
             }
-            let value = sark_json::Text::try_new(request.value)
-                .map_err(|error| Error::from(store::Failure::utf8(error)))?;
-            let score = match value.as_str().parse::<f64>() {
-                Ok(number) if number.is_finite() => number,
-                Ok(number) => return Err(Error::from(store::Failure::Nonfinite {
-                    value: value.into_inner(), number,
-                })),
-                Err(error) => return Err(Error::from(store::Failure::Number {
-                    value: value.into_inner(), error,
-                })),
+            let value = request.value;
+            let score = match str::from_utf8(value.as_slice()).map(str::parse::<f64>) {
+                Ok(Ok(number)) if number.is_finite() => number,
+                Ok(Ok(number)) => return Err(Error::from(store::Failure::Nonfinite { value, number })),
+                Ok(Err(error)) => return Err(Error::from(store::Failure::Number { value, error })),
+                Err(error) => return Err(Error::from(store::Failure::Utf8 { value, error })),
             };
             let added = redis.zadd(BOARD_KEY, score, user.as_slice())
                 .await.map_err(store::Failure::Reply)?;
@@ -140,11 +139,12 @@ sark::define_route! {
         },
         GET "/top" => request(query) async(capacity = MAX_CONNECTIONS, body = discarded)
         async |request: Top<'_>, redis| {
-            let value = sark_json::Text::try_new(request.n)
-                .map_err(|error| Error::from(store::Failure::utf8(error)))?;
-            let count = value.as_str().parse::<i64>().map_err(|error| {
-                Error::from(store::Failure::Count { value: value.into_inner(), error })
-            })?;
+            let value = request.n;
+            let count = match str::from_utf8(value.as_slice()).map(str::parse::<i64>) {
+                Ok(Ok(number)) => number,
+                Ok(Err(error)) => return Err(Error::from(store::Failure::Count { value, error })),
+                Err(error) => return Err(Error::from(store::Failure::Utf8 { value, error })),
+            };
             let stop = count.saturating_sub(1).clamp(0, i64::from(store::FRAME_VALUES));
             let rows = redis.zrev_range_with_scores(BOARD_KEY, 0, stop)
                 .await.map_err(store::Failure::Reply)?;

@@ -16,29 +16,77 @@ use dope::core::io::socket::option::Buffer;
 use dope_test::harness::{peer, server::Pair};
 
 #[test]
-fn empty_chunked_routes() {
-    let pair = Pair::bind().expect("listener");
-    let plan = Plan::new(pair.addr(), Duration::from_secs(10)).build();
-    pair.run(
-        |context, listener| {
-            let failures = Default::default();
-            let reports = Plan::try_plain::<ChunkedDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                retained::State(&failures),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            ).expect("server execution");
-            reports.events().expect("retirement");
-            assert!(failures.take().is_empty());
-            Ok::<(), Infallible>(())
-        },
-        |bind| -> Result<(), Error> {
+fn chunked_body_contracts() {
+    #[derive(Debug)]
+    enum Case {
+        Empty,
+        Waits,
+        QueryFirst,
+        DiscardClose,
+        DrainResponse,
+        SplitPipeline,
+        DiscardPipeline,
+        InvalidAtomic,
+        InvalidAfter,
+        ClosePipeline,
+        MixedPipeline,
+        FixedDiscard,
+        BodyWakes,
+        JsonFailure,
+        JsonInput,
+        WireRelease,
+    }
+    use Case::*;
+
+    for case in [
+        Empty,
+        Waits,
+        QueryFirst,
+        DiscardClose,
+        DrainResponse,
+        SplitPipeline,
+        DiscardPipeline,
+        InvalidAtomic,
+        InvalidAfter,
+        ClosePipeline,
+        MixedPipeline,
+        FixedDiscard,
+        BodyWakes,
+        JsonFailure,
+        JsonInput,
+        WireRelease,
+    ] {
+        let pair = Pair::bind().expect("listener");
+        let plan = Plan::new(pair.addr(), Duration::from_secs(10));
+        let plan = if matches!(case, DrainResponse | MixedPipeline) {
+            plan.with_buffers(Buffer::try_from(16 * 1024_usize).expect("bounded socket buffers"))
+        } else {
+            plan
+        }
+        .build();
+        pair.run(
+            |context, listener| {
+                let failures = &Default::default();
+                let reports = Plan::try_plain::<ChunkedDispatch, _>(
+                    plan.with_bound(listener),
+                    context,
+                    retained::State(failures),
+                    sark_fiber::Config::new(MAX_CONNECTIONS),
+                ).expect("server execution");
+                reports.events().expect("retirement");
+                let failures = failures.take();
+                assert!(failures.is_empty(), "{case:?} retention {failures:?}");
+                Ok::<(), Infallible>(())
+            },
+            |bind| -> Result<(), Error> {
+                match case {
+                    Empty => {
             let mut peer = Peer::try_connect(bind)?;
             peer.socket.write_all(b"GET /ping HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n")?;
             assert_eq!(peer.try_response()?.0, 100);
             peer.socket.write_all(b"0\r\nX-Note: ok\r\n\r\nGET /ping HTTP/1.1\r\nHost: local\r\n\r\n")?;
-            assert_eq!(peer.try_text()?, (200, "pong".into()));
-            assert_eq!(peer.try_text()?, (200, "pong".into()));
+            peer.try_ok(b"pong")?;
+            peer.try_ok(b"pong")?;
 
             peer.socket.write_all(b"HEAD /async/discard HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")?;
             assert_eq!(peer.try_response()?.0, 100);
@@ -55,116 +103,28 @@ fn empty_chunked_routes() {
             peer.socket.write_all(b"1\r\nx\r\n0\r\n\r\n")?;
             assert_eq!(peer.try_response()?.0, 400);
             assert!(matches!(peer.try_response(), Err(Error::Closed { buffered: 0 })));
-            Ok(())
-        },
-    )
-    .expect("listener")
-    .expect("client");
-}
-
-#[test]
-fn chunked_body_contracts() {
-    enum Case {
-        Waits,
-        QueryFirst,
-        DiscardClose,
-        DrainResponse,
-        SplitPipeline,
-        DiscardPipeline,
-        InvalidAtomic,
-        InvalidAfter,
-        ClosePipeline,
-        MixedPipeline,
-        FixedDiscard,
-        BodyWakes,
-        JsonFailure,
-        JsonInput,
-        ChunkedJson,
-        FixedJson,
-        WireRelease,
-    }
-    let cases = [
-        ("waits_once", None, Case::Waits),
-        ("query_precedes_chunk_data", None, Case::QueryFirst),
-        ("closing_discard_drains", None, Case::DiscardClose),
-        (
-            "drains_during_response",
-            Some(Buffer::try_from(16 * 1024_usize).expect("bounded socket buffers")),
-            Case::DrainResponse,
-        ),
-        ("split_keeps_pipeline", None, Case::SplitPipeline),
-        ("discard_keeps_pipeline", None, Case::DiscardPipeline),
-        ("invalid_is_atomic", None, Case::InvalidAtomic),
-        ("invalid_after_reply", None, Case::InvalidAfter),
-        ("close_ends_pipeline", None, Case::ClosePipeline),
-        (
-            "publishes_mixed_pipeline_in_order",
-            Some(Buffer::try_from(16 * 1024_usize).expect("bounded socket buffers")),
-            Case::MixedPipeline,
-        ),
-        ("closing_fixed_discard", None, Case::FixedDiscard),
-        ("bodies_survive_wakes", None, Case::BodyWakes),
-        ("open_json_failure_finishes", None, Case::JsonFailure),
-        ("open_json_waits_for_input", None, Case::JsonInput),
-        ("chunked_json_pipelines", None, Case::ChunkedJson),
-        ("fixed_json_pipelines", None, Case::FixedJson),
-        ("discard_releases_wire", None, Case::WireRelease),
-    ];
-    for (name, buffers, case) in cases {
-        let pair = Pair::bind().expect(name);
-        let plan = Plan::new(pair.addr(), Duration::from_secs(10));
-        let plan = match buffers {
-            Some(buffers) => plan.with_buffers(buffers),
-            None => plan,
-        }
-        .build();
-        pair.run(
-            |context, listener| {
-                let failures = &Default::default();
-                let reports = Plan::try_plain::<ChunkedDispatch, _>(
-                    plan.with_bound(listener),
-                    context,
-                    retained::State(failures),
-                    sark_fiber::Config::new(MAX_CONNECTIONS),
-                ).expect("server execution");
-                reports.events().expect(name);
-                let failures = failures.take();
-                assert!(failures.is_empty(), "{name}: retention: {failures:?}");
-                Ok::<(), Infallible>(())
-            },
-            |bind| -> Result<(), Error> {
-                match case {
+                        Ok(())
+                    }
                     Case::Waits => {
-                        let mut fixed = Peer::try_connect(bind)?;
-                        fixed.socket
-                                .write_all(
-                                    b"POST /public/expect?offset=1&offset=2 HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",
-                                )
-                                ?;
-                        assert_eq!(fixed.try_response()?, (100, Vec::new()));
-                        fixed.socket.write_all(b"body")?;
-                        assert_eq!(fixed.try_response()?, (200, b"ody".to_vec()));
-
-                        let mut chunked = Peer::try_connect(bind)?;
-                        chunked.socket
-                                .write_all(
-                                    b"POST /expect HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n",
-                                )
-                                ?;
-                        assert_eq!(chunked.try_response()?, (100, Vec::new()));
-                        chunked.socket.write_all(b"4\r\nbody\r\n0\r\n\r\n")?;
-                        assert_eq!(chunked.try_response()?, (200, b"body".to_vec()));
-
+                        for (head, body, expected) in [
+                            (b"POST /public/expect?offset=1&offset=2 HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n".as_slice(), b"body".as_slice(), b"ody".as_slice()),
+                            (b"POST /expect HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n", b"4\r\nbody\r\n0\r\n\r\n", b"body"),
+                        ] {
+                            let mut peer = Peer::try_connect(bind)?;
+                            assert_eq!(peer.try_exchange(head)?, (100, Vec::new()));
+                            peer.socket.write_all(body)?;
+                            peer.try_ok(expected)?;
+                        }
                         let mut ready = Peer::try_connect(bind)?;
                         ready.socket.write_all(
                                 b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\nPOST /expect HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-cont",
                             )?;
-                        assert_eq!(ready.try_response()?, (200, b"pong".to_vec()));
+                        ready.try_ok(b"pong")?;
                         ready
                             .socket
                             .write_all(b"inue\r\n\r\nbodyGET /ping HTTP/1.1\r\nHost: local\r\n\r\n")?;
-                        assert_eq!(ready.try_response()?, (200, b"body".to_vec()));
-                        assert_eq!(ready.try_response()?, (200, b"pong".to_vec()));
+                        ready.try_ok(b"body")?;
+                        ready.try_ok(b"pong")?;
 
                         let mut bad = Peer::try_connect(bind)?;
                         bad.socket.write_all(
@@ -197,10 +157,7 @@ fn chunked_body_contracts() {
                             peer.socket.write_wait(Some(Duration::from_secs(5)))?;
                             peer.socket
                                 .write_all(&Request::new("/discard").close_head(UPLOAD.len()))?;
-                            assert_eq!(
-                                peer.try_response()?,
-                                (200, UPLOAD.len().to_string().into_bytes())
-                            );
+                            peer.try_ok(UPLOAD.len().to_string().as_bytes())?;
                             peer.socket.read_wait(Some(Duration::from_millis(25)))?;
                             assert_eq!(peer.socket.read(&mut [0; 1]), Err(peer::Error::TimedOut));
                             peer.socket.read_wait(Some(Duration::from_secs(5)))?;
@@ -210,8 +167,7 @@ fn chunked_body_contracts() {
                                 peer.socket.write_all(&UPLOAD[..8192])?;
                                 peer.socket.shutdown(Shutdown::Write)?;
                             }
-                            assert!(peer.buffered.is_empty());
-                            assert_eq!(peer.socket.read(&mut [0; 1])?, 0);
+                            peer.try_closed()?;
                         }
                         Ok(())
                     }
@@ -227,9 +183,7 @@ fn chunked_body_contracts() {
                         assert_eq!(status, 200);
                         assert_eq!(body.len(), LARGE_BODY_LEN);
                         assert!(body.iter().all(|&byte| byte == b'x'));
-                        assert!(peer.buffered.is_empty());
-                        assert_eq!(peer.socket.read(&mut [0; 1])?, 0);
-                        Ok(())
+                        peer.try_closed()
                     }
                     Case::SplitPipeline => {
                         let mut peer = Peer::try_connect(bind)?;
@@ -247,9 +201,8 @@ fn chunked_body_contracts() {
                         tail.extend_from_slice(b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n");
                         peer.socket.write_all(&tail)?;
 
-                        assert_eq!(peer.try_response()?, (200, b"abcdefg".to_vec()));
-                        assert_eq!(peer.try_response()?, (200, b"pong".to_vec()));
-                        Ok(())
+                        peer.try_ok(b"abcdefg")?;
+                        peer.try_ok(b"pong")
                     }
                     Case::DiscardPipeline => {
                         let mut peer = Peer::try_connect(bind)?;
@@ -257,9 +210,8 @@ fn chunked_body_contracts() {
                         request.extend_from_slice(b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n");
                         peer.socket.write_all(&request)?;
 
-                        assert_eq!(peer.try_response()?, (200, b"7".to_vec()));
-                        assert_eq!(peer.try_response()?, (200, b"pong".to_vec()));
-                        Ok(())
+                        peer.try_ok(b"7")?;
+                        peer.try_ok(b"pong")
                     }
                     Case::InvalidAtomic => {
                         let mut bad = Peer::try_connect(bind)?;
@@ -269,38 +221,31 @@ fn chunked_body_contracts() {
                         assert_eq!(bad.try_response()?.0, 100);
                         bad.socket.write_all(b"3\r\nabcX\n0\r\n\r\n")?;
                         assert_eq!(bad.try_response()?.0, 400);
-                        assert!(bad.buffered.is_empty());
-                        assert_eq!(bad.socket.read(&mut [0; 1])?, 0);
+                        bad.try_closed()?;
 
                         let mut large = Peer::try_connect(bind)?;
                         large
                             .socket
                             .write_all(&Request::new("/limited").chunked(&[b"123456"], false))?;
                         assert_eq!(large.try_response()?.0, 413);
-                        assert!(large.buffered.is_empty());
-                        assert_eq!(large.socket.read(&mut [0; 1])?, 0);
-                        Ok(())
+                        large.try_closed()
                     }
                     Case::InvalidAfter => {
                         let mut peer = Peer::try_connect(bind)?;
                         peer.socket.write_all(
                                 b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\nPOST /discard HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX\n0\r\n\r\n",
                             )?;
-                        assert_eq!(peer.try_response()?, (200, b"pong".to_vec()));
+                        peer.try_ok(b"pong")?;
                         assert_eq!(peer.try_response()?.0, 400);
-                        assert!(peer.buffered.is_empty());
-                        assert_eq!(peer.socket.read(&mut [0; 1])?, 0);
-                        Ok(())
+                        peer.try_closed()
                     }
                     Case::ClosePipeline => {
                         let mut peer = Peer::try_connect(bind)?;
                         peer.socket.write_all(
                                 b"GET /ping HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\nGET /ping HTTP/1.1\r\nHost: local\r\n\r\n",
                             )?;
-                        assert_eq!(peer.try_response()?, (200, b"pong".to_vec()));
-                        assert!(peer.buffered.is_empty());
-                        assert_eq!(peer.socket.read(&mut [0; 1])?, 0);
-                        Ok(())
+                        peer.try_ok(b"pong")?;
+                        peer.try_closed()
                     }
                     Case::MixedPipeline => {
                         let mut peer = Peer::try_bounded(bind)?;
@@ -308,14 +253,17 @@ fn chunked_body_contracts() {
                         let body: Vec<_> = (0..=8 * 1024_u32).flat_map(u32::to_be_bytes).collect();
                         let mut requests = ping.to_vec();
                         requests.extend_from_slice(&Request::new("/async/discard").fixed(b"x"));
+                        requests.extend_from_slice(&Request::new("/discard").fixed(b"abcd"));
+                        requests.extend_from_slice(
+                            &Request::new("/discard").chunked(&[b"abc", b"defg"], false),
+                        );
                         requests.extend_from_slice(&Request::new("/async/discard").chunked(&[b"x"], false));
                         requests.extend_from_slice(&Request::new("/async/contiguous").fixed(&body));
                         requests.extend_from_slice(ping);
                         peer.socket.write_all(&requests)?;
 
-                        for expected in [b"pong".as_slice(), b"1", b"1", &body, b"pong"] {
-                            let (status, payload) = peer.try_response()?;
-                            assert_eq!((status, payload.as_slice()), (200, expected));
+                        for expected in [b"pong".as_slice(), b"1", b"4", b"7", b"1", &body, b"pong"] {
+                            peer.try_ok(expected)?;
                         }
                         assert!(peer.buffered.is_empty());
                         Ok(())
@@ -326,13 +274,8 @@ fn chunked_body_contracts() {
                         peer.socket
                             .write_all(&Request::new("/async/discard").close_head(UPLOAD.len()))?;
                         peer.socket.write_all(UPLOAD)?;
-                        assert_eq!(
-                            peer.try_response()?,
-                            (200, UPLOAD.len().to_string().into_bytes())
-                        );
-                        assert!(peer.buffered.is_empty());
-                        assert_eq!(peer.socket.read(&mut [0; 1])?, 0);
-                        Ok(())
+                        peer.try_ok(UPLOAD.len().to_string().as_bytes())?;
+                        peer.try_closed()
                     }
                     Case::BodyWakes => {
                         let mut peer = Peer::try_connect(bind)?;
@@ -347,10 +290,9 @@ fn chunked_body_contracts() {
                         );
                         peer.socket.write_all(&requests)?;
 
-                        assert_eq!(peer.try_response()?, (200, b"one-two-three".to_vec()));
-                        assert_eq!(peer.try_response()?, (200, b"owner-backed".to_vec()));
-                        assert_eq!(peer.try_response()?, (200, b"json-owner".to_vec()));
-                        Ok(())
+                        peer.try_ok(b"one-two-three")?;
+                        peer.try_ok(b"owner-backed")?;
+                        peer.try_ok(b"json-owner")
                     }
                     Case::JsonFailure => {
                         for (framing, head, tail) in [
@@ -370,83 +312,46 @@ fn chunked_body_contracts() {
                                 request.extend_from_slice(tail);
                                 let mut peer = Peer::try_connect(bind)?;
                                 peer.socket.write_all(&request)?;
-                                let response = peer
-                                    .try_response()
-                                    .unwrap_or_else(|error| panic!("{framing} JSON response: {error:?}"));
-                                assert_eq!(response.0, 400, "{framing}");
-                                assert!(peer.buffered.is_empty());
-                                let closed = peer.socket
-                                    .read(&mut [0; 1])
-                                    .unwrap_or_else(|error| panic!("{framing} JSON close: {error:?}"));
-                                assert_eq!(closed, 0, "{framing}");
-                            }
-                        Ok(())
-                    }
-                    Case::JsonInput => {
-                        let value = vec![b'k'; 16 * 1024];
-                        let mut json = br#"{"value":""#.to_vec();
-                        json.extend_from_slice(&value);
-                        json.extend_from_slice(br#""}"#);
-                        for chunked in [false, true] {
-                            let request = Request::new("/async/json");
-                            let request = if chunked {
-                                request.chunked(&[&json], false)
-                            } else {
-                                request.fixed(&json)
-                            };
-                            let tail = if chunked {
-                                b"\"}\r\n0\r\n\r\n".len()
-                            } else {
-                                2
-                            };
-                            let split = request.len() - tail;
-                            let mut peer = Peer::try_connect(bind)?;
-                            peer.socket.write_all(&request[..split])?;
-                            peer.socket.read_wait(Some(Duration::from_millis(25)))?;
-                            assert_eq!(peer.socket.read(&mut [0; 1]), Err(peer::Error::TimedOut));
-                            peer.socket.read_wait(Some(Duration::from_secs(5)))?;
-                            peer.socket.write_all(&request[split..])?;
-                            let (status, body) = peer.try_response()?;
-                            assert_eq!((status, body.as_slice()), (200, value.as_slice()));
+                            assert_eq!(peer.try_response()?.0, 400, "{framing}");
+                            peer.try_closed()?;
                         }
                         Ok(())
                     }
-                    Case::ChunkedJson => {
-                        let mut peer = Peer::try_connect(bind)?;
-                        let value = vec![b'x'; 48 * 1024];
-                        let mut json = br#"{"value":""#.to_vec();
-                        json.extend_from_slice(&value);
-                        json.extend_from_slice(br#""}"#);
-
-                        let mut prefix =
-                            b"POST /async/json HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n"
-                                .to_vec();
-                        prefix.extend_from_slice(format!("{:x}\r\n", json.len()).as_bytes());
-                        prefix.extend_from_slice(&json);
-                        prefix.extend_from_slice(b"\r\n");
-                        peer.socket.write_all(&prefix)?;
-                        peer.socket
-                            .write_all(b"0\r\n\r\nGET /ping HTTP/1.1\r\nHost: local\r\n\r\n")?;
-
-                        assert_eq!(peer.try_response()?, (200, value));
-                        assert_eq!(peer.try_response()?, (200, b"pong".to_vec()));
-                        Ok(())
-                    }
-                    Case::FixedJson => {
-                        let mut peer = Peer::try_connect(bind)?;
-                        let value = vec![b'y'; 96 * 1024];
-                        let mut json = br#"{"value":""#.to_vec();
-                        json.extend_from_slice(&value);
-                        json.extend_from_slice(br#""}"#);
-                        let request = Request::new("/async/json").fixed(&json);
-                        let split = request.len() - 2;
-                        peer.socket.write_all(&request[..split])?;
-                        let mut tail = request[split..].to_vec();
-                        tail.extend_from_slice(b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n");
-                        peer.socket.write_all(&tail)?;
-
-                        assert_eq!(peer.try_response()?, (200, value));
-                        assert_eq!(peer.try_response()?, (200, b"pong".to_vec()));
+                    Case::JsonInput => {
+                        for (chunked, byte, kib, pipeline) in [
+                            (false, b'k', 16, false),
+                            (true, b'k', 16, false),
+                            (true, b'x', 48, true),
+                            (false, b'y', 96, true),
+                        ] {
+                            let mut json = br#"{"value":""#.to_vec();
+                            let start = json.len();
+                            json.resize(start + kib * 1024, byte);
+                            let end = json.len();
+                            json.extend_from_slice(br#""}"#);
+                            let route = Request::new("/async/json");
+                            let (mut wire, tail) = if chunked {
+                                let suffix = if pipeline { b"0\r\n\r\n".len() } else { b"\"}\r\n0\r\n\r\n".len() };
+                                (route.chunked(&[&json], false), suffix)
+                            } else {
+                                (route.fixed(&json), 2)
+                            };
+                            let split = wire.len() - tail;
+                            let mut peer = Peer::try_connect(bind)?;
+                            peer.socket.write_all(&wire[..split])?;
+                            if pipeline {
+                                wire.extend_from_slice(b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n");
+                            } else {
+                                peer.socket.read_wait(Some(Duration::from_millis(25)))?;
+                                assert_eq!(peer.socket.read(&mut [0; 1]), Err(peer::Error::TimedOut));
+                                peer.socket.read_wait(Some(Duration::from_secs(5)))?;
+                            }
+                            peer.socket.write_all(&wire[split..])?;
+                            peer.try_ok(&json[start..end])?;
+                            if pipeline {
+                                peer.try_ok(b"pong")?;
+                            }
+                        }
                         Ok(())
                     }
                     Case::WireRelease => {
@@ -461,16 +366,12 @@ fn chunked_body_contracts() {
                         peer.socket.write_all(&prefix)?;
                         peer.socket.write_all(b"0\r\n\r\n")?;
 
-                        assert_eq!(
-                            peer.try_response()?,
-                            (200, BODY_LEN.to_string().into_bytes())
-                        );
-                        Ok(())
+                        peer.try_ok(BODY_LEN.to_string().as_bytes())
                     }
                 }
             },
         )
-        .expect(name)
-        .expect(name);
+        .expect("server")
+        .unwrap_or_else(|error| panic!("{case:?} {error:?}"));
     }
 }

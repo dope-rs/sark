@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible, marker, num::NonZero, ops};
+use std::{cell::Cell, convert::Infallible, marker::PhantomData};
 
 use crate::{
     config::report,
@@ -20,9 +20,9 @@ use dope::{
 };
 use dope_fiber::reply;
 use o3::{
-    alloc::{self, array},
+    alloc,
     base::{cell::region, time::Positive},
-    depot,
+    depot::queue::links,
 };
 
 mod sealed;
@@ -38,13 +38,25 @@ enum State<P, T> {
     Drained(P, T),
 }
 
-struct Entry<'d, ID: Identity, Tag: Copy, S> {
+struct Entry<'d, ID: Identity, Tag: Copy, E, F: report::Policy<E>> {
     admission: Cell<reuse::Admission<'d>>,
     state: Cell<State<Id<'d, ID>, Tag>>,
-    report: S,
+    report: F::State<'d>,
 }
 
-impl<'d, ID: Identity, Tag: Copy, S> Entry<'d, ID, Tag, S> {
+impl<'d, ID: Identity, Tag: Copy, E, F: report::Policy<E>>
+    From<&region::Token<region::Identity<'d>>> for Entry<'d, ID, Tag, E, F>
+{
+    fn from(token: &region::Token<region::Identity<'d>>) -> Self {
+        Self {
+            admission: Cell::new(reuse::Admission::Sealed),
+            state: Cell::new(State::Vacant),
+            report: F::vacant(token),
+        }
+    }
+}
+
+impl<'d, ID: Identity, Tag: Copy, E, F: report::Policy<E>> Entry<'d, ID, Tag, E, F> {
     fn ready(&self) -> Option<(Id<'d, ID>, Tag)> {
         match self.state.get() {
             State::Ready(id, tag) => Some((id, tag)),
@@ -53,58 +65,36 @@ impl<'d, ID: Identity, Tag: Copy, S> Entry<'d, ID, Tag, S> {
     }
 }
 
-type Entries<T> = array::raw::Block<depot::raw::Node<T>, NonZero<u32>>;
-
 pub(crate) struct Pool<'d, ID: Identity, Tag, E = Infallible, F = report::Never>
 where
     Tag: net::PoolTag<'d, ID>,
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
 {
-    entries: Entries<Entry<'d, ID, Tag, F::State<'d>>>,
+    entries: links::raw::Rows<'d, Tag::Path, Entry<'d, ID, Tag, E, F>, Tag::Head>,
     pub(crate) origins: Tag::Origins,
     live: Cell<u32>,
-    responses: Responses<'d, F::Stored>,
+    responses: Responses<'d, F::Stored, Tag::Path>,
     reports: F::Pool,
-    policy: marker::PhantomData<fn(E) -> F>,
 }
 
 impl<'d, ID: Identity, Tag, E, F> Pool<'d, ID, Tag, E, F>
 where
     Tag: net::PoolTag<'d, ID>,
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
 {
     pub(crate) fn try_new(
         origins: Tag::Origins,
         reports: F::Pool,
         token: &region::Token<region::Identity<'d>>,
-        replies: Responses<'d, F::Stored>,
+        replies: Responses<'d, F::Stored, Tag::Path>,
+        rows: links::raw::Plan<'d, Tag::Path, Tag::Head>,
     ) -> Result<Self, alloc::Error> {
-        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(replies.capacity(), ())?);
-        let entries = loop {
-            fill = match fill.next() {
-                ops::ControlFlow::Continue(vacant) => {
-                    let index = vacant.index();
-                    let node = depot::raw::Node::vacant(
-                        Entry {
-                            admission: Cell::new(reuse::Admission::Sealed),
-                            state: Cell::new(State::Vacant),
-                            report: F::vacant(token),
-                        },
-                        index as u32,
-                        u32::MAX,
-                    );
-                    vacant.insert(node)
-                }
-                ops::ControlFlow::Break(block) => break block,
-            };
-        };
         Ok(Self {
-            entries,
+            entries: links::raw::Rows::try_new(rows, token)?,
             origins,
             live: Cell::new(0),
             responses: replies,
             reports,
-            policy: marker::PhantomData,
         })
     }
 
@@ -113,10 +103,10 @@ where
     }
 
     pub(crate) fn idle_window(&self, index: usize) -> Option<Positive> {
-        self.entries.get(index)?.admission.get().idle_window()
+        self.entries.select(index)?.1.admission.get().idle_window()
     }
 
-    pub(crate) fn responses(&self) -> &Responses<'d, F::Stored> {
+    pub(crate) fn responses(&self) -> &Responses<'d, F::Stored, Tag::Path> {
         &self.responses
     }
 
@@ -124,20 +114,28 @@ where
         &self,
         id: Id<'d, ID>,
     ) -> Result<Bound<'_, 'd, ID, Tag, E, F>, connect::Open> {
-        let index = reply::raw::LaneIndex::from_conn(id.lane());
-        let row = self.entries.get(index.get());
-        match row.map(|entry| entry.state.get()) {
-            Some(
-                State::Ready(pos, tag)
-                | State::Receiving(pos, tag)
-                | State::Closing(pos, tag)
-                | State::Drained(pos, tag),
-            ) if pos == id => Ok(self.bind(index, tag)),
+        let (index, entry) = self
+            .entries
+            .select(id.index().into_usize())
+            .ok_or(connect::Open::Transport(Open::Unknown))?;
+        match entry.state.get() {
+            State::Ready(pos, tag)
+            | State::Receiving(pos, tag)
+            | State::Closing(pos, tag)
+            | State::Drained(pos, tag)
+                if pos == id =>
+            {
+                Ok(self.bind(index, tag))
+            }
             _ => Err(connect::Open::Transport(Open::Unknown)),
         }
     }
 
-    fn bind(&self, index: reply::raw::LaneIndex, tag: Tag) -> Bound<'_, 'd, ID, Tag, E, F> {
+    fn bind(
+        &self,
+        index: links::raw::Key<'d, Tag::Path>,
+        tag: Tag,
+    ) -> Bound<'_, 'd, ID, Tag, E, F> {
         Bound {
             owner: self,
             index,
@@ -223,7 +221,7 @@ where
     {
         let pool = &source.root.protocol().transport.pool;
         let id = drained.connection();
-        let Some(entry) = pool.entries.get(id.index().into_usize()) else {
+        let Some((_, entry)) = pool.entries.select(id.index().into_usize()) else {
             return;
         };
         match entry.state.get() {
@@ -235,5 +233,11 @@ where
         }
         F::clear(&entry.report, token);
         entry.state.set(State::Vacant);
+    }
+}
+
+impl<'d, ID: Identity, P, E, F: report::Policy<E>> Pool<'d, ID, PhantomData<P>, E, F> {
+    pub(crate) fn has_ready(&self) -> bool {
+        !self.entries.is_empty(().into())
     }
 }

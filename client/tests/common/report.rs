@@ -1,6 +1,6 @@
 use sark_client::{conn, exchange::capacity};
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum Error {
     Capacity(capacity::Error),
     Connection(conn::Kind),

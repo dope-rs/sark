@@ -10,6 +10,7 @@ use sark_fiber::fiber::{IntoStream as _, IterStream};
 use crate::common::{server, support::Reply};
 
 pub const SEED: [u8; 32] = [11; 32];
+pub(super) const KEYS: Keys = Keys::new(&SEED);
 
 pub const XML: &[u8] = b"<whoami><bookmaker_details/></whoami>";
 
@@ -48,7 +49,7 @@ impl Keys {
             context,
             server::State(&faults),
             Config::new(server::MAX_CONNECTIONS),
-            Self::new(&SEED),
+            KEYS,
         )?;
         let faults = faults.into_inner();
         if faults.is_empty() {

@@ -1,7 +1,5 @@
 pub mod common;
 
-use std::ptr;
-
 use common::router::{EchoRequestIdentity, ProbeRouter, ProbeRouterHead, ProbeRouterHeadCause};
 use sark_core::{
     decode::{Decode, HeadError},
@@ -69,22 +67,12 @@ fn admitted_content_length() {
                 .expect("request ingress")
                 .is_ready()
         {
-            let Some(mut incoming) = server.next_event() else {
+            let Some(incoming) = server.next_event() else {
                 continue;
             };
-            // SAFETY: move the head once and release the original slot with its terminal notice.
-            let Event::Head {
-                stream_id: id,
-                head,
-                boundary,
-            } = (unsafe { incoming.get_mut() })
-            else {
-                incoming.discard();
+            let Event::Head { head, .. } = incoming.take() else {
                 continue;
             };
-            let key = (*boundary == Boundary::End).then_some(*id);
-            let head = unsafe { ptr::read(head) };
-            unsafe { incoming.finish::<false>(key) };
             if last.is_none() {
                 assert!(matches!(router.try_head(head), Err(HeadError::NotFound)));
                 continue 'case;

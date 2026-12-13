@@ -1,16 +1,13 @@
 use std::{convert::Infallible, num::NonZero, task};
 
 use crate::{Error, Failure, Safety, protocol::response};
-use dope::core::executor::task::{
-    Fiber,
-    context::{Context, PollCall},
-};
 use dope::{
     core::client,
     core::driver::route::Identity,
     manifold::client::{close, conn, port},
 };
-use dope_fiber::reply;
+use dope_fiber::reply::store;
+use dope_fiber::task::{Fiber, context::Context, context::PollCall};
 use o3::buffer::pool;
 
 use crate::{
@@ -25,20 +22,21 @@ pub struct Stream<
     B: ?Sized,
     ID: Identity,
     E: 'app = Infallible,
-    F: report::raw::Policy<E> = report::Never,
+    F: report::Policy<E> = report::Never,
+    P = ((), ()),
 > {
     conn: conn::Id<'d, ID>,
-    reply: Option<reply::raw::Receiver<&'app Responses<'d, F::Stored>>>,
+    reply: Option<store::Receiver<&'app Responses<'d, F::Stored, P>>>,
     io: &'app port::Port<'d, pool::Cursor, ID>,
     state: client::Bound<'app, 'd, B, NonZero<u8>>,
 }
 
-impl<'app, 'd, B: ?Sized, ID: Identity, E, F: report::raw::Policy<E>>
-    Stream<'app, 'd, B, ID, E, F>
+impl<'app, 'd, B: ?Sized, ID: Identity, E, F: report::Policy<E>, P>
+    Stream<'app, 'd, B, ID, E, F, P>
 {
     pub(in crate::exchange) fn new(
         conn: conn::Id<'d, ID>,
-        reply: reply::raw::Receiver<&'app Responses<'d, F::Stored>>,
+        reply: store::Receiver<&'app Responses<'d, F::Stored, P>>,
         io: &'app port::Port<'d, pool::Cursor, ID>,
         bound: client::Bound<'app, 'd, B>,
     ) -> Self {
@@ -51,8 +49,8 @@ impl<'app, 'd, B: ?Sized, ID: Identity, E, F: report::raw::Policy<E>>
     }
 }
 
-impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::raw::Policy<E>> Fiber<'d>
-    for &mut Stream<'app, 'd, B, ID, E, F>
+impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E> + 'app, P> Fiber<'d>
+    for &mut Stream<'app, 'd, B, ID, E, F, P>
 {
     type Output = Option<Result<response::Event<'d>, Failure<F::Detail<'app>>>>;
 
@@ -62,8 +60,8 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::raw::Policy<E>
     }
 }
 
-impl<'app, 'd, B: ?Sized, ID: Identity, E: 'app, F: report::raw::Policy<E>> phases::Events<'d>
-    for Stream<'app, 'd, B, ID, E, F>
+impl<'app, 'd, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E> + 'app, P> phases::Events<'d>
+    for Stream<'app, 'd, B, ID, E, F, P>
 {
     type Error = F::Detail<'app>;
 
@@ -93,10 +91,7 @@ impl<'app, 'd, B: ?Sized, ID: Identity, E: 'app, F: report::raw::Policy<E>> phas
             net::Outcome::Event(event) => return task::Poll::Ready(Some(Ok(event))),
             net::Outcome::Error(error) => Error::Protocol(error),
             net::Outcome::Terminal(error) => Error::Capacity(error),
-            net::Outcome::Transport(error) => {
-                // SAFETY: this registration borrows its original Port for 'app.
-                Error::Transport(unsafe { F::scoped(error) })
-            }
+            net::Outcome::Transport(error) => Error::Transport(F::scoped(error)),
         };
         task::Poll::Ready(Some(Err(
             Failure::new(cause, Safety::PossiblyCommitted).attempted(*self.state)
@@ -104,7 +99,7 @@ impl<'app, 'd, B: ?Sized, ID: Identity, E: 'app, F: report::raw::Policy<E>> phas
     }
 }
 
-impl<B: ?Sized, ID: Identity, E, F: report::raw::Policy<E>> Drop for Stream<'_, '_, B, ID, E, F> {
+impl<B: ?Sized, ID: Identity, E, F: report::Policy<E>, P> Drop for Stream<'_, '_, B, ID, E, F, P> {
     fn drop(&mut self) {
         if let Some(reply) = self.reply.take() {
             use close::{Directive, LocalOrigin, Reason};

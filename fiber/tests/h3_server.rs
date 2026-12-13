@@ -7,19 +7,20 @@ use common::h3::{
         CancelAction, Dispatch, JSON_INPUT, LARGE_JSON_INPUT, NESTED_JSON_INPUT, Network,
         RAW_INPUT, Readiness, SEGMENTED_FIRST, SEGMENTED_INPUT, request::Spec,
     },
-    sessions::Scenario,
+    sessions::{self, Scenario},
 };
 use dope_test::harness::observe::VecCellExt as _;
-use o3::base::time::Positive;
+use o3::{base::time::Positive, buffer::hold::Charge};
 use sark_core::{
     deadline::{Phase, config, control},
     life::{
-        Event, Outcome,
+        Outcome,
         audit::Capability,
         mode,
         session::{self, Disabled},
     },
     manifold::stream::Boundary,
+    route::fault::Full,
 };
 use sark_h3::{
     conn::{
@@ -69,22 +70,32 @@ fn folds_scalar_until_fin() {
                 .response(b"400", b"overflow"),
             trailer,
             Spec::bad_length(b"/decimal", b"x", 2),
-            Spec::new(b"/body", RAW_INPUT).serves(RAW_INPUT),
+            Spec::echo(RAW_INPUT),
             Spec::quick(Dispatch::Initial),
         ],
     )
     .linked(1)
     .run()
     .expect("H3 scenario");
-    for slot in 0..5 {
-        proof
-            .trace
-            .scalar_fin(proof.exchange(slot).expect("submitted request").stream());
+    for row in &proof.facts.rows[..5] {
+        assert_eq!(row.credit.reservations, 0);
+        assert!(
+            row.order
+                .input
+                .zip(row.order.commit)
+                .is_some_and(|(fin, commit)| fin < commit)
+        );
     }
     let mut pending = Spec::new(b"/decimal", b"x");
     pending.data.boundary = Boundary::More;
     pending.expect.input_finished = false;
-    let proof = Scenario::new("scalar-cancellation-before-fin", [pending])
+    let scalar = Spec::new(b"/decimal", b"12")
+        .split(1)
+        .after(Dispatch::AfterCancellation)
+        .serves(b"12");
+    let mut scenario = Scenario::new("scalar-cancellation-before-fin", [pending, scalar]);
+    scenario.config.max_connection_body_bytes = 0;
+    let proof = scenario
         .cancel(
             CancelAction::RequestCancelled,
             Readiness::HeadAdmitted,
@@ -97,25 +108,22 @@ fn folds_scalar_until_fin() {
 
 #[test]
 fn sync_rejection() {
-    let path = *b"/missing";
-    let body = *b"rejected-owner-is-not-retained";
-    let mut missing = Spec::new(&path, &body).split(9).response(b"404", b"");
+    let mut missing = Spec::new(b"/missing", b"rejected-owner-is-not-retained")
+        .split(9)
+        .response(b"404", b"");
     missing.expect.input_finished = false;
     Scenario::new(
         "sync-and-rejection",
-        [
-            Spec::new(b"/body", RAW_INPUT).split(7).serves(RAW_INPUT),
-            missing,
-        ],
+        [Spec::echo(RAW_INPUT).split(7), missing],
     )
     .linked(1)
     .run()
     .expect("H3 scenario");
-    for (path, body) in [
-        (b"/missing".as_slice(), b"".as_slice()),
-        (b"/guarded", b""),
-        (b"/body", b""),
-        (b"/body", b"x"),
+    for (path, body, outcome) in [
+        (b"/missing".as_slice(), b"".as_slice(), Outcome::Rejected),
+        (b"/guarded", b"", Outcome::Rejected),
+        (b"/body", b"", Outcome::Cancelled),
+        (b"/body", b"x", Outcome::Cancelled),
     ] {
         let mut request = Spec::new(path, body);
         request.expect.error = Some(frame::ErrorCode::ExcessiveLoad);
@@ -132,50 +140,41 @@ fn sync_rejection() {
             cause.take().as_deref(),
             Some("Encode(FieldSection { remaining: 0, name: 7, value: 3 })")
         );
-        assert!(proof.trace.events.iter().any(|event| matches!(
-            event,
-            Event::Terminal {
-                outcome: Outcome::Rejected,
-                ..
-            }
-        )));
+        assert_eq!(proof.facts.rows[0].terminal, Some(outcome));
     }
 }
 
 #[test]
-fn guard_before_fin() {
-    let mut guarded = Spec::new(b"/guarded", b"not-admitted").response(b"401", b"denied");
-    guarded.expect.input_finished = false;
-    guarded.data.boundary = Boundary::More;
-    Scenario::new("guard-before-body-fin", [guarded])
-        .run()
-        .expect("H3 scenario");
-}
-
-#[test]
-fn rejects_declared_body() {
-    for (path, body, length) in [
-        (&b"/guarded"[..], &b""[..], 1),
-        (b"/guarded", b"x", 0),
-        (b"/missing", b"x", 0),
+fn rejection_before_fin() -> Result<(), String> {
+    let mut guard = Spec::new(b"/guarded", b"not-admitted").response(b"401", b"denied");
+    guard.expect.input_finished = false;
+    guard.data.boundary = Boundary::More;
+    for request in [
+        guard,
+        Spec::bad_length(b"/guarded", b"", 1),
+        Spec::bad_length(b"/guarded", b"x", 0),
+        Spec::bad_length(b"/missing", b"x", 0),
     ] {
-        Scenario::new(
-            "invalid-content-before-response",
-            [Spec::bad_length(path, body, length)],
-        )
-        .run()
-        .expect("H3 scenario");
+        Scenario::new("pre-response admission", [request]).run()?;
     }
+    Ok(())
 }
 
 #[test]
-fn extended_duplex() {
+fn connect_requests() -> Result<(), String> {
     let input = b"h3-duplex-owner";
-    let mut request = Spec::duplex(input).split(5).serves(input);
-    request.data.defer_tail = true;
-    Scenario::new("extended-connect-duplex", [request])
-        .run()
-        .expect("H3 scenario");
+    let mut extended = Spec::duplex(input).split(5).serves(input);
+    extended.data.defer_tail = true;
+    let input = b"h3-classic-duplex-owner";
+    let classic = Spec::classic(input).serves(input);
+    let mut declared = Spec::classic(b"").response(b"400", b"");
+    declared.data.declared_body_len = Some(1);
+    declared.data.boundary = Boundary::More;
+    declared.expect.input_finished = false;
+    for request in [extended, classic, declared] {
+        Scenario::new("CONNECT", [request]).run()?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -219,43 +218,17 @@ fn duplex_pressure() {
                 ..Default::default()
             })
             .expect("H3 scenario");
-        let expected = if rejected {
-            vec![format!(
-                "{:?}",
-                conn::Error::BudgetWire {
-                    retained: 5,
-                    additional: 71,
-                    limit: 70,
-                }
-            )]
+        if rejected {
+            let fault = conn::Error::BudgetWire(Full {
+                used: 5,
+                added: 71,
+                limit: 70,
+            });
+            assert_eq!(errors, [format!("{fault:?}")]);
         } else {
-            Vec::new()
-        };
-        assert_eq!(errors, expected);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
     }
-}
-
-#[test]
-fn classic_duplex() {
-    let input = b"h3-classic-duplex-owner";
-    Scenario::new(
-        "classic-connect-duplex",
-        [Spec::classic(input).serves(input)],
-    )
-    .run()
-    .expect("H3 scenario");
-}
-
-#[test]
-fn classic_rejects_length() {
-    let mut request = Spec::classic(b"").serves(b"");
-    request.data.declared_body_len = Some(1);
-    request.data.boundary = Boundary::More;
-    request.expect.status = b"400";
-    request.expect.input_finished = false;
-    Scenario::new("classic-connect-declared-body", [request])
-        .run()
-        .expect("H3 scenario");
 }
 
 #[test]
@@ -269,20 +242,11 @@ fn static_response() {
     )
     .run()
     .expect("H3 scenario");
-    let events = &proof.trace.events;
-    for stream in proof.replies.streams {
-        let (_, stream) = stream.expect("completed H3 request");
-        assert!(events.iter().any(|event| matches!(
-            event,
-            Event::ResponseCommitted { exchange, charge, .. }
-                if exchange.stream() == stream && charge.is_empty()
-        )));
+    assert_eq!(proof.facts.commits(), proof.replies.streams.len());
+    for row in &proof.facts.rows {
+        assert!(row.response.charge.is_empty());
+        assert_eq!(row.response.ownership.changes, 0);
     }
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, Event::ResponseOwnership(_)))
-    );
 }
 
 #[test]
@@ -384,62 +348,50 @@ fn stop_before_headers() {
 
 #[test]
 fn reset_then_followup() {
-    let mut pending = Spec::new(b"/body", b"partial");
-    pending.data.declared_body_len = Some(64);
-    pending.data.boundary = Boundary::More;
-    pending.expect.input_finished = false;
-    let proof = Scenario::new("pending-body-reset-then-quick", [pending])
-        .cancel(
-            CancelAction::RequestCancelled,
-            Readiness::HeadAdmitted,
-            true,
-        )
-        .run()
-        .expect("H3 scenario");
-    assert!(proof.cancel.issued, "pending request RESET was not issued");
-    assert!(
-        proof.cancel.retired,
-        "pending request did not retire before the follow-up"
-    );
-    assert_eq!(
-        proof.cancel.dropped.get(),
-        0,
-        "a pending request owned a task"
-    );
-    assert!(
-        proof.cancel.followup,
-        "same-connection follow-up was not causally dispatched"
-    );
-    assert!(proof.is_pre_task(0, true, Outcome::Cancelled));
+    use CancelAction::{KeyClose, RequestCancelled, StopSending};
+
+    let mut incoming = Spec::new(b"/body", b"partial");
+    incoming.data.declared_body_len = Some(64);
+    let duplex = Spec::duplex(b"partial");
+    for (mut request, action) in [
+        (incoming, RequestCancelled),
+        (incoming, StopSending),
+        (duplex, StopSending),
+        (duplex, KeyClose),
+    ] {
+        request.data.boundary = Boundary::More;
+        request.expect.input_finished = false;
+        let followup = action != KeyClose;
+        let proof = Scenario::new("pending-body-cancellation", [request])
+            .cancel(action, Readiness::HeadAdmitted, followup)
+            .run()
+            .expect("H3 scenario");
+        assert!(proof.is_cancelled(), "{action:?} must precede retirement");
+        assert_eq!(
+            proof.cancel.dropped.get(),
+            0,
+            "pending request owned a task"
+        );
+        assert_eq!(proof.cancel.followup, followup);
+        assert!(proof.is_pre_task(0, true, Outcome::Cancelled));
+    }
 }
 
 #[test]
 fn fail_then_followup() {
     let mut invalid = Spec::json(b"/async/json", b"{");
     invalid.expect.error = Some(frame::ErrorCode::Message);
-    for (name, failed) in [
-        (
-            "declared-body-underrun",
-            Spec::bad_length(b"/body", b"abc", 4),
-        ),
-        (
-            "declared-body-overrun",
-            Spec::bad_length(b"/body", b"abc", 2),
-        ),
-        ("streaming-body-malformed", invalid),
+    for failed in [
+        Spec::bad_length(b"/body", b"abc", 4),
+        Spec::bad_length(b"/body", b"abc", 2),
+        invalid,
     ] {
-        let body = failed.data.bytes;
-        let next = Spec::new(b"/body", body)
-            .after(Dispatch::AfterFailure)
-            .serves(body);
-        let proof = Scenario::new(name, [failed, next])
+        let next = Spec::echo(failed.data.bytes).after(Dispatch::AfterFailure);
+        let proof = Scenario::new("echo after failure", [failed, next])
             .linked(1)
             .run()
             .expect("H3 scenario");
-        assert!(
-            proof.cancel.followup,
-            "{name}: same-connection follow-up was not causally dispatched"
-        );
+        assert!(proof.cancel.followup);
     }
 }
 
@@ -449,28 +401,19 @@ fn json_before_data() {
     invalid.data.boundary = Boundary::More;
     invalid.expect.error = Some(frame::ErrorCode::Message);
     invalid.expect.input_finished = false;
-    let next = Spec::new(b"/body", b"ok")
-        .after(Dispatch::AfterFailure)
-        .serves(b"ok");
-    let (proof, errors) = Scenario::new("json-cleanup-before-next-data", [invalid, next])
+    let next = Spec::echo(b"ok").after(Dispatch::AfterFailure);
+    let mut scenario = Scenario::new("json-cleanup-before-next-data", [invalid, next]);
+    scenario.config.max_connection_body_bytes = next.data.bytes.len();
+    scenario.config.max_connection_body_chunks = 1;
+    let (proof, errors) = scenario
         .linked(1)
         .diagnostics(Default::default())
         .expect("H3 scenario");
     assert_eq!(errors.as_slice(), ["Parse(Invalid)"]);
-    let id = proof.exchange(0).expect("submitted request");
-    let reserved: usize = proof
-        .trace
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            Event::PreAdmissionReserved {
-                exchange, bytes, ..
-            } if *exchange == id => Some(*bytes),
-            _ => None,
-        })
-        .sum();
+    let credit = &proof.facts.rows[0].credit;
     assert_eq!(
-        reserved, 1,
+        (credit.reservations, credit.unit_reservations),
+        (1, 1),
         "next DATA must stay behind the cleanup barrier"
     );
     assert!(proof.cancel.followup);
@@ -552,10 +495,10 @@ fn response_failure() {
 
 #[test]
 fn routed_response() {
-    let result = Scenario::new("routed-response", [Spec::quick(Dispatch::Initial)])
+    let proof = Scenario::new("routed-response", [Spec::quick(Dispatch::Initial)])
         .routed()
         .expect("H3 scenario");
-    eprintln!("routed native outcome: {result:?}");
+    assert!(proof.network.retried);
 }
 
 #[test]
@@ -640,52 +583,30 @@ fn returned_stream_cancels() {
 }
 
 #[test]
-fn stream_pressure() {
-    for (mut request, slots, wire, resident) in [
-        (
-            Spec::new(b"/async/stream/wire", &[b'w'; 64]),
-            2,
-            64,
-            usize::MAX,
-        ),
-        (
-            Spec::new(b"/async/stream/resident", &[b'r'; 8192]),
-            8,
-            16,
-            8192,
-        ),
-        (Spec::classic(DUPLEX_INITIAL), 2, 64, usize::MAX),
-    ] {
-        let streams = request.head.method != b"CONNECT";
-        request.dispatch = Dispatch::Established;
-        request.expect.error = Some(frame::ErrorCode::ExcessiveLoad);
-        let (proof, errors) = Scenario::new("stream-intrinsic-pressure", [request])
-            .throttle(slots, wire, resident)
-            .expect("H3 scenario");
-        assert!(!proof.replies.status_ok[0], "head remained queued");
-        assert_eq!(proof.trace.commits(), 1);
-        proof.stream_count(if streams { 2 } else { 0 }, usize::from(streams));
-        let expected = if slots == 2 {
-            conn::Error::BudgetRegularWire {
-                retained: 0,
-                additional: if streams { 67 } else { 71 },
-                limit: 60,
-            }
-        } else {
-            assert_eq!(proof.stream.resident.get(), 8192);
-            conn::Error::BudgetRegularResident {
-                retained: 0,
-                additional: proof.stream.resident.get(),
-                limit: 7680,
-            }
-        };
-        assert_eq!(errors, [format!("{expected:?}")]);
-    }
+fn parked_suffix_reset() {
+    let mut parked = Spec::new(b"/async/stream/two_park", b"");
+    parked.read_after_polls = None;
+    let run = Scenario::new("reset with staged and transport owners", [parked]).cancel(
+        CancelAction::StopSending,
+        Readiness::Parked,
+        true,
+    );
+    let (proof, errors) = sessions::qpack(run, Egress::default(), "parked", control::Disabled)
+        .expect("parked response");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(proof.is_cancelled() && proof.cancel.followup);
+    proof.stream_count(5, 1);
+    assert_eq!(proof.stream.resident.get(), 16_384);
+    let owners = &proof.facts.rows[0].response.ownership;
+    let charge = Charge::from_owner(697, 8192);
+    assert_eq!(owners.chunks, 2);
+    assert_eq!(owners.discarded, charge);
+    assert_eq!(owners.stopped, charge);
 }
 
 #[test]
 fn drain_rejects_new_stream() {
-    let mut pending = Spec::new(b"/body", RAW_INPUT).split(7).serves(RAW_INPUT);
+    let mut pending = Spec::echo(RAW_INPUT).split(7);
     pending.data.defer_tail = true;
     let mut newcomer = Spec::new(b"/async/quick", b"").after(Dispatch::AfterGoAway);
     newcomer.expect.error = Some(frame::ErrorCode::RequestRejected);
@@ -708,19 +629,15 @@ fn drain_rejects_new_stream() {
 #[test]
 fn scheduler_fairness() {
     let count = FAIR_REQUESTS + 1;
+    let routes = [
+        Spec::new(b"/fair/a", b"").serves(b"a"),
+        Spec::new(b"/fair/b", b"").serves(b"b"),
+    ];
     let mut requests = Vec::with_capacity(count);
-    for slot in 0..FAIR_REQUESTS {
-        let (path, body) = if slot % 2 == 0 {
-            (b"/fair/a", b"a")
-        } else {
-            (b"/fair/b", b"b")
-        };
-        requests.push(Spec::new(path, b"").serves(body));
-    }
-    let quick = requests.len();
+    requests.extend(routes.into_iter().cycle().take(FAIR_REQUESTS));
     requests.push(Spec::quick(Dispatch::Initial));
     let mut scenario = Scenario::new("scheduler-fairness", requests).tasks(count);
-    scenario.must_finish_before_last = Some(quick);
+    scenario.must_finish_before_last = Some(FAIR_REQUESTS);
     scenario.run().expect("H3 scenario");
 }
 
@@ -752,12 +669,9 @@ fn handler_deadline() {
             assert!(!proof.stream.moved.get());
         }
         assert!(proof.cancel.followup);
-        let expired = proof
-            .trace
-            .deadlines()
-            .filter(|(_, expired)| *expired == phase)
-            .count();
-        assert_eq!(expired, 1);
+        let rows = &proof.facts.rows;
+        assert_eq!(rows.iter().map(|row| row.expiry.count).sum::<usize>(), 1);
+        assert_eq!(rows[0].expiry.phase, Some(phase));
     }
 }
 
@@ -784,31 +698,27 @@ fn rejected_ingress() {
         request.data.boundary = boundary;
         request.expect.input_finished = false;
         request.expect.connection_closed = true;
-        let cause = Cell::new(None);
-        Scenario::new("invalid-ingress-closes", [request])
-            .observed(Default::default(), Disabled, control::Disabled, |error| {
-                assert!(cause.replace(Some(format!("{error:?}"))).is_none())
-            })
+        let (_, errors) = Scenario::new("invalid-ingress-closes", [request])
+            .diagnostics(Default::default())
             .expect("H3 scenario");
-        assert_eq!(cause.take().as_deref(), Some(expected));
+        assert_eq!(errors, [expected]);
     }
 }
 
 #[test]
 fn rejected_head_credit() {
     let len = Config::default().max_request_body_bytes + 1;
-    let headers = Spec::length_head(len).expect("declared HEADERS");
+    let mut wire = Spec::length_head(len).expect("declared HEADERS");
     for unknown in [0, 100] {
-        let mut wire = headers.clone();
-        wire.extend_from_slice(&[0x21, 0].repeat(unknown));
+        for _ in 0..unknown {
+            wire.extend_from_slice(&[0x21, 0]);
+        }
         let mut rejected = Spec::new(b"/body", b"x");
         rejected.head.wire = Some(&wire);
         rejected.data.boundary = Boundary::More;
         rejected.expect.error = Some(frame::ErrorCode::ExcessiveLoad);
         rejected.expect.input_finished = false;
-        let followup = Spec::new(b"/body", b"x")
-            .after(Dispatch::AfterFailure)
-            .serves(b"x");
+        let followup = Spec::echo(b"x").after(Dispatch::AfterFailure);
         let mut protocol = options::Config::default();
         protocol.qpack.decoder.blocked_streams = 1;
         let (proof, errors) =
@@ -855,14 +765,23 @@ fn late_data_reclaim() {
             assert!(proof.replies.error_ok[0]);
         }
         assert!(proof.replies.finished.iter().all(|finished| *finished));
-        for (_, stream) in proof.replies.streams.into_iter().flatten() {
-            assert_eq!(proof.trace.retired().filter(|id| *id == stream).count(), 1);
-        }
+        assert!(
+            proof
+                .facts
+                .rows
+                .iter()
+                .all(|row| row.order.retired.is_some())
+        );
         let required = Capability::REQUEST_BOOK_ENTRIES
             .union(Capability::PRE_ADMISSION_BYTES)
             .union(Capability::H3_RESPONSE_OWNER_BYTES);
-        assert!(!proof.trace.audits.is_empty());
-        proof.trace.owners(required).expect("native owners retired");
+        assert!(
+            proof
+                .facts
+                .closed()
+                .expect("native close")
+                .is_zero(required)
+        );
     }
 }
 
@@ -870,36 +789,15 @@ fn late_data_reclaim() {
 /// Requests start together; this does not establish a full receive-credit ring at DATA resume.
 #[test]
 fn concurrent_bodies() {
-    for (name, copies, size, byte, table, chunk) in [
-        (
-            "split-body-concurrent-requests",
-            0,
-            40 * 1024,
-            b'x',
-            0,
-            None,
-        ),
-        (
-            "consecutive-data-frames",
-            0,
-            0,
-            0,
-            0,
-            Some(NonZero::<usize>::MIN),
-        ),
-        (
-            "split-body-advertised-qpack-capacity",
-            6,
-            48 * 1024,
-            b'y',
-            4096,
-            None,
-        ),
+    for (copies, size, byte, table, chunk) in [
+        (0, 40 * 1024, b'x', 0, None),
+        (0, 0, 0, 0, Some(NonZero::<usize>::MIN)),
+        (6, 48 * 1024, b'y', 4096, None),
     ] {
         let bulk = vec![byte; size];
         let mut protocol = options::Config::default();
         protocol.qpack.decoder.table_bytes = table;
-        Scenario::echoes(name, &bulk, copies, chunk)
+        Scenario::echoes("concurrent DATA", &bulk, copies, chunk)
             .observed(protocol, Disabled, control::Disabled, |_| {})
             .expect("H3 scenario");
     }
@@ -950,15 +848,29 @@ fn pending_head() {
         let reason = action.and_then(|action| action.decoder(stream));
         let invalid = reason.is_some();
         let followup = head && !invalid && !expired;
+        let count = 1 + usize::from(followup);
         assert_eq!(
             proof.stream.heads.get(),
-            1 + usize::from(followup),
+            count,
             "each response emits its header source once across admission pressure"
         );
+        assert_eq!(
+            proof.stream.calls.get(),
+            count,
+            "each QPACK handler entry is counted once before its first await"
+        );
+        let rows = &proof.facts.rows;
+        if rows[usize::from(head)].order.task.is_some() {
+            assert_eq!(
+                proof.stream.resident.get(),
+                16_384,
+                "both eager chunks retain their 8192-byte backing before the first poll"
+            );
+        }
         if invalid || expired {
-            let polls = proof.trace.polls(stream).skip_while(|ready| !ready);
+            let tasks = &rows[0].tasks;
             assert!(
-                polls.eq([true]),
+                tasks.ready == 1 && !tasks.pending_after_ready,
                 "pending head never polls its body: {action:?}, slots={slots}, wire={wire}, resident={resident}"
             );
         }
@@ -968,22 +880,19 @@ fn pending_head() {
         );
         assert!(!proof.stream.moved.get());
         assert_eq!(
-            proof.trace.commits(),
+            proof.facts.commits(),
             if invalid || expired { 1 } else { 2 }
         );
         assert_eq!(proof.cancel.followup, followup);
         if !invalid && !expired {
             assert!(proof.is_cancelled());
-            assert!(!proof.trace.deadlines().any(|(id, _)| !head || id == stream));
+            assert_eq!(rows[0].expiry.count, 0);
+            if !head {
+                assert!(rows.iter().all(|row| row.expiry.count == 0));
+            }
         }
         if expired {
-            assert!(proof.trace.polls(stream).any(|ready| ready));
-            assert!(
-                proof
-                    .trace
-                    .deadlines()
-                    .any(|(id, phase)| id == stream && phase == Phase::ResponseAdmission)
-            );
+            assert!(rows[0].expiry.admission_timeout);
         }
         let expected = reason.map(|error| {
             format!(

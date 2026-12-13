@@ -5,7 +5,7 @@ use o3::buffer::{
     write::{self, Sink as _, consume},
 };
 use sark::http::{
-    field::{self, Value, storage::Lower},
+    field::{self, Lower, Value},
     payload::{
         fixed, response,
         response::{
@@ -103,7 +103,7 @@ impl<'req, 'd, Ranges: Copy + 'd> Transaction<'req, 'd, Never, Ranges> for Slice
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
         self.fields(&headers)?;
-        use encoded::raw::Prepared as _;
+        use encoded::Prepared as _;
 
         let (limit, body) = body
             .try_prepare()
@@ -111,8 +111,7 @@ impl<'req, 'd, Ranges: Copy + 'd> Transaction<'req, 'd, Never, Ranges> for Slice
             .into_parts();
         let target = write::raw::Slice::new(self.0)
             .try_limit(limit, 0)
-            .map_err(storage::BuildError::Capacity)
-            .map_err(Error::Build)?;
+            .map_err(|error| Error::Build(storage::AllocError::Capacity(error).into()))?;
         let len = Encoded::<EXACT>.write(body, target).map_err(Error::Build)?;
         Ok((Status::code(status), len))
     }

@@ -1,4 +1,4 @@
-use std::{convert::Infallible, time};
+use std::{convert::Infallible, marker::PhantomData, time};
 
 use crate::{
     conn::{self, Kind, connect},
@@ -16,12 +16,15 @@ use dope::{
     },
 };
 use dope_fiber::reply::{
-    self, layout,
+    layout, store,
     usage::{self, Usage},
 };
 use o3::{
     base::cell::region,
-    depot::{capacity::Count, queue::resident::Fixed},
+    depot::{
+        capacity::Count,
+        queue::{links, resident::Fixed},
+    },
 };
 
 use crate::{
@@ -47,8 +50,8 @@ pub(crate) use outcome::Outcome;
 pub(crate) use pools::Claim;
 pub(crate) use queues::PoolTag;
 
-type Lane<'s, 'd, D> =
-    reply::raw::Lane<'s, 'd, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind>;
+type Lane<'s, 'd, D, P> =
+    store::Lane<'s, 'd, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind, false, 1, P>;
 
 #[must_use = "close cause and category must be handled"]
 pub(crate) enum Close<E> {
@@ -119,10 +122,10 @@ impl Plan {
     }
 }
 
-pub(crate) struct Transport<'d, ID: Identity, Tag = (), E = Infallible, F = report::Never>
+pub(crate) struct Transport<'d, ID: Identity, Tag, E = Infallible, F = report::Never>
 where
     Tag: PoolTag<'d, ID>,
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
 {
     pub(crate) pool: pools::Pool<'d, ID, Tag, E, F>,
     pub(crate) waiters: waiters::Waiters<'d, ID, Tag>,
@@ -131,7 +134,7 @@ where
 
 impl<'d, ID: Identity, Tag: PoolTag<'d, ID>, E, F> Transport<'d, ID, Tag, E, F>
 where
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
 {
     pub(crate) fn input(
         &self,
@@ -143,7 +146,7 @@ where
         if !matches!(close, CloseStatus::Open) {
             self.pool.begin_close(region, id);
         } else if let Some(tag) = self.pool.input(id, input) {
-            self.waiters.wake(tag);
+            tag.wake(&self.waiters);
         }
     }
 
@@ -181,7 +184,7 @@ where
                 Err(error) => Outcome::Error(error),
             };
             let Err(rejected) =
-                reply::raw::Push::new(current.lane(), driver.region_token()).try_push(outcome)
+                store::Push::new(current.lane(), driver.region_token()).try_push(outcome)
             else {
                 continue;
             };
@@ -203,7 +206,7 @@ where
         }
         let budget = reuse.pending.take();
         if let Some(tag) = current.complete(driver, budget, cause) {
-            self.waiters.wake(tag);
+            tag.wake(&self.waiters);
         }
         if budget.is_none() {
             close.request(close::Directive::reconnect(close::Reason::Local(
@@ -225,9 +228,9 @@ where
     }
 }
 
-impl<'d, ID: Identity, E, F> Transport<'d, ID, (), E, F>
+impl<'d, ID: Identity, P, E, F> Transport<'d, ID, PhantomData<P>, E, F>
 where
-    F: report::raw::Policy<E>,
+    F: report::Policy<E>,
 {
     pub(crate) fn note_connect(
         &self,
@@ -236,8 +239,9 @@ where
     ) -> Result<(), connect::Open> {
         let state = self.idle_policy.available(driver.driver_ref().clock());
         let token = driver.region_token();
-        pools::Connection::reserve(&self.pool, id, token)?.connect((), state);
-        self.waiters.wake(());
+        let tag = PhantomData;
+        pools::Connection::reserve(&self.pool, id, token)?.connect(tag, state);
+        tag.wake(&self.waiters);
         self.waiters.wake_io();
         Ok(())
     }
@@ -247,11 +251,12 @@ where
         waiters: usize,
         reports: F::Pool,
         context: &storage::Context<'_, 'd>,
-        replies: Responses<'d, F::Stored>,
+        replies: Responses<'d, F::Stored, P>,
+        rows: links::raw::Plan<'d, P>,
     ) -> Result<Self, creation::Error> {
         let active = queue::Queue::try_new(context.driver(), waiters, Fixed::<1>)
             .map_err(creation::Error::Wake)?;
-        let pool = pools::Pool::try_new(Default::default(), reports, context.region(), replies)
+        let pool = pools::Pool::try_new((), reports, context.region(), replies, rows)
             .map_err(creation::Error::Allocation)?;
         let conns = [queue::Queue::try_new(context.driver(), waiters, Fixed::<1>)
             .map_err(creation::Error::Wake)?];

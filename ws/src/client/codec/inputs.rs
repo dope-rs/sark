@@ -87,7 +87,7 @@ impl<S: buffer::raw::Consume> Storage<S> {
         &mut self,
         parser: &mut State,
         state: &mut Status,
-        pending: &mut response::raw::Pending<Infallible>,
+        pending: &mut response::Pending<Infallible>,
         error: Fault,
         close: &impl close::Request,
         sender: &mut Sender<'_, '_, ID>,
@@ -101,7 +101,7 @@ impl<S: buffer::raw::Consume> Storage<S> {
         match sent {
             Err(client::Error::Admission(_)) => {
                 self.progress = Progress::Failed(error);
-                *pending = response::raw::Pending::InputBlocked;
+                *pending = response::Pending::InputBlocked;
                 Poll::Pending
             }
             Err(cause) => {

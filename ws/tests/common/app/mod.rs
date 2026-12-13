@@ -11,8 +11,7 @@ use std::{
 use sark_ws::{frame, server, server::app::Sink, upgrade};
 
 pub mod borrowed;
-mod closing;
-pub use closing::Closing;
+pub mod closing;
 pub mod meter;
 
 #[derive(Debug)]
@@ -32,9 +31,15 @@ impl<'a> Upgrade<'a> {
     pub fn new(stream: &'a TcpStream) -> Self {
         Self { stream }
     }
+
     pub fn try_head(&self) -> io::Result<Vec<u8>> {
+        self.stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let (head, _) = self.try_request()?;
+        Ok(head)
+    }
+
+    pub fn try_request(&self) -> io::Result<(Vec<u8>, usize)> {
         let mut stream = self.stream;
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         let mut head = Vec::new();
         let mut chunk = [0; 1024];
         loop {
@@ -44,8 +49,8 @@ impl<'a> Upgrade<'a> {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             head.extend_from_slice(&chunk[..read]);
-            if head[scan..].windows(4).any(|window| window == b"\r\n\r\n") {
-                return Ok(head);
+            if let Some(end) = head[scan..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok((head, scan + end + 4));
             }
         }
     }
@@ -83,7 +88,7 @@ impl<'a> Upgrade<'a> {
 pub struct Reply<'a> {
     pub text: &'a str,
     pub _pin: PhantomPinned,
-    pub failed: &'a dyn Fn(server::Error),
+    pub failed: Cell<Option<server::Error>>,
 }
 
 impl Sink for Reply<'_> {
@@ -101,7 +106,7 @@ impl Sink for Reply<'_> {
     }
 
     fn failed(&self, error: server::Error) {
-        (self.failed)(error);
+        self.failed.set(Some(error));
     }
 }
 
@@ -113,7 +118,7 @@ impl Sink for Limited {
     type Capacity = usize;
 
     fn capacity(&self, _: usize) -> Result<usize, server::Error> {
-        Ok(4)
+        Ok(7)
     }
 
     fn message(
@@ -122,6 +127,7 @@ impl Sink for Limited {
         mut out: server::Response<'_>,
     ) -> Result<ControlFlow<()>, server::Error> {
         out.try_text("ok")?;
+        out.try_binary(&[0xff])?;
         out.try_text("!")?;
         Ok(ControlFlow::Continue(()))
     }

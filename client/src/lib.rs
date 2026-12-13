@@ -1,7 +1,10 @@
-use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::executor::task::{
+use dope::core::driver::{
+    route::{Identity, KeyTag},
+    schedule::clock::timer::delay,
+};
+use dope_fiber::task::{
     Fiber,
-    time::{budget, sleep},
+    time::{budget, sleep::Sleep},
 };
 use sark_http::method::Method;
 
@@ -219,7 +222,7 @@ pub trait Request<'app, 'd: 'app, ID: Identity = KeyTag<0>> {
 pub trait Client<'app, 'd: 'app, ID: Identity = KeyTag<0>>: Request<'app, 'd, ID> {
     type Stream;
 
-    fn sleep(&self, duration: Duration) -> Result<sleep::Sleep<'d>, sleep::Error>;
+    fn sleep(&self, duration: Duration) -> Result<Sleep<'d>, delay::Error>;
 
     fn stream_with<'r>(
         &'r self,

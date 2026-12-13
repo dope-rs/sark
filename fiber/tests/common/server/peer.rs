@@ -1,7 +1,7 @@
 use std::{
     io::{self, Read, Write},
     net::{self, TcpStream},
-    str,
+    str, thread,
     time::{Duration, Instant},
 };
 
@@ -10,6 +10,7 @@ pub trait Endpoint {
     fn try_request(self, parts: &[&[u8]]) -> io::Result<Vec<u8>>;
     fn try_exchange(self, target: &[u8]) -> io::Result<Vec<u8>>;
     fn try_eof(self, request: &[u8], timeout: Duration) -> io::Result<Vec<u8>>;
+    fn try_delayed(self, parts: &[&[u8]], timeout: Duration) -> io::Result<Vec<u8>>;
 }
 
 impl Endpoint for net::SocketAddr {
@@ -64,9 +65,18 @@ impl Endpoint for net::SocketAddr {
     }
 
     fn try_eof(self, request: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+        self.try_delayed(&[request], timeout)
+    }
+
+    fn try_delayed(self, parts: &[&[u8]], timeout: Duration) -> io::Result<Vec<u8>> {
         let mut stream = TcpStream::connect(self)?;
         stream.set_read_timeout(Some(timeout))?;
-        stream.write_all(request)?;
+        for (index, part) in parts.iter().enumerate() {
+            if index != 0 {
+                thread::sleep(Duration::from_millis(20));
+            }
+            stream.write_all(part)?;
+        }
         let mut response = Vec::new();
         stream.read_to_end(&mut response)?;
         Ok(response)

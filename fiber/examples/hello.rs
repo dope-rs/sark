@@ -1,7 +1,6 @@
-use std::{
-    env,
-    net::{Ipv4Addr, SocketAddr},
-};
+use std::net::{Ipv4Addr, SocketAddr};
+
+use clap::{Command, arg};
 
 use sark::http::{
     field::text::IntError,
@@ -83,9 +82,16 @@ sark::define_route! {
 }
 
 fn main() -> Result<(), Error> {
-    let bind = env::args()
-        .nth(1)
+    let bind = Command::new("hello")
+        .disable_help_flag(true)
+        .arg(
+            arg!([bind] ...)
+                .allow_hyphen_values(true)
+                .trailing_var_arg(true),
+        )
+        .get_matches()
+        .get_one::<String>("bind")
         .and_then(|bind| bind.parse().ok())
         .unwrap_or(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)));
-    Hello::listen::<1024>(bind, ())
+    Hello::listen::<1024>(bind)
 }

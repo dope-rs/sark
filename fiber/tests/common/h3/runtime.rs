@@ -20,9 +20,12 @@ use sark_h3::{
 };
 
 use crate::common::h3::{
-    Client,
+    Client, Host,
     apps::{StoragePlan, cancel_stream, stop_stream},
-    proof::{CancelAction, DIALER, Dispatch, Failure, LISTENER, Metric, Shared, connection_key},
+    proof::{
+        CancelAction, DIALER, Dispatch, Failure, LISTENER, Metric, Readiness, Shared,
+        connection_key,
+    },
 };
 
 #[pin_project::pin_project]
@@ -35,7 +38,7 @@ pub(crate) struct AsyncRuntime<'a, 'd, S> {
     pub(crate) server: S,
     #[pin]
     #[app(control)]
-    pub(crate) client: endpoint::Endpoint<'d, DIALER, Client<'a>>,
+    pub(crate) client: Host<'d, DIALER, Client<'a>>,
     #[dispatcher(schedule)]
     pub(crate) deadline: clock::Deadline<'d>,
 }
@@ -96,7 +99,19 @@ where
             let proof = proof.read()?;
             if let Some(cancel) = proof.cancel.request
                 && !proof.cancel.issued
-                && proof.cancel.ready
+                && match cancel.readiness {
+                    Readiness::Retained(slot) => {
+                        proof.facts.rows[0].tasks.pending
+                            && proof.facts.rows[slot].credit.reserved_bytes > 0
+                    }
+                    Readiness::Parked => {
+                        let response = &proof.facts.rows[0].response;
+                        proof.stream.polls.get() >= 5
+                            && !response.staging.is_empty()
+                            && !response.transport.is_empty()
+                    }
+                    _ => proof.cancel.ready,
+                }
             {
                 proof
                     .replies
@@ -137,6 +152,7 @@ where
                         stop_stream(&mut conn, stream, frame::ErrorCode::RequestCancelled)
                     }
                     CancelAction::Qpack
+                    | CancelAction::QpackLateInsert
                     | CancelAction::QpackAcknowledgment
                     | CancelAction::QpackIncrement => {
                         use sark_h3::qpack::stream::Instruction;
@@ -184,6 +200,12 @@ where
             if proof.cancel.followup {
                 None
             } else if proof.is_cancelled()
+                && let Some(cancel) = proof.cancel.request
+                && let Readiness::Retained(slot) = cancel.readiness
+            {
+                Some(Dispatch::Tail(slot))
+            } else if proof.is_cancelled()
+                && proof.cancel.feedback != Some(0)
                 && proof
                     .requests
                     .iter()

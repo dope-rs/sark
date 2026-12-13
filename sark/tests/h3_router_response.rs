@@ -14,7 +14,7 @@ use sark_http::field::{
 };
 use sark_http::literal;
 
-use crate::common::h3::{Framing, H3PlainRouter, H3Router, Routing};
+use common::h3::{Framing, H3PlainRouter, H3Router, REQUEST, Routing};
 
 #[test]
 fn retains_used_authority() {
@@ -23,9 +23,7 @@ fn retains_used_authority() {
 
     assert_eq!(
         with.try_retained().expect("retained header"),
-        plain.try_retained().expect("retained header")
-            + Tag::PREFIX_LEN
-            + b"x".len(),
+        plain.try_retained().expect("retained header") + Tag::PREFIX_LEN + b"x".len(),
         "authority retention must cost exactly one tagged value and no raw field name",
     );
 }
@@ -35,32 +33,23 @@ fn decodes_huffman_plan() {
     let app = H3Router::new();
     let mut qpack = Encoder::new();
     qpack.set_encoding(Encoding::Huffman);
+    let [get, scheme, auth, path, name] = REQUEST;
     let wire = qpack
         .try_frame(
             Id::ZERO,
             [
-                const { Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/json"))) },
-                const { Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))) },
-                const { Entry::pseudo(Pseudo::Authority, literal!(Value::try_bytes(b"x"))) },
-                const { Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))) },
+                path,
+                scheme,
+                auth,
+                get,
                 const {
                     Entry::new(
                         literal!(field::Lower::try_bytes(b"x-ignored")),
                         literal!(Value::try_bytes(b"discarded huffman value")),
                     )
                 },
-                const {
-                    Entry::new(
-                        literal!(field::Lower::try_bytes(b"x-name")),
-                        literal!(Value::try_bytes(b"alice")),
-                    )
-                },
-                const {
-                    Entry::new(
-                        literal!(field::Lower::try_bytes(b"content-length")),
-                        literal!(Value::try_bytes(b"0")),
-                    )
-                },
+                name,
+                Entry::fixed_len::<0>(),
             ],
         )
         .expect("Huffman request");
@@ -79,28 +68,24 @@ fn decodes_huffman_plan() {
 fn rejects_malformed_fields() {
     let app = H3Router::new();
     let mut qpack = Encoder::new();
+    let [get, scheme, _, path, name] = REQUEST;
     let fields = [
-        const { Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))) },
-        const { Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))) },
+        get,
+        scheme,
         const {
             Entry::pseudo(
                 Pseudo::Authority,
                 literal!(Value::try_bytes(b"origin.example")),
             )
         },
-        const { Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/json"))) },
+        path,
         const {
             Entry::new(
                 literal!(field::Lower::try_bytes(b"host")),
                 literal!(Value::try_bytes(b"other.example")),
             )
         },
-        const {
-            Entry::new(
-                literal!(field::Lower::try_bytes(b"x-name")),
-                literal!(Value::try_bytes(b"alice")),
-            )
-        },
+        name,
     ];
     let mut server = app.try_conn().expect("H3 connection");
     for (id, fields) in [

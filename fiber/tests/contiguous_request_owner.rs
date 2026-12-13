@@ -1,10 +1,9 @@
 use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
-use sark_core::body::flow::{self, raw::Buffer};
 pub mod common;
 
 use common::route::chunked::apps::{SegmentedReq, WholeReq};
-use dope::core::driver::{self, schedule::ready::task::owner, settings};
+use dope::core::driver::{self, schedule::ready::node::owner, settings};
 use dope_test::alloc::Tracker;
 use o3::{
     buffer::{Residency as _, resident, segments, storage},
@@ -12,12 +11,13 @@ use o3::{
 };
 use sark_core::{
     body::{
-        admit::{Finished, Length, Plan, Retention},
+        admit::{Length, Plan, Retention},
+        flow::{Buffer, Codec, Flushed, Ingress},
         ingress,
     },
     route::Own,
 };
-use sark_h1::{View, wire};
+use sark_h1::{View, wire::read::Chunked};
 use sark_http::{
     h1::chunk::Limit,
     request::{Fields, Seq},
@@ -52,70 +52,45 @@ fn bounded_owner_transfer() {
             tail.extend_from_slice(&packed[..len - 1]);
             tail.extend_from_slice(b"\r\n0\r\n\r\n");
             let (outcome, activity) = Tracker::activity(|| {
-                let mut storage = MaybeUninit::uninit();
                 let id = ids.try_next().expect("request identity");
                 let fields = <WholeReq<'static> as Own<'_>>::fields(headers.into(), id)
                     .expect("request fields");
                 let mut pages = MaybeUninit::uninit();
-                let mut decoder = wire::raw::Chunked::default();
+                let mut decoder = Chunked::default();
                 let mut ranges = ingress::Ranges::default();
                 let mut scan = <Whole<'_> as Buffer<'_>>::Scan::default();
                 let limits = Limit::with_body(len);
-                // SAFETY: vacant pages and ranges belong to this request.
-                let (first, mut ingress) = unsafe {
-                    decoder.decode::<Whole<'_>>(
+                let (first, mut ingress) = decoder
+                    .decode::<Whole<'_>, _>(
                         View::Borrowed(b"1\r\na\r\n"),
                         0,
                         &limits,
                         &mut scan,
-                        &mut pages,
+                        slot::Vacant::new(&mut pages),
                         &mut ranges,
                     )
-                }
-                .expect("partial chunk input");
+                    .expect("partial chunk input");
                 assert!(first.is_none());
-                // SAFETY: resume preserves the original pages/ranges association.
-                unsafe {
-                    decoder.resume::<Whole<'_>>(
-                        &tail,
-                        &limits,
-                        &mut scan,
-                        ingress.get_mut(),
-                        &mut ranges,
-                    )
-                }
-                .expect("chunk suffix")
-                .expect("complete chunk input");
-                let bytes = flow::raw::Ingress::<'_, Whole<'_>>::retained_len(ingress.get_mut());
+                decoder
+                    .resume::<Whole<'_>>(&tail, &limits, &mut scan, ingress.get_mut(), &mut ranges)
+                    .expect("chunk suffix")
+                    .expect("complete chunk input");
+                let bytes = ingress.retained_len();
                 let track = Plan::new(Retention::Retained, len, Length::Unknown)
                     .try_admit(len, bytes)
                     .expect("body admission");
-                // SAFETY: the completed parser retains the original pages/ranges pair.
-                unsafe {
-                    flow::raw::Ingress::<'_, Whole<'_>>::flush(ingress.get_mut(), &mut ranges)
-                }
-                .expect("packed page");
-                // SAFETY: this exact owner was completed and flushed above.
-                let input =
-                    unsafe { flow::raw::Ingress::<'_, Whole<'_>>::into_body(ingress, track, scan) }
-                        .map_err(|error| error.into_parts().1)
-                        .expect("packed body");
+                let flushed =
+                    Flushed::try_new::<Whole<'_>>(ingress, &mut ranges).expect("packed page");
+                let input = Ingress::<Whole<'_>>::into_body(flushed, track, scan)
+                    .map_err(Rejected::discard)
+                    .expect("packed body");
                 let retained = input.retained();
                 assert_eq!((retained.bytes(), retained.chunks().into_raw()), (len, 2));
-                let (result, allocs) = Tracker::count(|| {
-                    flow::raw::Receiver::<
-                        Whole<'_>,
-                        (),
-                        (),
-                        Finished,
-                        <Whole<'_> as Buffer<'_>>::Parts,
-                    >::buffered(slot::Vacant::new(&mut storage), id, input)
-                });
+                let (result, allocs) = Tracker::count(|| Whole::try_load(id, input));
                 assert_eq!(allocs, 0);
                 let mut body = result.expect("body transfer");
                 assert_eq!(body.len(), retained.bytes());
-                let (mut step, allocs) =
-                    Tracker::count(|| body.get_mut().poll(NonZero::<usize>::MIN));
+                let (mut step, allocs) = Tracker::count(|| body.poll(NonZero::<usize>::MIN));
                 assert_eq!(allocs, usize::from(len < ingress::PAGE_BYTES));
                 assert_eq!(step.is_pending(), len < ingress::PAGE_BYTES);
                 if cancel {
@@ -128,7 +103,7 @@ fn bounded_owner_transfer() {
                         Poll::Pending => {
                             polls += 1;
                             assert!(polls <= 8, "bounded body must complete");
-                            step = body.get_mut().poll(NonZero::<usize>::MIN);
+                            step = body.poll(NonZero::<usize>::MIN);
                         }
                         Poll::Ready(Ok(part)) => {
                             let request =
@@ -146,36 +121,47 @@ fn bounded_owner_transfer() {
             assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
         }
 
-        for cancel in [false, true] {
+        for (whole, cancel) in [(false, false), (false, true), (true, false)] {
             let (_, activity) = Tracker::activity(|| {
                 let owner = storage::Shared::try_copy(SINGLE).expect("body owner");
                 let pointer = owner.as_ref().as_ptr();
-                let mut storage = MaybeUninit::uninit();
                 let id = ids.try_next().expect("request identity");
-                let fields =
-                    <SegmentedReq<'static> as Own<'_>>::fields((), id).expect("request fields");
                 let len = SINGLE.len();
                 let source =
                     segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(owner))
                         .expect("nonempty body");
                 let input = Plan::new(Retention::Retained, len, Length::Known(len))
                     .try_admit(len, len)
-                    .expect("body admission")
+                    .expect("body admission");
+                if whole {
+                    let fields = <WholeReq<'static> as Own<'_>>::fields(headers.into(), id)
+                        .expect("request fields");
+                    let input = input
+                        .try_body::<Whole<'_>, _, _>(source)
+                        .map_err(Rejected::discard)
+                        .expect("admitted body");
+                    let mut body = Whole::try_load(id, input).expect("single owner transfer");
+                    let (step, allocs) = Tracker::count(|| body.poll(NonZero::<usize>::MIN));
+                    let Poll::Ready(Ok(part)) = step else {
+                        panic!("single owner transfer")
+                    };
+                    assert_eq!(allocs, 0);
+                    let request = <WholeReq<'static> as Own<'_>>::finish(fields, body, part, id);
+                    assert_eq!(request.payload.as_slice().as_ptr(), pointer);
+                    return;
+                }
+                let fields =
+                    <SegmentedReq<'static> as Own<'_>>::fields((), id).expect("request fields");
+                let input = input
                     .try_body::<Segmented<'_>, _, _>(source)
                     .map_err(Rejected::discard)
                     .expect("admitted body");
-                let mut body =
-                    flow::raw::Receiver::<Segmented<'_>, (), (), Finished, ()>::buffered(
-                        slot::Vacant::new(&mut storage),
-                        id,
-                        input,
-                    )
-                    .expect("body transfer");
+                let mut body = Segmented::try_load(id, input).expect("body transfer");
                 if cancel {
                     drop(body);
                     return;
                 }
-                let (step, allocs) = Tracker::count(|| body.get_mut().poll(NonZero::<usize>::MIN));
+                let (step, allocs) = Tracker::count(|| body.poll(NonZero::<usize>::MIN));
                 assert!(matches!(step, Poll::Ready(Ok(()))));
                 assert_eq!(allocs, 0);
                 let request = <SegmentedReq<'static> as Own<'_>>::finish(fields, body, (), id);
@@ -188,40 +174,6 @@ fn bounded_owner_transfer() {
             });
             assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
         }
-
-        let owner = storage::Shared::try_copy(SINGLE).expect("single owner");
-        let pointer = owner.as_ref().as_ptr();
-        let mut storage = MaybeUninit::uninit();
-        let id = ids.try_next().expect("request identity");
-        let fields =
-            <WholeReq<'static> as Own<'_>>::fields(headers.into(), id).expect("request fields");
-        let len = SINGLE.len();
-        let source = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(owner))
-            .expect("nonempty body");
-        let input = Plan::new(Retention::Retained, len, Length::Known(len))
-            .try_admit(len, len)
-            .expect("body admission")
-            .try_body::<Whole<'_>, _, _>(source)
-            .map_err(Rejected::discard)
-            .expect("admitted body");
-        let mut body = flow::raw::Receiver::<
-            Whole<'_>,
-            (),
-            (),
-            Finished,
-            <Whole<'_> as Buffer<'_>>::Parts,
-        >::buffered(slot::Vacant::new(&mut storage), id, input)
-        .expect("single owner transfer");
-        let (step, allocs) = Tracker::count(|| body.get_mut().poll(NonZero::<usize>::MIN));
-        let part = match step {
-            Poll::Ready(output) => Some(output),
-            Poll::Pending => None,
-        }
-        .expect("single owner needs no copy")
-        .expect("single owner conversion");
-        assert_eq!(allocs, 0);
-        let request = <WholeReq<'static> as Own<'_>>::finish(fields, body, part, id);
-        assert_eq!(request.payload.as_slice().as_ptr(), pointer);
     })
     .expect("native lifecycle");
     assert!(

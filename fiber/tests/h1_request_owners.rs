@@ -3,9 +3,9 @@ pub mod common;
 use std::{thread, time::Duration};
 
 use common::{
-    h1::retained::{Echo, EchoDispatch, NESTED, Post},
+    h1::retained::{Echo, EchoDispatch, NESTED},
     route::body::retained,
-    route::chunked::peer::Peer,
+    route::chunked::{peer::Peer, wire::Request},
     server::{MAX_CONNECTIONS, Plan, Retained},
 };
 
@@ -26,27 +26,17 @@ fn pipeline_keeps_bytes() {
 
         let req1 = b"GET http://origin.example/users/USER-REQ1/teams/TEAM-REQ1?q=kept HTTP/1.1\r\nHost: ignored.example\r\nx-echo-marker: MARKER-REQ1-VALUE\r\n\r\n";
         let req2 = b"GET /users/USER-REQ2/teams/TEAM-REQ2 HTTP/1.1\r\nHost: yyyyyyyyyyyyyyyyyyyyyyyy\r\nx-echo-marker: ZZZZZZZZZZZZZZZZZZZZZZZZ\r\n\r\n";
-        let mut batch = Vec::new();
-        batch.extend_from_slice(req1);
-        batch.extend_from_slice(req2);
+        let batch = [req1.as_slice(), req2.as_slice()].concat();
         peer.socket
             .write_all(&batch)
             .expect("connected test socket accepts both pipelined requests");
 
-        let resp1 = peer.try_text().expect("HTTP response");
-        let resp2 = peer.try_text().expect("HTTP response");
-
-        assert_eq!(resp1.0, 200, "resp1 body: {:?}", resp1.1);
-        assert_eq!(
-            resp1.1,
+        for expected in [
             "team=TEAM-REQ1 user=USER-REQ1 marker=MARKER-REQ1-VALUE authority=origin.example",
-            "first response did not echo the original request bytes (use-after-free?)"
-        );
-        assert_eq!(resp2.0, 200, "resp2 body: {:?}", resp2.1);
-        assert_eq!(
-            resp2.1,
-            "team=TEAM-REQ2 user=USER-REQ2 marker=ZZZZZZZZZZZZZZZZZZZZZZZZ authority=yyyyyyyyyyyyyyyyyyyyyyyy"
-        );
+            "team=TEAM-REQ2 user=USER-REQ2 marker=ZZZZZZZZZZZZZZZZZZZZZZZZ authority=yyyyyyyyyyyyyyyyyyyyyyyy",
+        ] {
+            peer.try_ok(expected.as_bytes()).expect("retained request parts");
+        }
     }
     ).expect("retained server");
 }
@@ -101,24 +91,47 @@ fn retains_request_parts() {
 
 #[test]
 fn body_transfer() {
-    let (pair, plan) = Plan::isolated().expect("isolated listener");
-    pair.run(
-        |context, listener| {
-            Retained::default().serve::<EchoDispatch>(plan, context, listener, MAX_CONNECTIONS)
-        },
-        |bind| {
-            let payload = vec![b'x'; 16 * 1024];
-            let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
-            peer.socket
-                .write_all(&Post::retained(&payload).wire())
-                .expect("write retained body request");
-
-            let (status, body) = peer.try_text().expect("HTTP response");
-            assert_eq!(status, 200);
-            assert_eq!(body.as_bytes(), payload);
-        },
-    )
-    .expect("retained server");
+    let raw: &[u8] = &[b'x'; 16 * 1024];
+    let plain = br#"{"value":"owner-backed-json"}"#;
+    let bytes = [(
+        "/retained/id?q=query",
+        "Host: x\r\nx-echo-marker: marker\r\n",
+        raw,
+        raw,
+    )];
+    let json = [
+        (
+            "/retained-json",
+            "Host: x\r\n",
+            plain.as_slice(),
+            b"owner-backed-json".as_slice(),
+        ),
+        (
+            "/retained-json/nested",
+            "Host: x\r\n",
+            NESTED,
+            b"first-owner",
+        ),
+    ];
+    for requests in [bytes.as_slice(), json.as_slice()] {
+        let (pair, plan) = Plan::isolated().expect("isolated listener");
+        pair.run(
+            |context, listener| {
+                Retained::default().serve::<EchoDispatch>(plan, context, listener, MAX_CONNECTIONS)
+            },
+            |bind| {
+                let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
+                for &(path, fields, body, _) in requests {
+                    let wire = Request::new(path).with_fields(fields, body);
+                    peer.socket.write_all(&wire).expect("retained body");
+                }
+                for &(_, _, _, expected) in requests {
+                    peer.try_ok(expected).expect("retained bytes");
+                }
+            },
+        )
+        .expect("retained server");
+    }
 }
 
 #[test]
@@ -151,31 +164,4 @@ fn listener_admission() {
         }
     }
     ).expect("retained server");
-}
-
-#[test]
-fn json_transfer() {
-    let (pair, plan) = Plan::isolated().expect("isolated listener");
-    pair.run(
-        |context, listener| {
-            Retained::default().serve::<EchoDispatch>(plan, context, listener, MAX_CONNECTIONS)
-        },
-        |bind| {
-            let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
-            peer.socket
-                .write_all(&Post::new("/retained-json", br#"{"value":"owner-backed-json"}"#).wire())
-                .expect("write retained JSON request");
-            peer.socket
-                .write_all(&Post::new("/retained-json/nested", NESTED).wire())
-                .expect("write nested retained JSON request");
-
-            let (status, body) = peer.try_text().expect("HTTP response");
-            assert_eq!(status, 200);
-            assert_eq!(body, "owner-backed-json");
-            let (status, body) = peer.try_text().expect("HTTP response");
-            assert_eq!(status, 200);
-            assert_eq!(body, "first-owner");
-        },
-    )
-    .expect("retained server");
 }

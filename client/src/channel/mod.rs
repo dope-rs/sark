@@ -4,7 +4,7 @@ pub mod dynamic;
 mod protocol;
 pub(crate) use protocol::{Exchange, Protocol};
 
-use std::{cell::Cell, marker, mem::MaybeUninit, num, time};
+use std::{cell::Cell, marker::PhantomData, mem::MaybeUninit, num, time};
 
 use dope::core::client;
 use dope::core::driver;
@@ -19,10 +19,11 @@ use dope::manifold::network::wire;
 use dope::manifold::network::wire::{failure, terminal};
 use dope::manifold::service::bindings::failures::{end, start};
 use dope::net::link::egress;
-use dope_fiber::reply;
+use dope_fiber::reply::recv::groups;
 use o3::{
     base::cell::region,
     buffer::{resident, segments},
+    depot::arena::pool::{recycle::Store, shared::Resident},
     mem::slot,
 };
 use session::ingress;
@@ -60,18 +61,6 @@ impl Topology {
         self.target = target;
         self
     }
-
-    pub const fn lanes(self) -> usize {
-        self.lanes
-    }
-
-    pub const fn target(self) -> usize {
-        self.target
-    }
-
-    pub const fn timers(self) -> usize {
-        self.timers
-    }
 }
 
 impl Target {
@@ -102,18 +91,19 @@ pub struct Port<
     'd,
     ID: Identity = KeyTag<0>,
     W: wire::Spec + 'w = wire::Identity,
-    F: 'w = report::Never,
+    F = report::Never,
+    P: 'd = ((), ()),
 > where
-    F: report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
-    pub(super) protocol: Protocol<'d, ID, (), terminal::Error<'w, W>, F>,
+    pub(super) protocol: Protocol<'d, ID, PhantomData<P>, terminal::Error<'w, W>, F>,
     pub(super) exhausted: Cell<Option<Exhaustion>>,
     target: Target,
 }
 
-impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Port<'w, 'd, ID, W, F>
+impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F, P: 'd> Port<'w, 'd, ID, W, F, P>
 where
-    F: report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
     /// Binds this channel's protocol storage without an open-failure sink.
     pub fn bind(&self) -> (ingress::Plan<ingress::Local>, Connector<'_, ID, Self>)
@@ -133,13 +123,32 @@ where
     {
         (self.protocol.ingress, Connector::bind(self, open))
     }
+
+    pub fn capacity(&self) -> usize {
+        self.protocol.io.capacity().count().get()
+    }
+
+    /// Exact retained-egress limit validated with the request pool plan.
+    pub fn egress(&self) -> egress::Config {
+        self.protocol.io.config()
+    }
+
+    /// Reconstructs the validated connector plan for custom installers that
+    /// create discovery inside the driver's generative lifetime.
+    pub fn plan(
+        &self,
+        base: time::Duration,
+        max: time::Duration,
+    ) -> Result<plan::Plan<ID, { u32::MAX as usize }>, config::Error> {
+        self.target.plan::<ID>(self.egress(), base, max)
+    }
 }
 
-impl<'w, 'd, ID: Identity, W, F> end::Sink<'w, 'd, W, ID, failure::Possible>
-    for Port<'w, 'd, ID, W, F>
+impl<'w, 'd, ID: Identity, W, F, P: 'd> end::Sink<'w, 'd, W, ID, failure::Possible>
+    for Port<'w, 'd, ID, W, F, P>
 where
     W: wire::Spec<TerminalFailure = failure::Possible> + failure::Errors<failure::Terminal> + 'w,
-    F: report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
     fn fail(
         &self,
@@ -154,13 +163,13 @@ where
     }
 }
 
-impl<'life, 'w: 'life, 'd: 'life, ID: Identity + 'life, W: wire::Spec + 'w, F: 'w>
-    client::Provider<'d> for &'life Port<'w, 'd, ID, W, F>
+impl<'life, 'w: 'life, 'd: 'life, ID: Identity + 'life, W: wire::Spec + 'w, F: 'life, P: 'd>
+    client::Provider<'d> for &'life Port<'w, 'd, ID, W, F, P>
 where
-    F: report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
     type Client<'app>
-        = Handle<'app, 'd, Self, Port<'w, 'd, ID, W, F>>
+        = Handle<'app, 'd, Self, Port<'w, 'd, ID, W, F, P>>
     where
         Self: 'app,
         'd: 'app;
@@ -196,13 +205,8 @@ where
             timers: topology.timers,
             target,
             plan,
-            wire: marker::PhantomData,
+            wire: PhantomData,
         })
-    }
-
-    /// Exact number of physical connections requested by the connector plan.
-    pub const fn target(&self) -> usize {
-        self.target.0.get()
     }
 
     pub fn plan(
@@ -223,42 +227,43 @@ impl<ID: Identity, W: wire::Spec, F> settings::Resource for Plan<ID, W, F> {
     }
 }
 
-impl<'w, ID: Identity, W: wire::Spec + 'w, F: 'w> Port<'w, '_, ID, W, F>
-where
-    F: report::raw::Policy<terminal::Error<'w, W>> + report::Class,
-{
-    pub fn capacity(&self) -> usize {
-        self.protocol.io.capacity().count().get()
+impl<ID: Identity, W: wire::Spec<TerminalFailure = failure::Never>> Plan<ID, W> {
+    pub fn try_build<'p, 'w, 'd, P: 'd, N>(
+        self,
+        driver: &mut driver::Local<'d>,
+        place: &'p mut MaybeUninit<Port<'w, 'd, ID, W, report::Never, P>>,
+        seed: region::Seed<'d, P, N>,
+        domain: &'d mut resident::Domain,
+    ) -> Result<slot::Occupied<'p, Port<'w, 'd, ID, W, report::Never, P>>, creation::Error> {
+        self.install(driver, slot::Vacant::new(place), seed, domain, ())
     }
+}
 
-    /// Exact retained-egress limit validated with the request pool plan.
-    pub fn egress(&self) -> egress::Config {
-        self.protocol.io.config()
-    }
-
-    /// Reconstructs the validated connector plan for custom installers that
-    /// create discovery inside the driver's generative lifetime.
-    pub fn plan(
-        &self,
-        base: time::Duration,
-        max: time::Duration,
-    ) -> Result<plan::Plan<ID, { u32::MAX as usize }>, config::Error> {
-        self.target.plan::<ID>(self.egress(), base, max)
+impl<ID: Identity, W: wire::Spec> Plan<ID, W, report::Retain> {
+    pub fn try_build<'p, 'r, 'w: 'r, 'd, P: 'd, N>(
+        self,
+        driver: &mut driver::Local<'d>,
+        place: &'p mut MaybeUninit<Port<'w, 'd, ID, W, &'r report::Retain, P>>,
+        seed: region::Seed<'d, P, N>,
+        domain: &'d mut resident::Domain,
+        reports: &'r mut Option<Store<Resident<terminal::Error<'w, W>>>>,
+    ) -> Result<slot::Occupied<'p, Port<'w, 'd, ID, W, &'r report::Retain, P>>, creation::Error>
+    {
+        self.install(driver, slot::Vacant::new(place), seed, domain, reports)
     }
 }
 
 impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
-    pub fn try_build<'p, 'w, 'd, P, N>(
+    fn install<'p, 'w, 'd, P: 'd, N, R>(
         self,
         driver: &mut driver::Local<'d>,
-        place: &'p mut MaybeUninit<Port<'w, 'd, ID, W, F>>,
+        place: slot::Vacant<'p, Port<'w, 'd, ID, W, R, P>>,
         seed: region::Seed<'d, P, N>,
         domain: &'d mut resident::Domain,
-    ) -> Result<slot::Occupied<'p, Port<'w, 'd, ID, W, F>>, creation::Error>
+        reports: R::Storage,
+    ) -> Result<slot::Occupied<'p, Port<'w, 'd, ID, W, R, P>>, creation::Error>
     where
-        Self: 'w,
-        W: 'w,
-        F: report::raw::Policy<terminal::Error<'w, W>> + report::Class + 'w,
+        R: report::Policy<terminal::Error<'w, W>>,
     {
         let Self {
             timers,
@@ -276,19 +281,21 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
         } = plan;
         let egress = arena::Store::try_lanes(staging.retained(), staging.capacity())
             .map_err(creation::Error::Allocation)?;
-        let reports = F::try_pool(net.reports())?;
-        let replies = reply::raw::Storage::try_new(net.arena(), driver.regions().0.proof())
-            .and_then(reply::raw::Storage::try_arena)
+        let reports = R::try_pool(net.reports(), reports)?;
+        let (lanes, seed) = seed.split();
+        let (layout, rows) = groups::Scoped::plan(net.arena(), lanes);
+        let replies = layout
+            .try_arena(&driver.regions().1)
             .map_err(creation::Error::Allocation)?;
         let builder = &mut driver.storage();
         let segments = segments::raw::Header::try_new(config::Plan::SEGMENTS)
             .map_err(creation::Error::Allocation)?;
-        let net = net::Transport::try_new(net, timers, reports, builder, replies)?;
+        let net = net::Transport::try_new(net, timers, reports, builder, replies, rows)?;
         let decode = decode.try_build(builder, seed, domain)?;
         let io =
             port::Port::try_new(egress, builder.region()).map_err(creation::Error::Allocation)?;
         let requests = request::Request::try_new(requests).map_err(creation::Error::Exhausted)?;
-        Ok(slot::Vacant::new(place).insert(Port {
+        Ok(place.insert(Port {
             protocol: Protocol {
                 io,
                 codec,

@@ -1,26 +1,63 @@
-use dope_test::harness::signals::Gate;
-use sark_ws::client::{self, send::Sender};
+use dope_test::harness::signals::LocalGate;
+use sark_ws::{
+    client::{self, send::Sender},
+    inbound::Close,
+};
 
-pub struct Closing<'a> {
-    pub open: &'a dyn Fn(&mut Sender<'_, '_>),
-    pub close: &'a dyn Fn(client::Closed),
-    pub opened: &'a Gate,
-    pub closed: &'a Gate,
-    pub messages: &'a Gate,
+#[derive(Default)]
+pub enum Open<'a> {
+    #[default]
+    Wait,
+    Close(Close<'a>),
+    Fill(Close<'a>),
 }
 
-impl<'d> client::Egress<'d> for Closing<'_> {
+#[derive(Default)]
+pub struct Closing<'a> {
+    pub open: Open<'a>,
+    pub opened: LocalGate,
+    pub closed: LocalGate,
+    pub messages: LocalGate,
+}
+
+impl<'d> client::Egress<'d> for &Closing<'_> {
     fn open(&mut self, send: &mut Sender<'_, 'd>) {
-        (self.open)(send);
-        self.opened.hit();
+        match self.open {
+            Open::Wait => {}
+            Open::Close(close) => {
+                assert!(send.close(close).is_ok());
+                assert!(matches!(send.binary(b"late"), Err(client::Error::Closing)));
+            }
+            Open::Fill(close) => {
+                let error = loop {
+                    if let Err(error) = send.binary(b"x") {
+                        break error;
+                    }
+                };
+                assert!(matches!(error, client::Error::Admission(_)));
+                assert!(matches!(
+                    send.close(close),
+                    Err(client::Error::Admission(_))
+                ));
+            }
+        }
+        self.opened.handle().hit();
     }
 
     fn message(&mut self, _: client::Message<'_>) {
-        self.messages.hit();
+        self.messages.handle().hit();
     }
 
     fn close(&mut self, closed: client::Closed) {
-        (self.close)(closed);
-        self.closed.hit();
+        if !matches!(self.open, Open::Fill(_)) {
+            assert!(matches!(
+                closed,
+                client::Closed {
+                    reason: client::CloseReason::RemoteClose { code: None, .. },
+                    transmit: None,
+                }
+            ));
+        }
+        self.closed.handle().hit();
     }
 }

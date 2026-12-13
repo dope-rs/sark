@@ -2,7 +2,7 @@ use std::convert::Infallible;
 
 use crate::{Failure, Safety, exchange::timeout, reply};
 use dope::core::driver::schedule::clock::Check;
-use dope::core::executor::task::{Fiber, PollFn, context::Context, time::budget};
+use dope_fiber::task::{Fiber, PollFn, context::Context, time::budget};
 use reply::decode::Decoder;
 use sark_http::payload::compress::inflate::Checked;
 

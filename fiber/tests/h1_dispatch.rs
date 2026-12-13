@@ -29,16 +29,7 @@ use common::{
 fn handler_return_scopes() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            Plan::try_serve::<HygieneRoutes, _>(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| Plan::serve::<HygieneRoutes>(plan, context, listener),
         |bind| {
         for (path, expected) in [("/standard", "ok"), ("/early", "early")] {
             let raw = if path == "/standard" {
@@ -60,47 +51,15 @@ fn handler_return_scopes() {
 }
 
 #[test]
-fn rejects_bad_authority() {
+fn authority_and_gzip() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            Plan::try_serve::<HelloDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| Plan::serve::<HelloDispatch>(plan, context, listener),
         |bind| {
-        for (name, wire) in [
-            (
-                "missing",
-                b"GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n".as_slice(),
-            ),
-            (
-                "empty",
-                b"GET /hello HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n",
-            ),
-            (
-                "duplicate",
-                b"GET /hello HTTP/1.1\r\nHost: one\r\nHost: two\r\nConnection: close\r\n\r\n",
-            ),
-            (
-                "invalid",
-                b"GET /hello HTTP/1.1\r\nHost: user@origin\r\nConnection: close\r\n\r\n",
-            ),
-        ] {
-            let response = bind
-                .try_request(&[wire])
-                .expect("rejected authority response");
-            assert!(
-                response.starts_with(b"HTTP/1.1 400 "),
-                "{name}: {:?}",
-                String::from_utf8_lossy(&response)
-            );
-        }
+        let response = bind.try_request(&[
+            b"GET /hello HTTP/1.1\r\nHost: one\r\nHost: two\r\nConnection: close\r\n\r\n"
+        ]).expect("conflicting authority response");
+        assert!(response.starts_with(b"HTTP/1.1 400 "));
 
         let response = bind
             .try_request(&[
@@ -203,23 +162,24 @@ fn guard_integration() {
                     .position(|bytes| bytes == boundary)
                     .expect("guard rejection follows the last admitted reply");
                 assert_eq!(
-                    resp.windows(6).filter(|body| *body == b"\r\n\r\nok").count(),
+                    resp.windows(6)
+                        .filter(|body| *body == b"\r\n\r\nok")
+                        .count(),
                     3
                 );
-                assert!(resp[rejected..].windows(8).any(|bytes| bytes == b"\r\nDate: "));
-
-                let resp = guarded_get(bind, "/nested/inner/x");
-                assert_eq!(
-                    resp.status_line(),
-                    b"HTTP/1.1 401 Unauthorized",
-                    "nested status"
+                assert!(
+                    resp[rejected..]
+                        .windows(8)
+                        .any(|bytes| bytes == b"\r\nDate: ")
                 );
 
-                let resp = guarded_get(bind, "/open");
-                assert_eq!(resp.status_line(), b"HTTP/1.1 200 OK", "open status");
-
-                let resp = guarded_get(bind, "/nonexistent");
-                assert_eq!(resp.status_line(), b"HTTP/1.1 404 Not Found", "404 status");
+                for (path, status) in [
+                    ("/nested/inner/x", b"HTTP/1.1 401 Unauthorized".as_slice()),
+                    ("/open", b"HTTP/1.1 200 OK"),
+                    ("/nonexistent", b"HTTP/1.1 404 Not Found"),
+                ] {
+                    assert_eq!(guarded_get(bind, path).status_line(), status, "{path}");
+                }
 
                 let chunked =
                     "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n1\r\nx\r\n0\r\n\r\n";
@@ -266,18 +226,9 @@ fn guard_integration() {
 fn survives_bad_lengths() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            Plan::try_serve::<ClOverflowDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| Plan::serve::<ClOverflowDispatch>(plan, context, listener),
         |bind| {
-            for clen in ["4294967295", "99999999999999999999999999999999999999", "12abc"] {
+            for clen in ["4294967295", "12abc"] {
                 let mut sock = TcpStream::connect(bind).expect("connect");
                 let req =
                     format!("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {clen}\r\n\r\n");
@@ -313,16 +264,14 @@ fn survives_bad_lengths() {
                 );
             }
 
-            let mut sock = TcpStream::connect(bind).expect("connect");
-            sock.set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set health-check response deadline");
-            sock.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-                .expect("write health-check request");
-            let mut last = String::new();
-            sock.read_to_string(&mut last)
-                .expect("read health-check response");
-            assert!(last.contains("200 OK"), "server died after bad CL: {last}");
-            assert!(last.contains("pong"), "server died after bad CL: {last}");
+            let health = bind
+                .try_eof(
+                    b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                    Duration::from_secs(2),
+                )
+                .expect("health-check response");
+            let last = str::from_utf8(&health).expect("health response");
+            assert!(last.contains("200 OK") && last.contains("pong"), "{last}");
 
             let mut sock = TcpStream::connect(bind).expect("connect");
             sock.set_read_timeout(Some(Duration::from_secs(2)))

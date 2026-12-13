@@ -5,12 +5,10 @@ use std::{
 };
 
 use dope::{
-    core::{
-        executor::task::{self, context},
-        io::{fs, transfer},
-    },
+    core::io::{fs, transfer},
     manifold::file::read,
 };
+use dope_fiber::task::{self, context};
 use o3::buffer::{resident, storage, storage::Shared};
 use sark_http::{
     field,

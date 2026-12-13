@@ -3,7 +3,7 @@ use sark_ws::client::{self, Message, send::Sender};
 
 pub enum Event {
     Opened,
-    Message,
+    Message(bool),
     Closed(client::Closed),
     Dropped,
 }
@@ -11,7 +11,6 @@ pub enum Event {
 pub struct Borrowed<'a> {
     pub events: &'a Trace<Event, 4>,
     pub closed: &'a Gate,
-    pub message: &'a dyn Fn(Message<'_>),
 }
 
 impl<'d> client::Egress<'d> for Borrowed<'_> {
@@ -20,8 +19,8 @@ impl<'d> client::Egress<'d> for Borrowed<'_> {
     }
 
     fn message(&mut self, message: Message<'_>) {
-        (self.message)(message);
-        self.events.record(Event::Message);
+        self.events
+            .record(Event::Message(matches!(message, Message::Pong(b"loan"))));
     }
 
     fn close(&mut self, closed: client::Closed) {

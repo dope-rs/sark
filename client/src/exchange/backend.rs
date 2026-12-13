@@ -1,17 +1,19 @@
-use std::{convert, num::NonZero};
+use std::{convert, marker::PhantomData, task};
 
 use dope::core::driver;
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::clock::Check;
 use dope::core::driver::schedule::ready::wake::queue;
-use dope::core::executor::task::{self, context, time::budget};
 use dope::core::io::socket::option;
 use dope::manifold::client::attempt::{self, queue::mailbox};
 use dope::manifold::client::close;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::terminal;
 use dope::net::tcp;
-use o3::depot::{arena::slab::Vacancy, queue::resident::Fixed};
+use dope_fiber::task::{context, time::budget};
+use o3::base::cell::region;
+use o3::depot::{self, arena::slab::Vacancy, queue::resident::Fixed};
+use o3::mem;
 
 use crate::{
     Error, RequestError,
@@ -22,7 +24,7 @@ use crate::{
     config::report,
     conn::connect,
     exchange::{
-        Handle, Stream, capacity, net,
+        Delivery, Handle, Stream, capacity, net,
         request::{self, Encoded, Headers},
         response::phases,
     },
@@ -30,7 +32,7 @@ use crate::{
 
 pub(crate) enum Admit<S, D, R> {
     Stream(S),
-    Dial(D, Encoded),
+    Dial(D),
     Wait((R, Encoded)),
 }
 
@@ -53,7 +55,7 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
     type Stream: phases::Events<'d, Error = Self::Cause> + Unpin;
     type Route: Unpin + 'app;
     type Lanes: 'app;
-    type Connecting: task::Fiber<'d> + Unpin;
+    type Connecting: Unpin;
 
     fn exchange(self) -> &'app Exchange<'d>;
 
@@ -61,6 +63,7 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
         self,
         request: &request::Admitted<'_>,
         headers: Headers<'_>,
+        token: &mut region::Token<region::Identity<'d>>,
     ) -> PreparedFor<'app, 'd, Self>;
 
     fn admit(
@@ -79,25 +82,24 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
 
     fn cancel(self, entry: &mut queue::Registration<'app, 'd, Self::Lanes>);
 
-    fn cancel_dial(self, dial: Self::Connecting);
-
-    fn connect(
+    fn poll_dial(
         self,
-        outcome: <Self::Connecting as task::Fiber<'d>>::Output,
-        encoded: Encoded,
+        dial: &mut Self::Connecting,
         check: Check<'d, budget::Elapsed>,
         context: &mut context::Context<'_, 'd>,
-    ) -> Result<Self::Stream, Error<Self::Cause, Self::Mailbox>>;
+    ) -> task::Poll<Delivery<Self::Stream, Self::Cause, Self::Mailbox>>;
+
+    fn cancel_dial(self, dial: &mut Self::Connecting);
 }
 
-impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w> Backend<'app, 'd>
-    for Handle<'app, 'd, B, crate::channel::Port<'w, 'd, ID, W, F>>
+impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'app, P: 'd>
+    Backend<'app, 'd> for Handle<'app, 'd, B, crate::channel::Port<'w, 'd, ID, W, F, P>>
 where
-    F: report::raw::Policy<terminal::Error<'w, W>>,
+    F: report::Policy<terminal::Error<'w, W>>,
 {
     type Cause = F::Detail<'app>;
     type Mailbox = convert::Infallible;
-    type Stream = Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>;
+    type Stream = Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F, P>;
     type Route = ();
     type Lanes = Fixed<1>;
     type Connecting = convert::Infallible;
@@ -110,6 +112,7 @@ where
         self,
         request: &request::Admitted<'_>,
         headers: Headers<'_>,
+        _: &mut region::Token<region::Identity<'d>>,
     ) -> PreparedFor<'app, 'd, Self> {
         if !request.is_base() {
             return Err(Error::Request(RequestError::CrossOrigin));
@@ -129,7 +132,8 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Admitted<'app, 'd, Self> {
         let protocol = &self.port.protocol;
-        let Some(claim) = net::Claim::try_acquire(&protocol.transport, driver, (), &protocol.io)?
+        let Some(claim) =
+            net::Claim::try_acquire(&protocol.transport, driver, PhantomData, &protocol.io)?
         else {
             if protocol.transport.pool.len() == 0
                 && let Some(cause) = self.port.exhausted.get()
@@ -154,38 +158,46 @@ where
             .protocol
             .transport
             .waiters
-            .register((), entry, context)
+            .register(PhantomData, entry, context)
     }
 
-    fn connect(
+    fn poll_dial(
         self,
-        outcome: <Self::Connecting as task::Fiber<'d>>::Output,
-        _: Encoded,
+        dial: &mut Self::Connecting,
         _: Check<'d, budget::Elapsed>,
         _: &mut context::Context<'_, 'd>,
-    ) -> Result<Self::Stream, Error<Self::Cause, Self::Mailbox>> {
-        match outcome {}
+    ) -> task::Poll<Delivery<Self::Stream, Self::Cause, Self::Mailbox>> {
+        match *dial {}
     }
 
     fn cancel(self, entry: &mut queue::Registration<'app, 'd, Self::Lanes>) {
         self.port.protocol.transport.waiters.cancel(entry);
     }
 
-    fn cancel_dial(self, dial: Self::Connecting) {
-        match dial {}
+    fn cancel_dial(self, dial: &mut Self::Connecting) {
+        match *dial {}
     }
 }
 
-impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
-    for Handle<'app, 'd, B, dynamic::Port<'d, ID>>
+impl<'app, 'd: 'app, B: ?Sized, ID: Identity, P: 'd, N: 'd> Backend<'app, 'd>
+    for Handle<'app, 'd, B, dynamic::Port<'d, ID, P, N>>
 {
     type Cause = convert::Infallible;
     type Mailbox = mailbox::Error<'d, ID>;
-    type Stream = Stream<'app, 'd, B, ID>;
-    type Route = origin::Key<'app, ID>;
-    type Lanes = NonZero<usize>;
-    type Connecting =
-        mailbox::Lease<'app, 'd, tcp::Tcp, origin::Index<ID>, dynamic::Outcome<'d, ID>, ID>;
+    type Stream = Stream<'app, 'd, B, ID, convert::Infallible, report::Never, P>;
+    type Route = origin::Key<'app, 'd, (P, N)>;
+    type Lanes = depot::raw::Domain<'d, (P, N)>;
+    type Connecting = mem::raw::Storage<(
+        mailbox::Lease<
+            'app,
+            'd,
+            tcp::Tcp,
+            depot::raw::Published<'d, (P, N)>,
+            dynamic::Outcome<'d, ID>,
+            ID,
+        >,
+        Encoded,
+    )>;
 
     fn exchange(self) -> &'app Exchange<'d> {
         &self.port.protocol.exchange
@@ -195,13 +207,14 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
         self,
         request: &request::Admitted<'_>,
         headers: Headers<'_>,
+        token: &mut region::Token<region::Identity<'d>>,
     ) -> PreparedFor<'app, 'd, Self> {
         let protocol = &self.port.protocol;
         protocol
             .transport
             .pool
             .origins
-            .encode(&protocol.exchange.requests, request, headers)
+            .encode(&protocol.exchange.requests, request, headers, token)
             .map_err(Error::widen)
     }
 
@@ -236,7 +249,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
             origin.index(),
             attempt::StreamTarget::new(&origin.address(), option::Set::EMPTY),
         );
-        Ok(Admit::Dial(dial, encoded))
+        Ok(Admit::Dial(mem::raw::Storage::filled((dial, encoded), ())))
     }
 
     fn try_register(
@@ -252,19 +265,23 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
             .register(route.index(), entry, context)
     }
 
-    fn connect(
+    fn poll_dial(
         self,
-        outcome: <Self::Connecting as task::Fiber<'d>>::Output,
-        encoded: Encoded,
+        dial: &mut Self::Connecting,
         check: Check<'d, budget::Elapsed>,
         context: &mut context::Context<'_, 'd>,
-    ) -> Result<Self::Stream, Error<Self::Cause, Self::Mailbox>> {
-        let (outcome, attempt) = outcome;
+    ) -> task::Poll<Delivery<Self::Stream, Self::Cause, Self::Mailbox>> {
+        let Some(mut active) = dial.occupied() else {
+            return task::Poll::Pending;
+        };
+        let (outcome, attempt) = task::ready!(active.get_mut().0.poll(context.completion()));
+        let ((lease, encoded), _) = active.take();
+        drop(lease);
         let conn = match outcome {
             dynamic::Outcome::Connected(conn) => conn,
             dynamic::Outcome::Failed(error) => {
                 attempt.cancel();
-                return Err(Error::Connect(error.into()));
+                return task::Poll::Ready(Err(Error::Connect(error.into())));
             }
         };
         let protocol = &self.port.protocol;
@@ -272,7 +289,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
             Ok(claim) => claim.submit(&protocol.io, self.bound, encoded, check),
             Err(error) => Err(error),
         };
-        match result {
+        task::Poll::Ready(match result {
             Ok(stream) => {
                 attempt.commit();
                 Ok(stream)
@@ -287,16 +304,19 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
                 attempt.cancel();
                 Err(error.widen())
             }
-        }
+        })
     }
 
     fn cancel(self, entry: &mut queue::Registration<'app, 'd, Self::Lanes>) {
         self.port.protocol.transport.waiters.cancel(entry);
     }
 
-    fn cancel_dial(self, dial: Self::Connecting) {
-        if let mailbox::Cancellation::Settled(outcome) = dial.cancel() {
-            self.port.reclaim(outcome);
+    fn cancel_dial(self, dial: &mut Self::Connecting) {
+        if let Some(active) = dial.occupied() {
+            let ((lease, _encoded), _) = active.take();
+            if let mailbox::Cancellation::Settled(outcome) = lease.cancel() {
+                self.port.reclaim(outcome);
+            }
         }
     }
 }

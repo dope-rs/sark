@@ -1,19 +1,22 @@
+use crate::common::Yield;
+use dope_fiber::task::time::sleep::TimerExt as _;
 use o3::buffer::write::{self, Sink, consume};
-use std::{cell, convert, mem, ops::ControlFlow, rc, task::Poll, time::Duration};
+use o3::mem::Rejected;
+use std::{cell, convert, mem, num::NonZero, ops::ControlFlow, rc, task::Poll, time::Duration};
 
 use dope::core::driver::{
     schedule,
     schedule::{clock::timer::Timer, ready::wake},
     storage::{Claimless, Context, Create, Plan},
 };
-use dope::core::executor::task::{self, Fiber, PollFn, context::PollCall, time::sleep::Sleep};
+use dope_fiber::task::{Fiber, PollFn, time::sleep::Sleep};
 use dope_quic::{
     conn::{scope, stream::Error},
     errors::Code,
     stream::Recv,
     wire::stream::Id,
 };
-use dope_test::{fibers::Yield, harness::observe::VecCellExt as _};
+use dope_test::harness::observe::VecCellExt as _;
 use o3::alloc;
 use o3::buffer::{
     Residency,
@@ -22,6 +25,7 @@ use o3::buffer::{
 };
 use sark::{Guard, Head};
 use sark_core::{body, duplex};
+use sark_fiber::files::body::Body;
 use sark_h3::frame;
 use sark_http::{
     field, literal,
@@ -31,10 +35,10 @@ use sark_http::{
         response::{
             self, Encoded, Output,
             dispatch::{
-                Emit, Polled, Source, Stream, Transaction,
+                Emit, Polled, Stream, Transaction,
                 chunk::{self, Chunk},
             },
-            exact, headers, status,
+            encoded, exact, headers, status,
         },
     },
     request,
@@ -139,7 +143,7 @@ pub(crate) fn cancel_stream<'d, const DOMAIN: u8, B: Recv>(
 
 pub(crate) struct State<'d> {
     pub(crate) admitted: cell::Cell<usize>,
-    pub(crate) waiters: cell::Cell<Vec<wake::Waker<'d>>>,
+    pub(crate) waiters: cell::Cell<Vec<wake::Address<'d>>>,
     pub(crate) saved: cell::Cell<Option<request::Bytes<'d>>>,
     pub(crate) cancel_dropped: rc::Rc<cell::Cell<usize>>,
     pub(crate) errors: rc::Rc<Failures>,
@@ -172,7 +176,7 @@ impl State<'_> {
         &self,
         payload: &B,
     ) -> Result<[*const u8; 2], Fixed<'d>> {
-        if payload.count() != segments::Count::TWO {
+        if payload.count() != segments::Count::new(2) {
             return Err(self.fail(Failure::Counter(
                 Metric::Segments,
                 payload.count().into_raw() as usize,
@@ -307,10 +311,7 @@ pub(crate) async fn stream_h<'d>(
         Err(error) => return Stream::new(None).with_status(error.status),
     };
     let chunk = Chunk::try_new(payload.into_inner()).ok();
-    state
-        .stream
-        .resident
-        .set(chunk.as_ref().map_or(0, Residency::resident));
+    let mut resident = chunk.as_ref().map_or(0, Residency::resident);
     let kind = req.kind.as_slice();
     let extra = matches!(kind, b"two_park" | b"terminal" | b"eof");
     let chunks = chunk
@@ -320,16 +321,17 @@ pub(crate) async fn stream_h<'d>(
             let mut body = Vec::with_capacity(8192);
             body.resize(697, b'x');
             let body = storage::Shared::try_from(&mut body).map_err(StreamError::Allocation)?;
-            Chunk::try_new(storage::Shared::<resident::State<'_>>::from(body))
-                .map_err(StreamError::Empty)
+            let chunk = Chunk::try_new(storage::Shared::<resident::State<'_>>::from(body))
+                .map_err(StreamError::Empty)?;
+            resident += Residency::resident(&chunk);
+            Ok(chunk)
         }))
         .chain((kind == b"fail").then_some(Err(StreamError::Read("read-failed"))));
-    Stream::new(Some(
-        Chunks::new(chunks, Some(rc::Rc::clone(&state.stream)))
-            .park(matches!(kind, b"park" | b"two_park"))
-            .end_on_last(kind == b"terminal"),
-    ))
-    .with_status(if req.kind.as_slice() == b"info" {
+    let stream = Chunks::new(chunks, Some(rc::Rc::clone(&state.stream)))
+        .park(matches!(kind, b"park" | b"two_park"))
+        .end_on_last(kind == b"terminal");
+    state.stream.resident.set(resident);
+    Stream::new(Some(stream)).with_status(if req.kind.as_slice() == b"info" {
         status::Code::EARLY_HINTS
     } else {
         status::Code::OK
@@ -342,50 +344,26 @@ pub(crate) fn direct_stream<'d>(state: &State<'_>) -> Stream<Chunks<Chunk<'d>>> 
     Stream::new(Some(chunks.end_on_last(true)))
 }
 
-pub(crate) const RESIDENT: &[u8; 4097] = &[b'r'; 4097];
+pub(crate) const RESIDENT: &[u8; 67_294] = &[b'r'; 67_294];
 
-pub(crate) struct Resident<'d>(Option<Chunk<'d>>);
-pub(crate) struct Cached<'d>(Chunk<'d>);
+pub(crate) struct Cached;
 
-impl<'d> From<Chunk<'d>> for Resident<'d> {
-    fn from(body: Chunk<'d>) -> Self {
-        Self(Some(body))
-    }
-}
-
-impl Source for Resident<'_> {
-    fn length(&self) -> u64 {
-        RESIDENT.len() as u64
-    }
-}
-
-impl<'d> task::Stream<'d> for Resident<'d> {
-    type Item = Chunk<'d>;
-
-    fn is_final(&self) -> bool {
-        self.0.is_none()
-    }
-
-    fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(call.into_parts().0.get_mut().0.take())
-    }
-}
-
-impl<'req, 'd, D, R: Copy + 'd> Emit<'req, 'd, D, R> for Cached<'d> {
+impl<'req, 'd, D, R: Copy + 'd> Emit<'req, 'd, D, R> for Cached {
     type Kind = Polled<true>;
-    type Stream = Resident<'d>;
-    type Bound = bound::Unbounded;
+    type Stream = Body<'d, 'd>;
+    type Bound = bound::AtMost<0>;
 
     const BODY: Kind = Kind::Stream;
 
     fn consume<W: Transaction<'req, 'd, Self::Stream, R, Self::Kind>>(self, writer: W) -> W::Done {
-        writer.resident::<status::Code>(status::Code::OK, (), self.0)
+        writer.resident::<status::Code>(status::Code::OK, (), Chunk::from(RESIDENT))
     }
 }
 
 #[sark_fiber::handler]
-pub(crate) fn resident_h<'d>() -> Cached<'d> {
-    Cached(Chunk::from(RESIDENT))
+pub(crate) fn resident_h(state: &State<'_>) -> Cached {
+    state.stream.calls.set(state.stream.calls.get() + 1);
+    Cached
 }
 
 pub(crate) struct QpackFields(rc::Rc<Trace>);
@@ -442,12 +420,48 @@ pub(crate) async fn short_h(state: &State<'_>) -> Output<QpackFields, Short, Enc
     )
 }
 
+pub(crate) struct Broken;
+
+impl response::Encode for Broken {
+    fn encode<W: Sink<Error = consume::Error>>(self, out: &mut W) -> Result<(), consume::Error> {
+        out.write_pair(b"x", b"yzw")
+    }
+}
+
+impl encoded::Prepared for Broken {
+    const EXACT_MAX: Option<NonZero<usize>> = NonZero::new(2);
+
+    fn limit(&self) -> usize {
+        2
+    }
+
+    fn into_parts(self) -> (usize, impl response::Encode) {
+        (self.limit(), self)
+    }
+}
+
+impl exact::TryBody for Broken {
+    fn try_prepare(self) -> Result<impl encoded::Prepared, Rejected<Self, exact::Overflow>> {
+        Ok(self)
+    }
+}
+
+#[sark_fiber::handler]
+pub(crate) async fn broken_h(state: &State<'_>) -> Output<QpackFields, Broken, Encoded<true>> {
+    Output::new(
+        status::Code::OK,
+        QpackFields(rc::Rc::clone(&state.stream)),
+        Broken,
+    )
+}
+
 #[sark_fiber::handler]
 #[skip(date)]
 pub(crate) async fn qpack_h<'d>(
     req: BodyReq,
     state: &State<'_>,
 ) -> Stream<Chunks<Result<Chunk<'d>, StreamError<'d>>>, QpackFields> {
+    state.stream.calls.set(state.stream.calls.get() + 1);
     let headers = QpackFields::ready(state).await;
     let parts = Chunk::try_new(req.payload.into_inner())
         .ok()
@@ -462,6 +476,7 @@ pub(crate) async fn qpack_fixed_h<'d>(
     req: BodyReq,
     state: &State<'_>,
 ) -> Output<QpackFields, request::Bytes<'d>> {
+    state.stream.calls.set(state.stream.calls.get() + 1);
     Output::new(
         status::Code::OK,
         QpackFields::ready(state).await,
@@ -720,6 +735,7 @@ pub(crate) SrvApp: State<'_> => {
         POST "/async/json/nested" => async(capacity = 4, body = json) nested_json_h,
         POST "/async/quick" => async(capacity = 4, body = discarded) quick_h,
         POST "/async/short" => async(capacity = 1, body = discarded) short_h,
+        POST "/async/broken" => async(capacity = 1, body = discarded) broken_h,
         POST "/async/cancel" => async(capacity = 4, body = discarded) cancel_h,
         POST "/async/segmented" => async(capacity = 4, body = segmented) async_segmented_h,
         POST "/users/:user_id/teams/:team_id" => request(path) named_path_h,

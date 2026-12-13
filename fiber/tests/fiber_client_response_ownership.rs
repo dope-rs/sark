@@ -1,5 +1,6 @@
 use common::client::Shutdown;
 use common::client::runtime::peer;
+use dope_fiber::session::Drive as _;
 pub mod common;
 
 use common::client::{response::framing, runtime::pools};
@@ -36,19 +37,16 @@ fn scoped_keeps_backing() -> Result<(), peer::Run> {
                     app.wait().expect("fixed client readiness");
                     let result = app
                         .app
-                        .drive((),client.process(
-                            Method::GET,
-                            "/retained",
-                            &[],
-                            &[],
-                            |response, _, _| {
+                        .drive(
+                            (),
+                            client.process(Method::GET, "/retained", &[], &[], |response, _, _| {
                                 if work {
                                     Err(process::Error::Work(response))
                                 } else {
                                     Ok(response)
                                 }
-                            },
-                        ))
+                            }),
+                        )
                         .expect("drive processed request")
                         .expect("processed response");
                     let scoped = if work {
@@ -65,7 +63,7 @@ fn scoped_keeps_backing() -> Result<(), peer::Run> {
                     };
                     check_scope(
                         app.app
-                            .drive((),client.send(Method::GET, "/reuse", &[]))
+                            .drive((), client.send(Method::GET, "/reuse", &[]))
                             .expect("drive reuse")
                             .expect("reused response"),
                     );
@@ -100,20 +98,18 @@ fn check_scope(response: reply::Scoped<'_, '_>) {
 
 #[test]
 fn retains_scoped_fields() -> Result<(), peer::Run> {
-    use common::client::runtime::cases::{Flavor, Request};
+    use common::client::runtime::cases::Flavor;
 
-    for body in [b"".as_slice(), b"payload".as_slice()] {
-        let mut wire =
-            b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nX-Head: retained\r\n\r\n"
-                .to_vec();
-        if !body.is_empty() {
-            wire.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
-            wire.extend_from_slice(body);
-            wire.extend_from_slice(b"\r\n");
-        }
-        wire.extend_from_slice(b"0\r\nX-Tail: kept\r\n\r\n");
+    let head = b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nX-Head: retained\r\n\r\n";
+    let tail = b"0\r\nX-Tail: kept\r\n\r\n";
+    for (chunk, body) in [
+        (b"".as_slice(), b"".as_slice()),
+        (b"7\r\npayload\r\n", b"payload"),
+    ] {
+        let wire = [head.as_slice(), chunk, tail].concat();
         peer::Reply::Wire(&[], &wire).run(|addr| {
-            Request::get(Flavor::Fixed, addr, Config::new(addr.to_string()), "/")
+            Flavor::Fixed
+                .get(addr, "/")
                 .run(|result| {
                     let response = result.expect("scoped response");
                     assert_eq!(response.status(), status::Code::CREATED);

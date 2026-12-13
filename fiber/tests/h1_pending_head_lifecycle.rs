@@ -11,7 +11,7 @@ use std::{
 
 use common::{
     route::keep::events::REJECTED_REQUESTS,
-    server,
+    server::{self, peer::Endpoint as _},
 };
 use sark_http::h1::head::MAX_BYTES;
 
@@ -39,7 +39,7 @@ fn rejects_head_once() {
         (
             b"POST /missing HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: ".as_slice(),
             b"gzip, chunked\r\n\r\n".as_slice(),
-            b"400 ".as_slice(),
+            b"501 ".as_slice(),
         ),
         (COLD, fields[0].as_slice(), b"404 ".as_slice()),
         (COLD, fields[1].as_slice(), b"413 ".as_slice()),
@@ -57,7 +57,10 @@ fn rejects_head_once() {
             .expect("prepare listener");
             let (pairs, tail) = faults.as_chunks::<2>();
             assert!(!faults.is_empty(), "{faults:?}");
-            assert!(pairs.iter().all(|[first, second]| first == second), "{faults:?}");
+            assert!(
+                pairs.iter().all(|[first, second]| first == second),
+                "{faults:?}"
+            );
             assert!(tail.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
@@ -67,22 +70,12 @@ fn rejects_head_once() {
                 .map(|(prefix, suffix)| (prefix, suffix, b"400 ".as_slice()))
                 .chain(extra);
             for (prefix, suffix, status) in cases {
-                for split in [false, true] {
-                    let mut socket = TcpStream::connect(address).expect("connect");
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .expect("response deadline");
-                    if split {
-                        socket.write_all(prefix).expect("pending head");
-                        thread::sleep(Duration::from_millis(20));
-                        socket.write_all(suffix).expect("rejected continuation");
-                    } else {
-                        socket
-                            .write_all(&[prefix, suffix].concat())
-                            .expect("rejected request");
-                    }
-                    let mut response = Vec::new();
-                    socket.read_to_end(&mut response).expect("closed response");
+                let timeout = Duration::from_secs(2);
+                for response in [
+                    address.try_eof(&[prefix, suffix].concat(), timeout),
+                    address.try_delayed(&[prefix, suffix], timeout),
+                ] {
+                    let response = response.expect("closed response");
                     assert!(response.starts_with(b"HTTP/1.1 "));
                     assert_eq!(response.get(9..13), Some(status));
                 }
@@ -91,40 +84,24 @@ fn rejects_head_once() {
     )
     .expect("observed H1 pair");
 
-    let events: Vec<_> = events
-        .into_iter()
-        .filter(|event| {
-            matches!(
-                *event,
-                "exchange-opened"
-                    | "request-owner-scope-closed"
-                    | "terminal"
-                    | "exchange-retired"
-                    | "session-closed"
-            )
-        })
-        .collect();
-    let mut groups = events.split_inclusive(|event| *event == "session-closed");
+    let group = [
+        "exchange-opened",
+        "request-owner-scope-closed",
+        "terminal",
+        "exchange-retired",
+        "session-closed",
+    ];
+    let mut actual = events.into_iter().filter(|event| group.contains(event));
     for _ in 0..(REJECTED_REQUESTS.len() + extra.len()) * 2 {
-        assert_eq!(
-            groups.next(),
-            Some(
-                [
-                    "exchange-opened",
-                    "request-owner-scope-closed",
-                    "terminal",
-                    "exchange-retired",
-                    "session-closed",
-                ]
-                .as_slice()
-            ),
-        );
+        for expected in group {
+            assert_eq!(actual.next(), Some(expected));
+        }
     }
-    assert!(groups.next().is_none(), "unexpected request lifecycle");
+    assert_eq!(actual.next(), None);
 }
 
 #[test]
-fn closes_partial_head_at_eof() {
+fn partial_eof() {
     let (pair, plan) = server::Plan::isolated().expect("isolated listener");
     let mut events = Vec::new();
     pair.run(

@@ -8,11 +8,13 @@ use common::{
     support::{self, Mode},
 };
 
+const HELLO: (u16, &[u8]) = (200, b"hello");
+
 fn check_plain(bind: SocketAddr) -> Result<(), sockets::Error> {
     let mut client = sockets::Plain::connect(bind)?;
     for _ in 0..2 {
         client.request("/hello", bind)?;
-        assert_eq!(client.response()?.parts(), (200, b"hello".as_slice()));
+        assert_eq!(client.response()?.parts(), HELLO);
     }
     Ok(())
 }
@@ -22,24 +24,23 @@ fn check_tls(bind: SocketAddr) -> Result<(), sockets::Error> {
         bind,
         support::KEYS.try_client([]).expect("TLS client config"),
     )?;
-    let body = b"discard only decrypted bytes";
+    let body = "discard only decrypted bytes";
     let head = format!(
         "POST /hello HTTP/1.1\r\nHost: {bind}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     client.write(head.as_bytes())?;
-    assert_eq!(client.response()?.parts(), (200, b"hello".as_slice()));
-    let mut tail = body.to_vec();
-    tail.extend_from_slice(format!("GET /hello HTTP/1.1\r\nHost: {bind}\r\n\r\n").as_bytes());
-    client.write(&tail)?;
-    assert_eq!(client.response()?.parts(), (200, b"hello".as_slice()));
+    assert_eq!(client.response()?.parts(), HELLO);
+    let tail = format!("{body}GET /hello HTTP/1.1\r\nHost: {bind}\r\n\r\n");
+    client.write(tail.as_bytes())?;
+    assert_eq!(client.response()?.parts(), HELLO);
     let chunks = 128;
     let head = format!(
         "POST /hello HTTP/1.1\r\nHost: {bind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         sockets::UPLOAD_CHUNK.len() * chunks
     );
     client.write(head.as_bytes())?;
-    assert_eq!(client.response()?.parts(), (200, b"hello".as_slice()));
+    assert_eq!(client.response()?.parts(), HELLO);
     for _ in 0..chunks {
         client.write(&sockets::UPLOAD_CHUNK)?;
     }

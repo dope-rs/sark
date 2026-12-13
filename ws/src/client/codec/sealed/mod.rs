@@ -1,7 +1,8 @@
 use std::{mem, num::NonZero};
 
+use o3::buffer::{View, write::consume::scope};
 use sark_http::{
-    h1::head::{Limit, ParseError, response},
+    h1::head::{Limit, ParseError, response::Cursor},
     payload::response::{Method, status::Code},
 };
 
@@ -13,7 +14,7 @@ use crate::{
 mod parser;
 
 pub(super) struct Opening {
-    head: response::raw::State,
+    head: Cursor,
     fields: Result<Admission, upgrade::Error>,
     offset: u32,
 }
@@ -24,7 +25,7 @@ pub(super) fn start() -> Progress {
 
 fn after(offset: u32) -> Opening {
     Opening {
-        head: response::raw::State::new(
+        head: Cursor::new(
             Method::Other,
             Limit::RESPONSE.with_bytes(headers::MAX_BYTES - offset as usize),
         ),
@@ -36,14 +37,16 @@ fn after(offset: u32) -> Opening {
 type Accepted = (NonZero<u32>, [u8; 28]);
 
 fn read(open: &mut Opening, source: &[u8]) -> Result<Option<Accepted>, Fault> {
+    let source = View::new(source);
     loop {
-        // SAFETY: preceding complete heads bound the offset in this source.
-        let input = unsafe { source.get_unchecked(open.offset as usize..) };
-        // SAFETY: Storage pairs this head with the same append-only prefix
-        // and resets its progress before replacing or discarding input.
-        while let Some(field) = unsafe { open.head.read_from(input) }.map_err(Fault::Head)? {
+        let input = source
+            .try_get(open.offset as usize..source.len())
+            .map_err(scope::Error::Range)
+            .map_err(Fault::Input)?
+            .as_slice();
+        while let Some((name, value)) = open.head.read_from(input).map_err(Fault::Head)? {
             if let Ok(fields) = &mut open.fields
-                && let Err(error) = fields.push(field.name(), field.value())
+                && let Err(error) = fields.push(name, value)
             {
                 open.fields = Err(error);
             }

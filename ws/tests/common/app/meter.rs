@@ -1,4 +1,4 @@
-use std::{cell, rc, slice};
+use std::{cell, slice};
 
 use dope_test::alloc::Tracker;
 use sark_ws::client::{self, headers};
@@ -12,7 +12,7 @@ pub struct Usage {
 }
 
 pub struct Meter<'a> {
-    pub proof: rc::Rc<cell::Cell<Option<Usage>>>,
+    pub proof: &'a cell::Cell<Option<Usage>>,
     pub auth: headers::Field<&'a str, String>,
 }
 

@@ -7,7 +7,7 @@ use common::client::{
     retry::AGGRESSIVE,
     runtime::{cases::Request, peer},
 };
-use dope::core::executor::task::time::budget;
+use dope_fiber::task::time::budget;
 use dope_test::harness::peer::TcpAcceptor;
 use sark_client::config::{Config, Stage};
 use sark_client::{Error, Safety, exchange::timeout};

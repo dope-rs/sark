@@ -1,6 +1,5 @@
+use dope::core::executor::session::OBSERVE;
 use dope_test::harness::Executor;
-use dope::core::executor::{session::OBSERVE};
-use std::convert::Infallible;
 pub mod common;
 
 use std::{
@@ -16,7 +15,7 @@ use common::{
         chunked::{apps::ChunkedDispatch, peer::Peer},
         glue::{hello::HelloDispatch, timer::Chain},
     },
-    server::{self, MAX_CONNECTIONS, Plan, Retained, peer::Receive as _},
+    server::{MAX_CONNECTIONS, Plan, Retained, peer::Receive as _},
 };
 use dope::core;
 use dope::core::BranchError;
@@ -69,7 +68,7 @@ const HEAD_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[test]
 fn body_deadline() {
-    let pair = Pair::bind().expect("body deadline listener");
+    let pair = Pair::bind().expect("input deadline listener");
     let plan = Plan::new(pair.addr(), HEAD_TIMEOUT).build();
     pair.run(
         |context, listener| {
@@ -77,6 +76,10 @@ fn body_deadline() {
         },
         |address| {
             for (head, dribble) in [
+                (
+                    &b"GET /ping HTTP/1.1\r\nHost: local\r\nX-Drip: "[..],
+                    &b"x"[..],
+                ),
                 (
                     &b"POST /expect HTTP/1.1\r\nHost: local\r\nContent-Length: 4096\r\n\r\n"[..],
                     &b""[..],
@@ -91,11 +94,11 @@ fn body_deadline() {
                     &b"x"[..],
                 ),
             ] {
-                let socket = Peer::try_connect(address).expect("body peer").socket;
+                let socket = Peer::try_connect(address).expect("input peer").socket;
                 socket
                     .read_wait(Some(Duration::from_millis(50)))
                     .expect("dribble interval");
-                socket.write_all(head).expect("admit body");
+                socket.write_all(head).expect("start request");
                 let started = Instant::now();
                 loop {
                     assert!(
@@ -115,16 +118,16 @@ fn body_deadline() {
                                     {
                                         break;
                                     }
-                                    Err(error) => panic!("body dribble: {error:?}"),
+                                    Err(error) => panic!("input dribble: {error:?}"),
                                 }
                             }
                         }
-                        Err(error) => panic!("body deadline: {error:?}"),
+                        Err(error) => panic!("input deadline: {error:?}"),
                     }
                 }
                 assert!(
                     started.elapsed() >= HEAD_TIMEOUT / 2,
-                    "body rejected before its deadline"
+                    "input rejected before its deadline"
                 );
             }
 
@@ -173,16 +176,7 @@ fn head_deadline() {
     let plan = Plan::new(harness.addr(), HEAD_TIMEOUT).build();
     harness
         .run(
-            |context, listener| {
-                Plan::try_serve::<HelloDispatch, _>(
-                    plan.with_bound(listener),
-                    context,
-                    (),
-                    sark_fiber::Config::new(MAX_CONNECTIONS),
-                )
-                .expect("server claims and reclamation");
-                Ok::<(), Infallible>(())
-            },
+            |context, listener| Plan::serve::<HelloDispatch>(plan, context, listener),
             |bind| {
                 let mut stalled = TcpStream::connect(bind).expect("stalled peer");
                 stalled.set_read_timeout(Some(Duration::from_secs(5))).expect("read deadline");
@@ -225,7 +219,7 @@ fn timer_floor_covers_all() {
     harness
         .run(
             |context, listener| {
-                let server = server::Plan::new(bind, HEAD_TIMEOUT).build();
+                let server = Plan::new(bind, HEAD_TIMEOUT).build();
                 let baseline = Config::for_profile::<Throughput>();
                 let baseline = baseline.set_schedule(Schedule::fixed::<1024, 0>());
                 let plan = server.with_bound(listener);
@@ -274,31 +268,20 @@ fn timer_floor_covers_all() {
                 Ok::<_, BranchError<Error, Claim>>(())
             },
             |bind| {
-                let mut tracked = TcpStream::connect(bind).expect("connect tracked");
-                tracked
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("set timeout");
-                tracked
-                    .write_all(b"GET /hello HTTP/1.1\r\nHost: tracked\r\n")
-                    .expect("write tracked head");
+                let begin = |head: &[u8]| {
+                    let mut peer = TcpStream::connect(bind).expect("incomplete head peer");
+                    peer.set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("timeout");
+                    peer.write_all(head).expect("write incomplete head");
+                    peer
+                };
+                let tracked = begin(b"GET /hello HTTP/1.1\r\nHost: tracked\r\n");
                 thread::sleep(Duration::from_millis(50));
-
-                let mut second = TcpStream::connect(bind).expect("connect second");
-                second
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("set timeout");
-                second
-                    .write_all(b"GET /hello HTTP/1.1\r\nHost: second\r\n")
-                    .expect("write second head");
-
+                let second = begin(b"GET /hello HTTP/1.1\r\nHost: second\r\n");
                 let (reply_b, elapsed) = second.try_to_close().expect("second head retirement");
                 assert!(
-                    elapsed >= Duration::from_millis(300),
-                    "second connection closed before its deadline: {elapsed:?}"
-                );
-                assert!(
-                    elapsed < Duration::from_secs(2),
-                    "second connection was not deadline-tracked: {elapsed:?}"
+                    (Duration::from_millis(300)..Duration::from_secs(2)).contains(&elapsed),
+                    "second head retired at {elapsed:?}"
                 );
                 let (reply_a, _) = tracked.try_to_close().expect("tracked head retirement");
                 for reply in [reply_a, reply_b] {

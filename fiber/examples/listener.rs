@@ -1,14 +1,17 @@
-use std::{fmt, io, net::SocketAddr, time::Duration};
+use std::{cell::Cell, fmt, io, net::SocketAddr, time::Duration};
 
 use dope::{
     core::driver::route::{KeyTag, table::conn},
     core::executor::{self, Startup},
     manifold::app::receive,
 };
-use sark_fiber::{Config, Throughput, server::{Place, Serve}};
+use sark_fiber::{
+    Config, Throughput,
+    run::Log,
+    server::{Place, Serve},
+};
 use sark_h1::server::{listener, run};
 
-use crate::output::Output;
 use dope::core::BranchError;
 
 pub(super) const CONNECTIONS: usize = 1024;
@@ -32,13 +35,8 @@ where
     <C::Shutdown as Startup>::Error: fmt::Debug,
 {
     let mut place = Place::default();
-    let mut output = Output::default();
-    let result = place.run::<A, _, _, _>(
-        plan,
-        context,
-        (),
-        Config::new(tasks),
-        &mut output,
-    );
-    output.finish(result)
+    let errors = Cell::new(None);
+    let mut output = Log(&errors);
+    let result = place.run::<A, _, _, _>(plan, context, (), Config::new(tasks), &mut output);
+    output.resolve(result)
 }

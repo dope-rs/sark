@@ -1,39 +1,27 @@
-use std::{convert::Infallible, thread, time::Duration};
+use dope_fiber::session::Drive;
+use std::{convert::Infallible, fmt::Debug, thread, time::Duration};
 
-use common::client::Shutdown;
 use common::client::{
-    gzip,
+    Shutdown, gzip,
     runtime::{origins, peer, pools},
 };
-use dope::core::executor::task::time::budget::Elapsed;
+use dope_fiber::task::time::budget::Elapsed;
 use dope_test::harness::peer::AcceptScript;
 use peer::Response as _;
-use sark_client::{Error, Failure, Safety, conn, exchange::timeout::Phase, reply::decode::Policy};
 use sark_client::{
+    Error, Failure, Safety,
     config::{Config, Stage},
-    process::{self, Process as _},
+    conn,
+    exchange::timeout::Phase,
+    process::{self, Process},
+    reply::decode::Policy,
 };
 use sark_http::{method::Method, payload::compress::inflate};
 
 pub mod common;
 
-fn observe<E, M>(attempts: &mut [(u8, Safety, bool); 2]) -> impl FnMut(&Failure<E, M>) + '_ {
-    let mut index = 0;
-    move |failure| {
-        attempts[index] = (
-            failure.attempt(),
-            failure.safety(),
-            matches!(
-                failure.cause(),
-                Error::Transport(conn::Error::Classified(conn::Kind::RemoteEof))
-            ),
-        );
-        index += 1;
-    }
-}
-
 #[test]
-fn processing_bound() {
+fn processing_bound() -> Result<(), peer::Run> {
     let body = gzip::DECODED;
     let wire = "HTTP/1.1 200 OK".response(
         &[
@@ -44,91 +32,123 @@ fn processing_bound() {
         ],
         body,
     );
-    AcceptScript::with(
-        move |acceptor| peer::Conn::serve::<false, _>(acceptor, |stream, _| stream.write_all(&wire)),
-        |server| {
-            for (cap, work, elapsed) in [
-                (Some(Duration::from_millis(200)), true, Some(Elapsed::Limit)),
-                (Some(Duration::from_millis(200)), false, Some(Elapsed::Limit)),
-                (None, false, Some(Elapsed::Budget)),
-                (None, false, None),
-            ] {
-                let config = Config::new(server.addr().to_string())
-                    .decode(Policy::Strict)
-                    .timeout(Duration::from_secs(2));
-                let config = if let Some(cap) = cap {
-                    config.limit(Stage::Decode, cap)
-                } else {
-                    config
-                };
-                origins::Plan::new(config, 1, 1, 1)
-                    .expect("client plan")
-                    .enter((),
-|app| {
-                            let handle = app.handle;
-                            let result = app
-                                .app
-                                .drive((), handle.process(
-                                    Method::GET,
-                                    "/",
-                                    &[],
-                                    &[],
-                                    |response, check, attempt| {
-                                        assert_eq!(attempt.get(), 1);
-                                        assert_eq!(
-                                            response.contiguous(),
-                                            Some(b"decoded".as_slice())
-                                        );
-                                        if let Some(elapsed) = elapsed {
-                                            let observed = (0..300)
-                                                .find_map(|_| {
-                                                    thread::sleep(Duration::from_millis(10));
-                                                    check.check().err()
-                                                })
-                                                .expect("bounded callback deadline");
-                                            assert_eq!(observed, elapsed);
-                                        }
-                                        if work {
-                                            Err(process::Error::Work(response))
-                                        } else {
-                                            Ok(response)
-                                        }
-                                    },
-                                ))
-                                .expect("drive process");
-                            let mut held = if work || elapsed.is_none() {
-                                let result = result.expect("application result");
-                                Some(if work {
-                                    result.err().expect("retained work error")
+    peer::Reply::Wire(&[], &wire).run(|addr| {
+        for (work, elapsed) in [
+            (true, Some(Elapsed::Limit)),
+            (false, Some(Elapsed::Limit)),
+            (false, Some(Elapsed::Budget)),
+            (false, None),
+        ] {
+            let mut config = Config::new(addr.to_string())
+                .decode(Policy::Strict)
+                .timeout(Duration::from_secs(2));
+            if elapsed == Some(Elapsed::Limit) {
+                config = config.limit(Stage::Decode, Duration::from_millis(200));
+            }
+            origins::Plan::new(config, 1, 1, 1)
+                .expect("client plan")
+                .enter(
+                    (),
+                    |app| {
+                        let client = app.handle;
+                        let request = client.process(
+                            Method::GET,
+                            "/",
+                            &[],
+                            &[],
+                            |response, check, attempt| {
+                                assert_eq!(attempt.get(), 1);
+                                assert_eq!(response.contiguous(), Some(b"decoded".as_slice()));
+                                if let Some(expected) = elapsed {
+                                    let observed = (0..300).find_map(|_| {
+                                        thread::sleep(Duration::from_millis(10));
+                                        check.check().err()
+                                    });
+                                    assert_eq!(observed, Some(expected));
+                                }
+                                if work {
+                                    Err(process::Error::Work(response))
                                 } else {
-                                    result.ok().expect("retained successful value")
-                                })
-                            } else {
-                                let failure = result.err().expect("expired successful work");
+                                    Ok(response)
+                                }
+                            },
+                        );
+                        let result = app.app.drive((), request).expect("drive process");
+                        let mut held = match (result, work, elapsed) {
+                            (Ok(Err(value)), true, _) | (Ok(Ok(value)), false, None) => Some(value),
+                            (Err(failure), false, Some(bound)) => {
                                 assert_eq!(failure.safety(), Safety::PossiblyCommitted);
                                 assert_eq!(failure.attempt(), 1);
                                 assert!(matches!(failure.cause(), Error::Timeout(cause)
-                                if cause.phase() == Phase::Decode && Some(cause.elapsed()) == elapsed));
+                                    if cause.phase() == Phase::Decode && cause.elapsed() == bound));
                                 None
-                            };
-                            for _ in 0..2 {
-                                let next = app.app.drive((), handle.get("/reuse"))
-                                    .expect("drive reuse").expect("reused response");
-                                assert_eq!(next.contiguous(), Some(b"decoded".as_slice()));
-                                if let Some(response) = held.take() {
-                                    assert_eq!(response.contiguous(), Some(b"decoded".as_slice()));
-                                    assert_eq!(response.headers().get("x-origin"), Some(b"fixture".as_slice()));
-                                }
                             }
-                        },
-                        &mut Shutdown,
-                    )
-                    .expect("HTTP client execution");
-            }
-            server.stop().expect("peer thread").expect("stop peer");
+                            _ => unreachable!("process"),
+                        };
+                        for _ in 0..2 {
+                            let next = app
+                                .app
+                                .drive((), client.get("/reuse"))
+                                .expect("drive reuse")
+                                .expect("reused response");
+                            assert_eq!(next.contiguous(), Some(b"decoded".as_slice()));
+                            if let Some(response) = held.take() {
+                                assert_eq!(response.contiguous(), Some(b"decoded".as_slice()));
+                                let origin = response.headers().get("x-origin");
+                                assert_eq!(origin, Some(b"fixture".as_slice()));
+                            }
+                        }
+                    },
+                    &mut Shutdown,
+                )
+                .expect("HTTP client execution");
+        }
+    })
+}
+
+fn check_retry<'app, 'd: 'app, M: Debug>(
+    app: &mut impl Drive<'d>,
+    client: impl Process<'app, 'd, Error = Failure<Infallible, M>>,
+    elapsed: bool,
+) {
+    let mut seen = 0;
+    let request = client.observed(
+        Method::GET,
+        "/retry",
+        &[],
+        &[],
+        |failure| {
+            seen += 1;
+            assert_eq!(failure.attempt(), seen);
+            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+            assert!(matches!(
+                failure.cause(),
+                Error::Transport(conn::Error::Classified(conn::Kind::RemoteEof))
+            ));
         },
-    )
-    .expect("spawn peer");
+        |response, _, attempt| {
+            assert_eq!(attempt.get(), 3);
+            if elapsed {
+                return Err(process::Error::Elapsed(Elapsed::Limit));
+            }
+            Ok::<_, process::Error<Infallible>>((response, attempt))
+        },
+    );
+    let result = app.drive((), request).expect("drive retry");
+    assert_eq!(seen, 2);
+    if elapsed {
+        let failure = result.err().expect("expired recovered processing");
+        assert_eq!(failure.attempt(), 3);
+        assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+        assert!(matches!(failure.cause(), Error::Timeout(cause)
+            if cause.phase() == Phase::Decode && cause.elapsed() == Elapsed::Limit));
+    } else {
+        let (response, attempt) = result
+            .expect("recovered request")
+            .expect("processed response");
+        assert_eq!(attempt.get(), 3);
+        assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
+    }
 }
 
 #[test]
@@ -151,83 +171,27 @@ fn recovers_process_attempt() {
             },
             |server| {
                 let config = Config::new(server.addr().to_string()).timeout(Duration::from_secs(3));
-                let mut attempts = [(0, Safety::BeforeSubmit, false); 2];
                 if fixed {
                     pools::Plan::new(server.addr(), config, 1, 1)
                         .expect("fixed client plan")
-                        .enter((),
-|mut app| {
-                                let handle = app.handle;
+                        .enter(
+                            (),
+                            |mut app| {
                                 app.wait().expect("fixed client readiness");
-                                let (response, attempt) = app
-                                    .app
-                                    .drive((), handle.observed(
-                                        Method::GET,
-                                        "/retry",
-                                        &[],
-                                        &[],
-                                        observe(&mut attempts),
-                                        |response, _, attempt| {
-                                            Ok::<_, process::Error<Infallible>>((response, attempt))
-                                        },
-                                    ))
-                                    .expect("drive retry")
-                                    .expect("recovered request")
-                                    .expect("processed response");
-                                assert_eq!(attempt.get(), 3);
-                                assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
+                                check_retry(app.app, app.handle, elapsed);
                             },
                             &mut Shutdown,
                         )
-                        .expect("HTTP client execution");
                 } else {
                     origins::Plan::new(config, 1, 1, 1)
                         .expect("client plan")
-                        .enter((),
-|app| {
-                                let handle = app.handle;
-                                let result = app
-                                    .app
-                                    .drive((), handle.observed(
-                                        Method::GET,
-                                        "/retry",
-                                        &[],
-                                        &[],
-                                        observe(&mut attempts),
-                                        |response, _, attempt| {
-                                            assert_eq!(attempt.get(), 3);
-                                            if elapsed {
-                                                return Err(process::Error::Elapsed(Elapsed::Limit));
-                                            }
-                                            Ok::<_, process::Error<Infallible>>((response, attempt))
-                                        },
-                                    ))
-                                    .expect("drive retry");
-                                if elapsed {
-                                    let failure = result.err().expect("expired recovered processing");
-                                    assert_eq!(failure.attempt(), 3);
-                                    assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                                    assert!(matches!(failure.cause(), Error::Timeout(cause)
-                                        if cause.phase() == Phase::Decode && cause.elapsed() == Elapsed::Limit));
-                                } else {
-                                    let (response, attempt) = result
-                                        .expect("recovered request")
-                                        .expect("processed response");
-                                    assert_eq!(attempt.get(), 3);
-                                    assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
-                                }
-                            },
+                        .enter(
+                            (),
+                            |app| check_retry(app.app, app.handle, elapsed),
                             &mut Shutdown,
                         )
-                        .expect("HTTP client execution");
                 }
-                assert_eq!(
-                    attempts,
-                    [
-                        (1, Safety::PossiblyCommitted, true),
-                        (2, Safety::PossiblyCommitted, true),
-                    ]
-                );
+                .expect("HTTP client execution");
                 server
                     .stop()
                     .expect("peer thread")
@@ -292,17 +256,20 @@ fn pending_process_cancels() {
                             let mut retries = 0;
                             let Err(failure) = app
                                 .app
-                                .drive((), handle.observed(
-                                    Method::POST,
-                                    "/cancel",
-                                    &[],
-                                    &[],
-                                    |_| retries += 1,
-                                    |_, _, _| {
-                                        called = true;
-                                        Ok::<_, process::Error<Infallible>>(())
-                                    },
-                                ))
+                                .drive(
+                                    (),
+                                    handle.observed(
+                                        Method::POST,
+                                        "/cancel",
+                                        &[],
+                                        &[],
+                                        |_| retries += 1,
+                                        |_, _, _| {
+                                            called = true;
+                                            Ok::<_, process::Error<Infallible>>(())
+                                        },
+                                    ),
+                                )
                                 .expect("drive pending process")
                             else {
                                 unreachable!("timeout");
@@ -338,7 +305,7 @@ fn manual_completion_checks() {
     let total = Duration::from_millis(200);
     let offset = Duration::from_millis(1);
     let body = gzip::DECODED;
-    let wire = "HTTP/1.1 200 OK".response(
+    let mut wire = "HTTP/1.1 200 OK".response(
         &[
             ("Content-Encoding", "gzip"),
             ("Content-Length", &body.len().to_string()),
@@ -346,21 +313,20 @@ fn manual_completion_checks() {
         ],
         body,
     );
-    let mut broken = wire.clone();
-    let checksum = broken.len() - 8;
-    broken[checksum] ^= 1;
+    let checksum = wire.len() - 8;
     for corrupt in [false, true] {
-        let wire = wire.clone();
-        let broken = broken.clone();
         AcceptScript::with(
-            move |acceptor| {
+            |acceptor| {
                 let mut count = 0;
                 let result = peer::Conn::serve::<false, _>(acceptor, |stream, request| {
                     count += 1;
                     if count == 1 {
                         assert_eq!(request.target(), "/decode");
                         thread::sleep(total + offset);
-                        stream.write_all(if corrupt { &broken } else { &wire })
+                        wire[checksum] ^= u8::from(corrupt);
+                        let sent = stream.write_all(&wire);
+                        wire[checksum] ^= u8::from(corrupt);
+                        sent
                     } else {
                         assert_eq!(count, 2);
                         assert_eq!(request.target(), "/reuse");
@@ -377,8 +343,9 @@ fn manual_completion_checks() {
                 origins::Plan::new(config, 1, 1, 1)
                     .expect("client plan")
                     .enter_at(
+                        (),
                         offset,
-                        |app, start| {
+                        |app, (start, _)| {
                             let handle = app.handle;
                             let failure = app.app.drive(start, handle.get("/decode"))
                                 .expect("drive cached response")
