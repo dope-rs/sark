@@ -39,18 +39,6 @@ impl Snapshot {
         self
     }
 
-    pub const fn owner(mut self, bytes: usize, peak: usize, count: usize) -> Self {
-        self.values[4] = bytes;
-        self.values[5] = peak;
-        self.values[6] = count;
-        self.known = self
-            .known
-            .union(audit::Capability::REQUEST_OWNER_BYTES)
-            .union(audit::Capability::REQUEST_OWNER_PEAK_BYTES)
-            .union(audit::Capability::REQUEST_OWNERS);
-        self
-    }
-
     pub const fn task(mut self, budget: usize, live: usize, slots: usize) -> Self {
         self.values[7] = budget;
         self.values[8] = live;

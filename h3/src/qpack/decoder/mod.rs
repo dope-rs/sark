@@ -80,10 +80,6 @@ pub enum Error {
         maximum: usize,
     },
     LiteralEncoding,
-    LiteralDecodeInput {
-        expected: usize,
-        actual: usize,
-    },
     PoolExhausted(alloc::Exhausted),
     PoolEmpty,
 }
@@ -144,10 +140,6 @@ pub(crate) const FEEDBACK_CAPACITY: usize = state::CAPACITY;
 
 impl Decoder {
     pub(crate) const DEFAULT_FIELD_BLOCKS: usize = 1024;
-
-    pub fn try_new(limit: usize) -> Result<Self, qpack::Create> {
-        Self::try_dynamic(limit, 0)
-    }
 
     pub fn try_dynamic(limit: usize, max: usize) -> Result<Self, qpack::Create> {
         use qpack::{Create, Storage};

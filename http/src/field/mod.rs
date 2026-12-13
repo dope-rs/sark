@@ -160,8 +160,13 @@ pub trait Sink<'field, Scope: Copy = ()>: Sized {
 /// Borrows and synchronously emits one semantic field plan.
 pub trait Source<Scope: Copy = ()> {
     const GROUP: Option<&'static Group<'static>> = None;
+    const RESPONSE: Option<(Entry<'static>, &'static Group<'static>)> = None;
     const SECTION_SIZE: Option<usize> = None;
     const EXACT_SECTION: Option<ListSize<Self, Scope>> = None;
+
+    fn dates(&self) -> usize {
+        0
+    }
 
     fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error>;
 }
@@ -216,6 +221,10 @@ impl<F, S: status::Constant> Constant for Response<F, PhantomData<fn() -> S>> {
 }
 
 impl<F: Source<Application>, S: status::Constant> Source for Response<F, PhantomData<fn() -> S>> {
+    const RESPONSE: Option<(Entry<'static>, &'static Group<'static>)> = match F::GROUP {
+        Some(fields) => Some((Self::ENTRY, fields)),
+        None => None,
+    };
     const SECTION_SIZE: Option<usize> = Self::SIZE;
     const EXACT_SECTION: Option<ListSize<Self, ()>> = Self::EXACT;
 
@@ -248,11 +257,16 @@ impl<T: storage::Bytes> Encode for Value<T> {
 
 impl<Scope: Copy, S: Source<Scope> + ?Sized> Source<Scope> for &S {
     const GROUP: Option<&'static Group<'static>> = S::GROUP;
+    const RESPONSE: Option<(Entry<'static>, &'static Group<'static>)> = S::RESPONSE;
     const SECTION_SIZE: Option<usize> = S::SECTION_SIZE;
     const EXACT_SECTION: Option<ListSize<Self, Scope>> = match S::EXACT_SECTION {
         Some(section) => ListSize::measured(Some(section.size())),
         None => None,
     };
+
+    fn dates(&self) -> usize {
+        (**self).dates()
+    }
 
     fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
         (**self).emit(sink)
@@ -440,10 +454,6 @@ impl<'a, Scope> Entry<'a, Scope> {
 
     pub const fn value(self) -> Value<&'a [u8]> {
         Value(self.0.value)
-    }
-
-    pub const fn indexing(self) -> Indexing {
-        self.0.indexing
     }
 
     pub const fn as_record(&self) -> record::Entry<'a> {

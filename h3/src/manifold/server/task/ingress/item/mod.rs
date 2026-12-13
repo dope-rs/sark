@@ -8,16 +8,12 @@ use conn::{
 };
 use dope::core::driver::schedule::{clock, ready};
 use dope_quic::{conn, errors::Code, stream};
-use o3::depot::arena::slab::key;
 use requests::Identity;
 use requests::exchange::Stop;
-use sark_core::{
-    deadline::control,
-    life::{
-        Mode as _,
-        Outcome::{Cancelled, Rejected},
-        session::report::{Report, Scope},
-    },
+use sark_core::life::{
+    Mode as _,
+    Outcome::{Cancelled, Rejected},
+    session::report::{Report, Scope},
 };
 use session::{Drive, egress::Work};
 
@@ -92,7 +88,7 @@ where
         error: event::Rejection,
     ) {
         self.state.requests.account.enter(|entries, mut ledger| {
-            let Some(selected) = entries.resolve(owner, false) else {
+            let Some((selected, _)) = entries.resolve(owner, false) else {
                 failure::unbound(self.life, self.conn, owner);
                 return;
             };
@@ -126,7 +122,6 @@ where
                 Rejected,
                 &mut head::bind::<X, ID, _>(
                     &mut self.state.h3,
-                    &mut self.state.deadline,
                     &self.state.clock,
                     self.life,
                     self.conn,
@@ -161,9 +156,9 @@ where
         };
         let span = Id::new(self.handle, stream);
         let stopped = self.state.requests.account.enter(|entries, mut ledger| {
-            let selected = match entries.resolve(Some(owner), false) {
-                Some(entry) => entry,
-                None => {
+            let selected = match entries.pick(owner.id()) {
+                ControlFlow::Break(entry) => entry,
+                ControlFlow::Continue(pending) => {
                     let eof = match self.conn.registry().try_recv_eof(handle) {
                         Ok(eof) => eof,
                         Err(error) => {
@@ -180,8 +175,8 @@ where
                         failure::release(self.conn, handle);
                         return None;
                     }
-                    let fresh = match entries.reserve(owner.id()) {
-                        Ok(row) => row,
+                    let fresh = match pending {
+                        Ok(free) => free.insert(None),
                         Err(error) => {
                             session::reject_fresh(
                                 &mut self.state.h3,
@@ -216,8 +211,8 @@ where
                 span,
             ) {
                 Ok((stop, removed)) => Some((id, stop, removed)),
-                Err(error) => {
-                    manifold::close_connection_scoped(self.conn, error.code());
+                Err(code) => {
+                    manifold::close_connection_scoped(self.conn, code);
                     None
                 }
             }
@@ -241,23 +236,15 @@ where
             manifold::close_connection_scoped(self.conn, error.code());
             return;
         }
-        if let Err(code) = self.state.finish(
-            self.conn,
-            (id, removed),
-            self.life,
-            span,
-            Cancelled,
-            self.now,
-        ) {
+        if let Err(code) = self
+            .state
+            .finish(self.conn, (id, removed), self.life, span, Cancelled)
+        {
             manifold::close_connection_scoped(self.conn, code);
         }
     }
 
-    pub(in crate::manifold::server) fn drive<E>(&mut self, lifetime: &L, parent: ready::Target<'d>)
-    where
-        X: Plan<'d, ID, Timers = E>,
-        E: control::State<'d, key::Handle<requests::Tag>, Due: Into<control::Due<X::Key>>>,
-    {
+    pub(in crate::manifold::server) fn drive(&mut self, lifetime: &L, parent: ready::Target<'d>) {
         use crate::manifold::server::rotation::State;
 
         let state = &mut *self.state;

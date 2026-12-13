@@ -19,7 +19,7 @@ use sark_core::{
     body::credit,
     deadline::control::Transitions,
     life::{self, Mode as _, exchange},
-    manifold::{schedule::Occupied, server::drain::Events, stream::Boundary},
+    manifold::{schedule::seat::Occupied, server::drain::Events, stream::Boundary},
 };
 use sark_http::{
     field::metadata::section::{rules, state::decode::Head},
@@ -27,13 +27,13 @@ use sark_http::{
 };
 use std::{convert::Infallible, ops::ControlFlow};
 
-pub trait Stream<'d, F: rules::Policy>: Sized {
-    fn data(self, conn: &mut Connection<'d, F>, data: event::DataPayload<'d>, boundary: Boundary);
-    fn trailers(self, conn: &mut Connection<'d, F>, head: Head<F, ()>, boundary: Boundary);
-    fn reset(self, conn: &mut Connection<'d, F>);
+pub trait Stream<'d, F: rules::Policy, E: event::Evidence>: Sized {
+    fn data(self, conn: &mut Connection<'d, F, E>, data: event::DataPayload<'d>, end: Boundary);
+    fn trailers(self, conn: &mut Connection<'d, F, E>, head: Head<F, ()>, end: Boundary);
+    fn reset(self, conn: &mut Connection<'d, F, E>);
 }
 
-impl<'d, F: rules::Policy> Stream<'d, F> for Infallible {
+impl<'d, F: rules::Policy> Stream<'d, F, event::Retirement> for Infallible {
     fn data(self, _: &mut Connection<'d, F>, _: event::DataPayload<'d>, _: Boundary) {
         match self {}
     }
@@ -197,7 +197,7 @@ where
 {
     type Error: From<conn::Error>;
     type Open: Default;
-    type Stream<'a>: Stream<'d, X::Fields>
+    type Stream<'a>: Stream<'d, X::Fields, X::Evidence>
     where
         Self: 'a;
 

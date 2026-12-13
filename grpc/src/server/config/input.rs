@@ -13,8 +13,6 @@ const DEFAULT_BYTES: usize = 64 << 20;
 pub struct Input {
     messages: capacity::Count,
     segments: NonZero<u32>,
-    stream_bytes: usize,
-    bytes: usize,
     stream_wire: usize,
     wire: usize,
 }
@@ -23,8 +21,6 @@ impl Input {
     pub(super) const DEFAULT: Self = Self {
         messages: capacity::Count::new(8192),
         segments: NonZero::<u32>::MIN.saturating_add(16_383),
-        stream_bytes: DEFAULT_STREAM_BYTES,
-        bytes: DEFAULT_BYTES,
         stream_wire: DEFAULT_STREAM_BYTES + 8192 * message::HEADER_LEN,
         wire: DEFAULT_BYTES + 8192 * message::HEADER_LEN,
     };
@@ -44,8 +40,6 @@ impl Input {
         Ok(Self {
             messages,
             segments,
-            stream_bytes: stream,
-            bytes,
             stream_wire: framed,
             wire,
         })
@@ -57,14 +51,6 @@ impl Input {
 
     pub const fn segments(&self) -> usize {
         self.segments.get() as usize
-    }
-
-    pub const fn stream_bytes(&self) -> usize {
-        self.stream_bytes
-    }
-
-    pub const fn bytes(&self) -> usize {
-        self.bytes
     }
 
     pub const fn stream_wire(self) -> usize {

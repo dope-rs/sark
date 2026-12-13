@@ -56,6 +56,15 @@ impl<S: buffer::raw::Source> Prefix<S> {
         usize::from(self.first.get())
     }
 
+    fn bind(self, end: u32, mark: Option<NonZero<u32>>, version: Version) -> Option<Request<S>> {
+        let parts = Parts {
+            route: None,
+            version,
+            matched: Some(self.method),
+        };
+        request::bind(self.source, self.first.into(), end, mark, parts).ok()
+    }
+
     pub fn delimiter(self, path: Literal<'_>) -> Result<Delimiter<S>, Self> {
         let Some(rest) = self.target().strip_prefix(path.0) else {
             return Err(self);
@@ -86,15 +95,7 @@ impl<S: buffer::raw::Source> Spaced<S> {
         let end = u32::try_from(end).ok()?;
         let suffix = prefix.source.as_ref().get(end as usize..)?.first_chunk()?;
         let version = request::version(suffix)?;
-        request::bind(
-            prefix.source,
-            prefix.first.into(),
-            end,
-            None,
-            version,
-            Some(prefix.method),
-        )
-        .ok()
+        prefix.bind(end, None, version)
     }
 }
 
@@ -111,17 +112,9 @@ impl<S: buffer::raw::Source> Queried<S> {
         }
         let rest = entries.finish().ok()?;
         let scan = path::Plan::new(target.len() - rest.len(), Some(from));
-        let (whole, plan) = target::Target::origin(scan, start).ok()?;
+        let (end, mark) = target::Target::origin(scan, start).ok()?;
         let version = request::version(rest.first_chunk()?)?;
-        request::bind(
-            prefix.source,
-            prefix.first.into(),
-            whole.end() as u32,
-            plan,
-            version,
-            Some(prefix.method),
-        )
-        .ok()
+        prefix.bind(end, mark, version)
     }
 }
 
@@ -227,13 +220,16 @@ pub trait Data: Borrow<Columns> {
 
     fn plan(&self) -> target::Target {
         let line = self.borrow();
-        let Some(route) = line.route else {
-            return target::Target::from_parts(self.target_span(), None);
-        };
-        let query = line.mark().map(|start| {
+        let mark = line.mark();
+        let query = mark.map(|start| {
             span::Span::from_start(line.stop() - start.get()).shifted_to(start.saturating_add(1))
         });
-        route.target(query)
+        if let Some(route) = line.route {
+            return route.target(query);
+        }
+        let first = span::Start(line.first());
+        let end = mark.map_or(line.stop(), |at| first.offset().max(at.get() - 1));
+        target::Target::from_parts(first.to(end), query)
     }
 
     fn version(&self) -> Version {

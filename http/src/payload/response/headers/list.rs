@@ -34,14 +34,6 @@ impl<'field, N> List<'field, N> {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     pub fn iter(&self) -> slice::Iter<'_, Field<'field, N>> {
         self.entries.iter()
     }

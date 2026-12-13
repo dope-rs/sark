@@ -62,18 +62,6 @@ impl<S: Scanner> Buffer<S> {
         self.state = State::Partial(S::EMPTY);
     }
 
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        &self.bytes
-    }
-
     pub fn copy_prefix(&mut self, prefix: Prefix<'_, S>) -> Result<(), alloc::Error> {
         self.replace(prefix.span, State::Partial(prefix.scan))
     }
@@ -147,14 +135,6 @@ pub struct Writer<'a, S: Scanner> {
 }
 
 impl<S: Scanner> Writer<'_, S> {
-    pub fn len(&self) -> usize {
-        self.buffer.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.buffer.is_empty()
-    }
-
     pub const fn is_retained(&self) -> bool {
         self.retained
     }
@@ -172,7 +152,7 @@ impl<S: Scanner> Writer<'_, S> {
             self.retained = false;
             return Ok(None);
         };
-        let extra = end - self.buffer.len();
+        let extra = end - self.buffer.bytes.len();
         if extra == 0 {
             return Ok(None);
         }
@@ -192,7 +172,7 @@ impl<S: Scanner> Sink for Writer<'_, S> {
     type Error = alloc::Error;
 
     fn write_byte(&mut self, byte: u8) -> Result<(), Self::Error> {
-        let end = self.buffer.len().checked_add(1);
+        let end = self.buffer.bytes.len().checked_add(1);
         if let Some(mut scan) = self.reserve(end)? {
             self.buffer.bytes.push(byte);
             scan.extend([&byte]);
@@ -202,7 +182,7 @@ impl<S: Scanner> Sink for Writer<'_, S> {
     }
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        let end = self.buffer.len().checked_add(bytes.len());
+        let end = self.buffer.bytes.len().checked_add(bytes.len());
         if let Some(mut scan) = self.reserve(end)? {
             self.buffer.append(bytes, &mut scan);
             self.buffer.state = State::Partial(scan);
@@ -213,7 +193,9 @@ impl<S: Scanner> Sink for Writer<'_, S> {
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
         let end = slices
             .iter()
-            .try_fold(self.buffer.len(), |len, bytes| len.checked_add(bytes.len()));
+            .try_fold(self.buffer.bytes.len(), |len, bytes| {
+                len.checked_add(bytes.len())
+            });
         if let Some(mut scan) = self.reserve(end)? {
             for bytes in slices {
                 self.buffer.append(bytes, &mut scan);

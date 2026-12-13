@@ -15,7 +15,7 @@ impl Deadline {
     where
         S: control::State<'d, crate::Key, Due: Into<Infallible>>,
     {
-        match mode.poll_due() {
+        match mode.poll_expiry() {
             deadline::Poll::Idle => Self::Ready,
             deadline::Poll::Renewed => Self::Wake,
             deadline::Poll::Expired(due) => match Into::<Infallible>::into(due) {},

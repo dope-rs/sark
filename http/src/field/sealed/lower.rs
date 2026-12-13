@@ -21,13 +21,6 @@ impl<T: Copy, Scope> Clone for Lower<T, Scope> {
     }
 }
 
-impl<T: storage::Bytes> Lower<T> {
-    pub fn new(name: T) -> Result<Self, Error> {
-        Lower::try_bytes(name.as_bytes())?;
-        Ok(Self::admitted(name))
-    }
-}
-
 impl<T: storage::Bytes, Scope> Lower<T, Scope> {
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
@@ -41,12 +34,6 @@ impl<T: storage::Bytes, Scope> Lower<T, Scope> {
 impl<T, Scope> Lower<T, Scope> {
     pub(in crate::field) const fn admitted(owner: T) -> Self {
         Self(owner, PhantomData)
-    }
-}
-
-impl<T> Lower<T> {
-    pub fn into_inner(self) -> T {
-        self.0
     }
 }
 
@@ -90,12 +77,6 @@ impl<'a, Scope> Lower<&'a [u8], Scope> {
     }
 }
 
-impl<'a> Lower<Cow<'a, [u8]>> {
-    pub const fn borrowed(name: Lower<&'a [u8]>) -> Self {
-        Self::admitted(Cow::Borrowed(name.0))
-    }
-}
-
 impl<'a> TryFrom<Name<&'a str>> for Lower<Cow<'a, [u8]>> {
     type Error = alloc::Exhausted;
 
@@ -108,10 +89,6 @@ impl<'a> TryFrom<Name<&'a str>> for Lower<Cow<'a, [u8]>> {
             alloc::Global.try_lower_u8(bytes)?,
         )))
     }
-}
-
-impl<Scope> Lower<Cow<'_, str>, Scope> {
-    pub const CONTENT_TYPE: Self = Self::admitted(Cow::Borrowed(known::CONTENT_TYPE));
 }
 
 impl Lower<Cow<'_, [u8]>> {

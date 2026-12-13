@@ -37,8 +37,8 @@ pub(in crate::client::manifold) struct State<'d, ID: Identity> {
 }
 
 impl<'d, ID: Identity> State<'d, ID> {
-    pub(in crate::client::manifold) const fn limits(&self) -> config::Limits {
-        self.protocol.limits
+    pub(in crate::client::manifold) const fn limits(&self) -> &config::Limits {
+        &self.protocol.limits
     }
 
     pub(in crate::client::manifold) fn new(
@@ -46,10 +46,10 @@ impl<'d, ID: Identity> State<'d, ID> {
         layout: pool::Layout,
     ) -> Result<Self, settings::Error> {
         Ok(Self {
-            protocol,
             phase: Phase::new(),
             prefixes: pool::Pool::try_from(layout).map_err(settings::Error::Prefixes)?,
-            input: Assembler::try_new(protocol.limits).map_err(settings::Error::Ingress)?,
+            input: Assembler::try_new(&protocol.limits).map_err(settings::Error::Ingress)?,
+            protocol,
         })
     }
 
@@ -61,7 +61,7 @@ impl<'d, ID: Identity> State<'d, ID> {
         budget: resident::Budget<'d, ID::Path>,
     ) -> Result<(), close::Reason> {
         self.phase
-            .connect(lifetime, ready, self.protocol, seed, budget)
+            .connect(lifetime, ready, &self.protocol, seed, budget)
     }
 
     pub(in crate::client::manifold) fn drain(

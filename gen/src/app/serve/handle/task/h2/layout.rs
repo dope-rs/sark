@@ -51,6 +51,22 @@ pub(super) fn incoming_definition(
             });
         }
     }
+    for (case, route) in input.routes.iter().enumerate() {
+        if route.done.is_some() || route.item.entry.mode.is_upgrade() {
+            continue;
+        }
+        let (open, head) = (&route.open, &route.head);
+        let opening = quote!(#h2::server::response::opening);
+        let data = quote!(#opening::Duplex<#head, #h2::conn::event::Buf<'d>>);
+        markers.extend(quote! {
+            impl #decl #opening::Opening<#data, #case> for #ty #preds {
+                fn into_open(self) -> #data {
+                    let Self::#open(#value) = self else { ::core::unreachable!("phase") };
+                    #value
+                }
+            }
+        });
+    }
     let fixed = input.routes.iter().filter_map(|route| {
         let (name, reply, case) = route.fixed.as_ref()?;
         let output = quote!(#core::manifold::task::Head<#case, #reply, #http::request::Id<'d>>);
@@ -198,7 +214,7 @@ fn reset_definition(paths: &Paths, spec: &spec::Spec, input: &Input<'_>) -> Toke
             #conn: &mut #h2::conn::machine::Connection<'d,#http::field::metadata::block::Plan,#fields,
                 #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,#http::field::metadata::section::rules::RejectPush,#evidence>,
             #owner: #owner_t, #key: #key_ty, #mode: &mut #mode_t, #code: #h2::frame::numbers::ErrorCode,
-        ) -> Result<(), #h2::server::payload::Error>
+        ) -> Result<(), #core::body::credit::Error>
         where #fields: #http::field::metadata::section::rules::Policy,
             #evidence: #h2::conn::event::Evidence,
             #mode_t: #core::life::Mode<#owner_t,#key_ty>,
@@ -216,12 +232,9 @@ fn reset_definition(paths: &Paths, spec: &spec::Spec, input: &Input<'_>) -> Toke
                 #duplex
                 #(Self::#charged(#value) => #value.release().try_abandon(
                     #ledger, &mut #mode.body(#core::life::exchange::Id::new(#owner, #key)),
-                ),)*
-                _ => {
-                    ::core::mem::drop(#row);
-                    Ok(())
-                }
-            }.map_err(#core::body::Error::Credit).map_err(#h2::server::payload::Error::Body)?;
+                )?,)*
+                _ => ::core::mem::drop(#row),
+            }
             #release(#conn.egress(), ((), None), #tail, false);
             Ok(())
         }

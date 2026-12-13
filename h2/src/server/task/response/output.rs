@@ -280,7 +280,7 @@ impl<'row, 'd, I: run::Incoming<'d>> Output<'row, 'd, I, WORK_LANES, Vacant, tru
             turn.clock,
             turn.now.into(),
         );
-        let (prepared, _) =
+        let (prepared, stored) =
             match <Reply as Emit<'d, 'd, Route, Infallible>>::consume(value, encoder) {
                 Ok(Ok(parts)) => parts,
                 Ok(Err((writer, error))) => {
@@ -291,8 +291,8 @@ impl<'row, 'd, I: run::Incoming<'d>> Output<'row, 'd, I, WORK_LANES, Vacant, tru
                         _,
                         _,
                         Infallible,
-                        WORK_LANES,
-                        Vacant,
+                        _,
+                        _,
                         false,
                         true,
                     >(
@@ -305,18 +305,16 @@ impl<'row, 'd, I: run::Incoming<'d>> Output<'row, 'd, I, WORK_LANES, Vacant, tru
                 }
                 Err(error) => {
                     drop(output);
-                    let code = error.code();
-                    respond(turn.mode, call, &error, turn.report);
+                    let code = run::failure(turn, call, &error);
                     reject::close::<_, _, true>(carrier, call, code, turn.mode);
                     return ControlTurn::idle();
                 }
             };
-        write::commit::<_, event::Retirement, _, _, _, _, WORK_LANES, Vacant, false, true>(
+        write::commit::<_, event::Retirement, _, _, _, _, WORK_LANES, true>(
             output,
             prepared,
-            None,
+            stored,
             turn.exchange(call),
-            life::Outcome::Completed,
         )
     }
 }

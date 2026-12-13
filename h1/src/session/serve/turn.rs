@@ -120,6 +120,7 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
     >(
         self,
         parsed: serve::Parsed<
+            '_,
             O,
             <R::Request as request::Fields>::RawHeaders,
             <R::Request as Schema>::RawParams,
@@ -163,7 +164,7 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         let serve::Parsed {
             origin,
             end,
-            mut fields,
+            fields,
             params,
             layout,
         } = parsed;

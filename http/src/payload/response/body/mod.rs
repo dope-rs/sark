@@ -49,8 +49,14 @@ pub trait Body<'d, Ranges: Copy + 'd = ()>: Sized + Sealed {
     #[doc(hidden)]
     fn try_inline<L: BorrowMut<usize>>(
         self,
-        _: &mut write::raw::Slice<'_, L>,
+        out: &mut write::raw::Slice<'_, L>,
     ) -> Result<ControlFlow<usize, Self::Prepared>, owned::Error> {
+        if Self::COPY_INLINE
+            && let Some(bytes) = self.as_slice()
+            && out.write_slice(bytes).is_ok()
+        {
+            return Ok(ControlFlow::Break(bytes.len()));
+        }
         <Self as Body<'d, Ranges>>::try_prepare(self).map(ControlFlow::Continue)
     }
 
@@ -216,17 +222,6 @@ impl<'d, Ranges: Copy + 'd> Body<'d, Ranges> for &mut &[u8] {
             .map_err(storage::BuildError::from)
             .map_err(owned::Error::Build)
     }
-
-    fn try_inline<L: BorrowMut<usize>>(
-        self,
-        out: &mut write::raw::Slice<'_, L>,
-    ) -> Result<ControlFlow<usize, Self::Prepared>, owned::Error> {
-        let bytes = *self;
-        if out.write_slice(bytes).is_ok() {
-            return Ok(ControlFlow::Break(bytes.len()));
-        }
-        <Self as Body<'d, Ranges>>::try_prepare(self).map(ControlFlow::Continue)
-    }
 }
 
 impl<'d, Ranges: Copy + 'd, N: buffer::raw::Length> Body<'d, Ranges>
@@ -254,18 +249,6 @@ impl<'d, Ranges: Copy + 'd, N: buffer::raw::Length> Body<'d, Ranges>
         hold::raw::Set::try_copy(self)
             .map_err(storage::BuildError::from)
             .map_err(owned::Error::Build)
-    }
-
-    fn try_inline<L: BorrowMut<usize>>(
-        self,
-        out: &mut write::raw::Slice<'_, L>,
-    ) -> Result<ControlFlow<usize, Self::Prepared>, owned::Error> {
-        if let Some(bytes) = self.contiguous()
-            && out.write_slice(bytes).is_ok()
-        {
-            return Ok(ControlFlow::Break(bytes.len()));
-        }
-        <Self as Body<'d, Ranges>>::try_prepare(self).map(ControlFlow::Continue)
     }
 }
 

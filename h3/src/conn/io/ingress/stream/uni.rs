@@ -214,19 +214,10 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
     }
 
     let held = barrier || recv.wait.is_some();
-    let resume = if matches!(resume, Resume::Ready) && !held && matches!(boundary, Boundary::More) {
-        Resume::Ready
-    } else {
-        Resume::Idle
-    };
+    let (resume, status) = super::settle(held, boundary, resume);
     parts.release(id, released, resume)?;
-    if !held && matches!(boundary, Boundary::End) {
-        streams.close(id)?;
-        return Ok(link::Status::Open);
+    match status {
+        Some(status) => Ok(status),
+        None => streams.close(id),
     }
-    Ok(if held {
-        link::Status::Suspended
-    } else {
-        link::Status::Open
-    })
 }

@@ -4,7 +4,7 @@ use sark_http::{
     field::metadata::{integer, map::record::Entry, strings},
 };
 
-use crate::qpack::{self, encoder, literal, statics};
+use crate::qpack::{encoder, ledger::Relative, literal, statics};
 
 pub(crate) struct Output {
     lines: Vec<u8>,
@@ -13,6 +13,19 @@ pub(crate) struct Output {
 impl Output {
     pub(crate) const fn new(lines: Vec<u8>) -> Self {
         Self { lines }
+    }
+
+    pub(super) fn reserve<S: field::Source>(
+        &mut self,
+        source: &S,
+        encoding: strings::Encoding,
+    ) -> Result<(), encoder::Error> {
+        if let Some(bytes) = const { statics::width::<S>() }
+            && matches!(encoding, strings::Encoding::Plain)
+        {
+            alloc::Global.try_grow(&mut self.lines, bytes + source.dates() * statics::DATE)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn use_static(&mut self, index: statics::Index) -> Result<(), encoder::Error> {
@@ -25,16 +38,14 @@ impl Output {
         }
     }
 
-    pub(crate) fn use_dynamic(
+    pub(super) fn use_dynamic<const POST: bool>(
         &mut self,
-        index: qpack::Reference,
-        base: u64,
+        index: Relative<POST>,
     ) -> Result<(), encoder::Error> {
-        let absolute = index.absolute();
-        if absolute < base {
-            self.index::<6>(0x80, base - absolute - 1)
+        if POST {
+            self.index::<4>(0x10, index.get())
         } else {
-            self.index::<4>(0x10, absolute - base)
+            self.index::<6>(0x80, index.get())
         }
     }
 
@@ -79,18 +90,16 @@ impl Output {
         self.name_ref::<4>(0x50, index.get(), value, encoding)
     }
 
-    pub(crate) fn copy_dynamic(
+    pub(super) fn copy_dynamic<const POST: bool>(
         &mut self,
-        index: qpack::Reference,
-        base: u64,
+        index: Relative<POST>,
         value: &[u8],
         encoding: strings::Encoding,
     ) -> Result<(), encoder::Error> {
-        let absolute = index.absolute();
-        if absolute < base {
-            self.name_ref::<4>(0x40, base - absolute - 1, value, encoding)
+        if POST {
+            self.name_ref::<3>(0, index.get(), value, encoding)
         } else {
-            self.name_ref::<3>(0, absolute - base, value, encoding)
+            self.name_ref::<4>(0x40, index.get(), value, encoding)
         }
     }
 
@@ -136,16 +145,14 @@ impl Output {
         self.index::<4>(0x50, index.get())
     }
 
-    pub(crate) fn dynamic_name(
+    pub(super) fn dynamic_name<const POST: bool>(
         &mut self,
-        index: qpack::Reference,
-        base: u64,
+        index: Relative<POST>,
     ) -> Result<(), encoder::Error> {
-        let absolute = index.absolute();
-        if absolute < base {
-            self.index::<4>(0x40, base - absolute - 1)
+        if POST {
+            self.index::<3>(0, index.get())
         } else {
-            self.index::<3>(0, absolute - base)
+            self.index::<4>(0x40, index.get())
         }
     }
 

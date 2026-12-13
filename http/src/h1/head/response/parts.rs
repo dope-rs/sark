@@ -76,7 +76,6 @@ impl Parts {
         let body = self.framing.for_content(self.content)?;
         Ok(Admitted {
             coding: self.coding,
-            fields: self.fields(),
             body,
             control: framing::Control::new(
                 self.status.version,

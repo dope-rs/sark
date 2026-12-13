@@ -190,7 +190,8 @@ pub(super) fn audit(
     } else if plan.streaming {
         quote!(#running.audit())
     } else {
-        quote!((usize::from(#running.is_some()), 0))
+        let h1 = &paths.h1;
+        quote!((usize::from(<Self::Activity as #h1::session::output::Activity>::is_active(#running)), 0))
     };
     quote! {
         fn audit_input(#r_state: &Self::Request) -> (usize, usize, usize) {

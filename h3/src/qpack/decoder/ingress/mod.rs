@@ -71,7 +71,7 @@ impl State {
         }
     }
 
-    fn partial(&mut self, input: &[u8]) -> Option<Result<strings::Progress, Error>> {
+    fn partial(&mut self, input: &[u8]) -> Option<Result<usize, Error>> {
         match self.phase.writing() {
             View::Name((string, window)) if string.remaining() > input.len() => Some(Self::feed(
                 string,
@@ -96,9 +96,9 @@ impl State {
         input: &[u8],
         writer: insert::Writer<'_, impl write::Phase>,
         error: Error,
-    ) -> Result<strings::Progress, Error> {
+    ) -> Result<usize, Error> {
         match string.feed_into(input, writer) {
-            Ok((progress, _)) => Ok(progress),
+            Ok((consumed, _)) => Ok(consumed),
             Err(failure) => Err(match failure.cause {
                 decoder::DecodeError::InvalidEncoding(decoder::Error) => error,
                 decoder::DecodeError::Sink(error) => Error::LiteralWrite(error),
@@ -253,16 +253,16 @@ impl State {
                     Ok(Step::Empty)
                 }
                 Borrowed::Name(mut string, mut table) => {
-                    let progress =
+                    let consumed =
                         Self::feed(&mut string, tail, table.writer(), Error::NameEncoding)?;
                     Self::finish_name(table, string)?;
-                    Ok(Step::Consumed(progress.consumed()))
+                    Ok(Step::Consumed(consumed))
                 }
                 Borrowed::Value(Value::Literal(mut string), mut table) => {
-                    let progress =
+                    let consumed =
                         Self::feed(&mut string, tail, table.writer(), Error::ValueEncoding)?;
                     Self::finish_value(table, string)?;
-                    Ok(Step::Consumed(progress.consumed()))
+                    Ok(Step::Consumed(consumed))
                 }
             }?;
             match step {

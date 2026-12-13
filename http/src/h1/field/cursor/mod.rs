@@ -100,65 +100,74 @@ impl Cursor {
     ) -> Result<Option<End>, head::Error<R::Error, A::Error>> {
         let len = input.len();
         let cap = len.min(A::MAX_BYTES).min(head::MAX_BYTES);
-        let pos = self.line as usize;
-        let count = self.seen as usize;
-        let Some(rest) = input[..cap].get(pos..) else {
-            return self.more(pos, count, pos, Phase::Name, len, cap);
+        let Some(rest) = input[..cap].get(self.field_start()..) else {
+            Self::pending(len, cap)?;
+            self.cursor = self.line;
+            self.phase = Phase::Name;
+            return Ok(None);
         };
         let mut section = Section {
             rest,
             len,
             cap,
-            count,
+            count: self.seen,
+            limit: self.limit,
         };
         let word = section.word();
-        let prefix = match section.probe::<R>(self.limit, word) {
-            ControlFlow::Break(stop) => return section.finish(self, stop),
-            ControlFlow::Continue(field) => field,
+        let scan = match section.probe::<R>(word) {
+            ControlFlow::Break(stop) => section.finish(stop)?,
+            ControlFlow::Continue(prefix) => section.following::<R, A, NEGOTIATE>(
+                &mut Capture {
+                    raw,
+                    permit,
+                    fields,
+                    flags,
+                    version,
+                },
+                word,
+                prefix,
+            )?,
         };
-        section.following::<R, A, NEGOTIATE>(
-            self,
-            &mut Capture {
-                raw,
-                permit,
-                fields,
-                flags,
-                version,
-            },
-            word,
-            prefix,
-        )
+        match scan {
+            ControlFlow::Break(end) => Ok(Some(end)),
+            ControlFlow::Continue(phase) => {
+                self.line = section.pos() as u32;
+                self.cursor = (cap - usize::from(phase.is_after_cr())) as u32;
+                self.seen = section.count;
+                self.phase = phase;
+                Ok(None)
+            }
+        }
     }
 
     pub fn request<R: request::Fields, A: Admission, L: Projection, const NEGOTIATE: bool>(
-        line: &Request<&[u8], impl Data>,
+        line: &Request<impl buffer::raw::Source, impl Data>,
         count: usize,
         method: Method,
         raw: &mut R::RawHeaders,
         permit: &mut A,
     ) -> Parsed<R::Error, A::Error, L> {
         let start = Self::try_narrow(line.end()).map_err(head::Error::Syntax)?;
-        let limit = Limit::new(count, MAX_HEADER_LINE_BYTES);
         let bytes = line.as_ref();
         let len = bytes.len();
         let cap = len.min(A::MAX_BYTES).min(head::MAX_BYTES);
         let rest = bytes[..cap]
-            .get(line.end()..)
+            .get(start as usize..)
             .ok_or(head::Error::Length { len })?;
         let mut section = Section {
             rest,
             len,
             cap,
             count: 0,
+            limit: Limit::new(count, MAX_HEADER_LINE_BYTES),
         };
         let mut host = target::Request::default();
-        let mut cursor = Self::new(start, limit);
         let capped = &rest[..rest.len().min(MAX_HEADER_LINE_BYTES + 2)];
         let first = capped
             .first_chunk()
             .map(|&bytes| (u64::from_le_bytes(bytes), &capped[5..]));
         let mut word = first.map(|pair| pair.0);
-        let mut next = section.probe::<R>(limit, word);
+        let mut next = section.probe::<R>(word);
         if let Some((head, value)) = first
             && Known::is_host(head)
             && let ControlFlow::Continue(prefix) = next
@@ -176,10 +185,7 @@ impl Cursor {
                 cause,
             };
             let Some(bounds) = Bounds::host(value).map_err(failure)? else {
-                let phase = Phase::Value {
-                    raw: (pos + 5) as u32,
-                };
-                section.partial::<R::Error, A::Error>(&mut cursor, phase)?;
+                section.partial::<R::Error, A::Error>()?;
                 return Ok(None);
             };
             let span = bounds.span(pos + 5);
@@ -191,13 +197,13 @@ impl Cursor {
             }
             section.advance(5 + bounds.tail());
             word = section.word();
-            next = section.probe::<R>(limit, word);
+            next = section.probe::<R>(word);
         }
         let prefix = match next {
             ControlFlow::Break(stop) => {
-                return match section.finish(&mut cursor, stop)? {
-                    Some(end) => Ok(Some((end, Admitted::from_host(line, host)?))),
-                    None => Ok(None),
+                return match section.finish(stop)? {
+                    ControlFlow::Break(end) => Ok(Some((end, Admitted::from_host(line, host)?))),
+                    ControlFlow::Continue(_) => Ok(None),
                 };
             }
             ControlFlow::Continue(field) => field,
@@ -211,91 +217,22 @@ impl Cursor {
             flags: &mut flags,
             version: line.version(),
         };
-        match section.following::<R, A, NEGOTIATE>(&mut cursor, &mut capture, word, prefix)? {
-            Some(end) => Ok(Some((end, fields.try_admit(line, method)?))),
-            None => Ok(None),
+        match section.following::<R, A, NEGOTIATE>(&mut capture, word, prefix)? {
+            ControlFlow::Break(end) => Ok(Some((end, fields.try_admit(line, method)?))),
+            ControlFlow::Continue(_) => Ok(None),
         }
     }
 
-    fn at_limit<E, A>(
-        &mut self,
-        line: usize,
-        seen: usize,
-        mut rest: &[u8],
-        len: usize,
-        maximum: usize,
-    ) -> Result<Option<End>, head::Error<E, A>> {
-        let limit = self.limit.count as usize;
-        let mut tail = Self {
-            seen: seen as u32,
-            ..Self::new(line as u32, self.limit)
-        };
-        match tail.read(&mut rest) {
-            Ok(Progress::End(end)) => Ok(Some(end)),
-            Ok(Progress::More) => {
-                if len > maximum {
-                    return Err(head::Error::Length { len });
-                }
-                *self = tail;
-                Ok(None)
-            }
-            Ok(Progress::Field(_)) | Err(Error::TooMany) => Err(head::Error::Fields {
-                actual: seen.saturating_add(1),
-                limit,
-            }),
-            Err(cause) => Err(head::Error::Syntax(cause)),
-        }
-    }
-
-    fn incomplete<E, A>(
-        &mut self,
-        line: usize,
-        seen: usize,
-        rest: &[u8],
-        phase: Phase,
-        len: usize,
-        maximum: usize,
-    ) -> Result<Option<End>, head::Error<E, A>> {
-        let observed = rest.len();
-        let limit = MAX_HEADER_LINE_BYTES;
-        if observed > limit && !(observed == limit + 1 && rest.last() == Some(&b'\r')) {
-            return Err(head::Error::Limit { observed, limit });
-        }
-        let (position, phase) = match phase {
-            Phase::EndLf => (line, Phase::EndLf),
-            Phase::Value { raw } if rest.last() == Some(&b'\r') => {
-                (line + observed - 1, Phase::ValueLf { raw })
-            }
-            phase => (line + observed, phase),
-        };
-        self.more(line, seen, position, phase, len, maximum)
-    }
-
-    fn more<E, A>(
-        &mut self,
-        line: usize,
-        seen: usize,
-        position: usize,
-        phase: Phase,
-        len: usize,
-        maximum: usize,
-    ) -> Result<Option<End>, head::Error<E, A>> {
-        if len > maximum {
+    fn pending<E, A>(len: usize, cap: usize) -> Result<(), head::Error<E, A>> {
+        if len > cap {
             return Err(head::Error::Length { len });
         }
-        self.line = line as u32;
-        self.seen = seen as u32;
-        self.cursor = position as u32;
-        self.phase = phase;
-        Ok(None)
+        Ok(())
     }
 
     pub fn read(&mut self, bytes: &mut &[u8]) -> Result<Progress, Error> {
         let base = (self.cursor as usize)
-            .checked_add(usize::from(matches!(
-                self.phase,
-                Phase::ValueLf { .. } | Phase::EndLf
-            )))
+            .checked_add(usize::from(self.phase.is_after_cr()))
             .ok_or(Error::TooLarge)?;
         let Some(first @ (&byte, rest)) = (*bytes).split_first() else {
             return Ok(Progress::More);

@@ -1,12 +1,8 @@
 use std::ops::ControlFlow;
 
 use conn::{scope, stream::resident::Release};
-use dope::core::driver::schedule::clock;
 use dope_quic::{conn, errors, stream};
-use sark_core::{
-    deadline::{control, timeline},
-    life::{self, exchange},
-};
+use sark_core::life::{self, exchange};
 use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
@@ -15,40 +11,11 @@ use crate::{
     manifold::{
         owners::Projection,
         requests,
-        server::{lane::Plan, session::Timers, task::ingress::head},
+        server::{lane::Plan, task::ingress::head},
     },
 };
-use o3::depot::arena::slab::key;
 
-pub(in crate::manifold) fn removed<'d, P, E, const ID: u8, R>(
-    h3: &mut manifold::Session<'d, P, block::Plan>,
-    deadline: &mut Timers<'d, E>,
-    now: clock::Moment<'d>,
-    quic: &mut scope::Access<'_, 'd, ID, R>,
-    id: requests::Id,
-    discard: bool,
-) -> Result<(), frame::ErrorCode>
-where
-    P: rules::Policy,
-    E: control::State<'d, key::Handle<requests::Tag>>,
-    R: stream::Recv,
-{
-    retained(deadline, id, now)?;
-    slot(h3, quic, id, discard)
-}
-
-pub(in crate::manifold) fn retained<'d, E: control::State<'d, key::Handle<requests::Tag>>>(
-    deadline: &mut Timers<'d, E>,
-    id: requests::Id,
-    now: clock::Moment<'d>,
-) -> Result<(), frame::ErrorCode> {
-    deadline
-        .stage(id.entry(), timeline::Transition::Retired, now)
-        .map_err(frame::ErrorCode::from)?;
-    Ok(())
-}
-
-pub(super) fn slot<'d, P: rules::Policy, const ID: u8, R>(
+pub(in crate::manifold::server) fn slot<'d, P: rules::Policy, const ID: u8, R>(
     h3: &mut manifold::Session<'d, P, block::Plan>,
     quic: &mut scope::Access<'_, 'd, ID, R>,
     id: requests::Id,
@@ -129,7 +96,7 @@ where
     } else {
         life::Outcome::Rejected
     };
-    let retired = removed(h3, native.deadline, native.now, quic, id, false);
+    let retired = slot(h3, quic, id, false);
     exchange::Id::new(handle, stream).retire(sink, outcome);
     if let Err(error) = closed {
         manifold::close_connection_scoped(quic, error.code());

@@ -139,30 +139,30 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
     }
 
     fn decode<W: Output>(&self, encoded: usize, out: W) -> Result<(W, usize), Error> {
-        let mut string = strings::Cursor::new(encoded, self.encoding);
-        let mut feed = |out: W, bytes: &[u8]| match string.feed_into(bytes, out) {
-            Ok((progress, out)) => {
-                if progress.consumed() != bytes.len() {
-                    return Err(Error::LiteralDecodeInput {
-                        expected: bytes.len(),
-                        actual: progress.consumed(),
-                    });
-                }
-                Ok(out)
+        fn feed<W: Output>(string: &mut strings::Cursor, out: W, bytes: &[u8]) -> Result<W, Error> {
+            match string.feed_into(bytes, out) {
+                Ok((_, out)) => Ok(out),
+                Err(failure) => match failure.cause {
+                    decoder::DecodeError::InvalidEncoding(_) => Err(Error::LiteralEncoding),
+                    decoder::DecodeError::Sink(error) => Err(failure.sink.reject(error)),
+                },
             }
-            Err(failure) => match failure.cause {
-                decoder::DecodeError::InvalidEncoding(_) => Err(Error::LiteralEncoding),
-                decoder::DecodeError::Sink(error) => Err(failure.sink.reject(error)),
-            },
-        };
+        }
+        let mut string = strings::Cursor::new(encoded, self.encoding);
         let out = match &self.bytes {
-            LiteralBytes::Borrowed(bytes) => feed(out, bytes)?,
+            LiteralBytes::Borrowed(bytes) => feed(&mut string, out, bytes)?,
             LiteralBytes::Split(bytes) => {
                 let (first, second) = bytes.parts();
-                let out = feed(out, first)?;
-                feed(out, second)?
+                let out = feed(&mut string, out, first)?;
+                feed(&mut string, out, second)?
             }
-            LiteralBytes::Cursor(span) => span.chunks().try_fold(out, feed)?,
+            LiteralBytes::Cursor(span) => {
+                let mut out = out;
+                for bytes in span.chunks() {
+                    out = feed(&mut string, out, bytes)?;
+                }
+                out
+            }
         };
         match string.finish() {
             Ok(len) => Ok((out, len)),

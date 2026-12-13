@@ -47,11 +47,6 @@ impl<'app, 'd, P: ?Sized + 'app, T> Delivery<'app, 'd, P, T> {
             fence: self.fence,
         })
     }
-
-    /// Releases the retained response owners and resumes ingress now.
-    pub fn release(self) {
-        drop(self);
-    }
 }
 
 impl<P: ?Sized, T> ops::Deref for Delivery<'_, '_, P, T> {

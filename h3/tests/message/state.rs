@@ -1,0 +1,186 @@
+use core::slice;
+use sark_http::field::metadata::block;
+
+use dope_quic::wire::{stream::Id, varint::VarInt};
+use sark_http::literal;
+
+use crate::common::{
+    conn::{build::Fields as _, next_event},
+    field::{REQUEST, entry},
+    message::{
+        Frame as _,
+        promise::{Authority, Push as _},
+    },
+    stream::Stream as _,
+};
+
+use sark_core::manifold::stream::Boundary;
+use sark_h3::{
+    conn::{
+        Connection,
+        event::{Event, Role},
+        io::{Receive, Send},
+    },
+    frame::{TYPE_DATA, TYPE_HEADERS},
+    qpack::encoder::Encoder,
+};
+use sark_http::field::metadata::strings::Encoding;
+
+#[test]
+fn fragmented_decode() {
+    let mut encoder = Encoder::new();
+    encoder.set_encoding(Encoding::Huffman);
+    let mut block = Vec::new();
+    encoder
+        .encode(
+            0,
+            [
+                literal!(entry(b":method", b"GET")),
+                literal!(entry(b":scheme", b"https")),
+                literal!(entry(b":authority", b"example.test")),
+                literal!(entry(b":path", b"/fragmented")),
+                literal!(entry(b"x-fragmented-name", b"fragmented-huffman-value")),
+            ],
+            &mut block,
+        )
+        .expect("fixed fragmented request must encode");
+    let mut wire = vec![0x40, 0x01];
+    let length = u16::try_from(block.len()).expect("short header block");
+    wire.extend_from_slice(&(0x4000 | length).to_be_bytes());
+    wire.extend(block);
+    let mut conn = Connection::<_, _, block::Plan>::new()
+        .expect("default H3 server configuration must be valid");
+    for (index, byte) in wire.iter().enumerate() {
+        let boundary = if index + 1 == wire.len() {
+            Boundary::End
+        } else {
+            Boundary::More
+        };
+        Receive::new(&mut conn)
+            .append(Id::ZERO, slice::from_ref(byte), boundary)
+            .expect("each fragment must extend the valid request frame");
+    }
+
+    assert!(matches!(next_event(&mut conn)
+            .expect("fragmented request must poll"), Some(Event::Headers {
+            message,
+            ..
+        }) if matches!(message.boundary(), Boundary::End)));
+    assert!(
+        next_event(&mut conn)
+            .expect("drained fragmented request must poll")
+            .is_none()
+    );
+}
+
+#[test]
+fn streams_share_states() {
+    let trailers = [literal!(entry(b"x-trailer", b"done"))]
+        .try_block()
+        .expect("message fixture");
+    let block = REQUEST
+        .try_block()
+        .expect("fixed request headers must encode");
+    let mut wire = (&block).try_frame(TYPE_HEADERS).expect("message fixture");
+    wire.extend(b"body".try_frame(TYPE_DATA).expect("message fixture"));
+    wire.extend(
+        (&trailers)
+            .try_frame(TYPE_HEADERS)
+            .expect("message fixture"),
+    );
+
+    let mut conn = Connection::<_, _, block::Plan>::new()
+        .expect("default H3 server configuration must be valid");
+    Receive::new(&mut conn)
+        .append(Id::ZERO, wire, Boundary::End)
+        .expect("fixed request stream must be valid");
+    assert!(matches!(next_event(&mut conn)
+            .expect("request headers must poll"), Some(Event::Headers {
+            message,
+            ..
+        }) if message.boundary() == Boundary::More));
+    assert!(matches!(next_event(&mut conn)
+            .expect("request body must poll"), Some(Event::Data {
+            data,
+            message,
+            ..
+        }) if data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"body".iter().copied()) && message.boundary() == Boundary::More));
+    assert!(matches!(next_event(&mut conn)
+            .expect("request trailers must poll"), Some(Event::Trailers {
+            message,
+            ..
+        }) if matches!(message.boundary(), Boundary::End)));
+    assert!(
+        next_event(&mut conn)
+            .expect("drained request stream must poll")
+            .is_none()
+    );
+
+    let mut wire = [literal!(entry(b":status", b"200"))]
+        .try_block()
+        .expect("message fixture")
+        .try_frame(TYPE_HEADERS)
+        .expect("message fixture");
+    wire.extend(b"body".try_frame(TYPE_DATA).expect("message fixture"));
+    wire.extend(
+        (&trailers)
+            .try_frame(TYPE_HEADERS)
+            .expect("message fixture"),
+    );
+    let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
+        .expect("client push authority");
+    conn.allow_push(Role::Client, 9).expect("push grant");
+    Send::new(&mut conn)
+        .headers(Id::ZERO, Authority, Boundary::End)
+        .expect("originating GET request");
+    assert!(
+        conn.events()
+            .poll_write()
+            .expect("request output")
+            .is_some()
+    );
+    Receive::new(&mut conn)
+        .append(
+            Id::ZERO,
+            VarInt::from_u8(9)
+                .try_promise(&Authority.try_block().expect("promised GET"))
+                .expect("push promise"),
+            Boundary::More,
+        )
+        .expect("promise admission");
+    assert!(matches!(
+        next_event(&mut conn).expect("accepted promise"),
+        Some(Event::PushPromise { push_id: 9, .. })
+    ));
+    Receive::new(&mut conn)
+        .append(
+            Id::new(3).expect("stream id"),
+            VarInt::from_u8(9).try_stream(&wire).expect("push wire"),
+            Boundary::End,
+        )
+        .expect("fixed push stream must be valid");
+    assert!(matches!(next_event(&mut conn)
+            .expect("push headers must poll"), Some(Event::PushHeaders {
+            push_id: 9,
+            message,
+            ..
+        }) if message.boundary() == Boundary::More));
+    assert!(matches!(next_event(&mut conn)
+            .expect("push body must poll"), Some(Event::PushData {
+            push_id: 9,
+            data,
+            message,
+            ..
+        }) if data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"body".iter().copied()) && message.boundary() == Boundary::More));
+    assert!(matches!(next_event(&mut conn)
+            .expect("push trailers must poll"), Some(Event::PushTrailers {
+            push_id: 9,
+            message,
+            ..
+        }) if matches!(message.boundary(), Boundary::End)));
+    assert!(
+        next_event(&mut conn)
+            .expect("drained push stream must poll")
+            .is_none()
+    );
+}

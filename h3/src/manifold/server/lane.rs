@@ -7,9 +7,8 @@ use dope_quic::{
 };
 use o3::{base::cell::region::Identity, depot::arena::slab::key};
 use sark_core::{
-    deadline::control,
     life::{self, session::report::Report},
-    manifold::lane,
+    manifold::{lane, schedule::seat::exchange::Clock},
 };
 
 use crate::{
@@ -45,7 +44,7 @@ pub trait Plan<'d, const ID: u8>:
         Mode: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = Self::Retention>
                   + Report<id::Handle<id::Driver<'d>, ID>, Id, Error>,
         Report = <Self as lane::Spec<'d>>::Mode,
-        Timers: control::State<'d, key::Handle<requests::Tag>>,
+        Timers: Clock<'d>,
     >
 {
     type App: run::Application<'d, ID>;
@@ -67,7 +66,7 @@ where
     A: run::Application<'d, ID>,
     L: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: release::Mode>
         + Report<id::Handle<id::Driver<'d>, ID>, Id, Error>,
-    D: control::State<'d, key::Handle<requests::Tag>>,
+    D: Clock<'d>,
     B: Recv,
 {
     type App = A;

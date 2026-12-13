@@ -30,6 +30,10 @@ pub trait Lines: Sized {
 
     fn fits(&self, bytes: usize) -> bool;
 
+    fn reserve<S: field::Source>(&mut self, _: &S) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     fn admit<const FIT: bool, const RAW: bool>(
         &mut self,
         name: &[u8],
@@ -50,6 +54,7 @@ pub trait Lines: Sized {
         if let Some(section) = const { S::EXACT_SECTION }
             && self.fits(section.size())
         {
+            self.reserve(&source)?;
             source.emit(Fields::<_, true>(self))?;
         } else {
             source.emit(Fields::<_, false>(self))?;

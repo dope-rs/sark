@@ -142,7 +142,7 @@ pub(crate) async fn json_bytes<'d, 'state>(
 ) -> Reply<request::Bytes<'d>> {
     let source = request.body.value.as_slice().as_ptr();
     state.delay(timer, Duration::from_millis(40)).await;
-    let body = request.body.value.into_inner();
+    let body = sark_json::Text::from(request.body.value).into_inner();
     state.pointer(source, body.as_slice().as_ptr());
     Reply::ok(body)
 }

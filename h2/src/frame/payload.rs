@@ -103,12 +103,7 @@ impl Ping {
     }
 
     pub(crate) fn wire_bytes(&self) -> [u8; frame::HEADER_LEN + 8] {
-        let header = self.header();
-        let mut bytes = [0; frame::HEADER_LEN + 8];
-        let (head, opaque) = bytes.split_at_mut(frame::HEADER_LEN);
-        head.copy_from_slice(&header);
-        opaque.copy_from_slice(&self.opaque);
-        bytes
+        frame::framed(self.header(), [self.opaque])
     }
 
     fn header(&self) -> [u8; frame::HEADER_LEN] {
@@ -198,13 +193,7 @@ impl<'a> GoAway<'a> {
             stream_id: stream::Id::CONNECTION,
         }
         .wire_bytes();
-        let mut bytes = [0; frame::HEADER_LEN + 8];
-        let (head, payload) = bytes.split_at_mut(frame::HEADER_LEN);
-        head.copy_from_slice(&header);
-        let (stream, code) = payload.split_at_mut(4);
-        stream.copy_from_slice(&last.wire_bytes());
-        code.copy_from_slice(&(error as u32).to_be_bytes());
-        bytes
+        frame::framed(header, [last.wire_bytes(), (error as u32).to_be_bytes()])
     }
 
     pub fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
@@ -237,18 +226,11 @@ impl WindowUpdate {
     }
 
     pub(crate) fn wire_bytes(self) -> [u8; frame::HEADER_LEN + 4] {
-        let header = layout::Header {
-            length: numbers::Length::FOUR,
-            kind: numbers::Type::WindowUpdate,
-            flags: numbers::Flags::new(0),
-            stream_id: self.stream_id,
-        }
-        .wire_bytes();
-        let amount = self.increment.wire_bytes();
-        let mut wire = [0; frame::HEADER_LEN + 4];
-        wire[..frame::HEADER_LEN].copy_from_slice(&header);
-        wire[frame::HEADER_LEN..].copy_from_slice(&amount);
-        wire
+        frame::word(
+            numbers::Type::WindowUpdate,
+            self.stream_id,
+            self.increment.wire_bytes(),
+        )
     }
 }
 

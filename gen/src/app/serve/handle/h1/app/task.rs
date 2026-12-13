@@ -100,6 +100,8 @@ fn selected(paths: &Paths, context: &Context<'_, '_, '_>, flat: &Flat) -> [Token
         "turn",
     ]);
     let [activate, arm, polling] = names.idents(["__ACTIVATE_ONLY", "__arm", "polling"]);
+    let progress = names.ident("progress");
+    let drive = quote!(#h1::session::output::Turn);
     let mut poll = Vec::new();
     let mut cancel = Vec::new();
     let mut ends = (false, false);
@@ -133,18 +135,17 @@ fn selected(paths: &Paths, context: &Context<'_, '_, '_>, flat: &Flat) -> [Token
             staged,
             quote! {
                 ::core::mem::drop(#polling);
-                #output.poll_stream::<#activate, #route::Stream<'d>, #route::Kind, _, _, _, _, _>(
-                    #arm, #exchange, #turn,
-                ).stream_done::<#fresh, _, _, _, _, _, _, _, _>(
-                    #member, #case, #quota, #exchange, #turn,
-                )
+                let #progress = #drive::poll_stream::<#activate, #route::Stream<'d>, #route::Kind, _, _>(
+                    #output, #arm, #exchange, #turn,
+                );
+                #drive::stream_done::<#fresh, _, _, _>(#progress, #member, #case, #quota, #exchange, #turn)
             },
         );
         if emit {
             push(
                 true,
                 quote! {
-                    #output.poll_end::<#activate, _, _, _, _, _, _, _>(#member, #quota, #exchange, #turn)
+                    #drive::poll_end::<#activate, _, _, _>(#output, #member, #quota, #exchange, #turn)
                 },
             );
         }

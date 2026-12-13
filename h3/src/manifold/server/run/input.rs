@@ -1,7 +1,6 @@
 use crate::{
     frame::ErrorCode,
     manifold::{
-        owners::Projection,
         requests,
         server::{
             lane::Plan,
@@ -16,6 +15,7 @@ use dope_quic::stream::Retain;
 use o3::{base::num::Epoch, depot::arena::slab::external, mem::slot};
 use sark_core::{
     body::{self, admit, credit, flow},
+    deadline::timeline::Transition,
     decode,
     manifold::{Invoke, Route, stream::Boundary, task},
     request,
@@ -48,7 +48,8 @@ pub struct Input<
     const ID: u8,
     const VACANT: bool = false,
 > {
-    pub(super) live: super::Occupied<'a, 'd, X::App, X::Retention, ID, O>,
+    pub(in crate::manifold::server) live:
+        super::Occupied<'a, 'd, X::App, X::Retention, ID, O, X::Timers>,
 }
 
 impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8, const VACANT: bool>
@@ -66,7 +67,7 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8, const VACANT: bool>
         self.live.entry = super::Entry::Incoming(input);
     }
 
-    pub fn wait<const ROTATE: bool>(
+    pub fn wait(
         mut self,
         input: super::Incoming<'d, X, ID, O>,
         work: InputWork,
@@ -75,13 +76,11 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8, const VACANT: bool>
         match work {
             InputWork::NeedInput => {
                 let id = self.id();
-                if ROTATE {
-                    self.live.idle();
-                }
+                self.live.idle();
                 Some(id)
             }
             InputWork::PollRequired => {
-                self.live.queue::<false, ROTATE>();
+                self.live.queue::<false, true>();
                 None
             }
         }
@@ -108,6 +107,10 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8, const VACANT: bool>
         let ((), head, body) = input.into_parts();
         let body = body.admit(ledger, &mut native.evidence(id));
         let mut output = MaybeUninit::uninit();
+        let mut selected = self.live;
+        selected
+            .row
+            .transition(Transition::ResponseReady, native.now);
         let response = native.dispatch::<R, S, Q, (), METHOD>(
             id,
             Method::Other,
@@ -116,28 +119,26 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8, const VACANT: bool>
             (),
             slot::Vacant::new(&mut output),
         );
-        let mut selected = self.live;
         match response {
             Ok((reply, _)) => {
                 let _ = selected.publish(id, reply, false, native);
             }
-            Err(error) if VACANT => {
-                selected.reserve();
+            Err(ref error) => {
                 let (code, outcome) = head::abort(native, id, error);
-                selected.refuse(code, outcome, native);
-            }
-            Err(error) => {
-                selected.remove();
-                let (code, outcome) = head::abort(native, id, error);
-                Projection::new(native.life, native.handle).reset(native.conn, id.target(), code);
-                native.retired(id, Retirement::Removed { discard: false }, outcome);
+                if VACANT {
+                    selected.reserve();
+                    selected.refuse(code, outcome, native);
+                } else {
+                    selected.remove();
+                    Retirement::Removed { discard: false }.reset(native, id, code, outcome);
+                }
             }
         }
     }
 }
 
 impl<'a, 'd, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'a, 'd, X, O, ID, true> {
-    pub fn vacant(self) -> super::Occupied<'a, 'd, X::App, X::Retention, ID, O> {
+    pub fn vacant(self) -> super::Occupied<'a, 'd, X::App, X::Retention, ID, O, X::Timers> {
         self.live
     }
 
@@ -177,7 +178,7 @@ impl<'a, 'd, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'a, 'd, X, 
                 }
             }
         };
-        let _ = self.wait::<true>(input, work);
+        let _ = self.wait(input, work);
     }
 
     pub fn open_task<C: flow::Codec<'d>, H>(
@@ -201,7 +202,7 @@ impl<'a, 'd, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'a, 'd, X, 
                     .product(id, fields),
             ),
         };
-        let _ = self.wait::<true>(input, InputWork::PollRequired);
+        let _ = self.wait(input, InputWork::PollRequired);
     }
 }
 
@@ -266,10 +267,7 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
             self.restore(open(input));
             return native.close(error.code());
         }
-        if let Err(code) = native.progress(id, bytes, boundary) {
-            self.restore(open(input));
-            return native.close(code);
-        }
+        native.progress(&mut self.live, bytes, boundary);
         if boundary == Boundary::More {
             return self.restore(open(input));
         }
@@ -306,14 +304,14 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
         };
         match ready(body.product((), head)) {
             Ok(input) => {
-                let _ = self.wait::<true>(input, InputWork::PollRequired);
+                let _ = self.wait(input, InputWork::PollRequired);
             }
             Err(input) => self.respond::<R, S, Q, METHOD>(input, app, ledger, native),
         }
     }
 
     pub fn push_task<C: flow::Codec<'d>, H>(
-        self,
+        mut self,
         mut input: Task<'d, H, C, admit::Open, O>,
         open: impl FnOnce(Task<'d, H, C, admit::Open, O>) -> super::Incoming<'d, X, ID, O>,
         closed: impl FnOnce(Task<'d, H, C, admit::Finished, O>) -> super::Incoming<'d, X, ID, O>,
@@ -343,7 +341,8 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
                 }
             },
         };
-        let _ = self.wait::<false>(input, InputWork::PollRequired);
+        self.restore(input);
+        self.live.queue::<false, false>();
         if let Err(error) = native
             .h3
             .ingress()
@@ -351,9 +350,7 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
         {
             return native.close(error.code());
         }
-        if let Err(code) = native.progress(id, bytes, boundary) {
-            native.close(code);
-        }
+        native.progress(&mut self.live, bytes, boundary);
     }
 
     pub fn finish_task<C: flow::Codec<'d>, H>(
@@ -368,7 +365,7 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
     ) {
         match try_close(input, open, closed) {
             Ok(input) => {
-                let _ = self.wait::<true>(input, InputWork::PollRequired);
+                let _ = self.wait(input, InputWork::PollRequired);
             }
             Err((input, error)) => self.end_error(input, ledger, native, error),
         }
@@ -392,7 +389,7 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
                 return ControlFlow::Break(());
             }
         };
-        ControlFlow::Continue(self.wait::<true>(open(input), work))
+        ControlFlow::Continue(self.wait(open(input), work))
     }
 
     pub fn poll_task<'brand, 'env, R, S, F, V, Case, K, const N: usize>(
@@ -423,9 +420,7 @@ impl<'d, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Input<'_, 'd, X, O, I
         let part = match flow::Codec::step_closed(input.body(), ledger, &mut evidence, budget) {
             Poll::Pending => {
                 drop(evidence);
-                return ControlFlow::Continue(
-                    self.wait::<true>(closed(input), InputWork::PollRequired),
-                );
+                return ControlFlow::Continue(self.wait(closed(input), InputWork::PollRequired));
             }
             Poll::Ready(Err(error)) => {
                 drop(evidence);

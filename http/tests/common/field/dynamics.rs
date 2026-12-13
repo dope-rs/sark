@@ -5,13 +5,12 @@ use o3::{
 use sark_http::{
     field::metadata::map::record::{Entry, Match},
     payload::compress::dynamic::{
-        ENTRY_OVERHEAD,
         hash::Seed,
         insert, mode,
         plan::{self, Plan},
         table::{
             self,
-            delta::{Draft, buffer::Storage},
+            delta::{Draft, buffer},
         },
     },
 };
@@ -26,6 +25,7 @@ pub enum Error {
     Plan(plan::Error),
     Seed(dope_core::Errno),
     Alloc(alloc::Error),
+    Store(buffer::Error),
     Begin(Capacity),
     Write(WriteError),
     Finish(insert::Error),
@@ -56,53 +56,36 @@ impl Insert for table::Table<mode::Staged> {
     }
 }
 
-pub trait Direct: Sized {
-    fn try_direct(capacity: usize) -> Result<Self, Error>;
-    fn find(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Match<usize>;
-    fn insert(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Result<(), Failure>;
+pub struct Direct {
+    pub table: table::Table<mode::Direct>,
+    pending: buffer::Storage,
 }
 
-impl Direct for table::Table<mode::Direct> {
-    fn try_direct(capacity: usize) -> Result<Self, Error> {
-        Plan::<mode::Direct>::new(capacity)
+impl Direct {
+    pub fn try_new(capacity: usize, bytes: usize, entries: usize) -> Result<Self, Error> {
+        let table = Plan::<mode::Direct>::new(capacity)
             .map_err(Error::Plan)?
             .try_table(capacity, Seed::try_acquire().map_err(Error::Seed)?)
-            .map_err(Error::Alloc)
+            .map_err(Error::Alloc)?;
+        let pending = buffer::Storage::try_new(bytes, entries).map_err(Error::Store)?;
+        Ok(Self { table, pending })
     }
 
-    fn find(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Match<usize> {
-        let mut draft = Draft::new(self, pending);
+    pub fn draft(&mut self) -> Draft<'_> {
+        Draft::new(&mut self.table, &mut self.pending)
+    }
+
+    pub fn find(&mut self, name: &[u8], value: &[u8]) -> Match<usize> {
+        let mut draft = self.draft();
         let found = draft.query(Entry::new(name, value)).both_index();
         draft.rollback();
         found
     }
 
-    fn insert(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Result<(), Failure> {
-        let mut draft = Draft::new(self, pending);
+    pub fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<(), Failure> {
+        let mut draft = self.draft();
         let outcome = draft.query(Entry::new(name, value)).try_insert::<true>();
         draft.finish().apply();
         outcome
-    }
-}
-
-pub trait Model {
-    fn trim(&mut self, limit: usize, incoming: usize);
-    fn size(&self) -> usize;
-}
-
-impl Model for Vec<(Vec<u8>, Vec<u8>)> {
-    fn trim(&mut self, limit: usize, incoming: usize) {
-        let mut size = self.size();
-        while size.saturating_add(incoming) > limit
-            && let Some((name, value)) = self.pop()
-        {
-            size -= ENTRY_OVERHEAD + name.len() + value.len();
-        }
-    }
-
-    fn size(&self) -> usize {
-        self.iter()
-            .map(|(name, value)| ENTRY_OVERHEAD + name.len() + value.len())
-            .sum()
     }
 }

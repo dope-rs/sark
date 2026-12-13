@@ -172,6 +172,7 @@ pub struct Attempts {
     pub limits: Cell<usize>,
     pub writes: Cell<usize>,
     pub rejected: Cell<bool>,
+    pub early: Cell<bool>,
     pub drops: Cell<usize>,
     pub short: Cell<Option<consume::Error>>,
     pub build: Cell<Option<consume::Error>>,
@@ -223,6 +224,7 @@ impl<'d, B> Invoke<'d, Self, B, Infallible> for &Attempts {
         };
         match path {
             Some(b"/bounded" | b"/empty") => Either::Right(Output::new(Code::OK, *state, reply)),
+            Some(b"/early") => Either::Left(Output::new(Code::EARLY_HINTS, *state, reply)),
             _ => Either::Left(Output::new(Code::OK, *state, reply)),
         }
     }
@@ -304,6 +306,7 @@ impl<C: Copy> Report<C, crate::common::Key, conn::Error> for &Attempts {
                 (17, conn::Error::HeaderEncode(fields::Error::List { limit: 48, .. })) => {
                     !self.rejected.replace(true)
                 }
+                (21, conn::Error::Informational(Code::EARLY_HINTS)) => !self.early.replace(true),
                 _ => false,
             };
             assert!(fresh, "unexpected response error {cause:?}");

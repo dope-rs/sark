@@ -14,18 +14,6 @@ use sark_core::duplex::{self, Directive, input, machine};
 pub struct Buf(pub VecDeque<storage::NonEmpty<storage::Shared>>);
 
 impl Buf {
-    pub fn try_queue(machine: &mut machine::Machine<'_, Session<'_>>) -> Result<(), String> {
-        let machine::Access::Vacant(input) = machine.input() else {
-            return Err("expected vacant input".into());
-        };
-        let owner = storage::Shared::<resident::State<'_>>::from(b"input".as_slice());
-        let Some(data) = Data::new(owner) else {
-            unreachable!("input")
-        };
-        input.commit(data);
-        Ok(())
-    }
-
     pub fn commit<'turn, 'out, 'd, D: duplex::Session<'d>, L: BorrowMut<usize>>(
         prepared: Result<Option<machine::Emission<'turn, 'out, 'd, D, L>>, machine::Violation>,
     ) -> Result<Option<machine::After>, machine::Violation> {

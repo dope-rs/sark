@@ -164,18 +164,18 @@ pub(super) fn complete<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
     {
         parts.park(ready, recv)?;
     }
-    let resume = if matches!(resume, Resume::Ready) && !held && matches!(boundary, Boundary::More) {
-        Resume::Ready
-    } else {
-        Resume::Idle
-    };
+    let (resume, status) = settle(held, boundary, resume);
     parts.release(id, released, resume)?;
-    if !held && matches!(boundary, Boundary::End) {
-        streams.close(id)?;
+    match status {
+        Some(status) => Ok(status),
+        None => streams.close(id),
     }
-    Ok(if held {
-        Status::Suspended
-    } else {
-        Status::Open
-    })
+}
+
+fn settle(held: bool, boundary: Boundary, resume: Resume) -> (Resume, Option<Status>) {
+    match (held, boundary) {
+        (true, _) => (Resume::Idle, Some(Status::Suspended)),
+        (false, Boundary::End) => (Resume::Idle, None),
+        (false, Boundary::More) => (resume, Some(Status::Open)),
+    }
 }

@@ -87,7 +87,6 @@ impl<'d, D: Session<'d>> Duplex<'d, D> {
                 &'value mut <<Q as Schema>::Body as flow::Buffer<'d>>::Ready<'frame>,
                 Infallible,
             >,
-        Q::Body: flow::Buffer<'d>,
         X::App: super::Application<'d, ID, Duplex = D> + Construct<R::Session, FAMILY, Output = D>,
     {
         use segments::Error::Retain;
@@ -270,7 +269,7 @@ pub(super) enum Action {
 impl Action {
     pub(super) fn apply<'d, X: Plan<'d, ID>, const ID: u8, O: credit::Origin>(
         self,
-        mut live: super::Occupied<'_, 'd, X::App, X::Retention, ID, O>,
+        mut live: super::Occupied<'_, 'd, X::App, X::Retention, ID, O, X::Timers>,
         id: requests::Id,
         native: &mut head::Head<'_, '_, 'd, X, ID>,
     ) -> ControlFlow<()>

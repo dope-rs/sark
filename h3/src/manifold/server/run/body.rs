@@ -26,12 +26,10 @@ use sark_core::{
         self, Outcome, exchange,
         session::report::{Report, Scope},
     },
-    manifold::{
-        stream::Boundary,
-        task::{self, Chunked, Storage as _},
-    },
+    manifold::stream::Boundary,
 };
 use sark_http::field::metadata::{block, section::rules};
+use sark_task::{Chunked, Quota, Storage as _};
 use std::{fmt::Debug, ops::ControlFlow};
 
 pub(super) fn send_chunk<'d, C: Copy, O, P: rules::Policy, T: Stage<'d>>(
@@ -72,7 +70,7 @@ pub trait Body<'d, X: Plan<'d, ID, App = Self>, const ID: u8>: super::Applicatio
         outcome: Chunked<'d, E>,
         requeue: Requeue,
         (driver, life): (&mut driver::Local<'d>, &mut X::Mode),
-        quota: task::Quota<'_, N>,
+        quota: Quota<'_, N>,
         conns: super::Connections<'scope, 'd, Auth, X, ID, L>,
         parent: Option<ready::Target<'d>>,
     ) -> step::Flow
@@ -119,7 +117,10 @@ pub trait Body<'d, X: Plan<'d, ID, App = Self>, const ID: u8>: super::Applicatio
         };
         let now = driver.driver_ref().clock().now();
         super::deliver::<X, L, Auth, ID>(conns, target, life, now, |bound| match (bound, chunk) {
-            (Some((mut selected, id, mut native)), Ok((item, boundary, mut entry, quota))) => 'reply: {
+            (
+                Some((mut selected, id, mut native)),
+                Ok((item, boundary, mut entry, quota)),
+            ) => 'reply: {
                 let task = match selected.entry.take() {
                     Entry::Streaming(task) => task,
                     other => {

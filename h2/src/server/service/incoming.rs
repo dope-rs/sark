@@ -2,7 +2,7 @@ use crate::{
     conn::event,
     frame::numbers,
     server::{
-        Buffered, Selected, payload, response,
+        Buffered, Selected, response,
         service::{Connection, Fields},
         task::run,
     },
@@ -72,7 +72,7 @@ impl<'d, O: credit::Origin> run::Reset<'d, O> for Incoming<'d, O> {
         key: crate::Key,
         mode: &mut M,
         code: numbers::ErrorCode,
-    ) -> Result<(), payload::Error>
+    ) -> Result<(), credit::Error>
     where
         F: rules::Policy,
         E: event::Evidence,
@@ -81,9 +81,7 @@ impl<'d, O: credit::Origin> run::Reset<'d, O> for Incoming<'d, O> {
         match input {
             Self::Open(body) => body
                 .release()
-                .try_abandon(ledger, &mut mode.body(exchange::Id::new(owner, key)))
-                .map_err(body::Error::Credit)
-                .map_err(payload::Error::Body)?,
+                .try_abandon(ledger, &mut mode.body(exchange::Id::new(owner, key)))?,
             Self::Ready(..) | Self::Status { .. } => drop(input),
             Self::Head { head } => {
                 <Self as run::Incoming<'d>>::release::<_, _, _, LOCAL, CLOSED>(
@@ -126,7 +124,7 @@ impl<'d, O: credit::Origin> Incoming<'d, O> {
         );
         let code = match result {
             Ok(()) => pending,
-            Err(error) => Some(error.code()),
+            Err(error) => Some(numbers::ErrorCode::CODES.credit(&error)),
         };
         if let Some(code) = code {
             conn.egress().cancel(key, code);

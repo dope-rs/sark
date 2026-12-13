@@ -6,7 +6,6 @@ pub use snapshot::Snapshot;
 pub struct Capability(u32);
 
 impl Capability {
-    pub const NONE: Self = Self(0);
     pub const REQUEST_BOOK_ENTRIES: Self = Self(1 << 0);
     pub const PRE_ADMISSION_BYTES: Self = Self(1 << 1);
     pub const PRE_ADMISSION_CHUNKS: Self = Self(1 << 2);

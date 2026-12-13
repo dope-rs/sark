@@ -21,11 +21,10 @@ use dope_fiber::task::{context::Requeue, storage::fixed, storage::fixed::schedul
 use o3::{base::num::Epoch, depot::arena::slab::external};
 use sark_core::{
     body::credit,
-    deadline::{control::Transitions, timeline::Transition},
     life::{self, Mode as _},
     manifold::{
         schedule::ControlTurn,
-        task::{Body, Head, Quota, Storage, response::StreamSlot},
+        task::{Body, Head},
     },
 };
 use sark_http::{
@@ -33,6 +32,7 @@ use sark_http::{
     payload::response::dispatch::{self, route::PolicyOf},
     request::Id,
 };
+use sark_task::{Quota, Storage, StreamSlot};
 use std::{convert::Infallible, ops::ControlFlow, task::Poll};
 
 type Vacant<'s, 'd, F, ID, const D: bool> =
@@ -168,8 +168,6 @@ where
             drop(output);
             return (queued_flow(queue, turn.owner, false), ControlTurn::idle());
         };
-        let blocked = batch.native.protocol().queued() >= turn.limits.max_outbound_bytes
-            || !batch.native.protocol().is_idle();
         let vacant = match batch.book.requests.try_vacant(stream) {
             Ok(vacant) => vacant,
             Err(_) => {
@@ -186,12 +184,10 @@ where
                 return (Flow::Yield, ControlTurn::idle());
             }
         };
-        if !blocked {
+        if turn.can_reply(batch.native) {
             let call = identify(turn.owner, stream);
             turn.mode.observe(life::Event::TaskPollReady(call));
-            if let Some(observer) = turn.mode.observer() {
-                Transitions::transition(observer, call.stream(), Transition::ResponseReady);
-            }
+            turn.reply_ready(stream);
             let control = Self::complete(
                 turn,
                 batch.native,
@@ -219,9 +215,7 @@ where
         entry.target().report.finish();
         let call = identify(turn.owner, stream);
         turn.mode.observe(life::Event::TaskPollReady(call));
-        if let Some(observer) = turn.mode.observer() {
-            Transitions::transition(observer, call.stream(), Transition::ResponseReady);
-        }
+        turn.reply_ready(stream);
         drop(entry);
         (queued_flow(queue, turn.owner, false), control)
     }
@@ -237,7 +231,7 @@ where
     fn place<ID: Identity + 'd, const D: bool>(
         vacant: Vacant<'_, 'd, Flat, ID, D>,
     ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Installed<'d, ID>>> {
-        (vacant, Case::default(), true)
+        (vacant, Case::default())
     }
 }
 

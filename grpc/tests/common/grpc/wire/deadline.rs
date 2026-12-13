@@ -1,5 +1,3 @@
-use std::ops::ControlFlow;
-
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{Code, Status, message::Compression};
 use sark_h2::{
@@ -122,17 +120,7 @@ impl Response {
                 return Ok(reply);
             }
             if ready && let Some(body) = request {
-                let actual = peer
-                    .client
-                    .egress()
-                    .try_send(id, body, Boundary::End)
-                    .map_err(Failure::Protocol)?;
-                if actual != ControlFlow::Continue(body.len()) {
-                    return Err(Failure::Send {
-                        actual,
-                        expected: body.len(),
-                    });
-                }
+                peer.try_send(id, body, Boundary::End)?;
                 sent = true;
             }
         }

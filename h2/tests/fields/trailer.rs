@@ -1,0 +1,139 @@
+use o3::buffer::resident::bound;
+use sark_h2::server::service;
+
+use std::io::Write;
+
+use std::{cell::Cell, convert::Infallible, time::Duration};
+
+use crate::common::session::{self, Connect};
+use dope_test::harness::server::Pair;
+use sark_core::manifold::stream::Boundary;
+use sark_h2::{
+    frame::{
+        Block,
+        controls::RstStream,
+        layout::Data,
+        numbers::{ErrorCode, Flags, Type},
+    },
+    hpack::encode::{Encoder, Mode},
+    stream::Id,
+};
+use sark_http::{field::metadata::map::record::Entry, preface::CLIENT};
+
+use crate::common::{
+    INITIAL_SETTINGS,
+    body::trailers::{Blocks, Echo, ReadFrames},
+    protocol::session::Frame,
+};
+
+#[test]
+fn rejects_split_trailers() {
+    let pair = Pair::bind().expect("H2 trailer harness");
+    let bind = pair.addr();
+    pair.run(
+        move |context, listener| {
+            let calls = Cell::new(0);
+            session::try_serve(
+                Echo::try_plan(bind).expect("H2 server plan"),
+                service::Route::<_, bound::Unbounded>::new(Echo(&calls)),
+                context,
+                listener,
+            )
+            .expect("H2 server resources");
+            assert_eq!(calls.get(), 1);
+            Ok::<(), Infallible>(())
+        },
+        move |address| {
+            let mut socket = address
+                .try_connect(Duration::from_secs(3))
+                .expect("H2 peer connection");
+            let mut encoder = Encoder::try_new(4096).expect("HPACK encoder");
+            encoder.set_mode(Mode::Plain);
+
+            let mut first = Vec::new();
+            first.extend_from_slice(CLIENT);
+            first.extend_from_slice(INITIAL_SETTINGS);
+            first.extend_from_slice(
+                &Frame::new(1, &encoder.try_request().expect("HPACK request"))
+                    .try_headers(Boundary::More, Block::End)
+                    .expect("request HEADERS"),
+            );
+            first.extend_from_slice(
+                &Frame::new(1, b"partial")
+                    .try_data(Boundary::More)
+                    .expect("partial DATA"),
+            );
+            let (invalid, len) = encoder
+                .try_invalid(Id::FIRST_CLIENT)
+                .expect("invalid trailer frames");
+            assert!(len > 1, "both trailer fragments must be nonempty");
+            first.extend_from_slice(&invalid);
+            socket.write_all(&first).expect("write malformed request");
+
+            let mut pending = Vec::new();
+            let mut reset = None;
+            socket
+                .try_frames(&mut pending, |header, payload| {
+                    if header.kind == Type::RstStream && header.stream_id == Id::FIRST_CLIENT {
+                        reset = Some(
+                            RstStream::parse(header, payload)
+                                .expect("server RST_STREAM frame is well-formed")
+                                .error(),
+                        );
+                        return true;
+                    }
+                    false
+                })
+                .expect("reset response frames");
+            assert_eq!(reset, Some(ErrorCode::ProtocolError));
+
+            let mut block = encoder.try_request().expect("HPACK request");
+            let before = block.len();
+            encoder
+                .try_encode([Entry::new(b"x-discard-sync", b"retained")], &mut block)
+                .expect("HPACK table");
+            assert_eq!(
+                block.len(),
+                before + 1,
+                "follow-up request must reference the discarded block's dynamic entry",
+            );
+            encoder
+                .try_encode([Entry::new(b"content-length", b"7")], &mut block)
+                .expect("HPACK table");
+            let mut next = Frame::new(3, &block)
+                .try_headers(Boundary::More, Block::End)
+                .expect("healthy HEADERS");
+            next.extend_from_slice(
+                &Frame::new(3, b"healthy")
+                    .try_data(Boundary::End)
+                    .expect("healthy DATA"),
+            );
+            socket.write_all(&next).expect("write healthy request");
+
+            let mut response = Vec::new();
+            let mut fault = None;
+            socket
+                .try_frames(&mut pending, |header, payload| {
+                    if header.kind == Type::RstStream
+                        && header.stream_id == Id::new(3).expect("valid client stream")
+                    {
+                        let reset = RstStream::parse(header, payload).expect("parse reset");
+                        fault = Some(reset.error());
+                        return true;
+                    }
+                    if header.kind != Type::Data
+                        || header.stream_id != Id::new(3).expect("valid client stream")
+                    {
+                        return false;
+                    }
+                    let frame = Data::parse(header, payload).expect("response DATA");
+                    response.extend_from_slice(frame.payload());
+                    header.flags.contains(Flags::END_STREAM)
+                })
+                .expect("healthy response frames");
+            assert_eq!(fault, None, "healthy stream reset");
+            assert_eq!(response, b"healthy");
+        },
+    )
+    .expect("trailer rejection E2E");
+}

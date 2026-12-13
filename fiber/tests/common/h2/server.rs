@@ -153,7 +153,7 @@ type ListenerEnd = (Result<(), ExecutionError>, Option<session::Shutdown>);
 
 pub trait RunMode: Sized {
     type Mode: for<'d> Transport<'d, KeyTag<ROUTE>>;
-    type Deadlines: for<'d> timers::Policy<'d>;
+    type Deadlines: for<'d> control::Policy<'d, Key, timers::Critical<'d>>;
 
     fn into_parts<P>(self, tasks: Tasks<P>) -> (Tasks<P, Self::Mode>, Self::Deadlines);
 

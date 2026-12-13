@@ -1,8 +1,7 @@
 use crate::{
     frame::ErrorCode,
     manifold::{
-        self, Phase,
-        requests::{self, Error},
+        self, Phase, requests,
         server::{
             self,
             lane::Plan,
@@ -16,6 +15,7 @@ use dope_quic::{conn::scope, stream::Retain, wire::stream};
 use o3::mem::slot;
 use sark_core::{
     body,
+    deadline::timeline::Transition,
     life::{self, Event, Outcome, exchange},
     manifold::{
         stream::Boundary,
@@ -141,15 +141,8 @@ impl Entry {
             let Some(mut live) = entries.front::<false>() else {
                 return ControlFlow::Continue(None);
             };
-            let mut native = head::bind::<X, ID, _>(
-                &mut state.h3,
-                &mut state.deadline,
-                &state.clock,
-                life,
-                conn,
-                handle,
-                now,
-            );
+            let mut native =
+                head::bind::<X, ID, _>(&mut state.h3, &state.clock, life, conn, handle, now);
             let id = live.id();
             let flush = 'poll: {
                 match &mut live.entry {
@@ -198,6 +191,8 @@ impl Entry {
                             Ok(Complete(outcome)) => Ok(outcome),
                             Ok(response::State::Streaming) => {
                                 if X::App::resume(app.as_mut(), &task).is_continue() {
+                                    live.row
+                                        .transition(Transition::ResponseCommitted, native.now);
                                     live.entry = Entry::Streaming(task);
                                     live.idle();
                                     break 'poll native.flow();
@@ -214,7 +209,7 @@ impl Entry {
                         break 'poll live.end_body::<true, _>(id, true, &mut native);
                     }
                     Entry::Reserved | Entry::Stopped => {
-                        manifold::close_connection_scoped(native.conn, Error::Dispatch.code());
+                        manifold::close_connection_scoped(native.conn, ErrorCode::Internal);
                         break 'poll ControlFlow::Break(());
                     }
                     Entry::Incoming(_)

@@ -31,7 +31,7 @@ use sark_core::{
     manifold::{
         schedule::ControlTurn,
         server::drain::Progress,
-        task::{Charge, Handler, Storage},
+        task::{Charge, Handler, app::Owners},
     },
     request,
     route::{self, guard::Guard},
@@ -41,15 +41,16 @@ use sark_http::{
     method::Method,
     request::{Id, Seq},
 };
-use std::{convert::Infallible, fmt::Debug, ops::ControlFlow, pin::Pin};
+use sark_task::Storage;
+use std::{convert::Infallible, ops::ControlFlow, pin::Pin};
 
 pub trait Worker<'d, ID: Identity + 'd>:
-    super::Select<'d, ID, WORK_LANES, Evidence = event::Retirement> + Sized
+    super::Select<'d, ID, WORK_LANES, Evidence = event::Retirement>
+    + Owners<server::Target<'d, ID>>
+    + Sized
 {
     type Plan: rules::Policy;
     type Egress: bound::Bound + 'd;
-    type OwnerCause: Debug;
-    type RetireCause: Debug;
     type Task;
     type Work: works::Schedule<'d, ID, Self>;
 
@@ -70,18 +71,6 @@ pub trait Worker<'d, ID: Identity + 'd>:
         mode: &mut M,
         close: Option<&mut Close>,
     );
-
-    fn register(
-        self: Pin<&Self>,
-        owner: owner::Owner<server::Target<'d, ID>>,
-    ) -> Result<(), Self::OwnerCause>;
-
-    fn try_retire(
-        self: Pin<&Self>,
-        owner: owner::Owner<server::Target<'d, ID>>,
-    ) -> Result<(), Self::RetireCause>;
-
-    fn has_work(self: Pin<&Self>, scope: owner::Scope<server::Target<'d, ID>>) -> bool;
 
     fn wake(self: Pin<&mut Self>, scope: owner::Scope<server::Target<'d, ID>>) -> queue::Wake;
 

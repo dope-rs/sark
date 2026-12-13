@@ -21,7 +21,7 @@ use o3::mem::slot;
 use sark_core::{
     duplex::{self, machine},
     life::{self, response::Capture, sequence},
-    manifold::{self, Invoke, task::response::StreamSlot},
+    manifold::{self, Invoke},
     route::{self, Project},
 };
 use sark_http::payload::response::dispatch::route::PolicyOf;
@@ -31,6 +31,7 @@ use sark_http::{
     payload::{compress, response::dispatch},
     request,
 };
+use sark_task::StreamSlot;
 
 pub trait Execute<
     'env,
@@ -227,89 +228,96 @@ where
         let life = &mut *scope.life;
         let exchange = message.exchange;
         let writer = &mut turn.writer;
-        let advance = match position {
-            Ok(input) => serve::Consumption { input, discard },
-            Err(rejected) => {
-                let (input, error) = rejected.into_parts();
-                let mut cause = wire::Failure::Input(error.into());
-                let (mut native, done) = match outcome {
-                    Written::Inline(native) | Written::Fixed(native, _) => native.take(),
-                    Written::External((staged, done)) => (write::Staged::clear(staged), done),
-                    Written::Stream(native, (key, member)) => {
-                        Activity::park(&mut writer.output.active, key);
-                        drop(member);
-                        native.take()
+        let ((mut native, done), input, cause) = 'failed: {
+            let (slot, rejected) = match (outcome, position) {
+                (Written::Inline(native), Ok(input)) => {
+                    let advance = serve::Consumption { input, discard };
+                    if POLLED {
+                        drop(kept);
+                        response::poll::<HEAD, false, _, _, _, _, _>(
+                            turn,
+                            life,
+                            exchange,
+                            advance,
+                            message.response.connection(),
+                        );
+                        turn.writer.capture = Default::default();
+                        return native.again();
                     }
-                    Written::Rejected(native, failure) => {
-                        cause = failure;
-                        native.take()
+                    return response::immediate::<HEAD, 0, ID, W, L, D, _>(
+                        native,
+                        [],
+                        kept,
+                        scope,
+                        message,
+                        advance,
+                    );
+                }
+                (Written::Fixed(native, body), Ok(input)) => {
+                    return response::immediate::<HEAD, 1, ID, W, L, D, _>(
+                        native,
+                        [body],
+                        kept,
+                        scope,
+                        message,
+                        serve::Consumption { input, discard },
+                    );
+                }
+                (Written::External((native, done)), Ok(input)) => {
+                    return done.finish(response::external::<HEAD, ID, W, L, D, _>(
+                        native,
+                        kept,
+                        scope,
+                        message,
+                        serve::Consumption { input, discard },
+                    ));
+                }
+                (Written::Stream(native, (key, member)), position) => {
+                    Activity::park(&mut writer.output.active, key);
+                    match position {
+                        Ok(input) => {
+                            drop(kept);
+                            let (native, done) = native.take();
+                            return done.finish(response::stream::<HEAD, ID, W, L, D, _>(
+                                native,
+                                member,
+                                scope,
+                                message,
+                                serve::Consumption { input, discard },
+                            ));
+                        }
+                        Err(rejected) => {
+                            drop(member);
+                            (native.take(), rejected)
+                        }
                     }
-                };
-                response::reject::<HEAD, POLLED, _, _>(
-                    life,
-                    exchange,
-                    &mut writer.output.reason,
-                    cause,
-                    kept,
-                );
-                writer.rewind(native.get_mut());
-                return done.finish(turn.idle(None::<&D::Request>, input, native, life, None));
-            }
+                }
+                (Written::Rejected(native, cause), position) => {
+                    let input = match position {
+                        Ok(input) => input.into_parts().0,
+                        Err(rejected) => rejected.into_parts().0,
+                    };
+                    break 'failed (native.take(), input, cause);
+                }
+                (Written::Inline(native) | Written::Fixed(native, _), Err(rejected)) => {
+                    (native.take(), rejected)
+                }
+                (Written::External((staged, done)), Err(rejected)) => {
+                    ((write::Staged::clear(staged), done), rejected)
+                }
+            };
+            let (input, error) = rejected.into_parts();
+            (slot, input, wire::Failure::Input(error.into()))
         };
-        match outcome {
-            Written::Inline(native) if !POLLED => response::immediate::<HEAD, 0, ID, W, L, D, _>(
-                native,
-                [],
-                kept,
-                scope,
-                message,
-                advance,
-            ),
-            Written::Inline(native) => {
-                drop(kept);
-                response::poll::<HEAD, false, _, _, _, _, _>(
-                    turn,
-                    life,
-                    exchange,
-                    advance,
-                    message.response.connection(),
-                );
-                turn.writer.capture = Default::default();
-                native.again()
-            }
-            Written::Fixed(native, body) => response::immediate::<HEAD, 1, ID, W, L, D, _>(
-                native,
-                [body],
-                kept,
-                scope,
-                message,
-                advance,
-            ),
-            Written::External((native, done)) => {
-                done.finish(response::external::<HEAD, ID, W, L, D, _>(
-                    native, kept, scope, message, advance,
-                ))
-            }
-            Written::Stream(native, (key, member)) => {
-                Activity::park(&mut writer.output.active, key);
-                drop(kept);
-                let (native, done) = native.take();
-                done.finish(response::stream::<HEAD, ID, W, L, D, _>(
-                    native, member, scope, message, advance,
-                ))
-            }
-            Written::Rejected(mut native, cause) => {
-                response::reject::<HEAD, POLLED, _, _>(
-                    life,
-                    exchange,
-                    &mut writer.output.reason,
-                    cause,
-                    kept,
-                );
-                turn.writer.rewind(native.get_mut());
-                native.idle(turn, None, advance.input.into_parts().0, life, None)
-            }
-        }
+        response::reject::<HEAD, POLLED, _, _>(
+            life,
+            exchange,
+            &mut writer.output.reason,
+            cause,
+            kept,
+        );
+        writer.rewind(native.get_mut());
+        done.finish(turn.idle(None::<&D::Request>, input, native, life, None))
     }
 }
 

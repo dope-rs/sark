@@ -1,0 +1,119 @@
+use crate::common::router::{
+    EchoRequestIdentity, ProbeRouter, ProbeRouterHead, ProbeRouterHeadCause,
+};
+use sark_core::{
+    decode::{Decode, HeadError},
+    manifold::stream::Boundary,
+    request::field::Error,
+    route,
+};
+use sark_h2::{
+    conn::{event::Event, machine::Connection},
+    frame::numbers::ErrorCode,
+};
+use sark_http::field::metadata::block::{Plan, Response};
+use sark_http::field::{
+    Entry, Lower, Pseudo, Value, metadata::section::storage::Tag, text::IntError,
+};
+use sark_http::literal;
+
+#[test]
+fn admitted_content_length() {
+    let router = ProbeRouter::new();
+    let length = literal!(Lower::try_bytes(b"content-length"));
+    'case: for (method, path, reversed, last) in [
+        (b"GET".as_slice(), b"/probe".as_slice(), false, None),
+        (b"FROB", b"/probe", false, None),
+        (b"POST", b"/probe?n=9", false, Some(b"07".as_slice())),
+        (b"POST", b"/probe?n=x", false, Some(b"07")),
+        (b"POST", b"/probe?skip=1&n=9", true, Some(b"07")),
+        (b"POST", b"/probe?skip=1&n=x", true, Some(b"07")),
+        (b"POST", b"/probe?n=x", false, Some(b"08")),
+    ] {
+        let mut fields = [
+            Entry::pseudo(Pseudo::Method, Value::try_bytes(method).expect("method")),
+            Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))),
+            Entry::pseudo(
+                Pseudo::Authority,
+                literal!(Value::try_bytes(b"example.test")),
+            ),
+            Entry::pseudo(Pseudo::Path, Value::try_bytes(path).expect("path")),
+            Entry::new(length, literal!(Value::try_bytes(b"7, 7"))),
+            Entry::new(
+                length,
+                Value::try_bytes(last.unwrap_or(b"")).expect("length"),
+            ),
+        ];
+        if reversed {
+            fields.swap(0, 3);
+        }
+        let (fields, boundary) = if last.is_some() {
+            (fields.as_slice(), Boundary::More)
+        } else {
+            (&fields[..4], Boundary::End)
+        };
+        let mut client = Connection::<Response>::try_new().expect("client");
+        let mut server =
+            Connection::<Plan, <ProbeRouter as Decode<'_>>::Plan>::try_new().expect("server");
+        client.egress().request(fields, boundary).expect("request");
+        let (first, second) = client.protocol().output();
+        for bytes in [first, second] {
+            let _ = server.ingress().ingest(bytes).expect("request ingress");
+        }
+        while server.has_event()
+            || server
+                .ingress()
+                .resume()
+                .expect("request ingress")
+                .is_ready()
+        {
+            let Some(incoming) = server.next_event() else {
+                continue;
+            };
+            let Event::Head { head, .. } = incoming.take() else {
+                continue;
+            };
+            if last.is_none() {
+                assert!(matches!(router.try_head(head), Err(HeadError::NotFound)));
+                continue 'case;
+            }
+            assert_ne!(last, Some(b"08".as_slice()));
+            let retained = head
+                .fields()
+                .iter_from(0)
+                .expect("fields")
+                .any(|field| field.expect("complete field record").0 == Tag::PATH);
+            assert_eq!(retained, reversed);
+            let result = router.try_head(head);
+            if path.ends_with(b"9") {
+                assert!(matches!(result, Ok(ProbeRouterHead::R0000((9,), Some(7)))));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(HeadError::Schema(ProbeRouterHeadCause::R0000(route::Error::Query {
+                        field: EchoRequestIdentity::Query0,
+                        cause: Error::Integer { start, end, cause: IntError::InvalidByte },
+                    }))) if end == Tag::PREFIX_LEN + path.len() && start + 1 == end
+                ));
+            }
+            continue 'case;
+        }
+        assert_eq!(last, Some(b"08".as_slice()));
+        let (first, second) = server.protocol().output();
+        for bytes in [first, second] {
+            let _ = client.ingress().ingest(bytes).expect("response ingress");
+        }
+        loop {
+            if let Some(incoming) = client.next_event() {
+                if let Event::StreamReset { error, .. } = incoming.get() {
+                    assert_eq!(*error, ErrorCode::ProtocolError);
+                    incoming.discard();
+                    continue 'case;
+                }
+                incoming.discard();
+            } else {
+                assert!(client.ingress().resume().expect("reset on wire").is_ready());
+            }
+        }
+    }
+}

@@ -6,6 +6,7 @@ use crate::{
         task::{response, run},
     },
 };
+use o3::depot::map::keyed::exact::phase::Vacant;
 use sark_core::{
     deadline::control::Transitions,
     life::{self, owners},
@@ -203,9 +204,8 @@ where
     ControlTurn::from_step(DataTurn::Complete, WorkClass::Data)
 }
 
-pub(in crate::server) fn commit<
+pub(in crate::server::task) fn commit<
     'row,
-    'carrier,
     'd,
     I,
     E,
@@ -214,15 +214,12 @@ pub(in crate::server) fn commit<
     P,
     A,
     const N: usize,
-    Stage: response::Source<'d, I, TAGGED>,
-    const TAGGED: bool,
     const TASK: bool,
 >(
-    output: response::Output<'row, 'd, I, N, Stage, true, TAGGED>,
-    prepared: streams::Writer<'carrier, 'd, Plan, true>,
+    output: response::Output<'row, 'd, I, N, Vacant, true, false>,
+    prepared: streams::Writer<'_, 'd, Plan, true>,
     stored: A,
     exchange: run::Exchange<'_, C, M, P>,
-    outcome: life::Outcome,
 ) -> ControlTurn<conn::DataBlock>
 where
     I: run::Incoming<'d>,
@@ -238,7 +235,7 @@ where
                 .observe(life::Event::TaskAdmitted(exchange.call));
             ControlFlow::Continue(stream)
         }
-        Ok(None) => ControlFlow::Break(outcome),
+        Ok(None) => ControlFlow::Break(life::Outcome::Completed),
         Err(cause) => {
             let run::Exchange { call, mode, report } = exchange;
             let writer = prepared.discard();
@@ -255,5 +252,5 @@ where
         }
     };
     let (writer, progress) = prepared.commit();
-    head::<_, E, _, _, _, _, N, Stage, TAGGED, TASK>(output, writer, progress, exchange, end)
+    head::<_, E, _, _, _, _, N, _, false, TASK>(output, writer, progress, exchange, end)
 }

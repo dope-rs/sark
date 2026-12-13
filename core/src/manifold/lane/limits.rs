@@ -46,6 +46,13 @@ impl<R> Bound<R> {
         NonZero::new(value).ok_or(Self::Zero(resource))
     }
 
+    pub fn try_nonzero(resource: R, value: usize) -> Result<NonZero<u32>, Self>
+    where
+        R: Copy,
+    {
+        Self::try_narrow(resource, Self::try_positive(resource, value)?)
+    }
+
     pub fn try_minimum(resource: R, actual: usize, minimum: usize) -> Result<(), Self> {
         if actual < minimum {
             return Err(Self::Below {

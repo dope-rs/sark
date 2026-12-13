@@ -18,12 +18,13 @@ use o3::mem::slot;
 use sark_core::{
     deadline::timeline::Transition,
     life::{self, Event, Mode as _, Outcome},
-    manifold::task::{self, response::State::Complete},
+    manifold::task::response::State::Complete,
 };
 use sark_http::{
     payload::response::dispatch::{self, route::PolicyOf},
     request::Id,
 };
+use sark_task::Quota;
 use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, task::Poll};
 
 pub trait Reply<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
@@ -34,7 +35,7 @@ pub trait Reply<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
         outcome: Poll<(V, Id<'d>)>,
         requeue: Requeue,
         (driver, life): (&mut driver::Local<'d>, &mut X::Mode),
-        quota: task::Quota<'_, N>,
+        quota: Quota<'_, N>,
         conns: super::Connections<'scope, 'd, Auth, X, ID, L>,
         parent: Option<ready::Target<'d>>,
     ) -> step::Flow
@@ -79,13 +80,7 @@ pub trait Reply<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
                             cancel.err(),
                         );
                     }
-                    if native
-                        .deadline
-                        .stage(id.entry(), Transition::ResponseReady, native.now)
-                        .is_err()
-                    {
-                        return slot.finish(&mut native, id, false, Err(ErrorCode::Internal), None);
-                    }
+                    slot.row.transition(Transition::ResponseReady, native.now);
                     let writer = native.encoder(
                         id,
                         slot.method,

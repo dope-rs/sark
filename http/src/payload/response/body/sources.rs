@@ -4,6 +4,7 @@ use std::ops::Range;
 use crate::{payload::fixed, request};
 
 pub trait Sealed {
+    const COPY_INLINE: bool = false;
     const SHARED_OWNER: bool = false;
 }
 
@@ -53,9 +54,13 @@ impl<Ranges: Copy> Sealed for segments::raw::Data<'_, (), Ranges> {}
 
 impl Sealed for request::Bytes<'_> {}
 
-impl Sealed for &mut &[u8] {}
+impl Sealed for &mut &[u8] {
+    const COPY_INLINE: bool = true;
+}
 
-impl<N: buffer::raw::Length> Sealed for &mut hold::raw::Set<'_, &[u8], N> {}
+impl<N: buffer::raw::Length> Sealed for &mut hold::raw::Set<'_, &[u8], N> {
+    const COPY_INLINE: bool = true;
+}
 
 impl Sealed for buffer::raw::Input<&mut storage::Shared<resident::State<'_>>, Range<usize>> {}
 

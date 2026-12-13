@@ -7,7 +7,10 @@ use sark_h2::{
         config::{Config, capacity::Payload},
         machine::Connection,
     },
-    frame::{self, numbers::ParseError},
+    frame::{
+        self,
+        numbers::{ErrorCode, ParseError},
+    },
     stream::Id,
 };
 use sark_http::field::metadata::{
@@ -22,7 +25,10 @@ use sark_http::field::metadata::{
 
 use crate::common::{
     hpack,
-    protocol::{ReplyError, Session},
+    protocol::{
+        ReplyError, Session,
+        session::{Frame, Wire},
+    },
 };
 
 #[derive(Debug)]
@@ -78,7 +84,7 @@ impl rules::Plan for Declared {
     const SKIP_DISCARDED: bool = false;
 
     fn disposition(input: rules::Candidate<'_, Self>) -> Disposition<Self::Inspect> {
-        let name = input.name();
+        let (name, _) = input.identify();
         if name.starts_with(b":") || name.is_equal(b"content-length") || name.is_equal(b"x-name") {
             Disposition::Tagged(Tag::USER)
         } else {
@@ -151,21 +157,18 @@ impl rules::Plan for Stable {
     }
 }
 
-pub struct Retained<'a> {
-    fields: &'a Fields,
-}
-
-impl<'a> Retained<'a> {
-    pub const fn new(fields: &'a Fields) -> Self {
-        Self { fields }
-    }
-    pub fn try_collect(self) -> Result<Vec<(Tag, &'a [u8])>, Fault> {
-        let mut retained = Vec::new();
-        for field in self.fields.iter_from(0)? {
-            let (tag, _, value) = field?;
-            retained.push((tag, value));
+impl Stable {
+    #[track_caller]
+    pub fn try_check(fields: &Fields, expected: &[(Tag, &[u8])]) -> Result<(), Fault> {
+        let mut actual = fields.iter_from(0)?;
+        let mut len = 0;
+        for &(tag, value) in expected {
+            std::assert_matches!(actual.next().transpose()?, Some((stored, _, bytes)) if (stored, bytes) == (tag, value));
+            len += Tag::PREFIX_LEN + value.len();
         }
-        Ok(retained)
+        assert!(actual.next().transpose()?.is_none());
+        assert_eq!(fields.as_bytes().len(), len);
+        Ok(())
     }
 }
 
@@ -174,6 +177,29 @@ pub struct Settings {
 }
 
 impl Settings {
+    #[track_caller]
+    pub fn try_denied<A: Push, P: rules::Policy>(fields: &[Entry<'_>]) -> Result<(), ReplyError> {
+        let mut conn =
+            Connection::<block::Response, P, Shared, A>::try_new().map_err(ReplyError::Config)?;
+        Session::new(&mut conn)
+            .try_prime()
+            .map_err(ReplyError::Protocol)?;
+        Session::new(&mut conn)
+            .try_start()
+            .map_err(ReplyError::Protocol)?;
+        let block = hpack::Fields::new(fields)
+            .try_encode()
+            .map_err(ReplyError::Hpack)?;
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &block).try_push(2, frame::Block::End))
+            .map_err(ReplyError::Frame)?;
+        assert!(conn.next_event().is_none());
+        Wire::new(conn.protocol().output().0)
+            .assert_reset(Id::FIRST_SERVER, ErrorCode::ProtocolError);
+        assert!(conn.state().streams().get(Id::FIRST_SERVER).is_none());
+        Ok(())
+    }
+
     pub fn try_trailers<'d>() -> Result<Connection<'d, block::Plan>, ReplyError> {
         let payload = Payload::new(1, 1)
             .map_err(config::Error::PayloadCapacity)

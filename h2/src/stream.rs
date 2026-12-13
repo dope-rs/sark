@@ -6,7 +6,7 @@ use o3::{
     base::num::bounded,
     depot::map::keyed::{self, ring},
 };
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::{Boundary, Home, Section};
 use sark_http::{field::metadata::block::Content, payload::response::Method};
 
 use crate::Key;
@@ -112,8 +112,6 @@ impl Nonzero {
     }
 }
 
-pub(crate) const FRONT: usize = 1024;
-
 impl ring::Serial for Nonzero {
     fn ordinal(self) -> u64 {
         u64::from(self.0.get() >> 1)
@@ -122,11 +120,7 @@ impl ring::Serial for Nonzero {
 
 impl keyed::Cell for Nonzero {
     fn home(&self) -> u64 {
-        u64::from(
-            self.0
-                .get()
-                .wrapping_add(self.0.get() >> 1 >> FRONT.trailing_zeros()),
-        )
+        u64::from(self.0.get()).home::<1>()
     }
 }
 

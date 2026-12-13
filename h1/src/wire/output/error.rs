@@ -72,12 +72,6 @@ impl From<response::Error> for Error {
     }
 }
 
-impl From<BuildError<consume::Error>> for Error {
-    fn from(error: BuildError<consume::Error>) -> Self {
-        Self::Build(error)
-    }
-}
-
 impl From<owned::Error> for Error {
     fn from(error: owned::Error) -> Self {
         Self::Owner(error)

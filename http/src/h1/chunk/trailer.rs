@@ -144,12 +144,8 @@ impl Pending<'_> {
         self.consumed
     }
 
-    pub const fn len(&self) -> usize {
+    pub const fn prefix_len(&self) -> usize {
         self.bytes.len()
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
     }
 
     pub const CAPACITY: usize = Framing::DEFAULT.trailer_bytes;
@@ -170,12 +166,8 @@ impl Pending<'_> {
 }
 
 impl<'d> State<'d> {
-    pub fn len(&self) -> usize {
+    pub fn prefix_len(&self) -> usize {
         self.source.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.source.is_empty()
     }
 
     pub fn prepare<'input>(
@@ -208,12 +200,8 @@ impl<'d> State<'d> {
 }
 
 impl<'d, P> Plan<'_, 'd, P> {
-    pub fn len(&self) -> usize {
-        self.state.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.state.is_empty()
+    pub fn prefix_len(&self) -> usize {
+        self.state.prefix_len()
     }
 
     pub fn cancel(self) -> State<'d> {

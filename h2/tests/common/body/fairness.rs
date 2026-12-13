@@ -85,10 +85,7 @@ impl<'d, 'value, F: Fn()>
             }
         }
         let response = Output::new(Code::OK, [TEXT], request.body);
-        let returned = response
-            .body()
-            .as_slice()
-            .map(|bytes| bytes.as_ptr().addr());
+        let returned = response.body.as_slice().map(|bytes| bytes.as_ptr().addr());
         if (pointer.is_none() || returned != pointer) && state.trace.mismatch.get().is_none() {
             state.trace.mismatch.set(Some((pointer, returned)));
         }

@@ -127,7 +127,7 @@ struct Admission<'a, 'd> {
 }
 
 impl<'d> Assembler<'d> {
-    pub(in crate::client) fn try_new(limits: config::Limits) -> Result<Self, alloc::Error> {
+    pub(in crate::client) fn try_new(limits: &config::Limits) -> Result<Self, alloc::Error> {
         let input = limits.input();
         Ok(Self {
             segments: segments::raw::Inbox::try_new(segments::Plan {

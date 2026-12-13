@@ -9,9 +9,7 @@ use sark_http::{
 use crate::manifold::{Phase, server::failure::Build};
 pub(super) mod egress;
 pub(in crate::manifold) mod retire;
-mod timers;
 use std::pin;
-pub(in crate::manifold) use timers::Timers;
 
 use dope::core::driver::schedule::clock;
 use dope_quic::{
@@ -25,14 +23,15 @@ use dope_quic::{
 };
 use flow::report::Report;
 use io::ingress::schedule;
-use o3::{buffer::hold::evidence, depot::arena::slab::key};
+use o3::buffer::hold::evidence;
 use owners::Projection;
 use sark_core::{
-    deadline::{Poll, control},
+    deadline::{Poll, Scheduled},
     life::{
         self, audit, exchange,
         session::{self, report},
     },
+    manifold::schedule::seat::exchange::{Clock, Policy},
 };
 use sark_http::owner::cause::Staging;
 
@@ -77,13 +76,12 @@ pub struct Session<
     A: run::Application<'d, ID>,
     const ID: u8,
     L: rotation::Policy<'d> = session::Disabled,
-    E: control::State<'d, key::Handle<requests::Tag>> = (),
+    E: Clock<'d> = (),
     M: release::Mode = evidence::Off,
 > {
     pub(in crate::manifold) h3: manifold::Session<'d, A::Plan, block::Plan>,
-    pub(in crate::manifold) requests: run::Book<'d, A, M, ID>,
+    pub(in crate::manifold) requests: run::Book<'d, A, M, ID, E>,
     pub(super) rotation: L::Drain,
-    pub(in crate::manifold) deadline: Timers<'d, E>,
     pub(in crate::manifold) clock: date::Sampled,
 }
 
@@ -91,41 +89,35 @@ impl<
     'd,
     A: run::Application<'d, ID>,
     L: rotation::Policy<'d>,
-    E: control::State<'d, key::Handle<requests::Tag>>,
+    E: Clock<'d>,
     M: release::Mode,
     const ID: u8,
 > Session<'d, A, ID, L, E, M>
 {
-    pub(super) fn try_new<P: control::Policy<'d, key::Handle<requests::Tag>, State = E>>(
+    pub(super) fn try_new<P: Policy<'d, State = E>>(
         config: &startup::Setup,
         policy: &P,
         seed: hash::Seed,
     ) -> Result<Self, Build> {
         let mut h3 =
-            manifold::Session::from_seed(config.protocol.clone(), seed).map_err(Build::Protocol)?;
-        let requests = run::Book::try_new(config).map_err(Build::Requests)?;
-        let deadline = policy
-            .try_state(config.protocol.ready_plan().capacity())
-            .map_err(Build::Deadlines)?;
+            manifold::Session::from_seed(&config.protocol, seed).map_err(Build::Protocol)?;
+        let requests = run::Book::try_new(config, policy)?;
         schedule::Credit::new(h3.h3_mut()).hold();
         Ok(Self {
             h3,
             requests,
             rotation: L::drain(),
-            deadline: Timers::new(deadline),
             clock: date::Sampled::default(),
         })
     }
 
     pub(super) fn deadline(&self) -> Option<clock::Deadline<'d>> {
-        let drain = rotation::State::deadline(&self.rotation);
-        let entry = self.deadline.state.deadline();
-        match (drain, entry) {
-            (Some(drain), Some(entry)) => Some(drain.min(entry)),
-            (Some(drain), None) => Some(drain),
-            (None, Some(entry)) => Some(entry),
-            (None, None) => None,
-        }
+        Scheduled::first(
+            rotation::State::deadline(&self.rotation),
+            self.requests
+                .account
+                .inspect(|entries| entries.rows.deadline()),
+        )
     }
 
     /// Reads the request phase under its connection's resident identity proof.
@@ -160,20 +152,17 @@ impl<
     ) -> Result<Drive, frame::ErrorCode>
     where
         R: stream::Retain<'d>,
-        E::Due: Into<control::Due<key::Handle<requests::Tag>>>,
     {
-        let due = match self.deadline.state.poll_due(now) {
-            Poll::Idle => return Ok(Drive::Idle),
-            Poll::Renewed => return Ok(Drive::Progress),
-            Poll::Expired(due) => due.into(),
-        };
-        let expired = self.requests.account.enter(|entries, mut ledger| {
-            let Some(selected) = entries.selected(due.key) else {
-                return Ok::<_, frame::ErrorCode>(None);
+        self.requests.account.enter(|entries, mut ledger| {
+            let (row, phase) = match entries.rows.due(now) {
+                Poll::Idle => return Ok(Drive::Idle),
+                Poll::Renewed => return Ok(Drive::Progress),
+                Poll::Expired(expired) => expired,
             };
+            let selected = run::Occupied::from(row);
             let id = selected.id();
             let flow = exchange::Id::new(handle, id.stream_id());
-            let expiry = flow.begin_expiry(life, due.phase);
+            let expiry = flow.begin_expiry(life, phase);
             let resident = self
                 .h3
                 .bind(conn, id.local())
@@ -202,30 +191,23 @@ impl<
                     conn,
                     (resident, None),
                     flow,
-                )
-                .map_err(|error| error.code())?;
+                )?;
                 removed
             };
-            Ok(Some(((id, removed), expiry)))
-        })?;
-        let Some((request, expiry)) = expired else {
-            return Ok(Drive::Progress);
-        };
-        let retired = self.release(conn, request, now);
-        expiry.finish(life);
-        retired?;
-        Ok(Drive::Progress)
+            let retired = Self::release(&mut self.h3, conn, (id, removed));
+            expiry.finish(life);
+            retired?;
+            Ok(Drive::Progress)
+        })
     }
 
     fn release<R: stream::Recv>(
-        &mut self,
+        h3: &mut manifold::Session<'d, A::Plan, block::Plan>,
         quic: &mut scope::Access<'_, 'd, ID, R>,
         (id, removed): (requests::Id, bool),
-        now: clock::Moment<'d>,
     ) -> Result<(), frame::ErrorCode> {
-        retire::retained(&mut self.deadline, id, now)?;
         if removed {
-            retire::slot(&mut self.h3, quic, id, false)?;
+            retire::slot(h3, quic, id, false)?;
         }
         Ok(())
     }
@@ -237,13 +219,12 @@ impl<
         life: &mut O,
         flow: exchange::Id<id::Handle<id::Driver<'d>, ID>, Id>,
         outcome: life::Outcome,
-        now: clock::Moment<'d>,
     ) -> Result<(), frame::ErrorCode>
     where
         R: stream::Recv,
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
     {
-        let retired = self.release(quic, retired, now);
+        let retired = Self::release(&mut self.h3, quic, retired);
         flow.retire(life, outcome);
         retired
     }
@@ -275,7 +256,7 @@ impl<
 
     /// Retires this session's roots; the runtime-wide task budget is not observable here.
     pub(in crate::manifold::server) fn cancel_owned<O>(
-        self,
+        mut self,
         app: pin::Pin<&mut A>,
         life: &mut O,
         handle: id::Handle<id::Driver<'d>, ID>,
@@ -283,25 +264,14 @@ impl<
     where
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
     {
-        let Self {
-            h3,
-            requests,
-            rotation,
-            deadline,
-            clock: _,
-        } = self;
-        let closed = Projection::new(life, handle).close(h3);
-        let snapshot = requests.drain_owned(app, life, handle);
+        Projection::new(life, handle).drain(&mut self.h3);
+        let snapshot = self.requests.drain(app, life, handle);
         let owners = usize::from(!snapshot.is_zero(REQUEST_ROOTS));
-        let snapshot = closed.apply(
-            snapshot
-                .owner_bytes(owners)
-                .owners(owners)
-                .live_tasks(0)
-                .task_slots(0),
-        );
-        drop((rotation, deadline));
         snapshot
+            .owner_bytes(owners)
+            .owners(owners)
+            .live_tasks(0)
+            .task_slots(0)
     }
 
     pub(in crate::manifold::server) fn has_work(&self) -> bool {

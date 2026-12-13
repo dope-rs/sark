@@ -26,21 +26,17 @@ impl<H: block::Initial> Session<'_, rules::RetainRaw, H> {
     }
 
     pub fn with_config(config: options::Config) -> Result<Self, options::Error> {
-        Self::from_plan(plan::Config::new(config)?)
+        let plan = plan::Config::new(config)?;
+        let seed = hash::Seed::try_acquire().map_err(options::Error::Entropy)?;
+        Self::from_seed(&plan, seed)
     }
 }
 
 impl<P: rules::Policy, H: block::Initial> Session<'_, P, H> {
-    pub fn from_plan(config: plan::Config) -> Result<Self, options::Error> {
-        let seed = hash::Seed::try_acquire().map_err(options::Error::Entropy)?;
-        Self::from_seed(config, seed)
-    }
-
-    pub fn from_seed(config: plan::Config, seed: hash::Seed) -> Result<Self, options::Error> {
-        let ready = config.ready_plan();
+    pub fn from_seed(config: &plan::Config, seed: hash::Seed) -> Result<Self, options::Error> {
         Ok(Self {
             h3: config.build_seeded(seed)?,
-            receive_credits: credits::Ledger::try_new(ready)?,
+            receive_credits: credits::Ledger::try_new(config.ready_plan())?,
         })
     }
 }

@@ -1,6 +1,5 @@
 use core::convert::Infallible;
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
-use dope_fiber::task::storage::fixed::Id;
 use o3::depot::arena::slab;
 use sark_core::life::{self, exchange, sequence};
 
@@ -49,29 +48,5 @@ impl Activity for () {
 
     fn park(&mut self, never: Infallible) {
         match never {}
-    }
-}
-
-impl<I> Activity for Option<I> {
-    type Key = I;
-
-    fn key(&self) -> Option<&I> {
-        self.as_ref()
-    }
-
-    fn park(&mut self, never: Infallible) {
-        match never {}
-    }
-}
-
-impl<'s, 'd, D> Activity<Id<'s, 'd, D>> for Option<Id<'s, 'd, D>> {
-    type Key = Id<'s, 'd, D>;
-
-    fn key(&self) -> Option<&Self::Key> {
-        self.as_ref()
-    }
-
-    fn park(&mut self, key: Self::Key) {
-        *self = Some(key);
     }
 }

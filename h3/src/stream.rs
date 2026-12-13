@@ -7,25 +7,19 @@ use dope_quic::{
     },
 };
 use o3::depot::map::keyed;
+use sark_core::manifold::stream::Home;
 
 use crate::frame;
 
-pub(crate) const FRONT: usize = 1024;
-
 #[repr(C)]
-pub(crate) struct Keyed<B> {
+pub(crate) struct Keyed<B, K = Id> {
     pub(crate) body: B,
-    pub(crate) id: Id,
-}
-
-pub(crate) fn home(id: u64) -> u64 {
-    let lap = (id >> Kind::BITS) >> FRONT.trailing_zeros();
-    u64::from((id as u32).wrapping_add(lap as u32))
+    pub(crate) id: K,
 }
 
 impl<B> keyed::Probe<Keyed<B>> for Id {
     fn hash(self) -> u64 {
-        home(self.get())
+        self.get().home::<{ Kind::BITS }>()
     }
 
     fn same(self, item: &Keyed<B>) -> Option<&Keyed<B>> {
@@ -44,9 +38,9 @@ impl<B> keyed::Key<Keyed<B>> for Id {
     }
 }
 
-impl<B> keyed::Cell for Keyed<B> {
+impl<B, K: keyed::Probe<Self>> keyed::Cell for Keyed<B, K> {
     fn home(&self) -> u64 {
-        home(self.id.get())
+        self.id.hash()
     }
 }
 
@@ -153,14 +147,6 @@ pub enum Mismatch {
         expected: resident::Origin,
         found: resident::Origin,
     },
-}
-
-impl Mismatch {
-    pub const fn expected(self) -> resident::Origin {
-        match self {
-            Self::Unbound { expected } | Self::Foreign { expected, .. } => expected,
-        }
-    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

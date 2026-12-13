@@ -152,15 +152,12 @@ impl Target {
         Route(self.ranges.path, self.shape)
     }
 
-    pub(super) const fn from_parts(path: span::Span, plan: Option<Self>) -> Self {
-        match plan {
-            Some(plan) => plan,
-            None => Self {
-                ranges: Ranges { path, query: None },
-                shape: Shape {
-                    authority: None,
-                    kind: Kind::Origin,
-                },
+    pub(super) const fn from_parts(path: span::Span, query: Option<span::Span>) -> Self {
+        Self {
+            ranges: Ranges { path, query },
+            shape: Shape {
+                authority: None,
+                kind: Kind::Origin,
             },
         }
     }
@@ -169,18 +166,12 @@ impl Target {
     pub(super) fn origin(
         scan: path::Plan,
         base: usize,
-    ) -> Result<(span::Span, Option<Self>), Error> {
+    ) -> Result<(u32, Option<NonZero<u32>>), Error> {
         let ranges = Ranges::try_new(scan, base)?;
-        if ranges.query.is_none() {
-            return Ok((ranges.path, None));
-        }
-        let first = NonZero::<u32>::MIN.saturating_add(base as u32);
-        let whole = span::Span::from_start(scan.end() as u32).shifted_to(first);
-        let shape = Shape {
-            authority: None,
-            kind: Kind::Origin,
-        };
-        Ok((whole, Some(Self { ranges, shape })))
+        Ok(match ranges.query {
+            Some(query) => (query.end() as u32, NonZero::new(query.start() as u32)),
+            None => (ranges.path.end() as u32, None),
+        })
     }
 
     pub fn parse(method: &[u8], target: &[u8]) -> Result<Self, Error> {
@@ -235,8 +226,8 @@ impl Target {
         }
         if target[0] == b'/' {
             let scan = path::Scan::new(target).complete().map_err(Error::Path)?;
-            let (whole, plan) = Self::origin(scan, 0)?;
-            return Ok(Self::from_parts(whole, plan));
+            let ranges = Ranges::try_new(scan, 0)?;
+            return Ok(Self::from_parts(ranges.path, ranges.query));
         }
 
         let rest = scheme(target).ok_or(Error::InvalidTarget)?;
@@ -315,12 +306,6 @@ impl Target {
             Kind::Authority => Form::Authority,
             Kind::Asterisk => Form::Asterisk,
         }
-    }
-
-    /// The source range backing the normalized route path. An empty range is
-    /// intentional for an absolute URI whose omitted path routes as `/`.
-    pub const fn path_span(self) -> span::Span {
-        self.ranges.path
     }
 
     pub const fn query_span(self) -> Option<span::Span> {

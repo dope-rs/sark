@@ -1,5 +1,7 @@
 use std::num::NonZero;
 
+use sark_core::manifold::schedule::{ControlTurn, DataTurn};
+
 use crate::common::schedule::{Drive, Slot, Step};
 
 pub struct Driver {
@@ -19,6 +21,6 @@ impl Drive<usize> for Driver {
     fn turn(&mut self, permit: Self::Permit, mut slot: Slot<'_, usize>, advance: Step<'_>) {
         let class = advance.class();
         *slot.get_mut() += permit.get();
-        advance.progress(slot, class, class);
+        advance.account(ControlTurn::from_step(DataTurn::Progress(class), class).apply(slot));
     }
 }

@@ -54,7 +54,7 @@ impl<S: buffer::raw::Source> Request<S> {
         };
         let matched = method.filter(|method| methods & method.bit() != 0);
         let start = first.offset() as usize;
-        let (end, plan, rest) = match target.strip_prefix(b"/") {
+        let (end, mark, route, rest) = match target.strip_prefix(b"/") {
             Some(path) if method != Some(Known::Connect) => {
                 let rest = scan::after::<{ scan::PATH }>(path);
                 if let [b' ', ..] = rest {
@@ -67,7 +67,7 @@ impl<S: buffer::raw::Source> Request<S> {
                         let cause = target::Error::Span(target::Operation::Path, bounds);
                         return Err(error::Request::Target(cause));
                     };
-                    (end, None, rest)
+                    (end, None, None, rest)
                 } else {
                     let (scan, rest) =
                         scan_target::<true, _>(target, rest, start, matched.zip(capture))
@@ -75,9 +75,9 @@ impl<S: buffer::raw::Source> Request<S> {
                     if rest.is_empty() {
                         return Ok(None);
                     }
-                    let (whole, plan) =
+                    let (end, mark) =
                         target::Target::origin(scan, start).map_err(error::Request::Target)?;
-                    (whole.end() as u32, plan, rest)
+                    (end, mark, None, rest)
                 }
             }
             _ => {
@@ -91,7 +91,13 @@ impl<S: buffer::raw::Source> Request<S> {
                 let plan = target::Target::at(method, end.prefix(), start, matched.zip(capture))
                     .map_err(error::Request::Target)?;
                 let whole = span::Span::checked(start, len).map_err(error::Request::Span)?;
-                (whole.end() as u32, Some(plan), end.tail())
+                let mark = match plan.query_span() {
+                    Some(query) => {
+                        Some(NonZero::new(query.start() as u32).ok_or(error::Request::Syntax)?)
+                    }
+                    None => None,
+                };
+                (whole.end() as u32, mark, Some(plan.route()), end.tail())
             }
         };
         let Some(suffix) = rest.first_chunk() else {
@@ -101,7 +107,12 @@ impl<S: buffer::raw::Source> Request<S> {
             };
         };
         let version = version(suffix).ok_or(error::Request::Syntax)?;
-        bind(source, first, end, plan, version, matched).map(Some)
+        let parts = Parts {
+            route,
+            version,
+            matched,
+        };
+        bind(source, first, end, mark, parts).map(Some)
     }
 }
 
@@ -109,19 +120,9 @@ pub(super) fn bind<S: buffer::raw::Source>(
     source: S,
     first: span::Start,
     end: u32,
-    plan: Option<target::Target>,
-    version: Version,
-    matched: Option<Known>,
+    mark: Option<NonZero<u32>>,
+    parts: Parts,
 ) -> Result<Request<S>, error::Request> {
-    let mark = match plan.and_then(target::Target::query_span) {
-        Some(query) => Some(NonZero::new(query.start() as u32).ok_or(error::Request::Syntax)?),
-        None => None,
-    };
-    let parts = Parts {
-        route: plan.map(target::Target::route),
-        version,
-        matched,
-    };
     storage::Line::try_new(source, first.0, end, mark, parts)
         .map(Request)
         .map_err(|rejected| {

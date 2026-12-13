@@ -67,10 +67,6 @@ impl Tag {
         }
     }
 
-    pub fn prefix(self, len: usize) -> Option<[u8; Self::PREFIX_LEN]> {
-        self.prefix_with(len, field::Indexing::Allowed)
-    }
-
     pub fn prefix_with(
         self,
         len: usize,

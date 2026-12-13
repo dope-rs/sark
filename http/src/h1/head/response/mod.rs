@@ -11,11 +11,7 @@ pub use parts::Parts;
 
 use core::convert::Infallible;
 
-use o3::buffer::{
-    self,
-    resident::staging::{self, reserve},
-    write,
-};
+use o3::buffer::{self, write};
 
 use crate::h1::head::{Limit, ParseError, field, state};
 use crate::payload::response::{Method, headers::list};
@@ -81,19 +77,11 @@ impl<S> State<S> {
             inner: state::State::new(request, limit),
         }
     }
-
-    pub fn into_inner(self) -> S {
-        self.source
-    }
 }
 
 impl<S: buffer::raw::Source> State<S> {
     pub fn scan(&mut self) -> Result<Option<Parts>, ParseError<Infallible>> {
         self.inner.scan(self.source.as_ref())
-    }
-
-    pub fn source(&self) -> &S {
-        &self.source
     }
 
     pub fn progress(&mut self) -> Progress<'_> {
@@ -123,16 +111,6 @@ impl<S: buffer::raw::Source> AsRef<[u8]> for State<S> {
 impl<S: buffer::raw::Source + write::Sink> State<S> {
     pub fn try_extend(&mut self, bytes: &[u8]) -> Result<(), S::Error> {
         self.source.write_slice(bytes)
-    }
-}
-
-impl<P> State<staging::Buf<'_, P>> {
-    pub fn try_reserve(&mut self, target: usize) -> Result<(), reserve::Error> {
-        self.source.try_reserve(target)
-    }
-
-    pub fn try_grow(&mut self) -> Result<(), reserve::Error> {
-        self.source.try_grow()
     }
 }
 

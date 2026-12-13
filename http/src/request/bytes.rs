@@ -40,14 +40,6 @@ impl<'d> Bytes<'d> {
         self.owner.as_ref()
     }
 
-    pub fn len(&self) -> usize {
-        self.owner.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.owner.is_empty()
-    }
-
     pub fn into_inner(self) -> storage::Shared<resident::State<'d>> {
         self.owner
     }

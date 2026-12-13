@@ -55,7 +55,8 @@ impl<'d> Chunks<'d> {
             let (retained, error) = rejected.into_parts();
             plan = retained;
             let (required, _) = error.into_parts();
-            let owner = match Self::allocate(budget, plan.len() + required.get(), usize::MAX) {
+            let owner = match Self::allocate(budget, plan.prefix_len() + required.get(), usize::MAX)
+            {
                 Ok(owner) => owner,
                 Err(error) => return Err((plan.cancel(), error)),
             };
@@ -126,7 +127,7 @@ impl<'d> Chunks<'d> {
                             let count = trailer.consumed();
                             let owner = match Chunks::allocate(
                                 budget.any(),
-                                trailer.len(),
+                                trailer.prefix_len(),
                                 trailer::Pending::CAPACITY,
                             ) {
                                 Ok(owner) => owner,

@@ -14,7 +14,7 @@ use o3::{
 };
 use sark_core::{
     manifold::client::{event, io},
-    route::fault::{Full, Overflow},
+    route::fault::Full,
 };
 use sark_http::{
     field::metadata::{hpack::decode, lower},
@@ -35,7 +35,7 @@ use crate::{
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Egress(group::Error<1>),
-    RetainedCharge(Overflow),
+    RetainedCharge(hold::Overflow),
     Incoming(Refusal<crate::Key>),
     Exhausted(alloc::Exhausted),
     Consume(consume::Error),
@@ -120,7 +120,7 @@ pub enum Error {
     Install(conn::Install),
 }
 
-enum Class {
+pub(crate) enum Class {
     Pressure,
     PressureRefused,
     Blocked,
@@ -174,7 +174,7 @@ impl Class {
         }
     }
 
-    const fn is_pressure(&self) -> bool {
+    pub(crate) const fn is_pressure(&self) -> bool {
         matches!(self, Self::Pressure | Self::PressureRefused)
     }
 
@@ -189,7 +189,7 @@ impl Class {
         }
     }
 
-    const fn code(self) -> numbers::ErrorCode {
+    pub(crate) const fn code(self) -> numbers::ErrorCode {
         match self {
             Self::Pressure | Self::Blocked | Self::Capacity => numbers::ErrorCode::EnhanceYourCalm,
             Self::PressureRefused | Self::CapacityRefused => numbers::ErrorCode::RefusedStream,
@@ -204,7 +204,7 @@ impl Error {
         self.class().code()
     }
 
-    const fn class(&self) -> Class {
+    pub(crate) const fn class(&self) -> Class {
         match self {
             Self::Egress(_) => Class::Pressure,
             Self::Output(io::Error::Body(_) | io::Error::Overflow(_)) => {

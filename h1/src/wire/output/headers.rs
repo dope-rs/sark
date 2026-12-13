@@ -1,7 +1,7 @@
 use crate::wire::output::{Error, sealed::head::grouped};
 use crate::wire::response::{self, Context, Writer, framing};
 use core::marker::PhantomData;
-use o3::buffer::{storage, write};
+use o3::buffer::write;
 use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
     field::{self, Lower, date::Value},
@@ -10,7 +10,7 @@ use sark_http::{
     payload::{
         compress,
         response::{
-            Content, Encode, Encoded,
+            Content,
             headers::{self, Application},
             status::Code,
         },
@@ -48,19 +48,6 @@ impl<'a, P: PolicyOf> Headers<'a, P> {
 
     pub(super) fn is_required(&self) -> bool {
         (const { P::POLICY.is_required() }) || self.response.coding() == Coding::GzipOnly
-    }
-
-    pub(super) fn body(
-        out: &mut Writer<'_>,
-        body: impl Encode,
-        len: usize,
-    ) -> Result<Option<storage::Exact>, Error> {
-        if let Ok(mut stage) = out.reborrow().try_stage(len) {
-            Encoded::<true>.write(body, stage.body())?;
-            stage.commit();
-            return Ok(None);
-        }
-        super::external(out.written(), len, body).map(Some)
     }
 
     pub fn fields<C, H>(

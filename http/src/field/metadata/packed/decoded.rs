@@ -50,12 +50,6 @@ impl<const PREFIX: usize> Decoded<pool::Span, PREFIX> {
         Entries::target(self.storage.owner(), range)
     }
 
-    pub fn freeze(self) -> Decoded<Frozen, PREFIX> {
-        Decoded {
-            storage: buffer::raw::Freeze::freeze(self.storage),
-        }
-    }
-
     /// Consumes the record proof and returns its exclusively owned storage.
     pub fn into_lease(self) -> pool::Span {
         self.storage.into_inner()
@@ -71,14 +65,6 @@ impl<const PREFIX: usize> From<Decoded<pool::Span, PREFIX>> for Shared {
 impl<S: buffer::raw::Source, const PREFIX: usize> Decoded<S, PREFIX> {
     pub fn iter(&self) -> Iter<'_> {
         Iter(self.storage.iter())
-    }
-
-    pub fn len(&self) -> usize {
-        self.iter().count()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.storage.as_ref().len() == PREFIX
     }
 
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
@@ -99,14 +85,6 @@ impl<S: buffer::raw::Source, const PREFIX: usize> Decoded<S, PREFIX> {
             alloc::raw::Vacant::try_one::<true>(&mut fields)?.insert(Owned::try_from(field)?);
         }
         Ok(fields)
-    }
-}
-
-impl<const PREFIX: usize> Decoded<Frozen, PREFIX> {
-    pub fn retain(self) -> Decoded<Shared, PREFIX> {
-        Decoded {
-            storage: self.storage.retain(),
-        }
     }
 }
 

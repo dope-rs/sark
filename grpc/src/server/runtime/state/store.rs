@@ -13,7 +13,6 @@ use crate::{
 use dope::core::driver::schedule::clock;
 use o3::depot::index::set;
 use sark_core::{
-    deadline::Book as _,
     life::{
         exchange, mode, owners,
         session::report::{Report, Scope},
@@ -38,8 +37,7 @@ enum Next<'a> {
 }
 
 pub(super) struct Store<'a, 'bank, 'd, G: call::Application<'d>> {
-    pub(super) rows: &'a mut state::Rows<'bank, 'd, G>,
-    pub(super) deadlines: &'a mut state::Deadlines<'d>,
+    pub(super) seats: &'a mut state::Seats<'bank, 'd, G>,
     pub(super) io: &'a mut state::Io<'d>,
     pub(super) readyset: &'a Marked,
     pub(super) limits: &'a Limits,
@@ -52,10 +50,8 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
         lease: &Lease<'a, G>,
     ) -> Self {
         let (readyset, limits) = lease.parts();
-        let (rows, timers) = seats.split();
         Self {
-            rows,
-            deadlines: timers,
+            seats,
             io,
             readyset,
             limits,
@@ -65,15 +61,14 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
     pub(super) fn has_work(&self) -> bool {
         !self.readyset.is_empty(OUTPUT)
             || self.io.work.blocked(self.readyset).is_some()
-            || self.rows.has_runnable()
+            || self.seats.rows().has_runnable()
     }
 
     pub(super) fn call(&mut self, key: Key) -> Option<state::Row<'_, 'bank, 'd, G>> {
-        let (row, position) = self.rows.paired_entry(key)?;
+        let (row, position) = self.seats.entry(key)?;
         Some(state::Row {
             position,
             io: self.io,
-            deadlines: self.deadlines,
             row,
             limits: self.limits,
         })
@@ -83,12 +78,12 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
         &mut self,
         native: &mut Connection<'d, E, impl RawSelection>,
     ) {
-        let mut indices = 0..self.rows.capacity();
-        while !self.rows.is_empty()
-            && let Some((mut entry, mut position)) = self.rows.paired_scan(&mut indices)
+        let mut indices = 0..self.seats.rows().capacity();
+        while !self.seats.rows().is_empty()
+            && let Some((entry, mut position)) = self.seats.scan(&mut indices)
         {
+            let mut entry = entry.disarm();
             let key = entry.key();
-            self.deadlines.cancel(key);
             let _ = native.egress().discard(key);
             let _ = state::Row::<G>::clear_row::<true>(
                 self.io,
@@ -107,15 +102,18 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
         now: clock::Moment<'d>,
         events: &mut drain::Events<'_, 'd>,
     ) -> ControlFlow<()> {
-        let now = now.into();
-        while let Some(due) = self.deadlines.due(now) {
+        while let Some(due) = self.seats.due(now) {
             let Some(_permit) = events.permit() else {
                 return ControlFlow::Break(());
             };
-            let key = due.remove().key;
-            if let Some(call) = self.call(key) {
-                call.fail::<true, _>(native, Code::DeadlineExceeded);
+            let (row, position) = due.remove();
+            state::Row {
+                io: self.io,
+                row,
+                position,
+                limits: self.limits,
             }
+            .fail(native, Code::DeadlineExceeded);
         }
         ControlFlow::Continue(())
     }
@@ -133,13 +131,12 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
             return ControlFlow::Break(());
         };
         let ready = selected.into_entry();
-        let Some((row, position)) = self.rows.paired_scan(iter::once(ready.index().raw())) else {
+        let Some((row, position)) = self.seats.scan(iter::once(ready.index().raw())) else {
             native.goaway(ErrorCode::InternalError);
             return ControlFlow::Break(());
         };
         let mut call = state::Row {
             io: self.io,
-            deadlines: self.deadlines,
             row,
             position,
             limits: self.limits,
@@ -148,7 +145,7 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
             Ok(input::Turn::Idle) => {}
             Ok(input::Turn::Pending) => ready.set(SEMANTIC),
             Ok(input::Turn::Complete) => call.row.activate(schedule::Activation::control(None)),
-            Err(code) => call.fail::<false, _>(native, code),
+            Err(code) => call.fail(native, code),
         }
         ControlFlow::Continue(())
     }
@@ -166,7 +163,7 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
             native.goaway(ErrorCode::InternalError);
             return ControlFlow::Break(());
         };
-        let Some(mut entry) = self.rows.scan(iter::once(ready.index().raw())) else {
+        let Some((mut entry, _)) = self.seats.scan(iter::once(ready.index().raw())) else {
             native.goaway(ErrorCode::InternalError);
             return ControlFlow::Break(());
         };
@@ -230,26 +227,24 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
         wake: bool,
     ) -> ControlFlow<()> {
         if wake {
-            self.rows.wake_egress();
+            self.seats.wake_egress();
         }
-        let Self { rows, io, .. } = self;
+        let Self { seats, io, .. } = self;
         let mut prepared = false;
         let mut released = false;
-        let (rows, _) = {
-            let mut round = rows.round::<false>();
-            'round: while let Some((mut entry, advance, mut position)) = round.next_paired() {
-                let class = advance.class();
-                let key = entry.key();
+        {
+            let mut round = seats.round();
+            'round: while let Some((mut entry, mut position)) = round.next_entry() {
+                let (class, key, state) = entry.work();
                 let call = exchange::Id::new(owner, key);
                 'terminal: {
                     let (mut writer, error) = 'write: {
                         match class {
                             schedule::WorkClass::Control => {
-                                let output = entry.get_mut();
                                 let out = native.egress();
                                 let held = &mut prepared;
                                 let first = response::Initial(());
-                                let (send, next) = match output {
+                                let (send, next) = match state {
                                     call::State::Status { code, phase } => match *phase {
                                         Headers::Rejected => (
                                             Writer::headers(
@@ -297,14 +292,14 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
                                 let (writer, result) = match send {
                                     Ok(admitted) => admitted,
                                     Err(conn::Error::HeaderBusy) => {
-                                        advance.blocked(entry, conn::DataBlock::Egress, class);
+                                        entry.blocked(conn::DataBlock::Egress);
                                         continue 'round;
                                     }
                                     Err(error) => {
                                         let _ = state::Row::<G>::clear_row::<false>(
                                             io,
                                             &mut position,
-                                            entry.get_mut(),
+                                            state,
                                             &mut released,
                                         );
                                         native.egress().cancel(key, ErrorCode::InternalError);
@@ -314,7 +309,7 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
                                 };
                                 match result {
                                     Ok(ControlFlow::Break(block)) => {
-                                        advance.blocked(entry, block, class);
+                                        entry.blocked(block);
                                         continue 'round;
                                     }
                                     Err(error) => break 'write (writer, error),
@@ -327,18 +322,14 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
                                     }
                                     Next::Control(phase) => {
                                         *phase = Headers::Trailers;
-                                        advance.progress(entry, class, class);
+                                        entry.progress(class);
                                     }
                                     Next::Body(phase, data) => {
                                         *phase = Phase::Body;
                                         if data {
-                                            advance.progress(
-                                                entry,
-                                                schedule::WorkClass::Data,
-                                                class,
-                                            );
+                                            entry.progress(schedule::WorkClass::Data);
                                         } else {
-                                            advance.idle(entry, class);
+                                            entry.idle();
                                         }
                                     }
                                 }
@@ -351,7 +342,7 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
                                         let _ = state::Row::<G>::clear_row::<false>(
                                             io,
                                             &mut position,
-                                            entry.get_mut(),
+                                            state,
                                             &mut released,
                                         );
                                         native.egress().cancel(key, ErrorCode::InternalError);
@@ -359,7 +350,7 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
                                         break 'terminal;
                                     }
                                 };
-                                let (pending, phase, stream) = match entry.get_mut() {
+                                let (pending, phase, stream) = match state {
                                     call::State::Unary { pending, phase } => {
                                         (pending, phase, false)
                                     }
@@ -390,22 +381,22 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
                                     };
                                 }
                                 if let Some(block) = sent.blocked {
-                                    advance.blocked(entry, block, class);
+                                    entry.blocked(block);
                                     continue 'round;
                                 }
                                 if !complete {
-                                    advance.progress(entry, schedule::WorkClass::Data, class);
+                                    entry.progress(schedule::WorkClass::Data);
                                     continue 'round;
                                 }
                                 if stream {
                                     position.ready().set(OUTPUT);
-                                    advance.idle(entry, class);
+                                    entry.idle();
                                 } else {
-                                    *entry.get_mut() = call::State::Status {
+                                    *state = call::State::Status {
                                         code: Code::Ok,
                                         phase: Headers::Trailers,
                                     };
-                                    advance.progress(entry, schedule::WorkClass::Control, class);
+                                    entry.progress(schedule::WorkClass::Control);
                                 }
                                 continue 'round;
                             }
@@ -417,22 +408,21 @@ impl<'a, 'bank, 'd, G: call::Application<'d>> Store<'a, 'bank, 'd, G> {
                     let _ = state::Row::<G>::clear_row::<false>(
                         io,
                         &mut position,
-                        entry.get_mut(),
+                        state,
                         &mut released,
                     );
                     let _ = writer.reset::<event::Ignore>(ErrorCode::InternalError);
                     report.protocol(Scope::Exchange(call), &error);
                 }
-                self.deadlines.cancel(key);
-                advance.complete(entry, class);
+                entry.complete();
             }
-            round.finish()
-        };
+            round.finish();
+        }
         if prepared {
-            rows.wake_egress();
+            seats.wake_egress();
         }
         if released {
-            io.work.released(rows.capacity());
+            io.work.released(seats.rows().capacity());
         }
         if wake || released && !self.readyset.is_empty(BLOCKED) {
             ControlFlow::Continue(())

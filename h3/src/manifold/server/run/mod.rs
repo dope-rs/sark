@@ -1,8 +1,7 @@
 use crate::{
     frame::ErrorCode,
     manifold::{
-        self,
-        requests::{self, Error},
+        self, requests,
         server::{self, failure, lane::Plan, rotation, session::retire, task::ingress::head},
     },
 };
@@ -10,8 +9,7 @@ use dope::core::driver::{
     self,
     schedule::{
         app::{self, step},
-        clock,
-        ready::{self, node::owner},
+        clock, ready,
     },
 };
 use dope_fiber::task::storage::fixed::schedule::entry;
@@ -30,14 +28,11 @@ use sark_core::{
     deadline::timeline::Transition,
     duplex::input::PushError,
     life::{self, Event, Mode as _, Outcome},
-    manifold::{
-        lane,
-        stream::Boundary,
-        task::{self, app::Spec},
-    },
+    manifold::{lane, stream::Boundary, task::app::Spec},
     request, route,
 };
 use sark_http::field::metadata::section::{state::decode::Head, storage::Bytes};
+use sark_task::{Quota, Storage};
 use std::{convert::Infallible, num::NonZero, ops::ControlFlow, pin::Pin};
 
 mod body;
@@ -83,7 +78,15 @@ type Connections<'scope, 'd, Auth, X, const ID: u8, L> =
     router::Set<'scope, 'd, Auth, Session<'d, X, L, ID>, ID, <X as Plan<'d, ID>>::Recv>;
 
 type TaskParts<'a, 'scope, 'd, X, const ID: u8, O> = (
-    Occupied<'a, 'd, <X as Plan<'d, ID>>::App, <X as Plan<'d, ID>>::Retention, ID, O>,
+    Occupied<
+        'a,
+        'd,
+        <X as Plan<'d, ID>>::App,
+        <X as Plan<'d, ID>>::Retention,
+        ID,
+        O,
+        <X as lane::Spec<'d>>::Timers,
+    >,
     requests::Id,
     head::Head<'a, 'scope, 'd, <X as Plan<'d, ID>>::Scoped<'scope, ()>, ID>,
 );
@@ -110,13 +113,12 @@ fn deliver<'d, X, L, A, const ID: u8>(
         };
         let id = target.request();
         let flush = state.requests.account.enter(|entries, _ledger| {
-            let parts = match entries.entry(id) {
-                Ok(entry) => Some((
+            let parts = match entries.selected(id.entry()) {
+                Some(entry) if entry.identity == id.identity() => Some((
                     entry,
                     id,
                     head::bind::<X, ID, _>(
                         &mut state.h3,
-                        &mut state.deadline,
                         &state.clock,
                         life,
                         &mut conn,
@@ -124,8 +126,8 @@ fn deliver<'d, X, L, A, const ID: u8>(
                         now,
                     ),
                 )),
-                Err(error) => {
-                    manifold::close_connection_scoped(&mut conn, error.code());
+                _ => {
+                    manifold::close_connection_scoped(&mut conn, ErrorCode::Internal);
                     None
                 }
             };
@@ -142,7 +144,7 @@ fn deliver<'d, X, L, A, const ID: u8>(
 type Installed<'slot, 'quota, 'd, Task, Flat, const ID: u8, const N: usize> = (
     Task,
     entry::Record<'slot, 'd, Flat, server::Handle<'d, ID>>,
-    task::Quota<'quota, N>,
+    Quota<'quota, N>,
 );
 
 pub struct Buffers<'d> {
@@ -158,23 +160,11 @@ pub struct Data<'d> {
 
 pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID>> {
     type Task;
-    type Queued: task::Storage<'d>;
+    type Queued: Storage<'d>;
 
     type Incoming<O: credit::Origin>;
 
     fn release<O: credit::Origin>(input: Self::Incoming<O>) -> credit::Release<O>;
-
-    fn register(
-        self: Pin<&Self>,
-        owner: owner::Owner<Self::Target>,
-    ) -> Result<(), Self::OwnerCause>;
-
-    fn try_retire(
-        self: Pin<&Self>,
-        owner: owner::Owner<Self::Target>,
-    ) -> Result<(), Self::RetireCause>;
-
-    fn has_work(self: Pin<&Self>, scope: owner::Scope<Self::Target>) -> bool;
 
     fn discard_task(self: Pin<&mut Self>, task: Self::Task) -> ControlFlow<()>;
 
@@ -263,45 +253,32 @@ pub(in crate::manifold) fn stop_stream<'scope, 'd, B: Recv, const ID: u8, const 
 }
 
 pub(in crate::manifold) fn finish_input<'d, 'scope, X: Plan<'d, ID>, const ID: u8>(
-    book: &mut Book<'d, X::App, X::Retention, ID>,
+    book: &mut Book<'d, X::App, X::Retention, ID, X::Timers>,
     owner: Option<requests::Identity>,
     terminal: Option<Handle<'scope>>,
     app: &X::App,
     native: &mut head::Head<'_, 'scope, 'd, X, ID>,
 ) {
     book.account.enter(|entries, mut ledger| {
-        let Some(mut live) = entries.resolve(owner, true) else {
+        let Some((mut live, _)) = entries.resolve(owner, true) else {
             let Some(resident) = terminal else {
                 return failure::unbound(native.life, native.conn, owner);
             };
             return failure::release(native.conn, resident);
         };
         let id = live.id();
-        if native
-            .deadline
-            .stage(id.entry(), Transition::InputFinished, native.now)
-            .is_err()
-        {
-            return native.close(ErrorCode::Internal);
-        }
         use life::exchange::Id;
         let flow = Id::new(native.handle, id.stream_id());
-        let entry = &mut live.entry;
-        let stopped = matches!(entry, Entry::Stopped);
+        let stopped = matches!(live.entry, Entry::Stopped);
         if !stopped {
+            live.row.transition(Transition::InputFinished, native.now);
             native.life.observe(Event::InputFinished(flow));
         }
+        let entry = &mut live.entry;
         match entry {
             Entry::Reserved | Entry::Stopped => {
                 live.remove();
-                let retired = retire::removed(
-                    native.h3,
-                    native.deadline,
-                    native.now,
-                    native.conn,
-                    id,
-                    false,
-                );
+                let retired = retire::slot(native.h3, native.conn, id, false);
                 if !stopped {
                     flow.retire(native.life, Outcome::Cancelled);
                 }
@@ -325,14 +302,14 @@ pub(in crate::manifold) fn finish_input<'d, 'scope, X: Plan<'d, ID>, const ID: u
             }
             Entry::Duplex(state) => match state.input.finish() {
                 Ok(()) => live.wake_if_idle(),
-                Err(error) => live.reject_input(Error::from(error).code(), native),
+                Err(_) => live.reject_input(ErrorCode::Message, native),
             },
         }
     });
 }
 
 pub(in crate::manifold) fn push_input<'d, 'scope, X: Plan<'d, ID>, const ID: u8>(
-    book: &mut Book<'d, X::App, X::Retention, ID>,
+    book: &mut Book<'d, X::App, X::Retention, ID, X::Timers>,
     owner: Option<requests::Identity>,
     app: &X::App,
     data: Option<segments::raw::Data<'d, (), Infallible>>,
@@ -342,11 +319,10 @@ pub(in crate::manifold) fn push_input<'d, 'scope, X: Plan<'d, ID>, const ID: u8>
     X::Recv: Retain<'d>,
 {
     book.account.enter(|entries, mut ledger| {
-        let Some(mut live) = entries.resolve(owner, boundary == Boundary::End) else {
+        let Some((mut live, buffers)) = entries.resolve(owner, boundary == Boundary::End) else {
             drop(data);
             return failure::unbound(native.life, native.conn, owner);
         };
-        use sark_core::body::Error::InputFinished;
         let stopped = match &mut live.entry {
             entry @ Entry::Incoming(_) => {
                 let input = entry.incoming();
@@ -360,27 +336,23 @@ pub(in crate::manifold) fn push_input<'d, 'scope, X: Plan<'d, ID>, const ID: u8>
                         source: data,
                         boundary,
                     },
-                    &book.buffers,
+                    buffers,
                 );
             }
             Entry::Duplex(state) => {
                 let bytes = data.as_ref().map_or(0, |data| data.len().get());
                 if let Err(rejected) = state.input.push(data, boundary) {
-                    let (input, error) = match rejected {
-                        PushError::Finished(input) => (input, Error::Body(InputFinished)),
+                    let code = match &rejected {
+                        PushError::Finished(_) => ErrorCode::Message,
                         PushError::Buffer(rejected) => {
-                            let (input, cause) = rejected.into_parts();
-                            (input, Error::Segments(cause))
+                            ErrorCode::CODES.reject(flow::Failure::reject(rejected.error()))
                         }
                     };
-                    drop(input);
-                    return live.reject_input(error.code(), native);
+                    drop(rejected);
+                    return live.reject_input(code, native);
                 }
-                let id = live.id();
+                native.progress(&mut live, bytes, boundary);
                 live.wake_if_idle();
-                if let Err(code) = native.progress(id, bytes, boundary) {
-                    native.close(code);
-                }
                 return;
             }
             Entry::Responding(_) | Entry::Response(_) | Entry::Closing(_) => false,
@@ -405,19 +377,10 @@ pub(in crate::manifold) fn push_input<'d, 'scope, X: Plan<'d, ID>, const ID: u8>
             return native.close(error.code());
         }
         if !stopped {
-            if let Err(code) = native.progress(id, bytes, boundary) {
-                native.close(code);
-            }
+            native.progress(&mut live, bytes, boundary);
         } else if boundary == Boundary::End {
             live.remove();
-            if let Err(code) = retire::removed(
-                native.h3,
-                native.deadline,
-                native.now,
-                native.conn,
-                id,
-                false,
-            ) {
+            if let Err(code) = retire::slot(native.h3, native.conn, id, false) {
                 native.close(code);
             }
         }

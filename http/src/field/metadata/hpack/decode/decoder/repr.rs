@@ -5,7 +5,7 @@ use crate::field::metadata::hpack::decode::{
     strings,
 };
 use crate::{
-    field::metadata::{section::rules, strings::Encoding},
+    field::metadata::{block, section::rules, strings::Encoding},
     payload::compress::dynamic::insert::{self, stages},
 };
 
@@ -82,7 +82,7 @@ pub(in crate::field::metadata::hpack::decode) fn value_length<M: mode::Kind, A: 
 }
 
 pub(in crate::field::metadata::hpack::decode) fn staged_name_length<M: mode::Kind>(
-    table: insert::Name,
+    table: insert::Draft<block::Scan>,
     context: literal::Literal,
     (len, encoding): (usize, Encoding),
     sink: &mut M,
@@ -99,7 +99,7 @@ pub(in crate::field::metadata::hpack::decode) fn staged_value_length<
     M: mode::Kind,
     A: rules::Push,
 >(
-    table: insert::Value,
+    table: insert::Draft<block::Value>,
     budget: &mut limit::Budget,
     context: literal::Named<M::Active>,
     (len, encoding): (usize, Encoding),

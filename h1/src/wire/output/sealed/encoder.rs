@@ -7,7 +7,7 @@ use crate::wire::response::{
 };
 use dope::net::link::egress::data;
 use o3::{base::num::bounded, buffer::write::Sink as _};
-use sark_core::{life::response::Capture, manifold::task::response::StreamSlot};
+use sark_core::life::response::Capture;
 use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
     field,
@@ -20,6 +20,7 @@ use sark_http::{
     },
     request::Id,
 };
+use sark_task::StreamSlot;
 use std::ops::ControlFlow;
 
 pub struct Encoder<'e, 'd, N, C: Compression, E, A, R: PolicyOf, const POLLED: bool> {
@@ -249,51 +250,34 @@ where
         B: encoded::Source<EXACT>,
     {
         let error = 'write: {
-            let mut out = self.native.0.header();
+            let mut out = Writer::exact(self.native.0.header());
             let stored = 'stored: {
-                let mut gzip = self.gzip.as_deref_mut();
-                if let Some(group) = const { if POLLED { None } else { H::GROUP } }
-                    && self.date.response.coding().allows_plain()
-                    && (const { !R::POLICY.is_required() && B::MAX_LEN < C::OPTIONAL_MIN }
-                        || gzip.is_none()
-                        || (const { !R::POLICY.is_required() } && len < C::OPTIONAL_MIN))
-                {
-                    gzip = None;
-                    let mut stage = out.stage();
-                    let mut target = Writer::exact(stage.body());
-                    match head::try_head(
-                        &self.date,
-                        status,
-                        group.wire(),
-                        &length.0,
-                        &[],
-                        &mut target.reborrow(),
-                    ) {
-                        Ok(()) => {
-                            let result = Headers::<R>::body(&mut target, body, len);
-                            stage.commit();
-                            break 'stored match result {
-                                Ok(stored) => stored,
-                                Err(error) => break 'write error,
-                            };
+                let accepted = 'head: {
+                    if let Some(group) = const { if POLLED { None } else { H::GROUP } }
+                        && self.date.response.coding().allows_plain()
+                        && (const { !R::POLICY.is_required() && B::MAX_LEN < C::OPTIONAL_MIN }
+                            || self.gzip.is_none()
+                            || (const { !R::POLICY.is_required() } && len < C::OPTIONAL_MIN))
+                    {
+                        match head::try_head(
+                            &self.date,
+                            status,
+                            group.wire(),
+                            &length.0,
+                            &[],
+                            &mut out.reborrow(),
+                        ) {
+                            Ok(()) => break 'head true,
+                            Err(error) if const { SHORT && head::can_fit_short::<R, H>(ROOM) } => {
+                                let (required, actual) = error.into_parts();
+                                break 'write Error::Wire(response::Error::WriteCapacity {
+                                    required: required.get(),
+                                    actual,
+                                });
+                            }
+                            Err(_) => {}
                         }
-                        Err(error) if const { SHORT && head::can_fit_short::<R, H>(ROOM) } => {
-                            let (required, actual) = error.into_parts();
-                            break 'write Error::Wire(response::Error::WriteCapacity {
-                                required: required.get(),
-                                actual,
-                            });
-                        }
-                        Err(_) => {}
-                    }
-                }
-                let mut out = Writer::exact(out);
-                let encoded = match gzip {
-                    None => match self.date.framed(&mut out, status, fields, length) {
-                        Ok(encoded) => encoded,
-                        Err(error) => break 'write Error::Wire(error),
-                    },
-                    Some(gzip) => {
+                    } else if let Some(gzip) = self.gzip {
                         let count = match self.date.fields::<usize, _>(&mut out, status, fields) {
                             Ok(count) => count,
                             Err(error) => break 'write Error::Wire(error),
@@ -349,14 +333,26 @@ where
                             return written(self.native.0, body);
                         }
                         tail.commit();
-                        true
+                        break 'head true;
+                    }
+                    match self.date.framed(&mut out, status, fields, length) {
+                        Ok(encoded) => encoded,
+                        Err(error) => break 'write Error::Wire(error),
                     }
                 };
-                let stored = match Headers::<R>::body(&mut out, body, len) {
-                    Ok(body) => body,
-                    Err(error) => break 'write error,
+                let stored = if let Ok(mut payload) = out.reborrow().try_stage(len) {
+                    if let Err(error) = Encoded::<true>.write(body, payload.body()) {
+                        break 'write Error::Build(error);
+                    }
+                    payload.commit();
+                    None
+                } else {
+                    match external(out.written(), len, body) {
+                        Ok(body) => Some(body),
+                        Err(error) => break 'write error,
+                    }
                 };
-                if let Err(error) = self.date.identity(encoded) {
+                if let Err(error) = self.date.identity(accepted) {
                     break 'write error;
                 }
                 stored

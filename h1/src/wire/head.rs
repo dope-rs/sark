@@ -1,13 +1,9 @@
-use std::{borrow::Borrow, convert::Infallible, mem::size_of};
+use std::{convert::Infallible, mem::size_of};
 
 use dope::manifold::network::listener::conn::write::End;
-use o3::{
-    buffer::{self, bytes::window::Snapshot},
-    mem::slot,
-};
-use sark_core::{request::Values, route};
+use o3::buffer::{self, bytes::window::Snapshot, write::Sink as _};
 use sark_http::{
-    field::head::{Flags, MAX_HEADER_LINE_BYTES},
+    field::head::MAX_HEADER_LINE_BYTES,
     h1::{
         field::{self, syntax},
         head::{self, line, request::Fields},
@@ -15,12 +11,7 @@ use sark_http::{
     payload::response::Method,
 };
 
-use crate::session::serve;
-use crate::wire::{
-    parsing::{Reason, Rejection},
-    read::Storage,
-    recv::BODY_CAPACITY,
-};
+use crate::wire::parsing::{Reason, Rejection};
 use sark_http::h1::codec::canned;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,121 +43,47 @@ impl From<Connection> for End {
 
 const _: () = assert!(size_of::<Connection>() == size_of::<bool>());
 
-pub struct Header<R: route::Schema, S: Storage<R, L>, L, A> {
-    pub source: S::Source,
-    pub token: S::Token,
-    pub raw: serve::Query<R::RawHeaders>,
-    pub admission: A,
-    pub canonical: Fields,
-    pub flags: Flags,
-    pub cursor: field::Cursor,
-    pub params: R::RawParams,
-}
-
-impl<R, S, L, A> Header<R, S, L, A>
-where
-    R: route::Schema,
-    S: Storage<R, L>,
-    A: head::Admission,
-{
-    pub fn try_start<'slot>(
-        place: slot::Vacant<'slot, Self>,
-        request: line::Request<Snapshot<BODY_CAPACITY>>,
-        params: R::RawParams,
-        raw: serve::Query<R::RawHeaders>,
-    ) -> Result<slot::Occupied<'slot, Self>, head::Error<Infallible, Infallible>> {
-        let len = request.as_ref().len();
-        if len > A::MAX_BYTES.min(head::MAX_BYTES) {
-            return Err(head::Error::Length { len });
-        }
-        let cursor = field::Cursor::after(&request.request(), 128).map_err(head::Error::Syntax)?;
-        Ok(place.insert(Self {
-            source: request.into(),
-            token: S::Token::default(),
-            raw,
-            admission: A::default(),
-            canonical: Fields::default(),
-            flags: Flags::default(),
-            cursor,
-            params,
-        }))
-    }
-
-    pub fn resume<const NEGOTIATE: bool>(
-        &mut self,
-        input: &[u8],
-    ) -> Result<Option<field::End>, head::Error<R::Error, A::Error>> {
-        let base = self.cursor.next();
-        let maximum = A::MAX_BYTES.min(head::MAX_BYTES);
-        let prefix = &input[..input.len().min(maximum.saturating_sub(base))];
-        let prefix = S::append(&mut self.source, prefix).map_err(head::Error::Storage)?;
-        let mut unread = prefix;
-        let version = Borrow::<line::Parts>::borrow(&self.source).version();
-        loop {
-            match self.cursor.read(&mut unread).map_err(head::Error::Syntax)? {
-                field::Progress::Field(line) => {
-                    let wire =
-                        S::field::<A::Error>(&self.source, &mut self.token, prefix, base, &line)?;
-                    let entry = line.bind(wire).map_err(head::Error::Syntax)?;
-                    entry.apply::<R, A, NEGOTIATE>(
-                        &mut self.raw.raw,
-                        &mut self.admission,
-                        &mut self.canonical,
-                        &mut self.flags,
-                        version,
-                    )?;
-                }
-                field::Progress::More => {
-                    if input.len() > prefix.len() {
-                        return Err(head::Error::Length {
-                            len: base.saturating_add(input.len()),
-                        });
-                    }
-                    S::pending::<A::Error>(
-                        &mut self.token,
-                        prefix,
-                        base,
-                        self.cursor.field_start(),
-                    )?;
-                    return Ok(None);
-                }
-                field::Progress::End(end) => return Ok(Some(end)),
-            }
-        }
-    }
-}
+type Error = head::Error<Infallible, Infallible>;
 
 pub struct Cold {
     source: line::Summary,
-    pub token: Snapshot<{ MAX_HEADER_LINE_BYTES + 2 }>,
+    token: Snapshot<{ MAX_HEADER_LINE_BYTES + 2 }>,
     canonical: Fields,
-    pub cursor: field::Cursor,
+    cursor: field::Cursor,
     method: Method,
 }
 
 impl Cold {
-    pub fn read(
-        &mut self,
-        input: &[u8],
-        base: usize,
-    ) -> Result<Option<field::End>, head::Error<Infallible, Infallible>> {
+    pub fn read(&mut self, input: &[u8], base: usize) -> Result<Option<field::End>, Error> {
         let end = self.scan(input, base)?;
         if end.is_none() {
-            <Values<()> as Storage<(), line::Parts>>::pending::<Infallible>(
-                &mut self.token,
-                input,
-                base,
-                self.cursor.field_start(),
-            )?;
+            let start = self.cursor.field_start();
+            let offset = if start >= base {
+                self.token.clear();
+                start - base
+            } else {
+                0
+            };
+            let suffix = input
+                .get(offset..)
+                .ok_or(Error::Syntax(syntax::Error::Invalid))?;
+            self.token.write_slice(suffix).map_err(Error::Storage)?;
         }
         Ok(end)
     }
 
-    fn scan(
-        &mut self,
-        input: &[u8],
-        base: usize,
-    ) -> Result<Option<field::End>, head::Error<Infallible, Infallible>> {
+    pub fn finish(self) -> Result<(), Error> {
+        drop(self.token);
+        self.canonical
+            .transition(self.method, self.source.version())
+            .map_err(Error::Method)?;
+        self.canonical
+            .admit_parts(&self.source)
+            .map_err(Error::Target)?;
+        Ok(())
+    }
+
+    fn scan(&mut self, input: &[u8], base: usize) -> Result<Option<field::End>, Error> {
         let prefix = &input[..input.len().min(head::MAX_BYTES.saturating_sub(base))];
         let offset = self
             .cursor
@@ -179,13 +96,22 @@ impl Cold {
         loop {
             match self.cursor.read(&mut unread).map_err(head::Error::Syntax)? {
                 field::Progress::Field(line) => {
-                    let wire = <Values<()> as Storage<(), line::Parts>>::field::<Infallible>(
-                        &self.source,
-                        &mut self.token,
-                        prefix,
-                        base,
-                        &line,
-                    )?;
+                    let end = line
+                        .wire_end()
+                        .checked_sub(base)
+                        .ok_or(Error::Syntax(syntax::Error::Invalid))?;
+                    let wire = if line.start() < base {
+                        let suffix = prefix
+                            .get(..end)
+                            .ok_or(Error::Syntax(syntax::Error::Invalid))?;
+                        self.token.write_slice(suffix).map_err(Error::Storage)?;
+                        self.token.as_ref()
+                    } else {
+                        self.token.clear();
+                        prefix
+                            .get(line.start() - base..end)
+                            .ok_or(Error::Syntax(syntax::Error::Invalid))?
+                    };
                     let entry = line.bind(wire).map_err(head::Error::Syntax)?;
                     self.canonical = self
                         .canonical
@@ -207,7 +133,7 @@ impl Cold {
 
     pub fn try_new<S: buffer::raw::Source, P: line::Data>(
         request: &line::Request<S, P>,
-    ) -> Result<Self, head::Error<Infallible, Infallible>> {
+    ) -> Result<Self, Error> {
         if request.end() > head::MAX_BYTES {
             return Err(head::Error::Length { len: request.end() });
         }
@@ -244,21 +170,5 @@ impl Cold {
             Ok(_) => Rejection::Close(Reason::application(canned::NOT_FOUND)),
             Err(error) => Rejection::cold(error),
         })
-    }
-
-    pub fn finish(self) -> Result<(), head::Error<Infallible, Infallible>> {
-        let Self {
-            source,
-            token,
-            canonical: fields,
-            method,
-            ..
-        } = self;
-        drop(token);
-        fields
-            .transition(method, source.version())
-            .map_err(head::Error::Method)?;
-        fields.admit_parts(&source).map_err(head::Error::Target)?;
-        Ok(())
     }
 }

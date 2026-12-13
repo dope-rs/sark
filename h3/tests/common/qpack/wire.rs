@@ -85,7 +85,6 @@ impl Wire {
         plan: &plan::Config,
     ) -> Result<Option<Head<P>>, Error> {
         let mut conn = plan
-            .clone()
             .build::<P, rules::RejectPush, block::Plan>()
             .map_err(Error::Config)?;
         Receive::new(&mut conn)
@@ -160,7 +159,7 @@ impl rules::Plan for Declared {
     const SKIP_DISCARDED: bool = false;
 
     fn disposition(input: rules::Candidate<'_, Self>) -> Disposition<Self::Inspect> {
-        let name = input.name();
+        let (name, _) = input.identify();
         if name.starts_with(b":") || name.is_equal(b"x-name") {
             Disposition::Tagged(Tag::USER)
         } else {

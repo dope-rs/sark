@@ -1,4 +1,4 @@
-use core::{convert::Infallible, iter, num::NonZero, ops::ControlFlow};
+use core::{iter, num::NonZero, ops::ControlFlow};
 
 use o3::buffer::{storage::inline, write::Sink};
 
@@ -136,13 +136,6 @@ where
         }
         let rest = self.0 - Self::MAX_PREFIX;
         NonZero::<usize>::MIN.saturating_add(1 + ((rest | 1).ilog2() / 7) as usize)
-    }
-
-    pub fn encode<W: Sink<Error = Infallible>>(self, prefix: u8, out: &mut W) {
-        match self.try_encode(prefix, out) {
-            Ok(()) => {}
-            Err(never) => match never {},
-        }
     }
 
     /// Stops at the first rejected byte and preserves the destination's exact error.

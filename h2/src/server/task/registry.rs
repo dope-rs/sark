@@ -20,8 +20,8 @@ use o3::{
 use sark_core::{
     body::credit,
     life::{self, exchange, session::report::Close},
-    manifold::task::Storage,
 };
+use sark_task::Storage;
 use std::{marker::PhantomData, num::NonZero, pin::Pin};
 
 pub struct Table {
@@ -48,18 +48,19 @@ impl Table {
         R: run::Worker<'d, ID>,
         M: life::Mode<conn::Id<'d, ID>, crate::Key>,
     {
-        if !index.is_empty() {
-            let mut range = 0..index.limit();
-            while let Some(entry) = index.scan(&mut range) {
-                let key = entry.key();
-                let task = self.removed(entry.into_inner());
-                R::cancel(router.as_mut(), task, exchange::Id::new(owner, key), mode);
-                if !requests.requests.contains(key) {
-                    if let Some(report) = &mut close {
-                        report.exchanges += 1;
-                    }
-                    exchange::Id::new(owner, key).retire(mode, life::Outcome::Cancelled);
+        let mut range = 0..index.limit();
+        while !index.is_empty()
+            && let Some(entry) = index.scan(&mut range)
+        {
+            let key = entry.key();
+            let call = exchange::Id::new(owner, key);
+            let task = self.removed(entry.into_inner());
+            R::cancel(router.as_mut(), task, call, mode);
+            if !requests.requests.contains(key) {
+                if let Some(report) = &mut close {
+                    report.exchanges += 1;
                 }
+                call.retire(mode, life::Outcome::Cancelled);
             }
         }
     }

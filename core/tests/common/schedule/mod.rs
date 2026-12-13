@@ -1,10 +1,13 @@
 use o3::alloc;
 use o3::depot::{
     arena::slab::key::{Generation, Handle, Parts},
-    map::{self, keyed::exact::phase},
+    map::{
+        self,
+        keyed::exact::{Refusal, phase},
+    },
     queue::indexed::lanes::entry,
 };
-use sark_core::manifold::schedule::{self, Activation, LANES, Limit, Runtime, drive::Advance};
+use sark_core::manifold::schedule::{self, Activation, LANES, Runtime, drive::Advance};
 use turns::Blocked;
 
 pub mod drive;
@@ -29,15 +32,15 @@ impl Rows {
     }
 
     pub fn try_runtime<T, const N: usize>() -> Result<Runtime<Key, T, Blocked>, alloc::Error> {
-        Runtime::try_bounded(map::Plan::fixed::<N>(), ())
+        Runtime::try_new(map::Plan::fixed::<N>())
     }
 
-    pub fn try_insert<T, L: Limit>(
-        run: &mut Runtime<Key, T, Blocked, LANES, L>,
+    pub fn try_insert<T>(
+        run: &mut Runtime<Key, T, Blocked>,
         key: Key,
         value: T,
         next: Activation<Blocked>,
-    ) -> Result<(), (L::Refusal<Key>, T)> {
+    ) -> Result<(), (Refusal<Key>, T)> {
         match run.try_vacant(key) {
             Ok(vacant) => vacant.insert(value),
             Err(error) => return Err((error, value)),

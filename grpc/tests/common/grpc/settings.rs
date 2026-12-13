@@ -73,9 +73,9 @@ impl Settings {
             },
             settings::Receive::fixed::<4, { 1 << 20 }>(),
             server::Config {
-                max_request_body_bytes: input.stream_bytes(),
+                max_request_body_bytes: input.stream_wire(),
                 max_request_body_chunks: input.segments(),
-                max_connection_body_bytes: input.bytes(),
+                max_connection_body_bytes: input.wire(),
                 max_connection_body_chunks: input.segments(),
                 max_outbound_bytes: self.limits.output().wire_bytes(),
             },

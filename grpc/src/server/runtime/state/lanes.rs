@@ -1,23 +1,12 @@
-use crate::server::{BLOCKED, Marked, OUTPUT, Ready, SEMANTIC};
+use crate::server::{BLOCKED, Marked, OUTPUT, Ready};
 use o3::depot::index::{self, set};
 
+#[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
 #[repr(u8)]
-#[derive(Clone, Copy, Default)]
-pub(in crate::server) enum Kind<T = ()> {
-    Protocol,
-    #[default]
+pub(super) enum Plane {
     Semantic,
-    Output(T),
-}
-
-impl Kind {
-    const fn next(self) -> Self {
-        match self {
-            Self::Protocol => Self::Semantic,
-            Self::Semantic => Self::Output(()),
-            Self::Output(()) => Self::Protocol,
-        }
-    }
+    Output,
+    Protocol,
 }
 
 #[derive(Default)]
@@ -25,33 +14,10 @@ pub(in crate::server) struct Schedule {
     waiting: usize,
     retries: usize,
     retry_next: bool,
-    plane: Kind,
+    pub(super) plane: PlaneGraph,
 }
 
 impl Schedule {
-    pub(in crate::server) fn next<'a>(
-        &mut self,
-        readyset: &'a Marked,
-        protocol: bool,
-    ) -> Option<Kind<Option<Ready<'a>>>> {
-        let mut plane = self.plane;
-        for _ in 0..3 {
-            let next = plane.next();
-            let ready = match plane {
-                Kind::Protocol => protocol.then_some(Kind::Protocol),
-                Kind::Semantic => (!readyset.is_empty(SEMANTIC)).then_some(Kind::Semantic),
-                Kind::Output(()) if !readyset.is_empty(OUTPUT) => Some(Kind::Output(None)),
-                Kind::Output(()) => self.blocked(readyset).map(|row| Kind::Output(Some(row))),
-            };
-            if let Some(ready) = ready {
-                self.plane = next;
-                return Some(ready);
-            }
-            plane = next;
-        }
-        None
-    }
-
     pub(in crate::server) fn released(&mut self, capacity: usize) {
         self.retries = capacity;
         self.retry_next = true;

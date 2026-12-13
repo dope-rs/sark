@@ -16,14 +16,6 @@ use crate::{
     route::{self, Project, Schema},
 };
 
-/// Failure before a carrier committed its successful establishment response.
-#[repr(u8)]
-pub enum OpenError<E> {
-    InvalidRequest(E),
-    Length,
-    Unsupported,
-}
-
 /// Directional disposition causally adjacent to one session action.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -154,7 +146,3 @@ pub trait Route<'state, State>: Sized {
         Self::try_open::<Bytes, _, Infallible>(head, &mut body, state)
     }
 }
-
-const _: () = {
-    assert!(core::mem::size_of::<OpenError<Infallible>>() == core::mem::size_of::<u8>());
-};

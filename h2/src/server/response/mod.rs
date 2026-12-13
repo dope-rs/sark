@@ -329,10 +329,13 @@ pub(in crate::server) fn entry<
     if let Err(error) = reset {
         if CLOSED {
             M::diagnostic(mode, &error);
-        } else if LOCAL {
-            retire::<_, _, true, false>(conn.egress(), owner, key, mode, error.code());
+            return;
+        }
+        let code = numbers::ErrorCode::CODES.credit(&error);
+        if LOCAL {
+            retire::<_, _, true, false>(conn.egress(), owner, key, mode, code);
         } else {
-            conn.egress().cancel(key, error.code());
+            conn.egress().cancel(key, code);
         }
     }
 }

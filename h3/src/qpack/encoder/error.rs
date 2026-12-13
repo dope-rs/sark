@@ -2,8 +2,7 @@ use core::mem;
 
 use o3::{alloc, buffer::write::consume};
 use sark_http::{
-    field::metadata::hpack::huffman::source,
-    payload::compress::dynamic::table::delta::buffer,
+    field::metadata::hpack::huffman::source, payload::compress::dynamic::table::delta::buffer,
 };
 
 use crate::qpack::dynamics;

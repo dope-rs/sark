@@ -106,10 +106,6 @@ impl<'a, P: ?Sized> Candidate<'a, P> {
         }
     }
 
-    pub fn name(&self) -> record::Span<'a> {
-        self.name
-    }
-
     pub fn identify(&self) -> (record::Span<'a>, head::Name) {
         (self.name, self.known)
     }

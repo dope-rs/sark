@@ -38,7 +38,6 @@ pub(super) fn build(
     use quote::quote;
 
     let ns_core = &paths.core;
-    let ns_fiber = &paths.fiber;
     let ns_http = &paths.http;
 
     let spec = ctx.plan.spec;
@@ -76,7 +75,9 @@ pub(super) fn build(
         Connect::Enabled => quote!(#ns_http::field::metadata::block::Connect::Enabled),
         Connect::Disabled => quote!(#ns_http::field::metadata::block::Connect::Disabled),
     };
-    let fibers = ctx.exec.queued().next().is_some();
+    let fibers = disp.shape.core.queued;
+    let f_core = local("core");
+    let methods = owners(ctx, fibers, &g_target);
     let plan_def = &parser.plan;
     let plan = &parser.names.head_plan;
     let egress = decode::egress(
@@ -85,17 +86,6 @@ pub(super) fn build(
         &ctx.plan.entries,
         &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
     );
-    let (own, ret) = if fibers {
-        (
-            quote!(#ns_fiber::dope_fiber::task::storage::fixed::schedule::queue::OwnerCause),
-            quote!(#ns_fiber::dope_fiber::task::storage::fixed::schedule::queue::RetireCause),
-        )
-    } else {
-        (
-            quote!(::core::convert::Infallible),
-            quote!(::core::convert::Infallible),
-        )
-    };
     let (h2_def, native) = worker::build(paths, ctx, disp, parser, h2_queue);
     let quic = h3(ctx, disp, parser, body, h3_queue, fibers);
     quote! {
@@ -114,8 +104,13 @@ pub(super) fn build(
 
         }
 
+        impl #pdef #ns_core::manifold::task::app::Owners<#g_target> for #mux
+        where #ctor_b #(#ctor_f)* {
+            #methods
+        }
+
         impl #pdef #ns_core::manifold::task::app::Spec<'d>
-            for #name #mux
+            for #name<#mux, #ns_core::life::mode::Disabled, ()>
         where
             #app_b
             #requests #heads
@@ -123,11 +118,73 @@ pub(super) fn build(
             type Plan = #plan;
             type Egress = #egress;
             type Target = #g_target;
-            type OwnerCause = #own;
-            type RetireCause = #ret;
+            type Owners = #mux;
+
+            fn owners(self: ::core::pin::Pin<&Self>) -> ::core::pin::Pin<&Self::Owners> {
+                self.project_ref().#f_core
+            }
         }
         #native
         #quic
+    }
+}
+
+fn owners(
+    context: &handle::Context<'_, '_, '_>,
+    active: bool,
+    target: &syn::Ident,
+) -> proc_macro2::TokenStream {
+    use quote::quote;
+
+    let fiber = &context.paths.fiber;
+    let queue = quote!(#fiber::dope_fiber::task::storage::fixed::schedule::queue);
+    let node = quote!(#fiber::dope::core::driver::schedule::ready::node::owner);
+    let tasks = local("tasks");
+    let [owner, scope, error] = context
+        .plan
+        .spec
+        .state_generics
+        .idents(["__owner", "__scope", "__error"]);
+    let pool = quote!(self.project_ref().#tasks.as_pin_ref().owners());
+    let (own, ret, oarg, sarg, work) = if active {
+        (
+            quote!(#queue::OwnerCause),
+            quote!(#queue::RetireCause),
+            quote!(#owner),
+            quote!(#scope),
+            quote!(!::core::matches!(#pool.readiness(#scope), #queue::Wake::Idle)),
+        )
+    } else {
+        (
+            quote!(::core::convert::Infallible),
+            quote!(::core::convert::Infallible),
+            quote!(_),
+            quote!(_),
+            quote!(false),
+        )
+    };
+    let [register, retire] = [quote!(register), quote!(try_retire)].map(|method| {
+        if active {
+            quote!(#pool.#method(#owner).map_err(|#error| #error.cause()))
+        } else {
+            quote!(::core::result::Result::Ok(()))
+        }
+    });
+    quote! {
+        type OwnerCause = #own;
+        type RetireCause = #ret;
+
+        fn register(
+            self: ::core::pin::Pin<&Self>, #oarg: #node::Owner<#target>,
+        ) -> ::core::result::Result<(), Self::OwnerCause> { #register }
+
+        fn try_retire(
+            self: ::core::pin::Pin<&Self>, #oarg: #node::Owner<#target>,
+        ) -> ::core::result::Result<(), Self::RetireCause> { #retire }
+
+        fn has_work(self: ::core::pin::Pin<&Self>, #sarg: #node::Scope<#target>) -> bool {
+            #work
+        }
     }
 }
 
@@ -154,66 +211,6 @@ fn h3(
     let brand = names.lifetime("brand");
     let full = &context.exec.fiber;
     let turn = names.lifetime("__turn");
-    let [f_core, f_tasks] = ["core", "tasks"].map(local);
-    let [n_owner, n_scope, v_error] = names.idents(["__owner", "__scope", "error"]);
-    let work = if fibers {
-        quote!(!matches!(
-            self.project_ref().#f_core.project_ref().#f_tasks.as_pin_ref().owners().readiness(#n_scope),
-            #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Idle
-        ))
-    } else {
-        quote!(false)
-    };
-    let [reg, retire] = [quote!(register), quote!(try_retire)].map(|method| {
-        if fibers {
-            quote! {
-                self.project_ref()
-                    .#f_core
-                    .project_ref()
-                    .#f_tasks
-                    .as_pin_ref()
-                    .owners()
-                    .#method(#n_owner)
-                    .map_err(|#v_error| #v_error.cause())
-            }
-        } else {
-            quote!(::core::result::Result::Ok(()))
-        }
-    });
-    let (sarg, oarg) = if fibers {
-        (quote!(#n_scope), quote!(#n_owner))
-    } else {
-        (quote!(_), quote!(_))
-    };
-    let controls = quote! {
-            fn register(
-                self: ::core::pin::Pin<&Self>,
-                #oarg: #fiber::dope::core::driver::schedule::ready::node::owner::Owner<
-                    Self::Target,
-                >,
-            ) -> ::core::result::Result<(), Self::OwnerCause> {
-                #reg
-            }
-
-            fn try_retire(
-                self: ::core::pin::Pin<&Self>,
-                #oarg: #fiber::dope::core::driver::schedule::ready::node::owner::Owner<
-                    Self::Target,
-                >,
-            ) -> ::core::result::Result<(), Self::RetireCause> {
-                #retire
-            }
-
-            fn has_work(
-                self: ::core::pin::Pin<&Self>,
-                #sarg: #fiber::dope::core::driver::schedule::ready::node::owner::Scope<
-                    Self::Target,
-                >,
-            ) -> ::core::primitive::bool {
-                #work
-            }
-
-    };
     let [work, driver, conns, life, parent] =
         names.idents(["__work", "__driver", "__conns", "__life", "__parent"]);
 
@@ -296,7 +293,6 @@ fn h3(
             ) -> #core::body::credit::Release<#origin> {
                 match #input { #release }
             }
-            #controls
             fn resume(
                 self: ::core::pin::Pin<&mut Self>,
                 #task: &Self::Task,

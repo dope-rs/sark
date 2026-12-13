@@ -35,7 +35,10 @@ use dope::{
     net::link::egress::data,
 };
 use sark_core::{
-    deadline::control::{self, State as _},
+    deadline::{
+        Scheduled,
+        control::{self, State as _},
+    },
     life::session::report::{Report, Scope},
     manifold::{schedule, server::drain},
 };
@@ -57,7 +60,7 @@ type Context<'a, 'w, 'd, ID, A, W, B, M> = conn::Ctx<
 type Timed<'a, 'd, ID, A, P, M, D> = lane::Bundle<
     'd,
     ID,
-    control::Project<'a, 'd, M, <D as timers::Policy<'d>>::State, Key>,
+    control::Project<'a, 'd, M, <D as control::Policy<'d, Key, timers::Critical<'d>>>::State, Key>,
     P,
     <A as app::Spec<'d, ID>>::Fields,
     <A as app::Spec<'d, ID>>::Evidence,
@@ -79,7 +82,7 @@ where
     W: wire::Spec + 'd,
     P: Report<conn::Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d>,
+    D: control::Policy<'d, Key, timers::Critical<'d>>,
     'd: 'w,
     B: data::Payload<'d> + outputs::Carry<'d>,
 {
@@ -116,7 +119,7 @@ fn fail<'d, 'w, ID, A, W, P, M, D, B>(
     W: wire::Spec + 'd,
     P: Report<conn::Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d>,
+    D: control::Policy<'d, Key, timers::Critical<'d>>,
     'd: 'w,
     B: data::Payload<'d> + outputs::Carry<'d>,
 {
@@ -162,11 +165,12 @@ where
     W: wire::Spec + 'd,
     P: Report<conn::Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d, State: control::State<'d, Key, Due: Into<A::Due>>>,
+    D: control::Policy<'d, Key, timers::Critical<'d>>,
+    D::State: control::State<'d, Key, Due: Into<A::Due>>,
     'd: 'w,
     B: data::Payload<'d> + outputs::Carry<'d>,
 {
-    if TIMEOUT && !D::ENABLED && !A::TIMING {
+    if TIMEOUT && !D::State::ENABLED && !A::TIMING {
         return handler::Timeout::Discard;
     }
     let id = conn.id();
@@ -298,14 +302,13 @@ where
             }
         }
     }
+    let (mut change, alarm) = view.finish();
     if matches!(expiry, Deadline::Ready)
-        && let Some((state, now)) = view.state()
-        && let Some(timer) = this.deadlines.controller(state)
+        && let Some(timer) = D::controller(&mut state.deadlines)
+        && timers::Critical::observe_head(timer, native, now) == control::Change::Changed
     {
-        let result = timer.observe_head(native, now);
-        view.apply(result);
+        change = control::Change::Changed;
     }
-    let (change, alarm) = view.finish();
     let error = if let Some(cause) = alarm {
         Some(app::Error::Connection(Error::Deadline(cause)))
     } else if matches!(expiry, Deadline::Critical) {
@@ -325,12 +328,10 @@ where
         || ((!A::ARM_AFTER_FLUSH || !closing)
             && (A::TIMING || matches!(change, control::Change::Changed)))
     {
-        let deadline = state
-            .deadlines
-            .deadline()
-            .into_iter()
-            .chain(this.app.as_ref().get_ref().deadline(app))
-            .min();
+        let deadline = Scheduled::first(
+            state.deadlines.deadline(),
+            this.app.as_ref().get_ref().deadline(app),
+        );
         if !TIMEOUT && let Err(cause) = try_sync(deadline, conn) {
             conn.reject(conn::Failure::Deadline(cause));
             flush::<ID, A, W, P, M, D, B>(

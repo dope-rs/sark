@@ -21,7 +21,7 @@ use dope::{
 };
 use o3::buffer::resident;
 use sark_core::{
-    deadline::control::State as _,
+    deadline::control::{self, State as _},
     life::{
         Mode,
         session::report::{Close, Event, Sink},
@@ -31,13 +31,20 @@ use sark_core::{
 use sark_http::payload::compress::dynamic::hash;
 use std::{convert::Infallible, pin::Pin};
 
-pub struct State<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> {
+pub struct State<
+    'd,
+    ID: Identity + 'd,
+    A: app::Spec<'d, ID>,
+    D: control::Policy<'d, Key, timers::Critical<'d>>,
+> {
     pub(in crate::server) carrier: Carrier<'d, ID, A>,
     pub(in crate::server) app: A::State,
     pub(in crate::server) deadlines: D::State,
 }
 
-impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> State<'d, ID, A, D> {
+impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: control::Policy<'d, Key, timers::Critical<'d>>>
+    State<'d, ID, A, D>
+{
     pub(super) fn try_new(
         app: &A,
         plan: &Plan<Budget, A::Config, config::Validated<block::Plan>>,
@@ -48,7 +55,9 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> State<'
     ) -> Result<Self, Build<A::Build>> {
         let protocol = &plan.protocol;
         let domain = protocol.stream_count();
-        let timer = timers.state(domain.capacity()).map_err(Build::Deadlines)?;
+        let timer = timers
+            .try_state(domain.capacity())
+            .map_err(Build::Deadlines)?;
         let carrier = protocol
             .build(seed, preface)
             .map_err(Build::Connection)?
@@ -110,7 +119,7 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> State<'
     pub(super) fn is_busy(&self) -> bool {
         Self::activity(&self.app, &self.carrier, schedule::Egress::Released)
             == schedule::Quiescence::Busy
-            || (D::ENABLED && self.deadlines.deadline().is_some())
+            || (D::State::ENABLED && self.deadlines.deadline().is_some())
     }
 
     pub(super) fn begin(&mut self) -> Drain {

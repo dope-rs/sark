@@ -44,11 +44,7 @@ where
             return task::Poll::Pending;
         };
         let wake = context.completion();
-        cap.poll_receive(
-            context.driver().state_token(),
-            Some((&mut self.slot, &wake)),
-            (),
-        )
+        cap.poll_receive(context.driver().state_token(), &mut self.slot, &wake, ())
     }
 }
 

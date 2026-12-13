@@ -50,7 +50,6 @@ pub trait Route<State>: Sized + PolicyOf {
 }
 
 type ProjectionError<'d, 'body, R, B, P> = <R as route::Project<'d, B, P>>::Error<'body>;
-type Served<T, E, W> = Result<T, (E, W)>;
 
 pub trait Invoke<'d, State, B, Ranges: Copy + 'd = ()>:
     Route<State, Request: route::Project<'d, B, Ranges>>
@@ -88,26 +87,6 @@ pub trait Invoke<'d, State, B, Ranges: Copy + 'd = ()>:
     {
         let request = <Self::Request as route::Project<'d, B, Ranges>>::try_view::<O>(view, body)?;
         Ok(Self::invoke::<O>(request, app))
-    }
-
-    fn serve<'req, 'body: 'req, O, W>(
-        view: &'req <<Self::Request as route::Schema>::Head as Projection<Self::Request>>::Data<O>,
-        body: B,
-        app: &'req State,
-        writer: W,
-    ) -> Served<W::Done, ProjectionError<'d, 'body, Self::Request, B, Ranges>, W>
-    where
-        'd: 'body,
-        B: 'body,
-        O: request::Source + 'req,
-        W: dispatch::Transaction<'req, 'd, Self::Stream<'d>, Ranges, Self::Kind>,
-    {
-        match Self::try_invoke::<O>(view, body, app) {
-            Ok(reply) => Ok(dispatch::Emit::<'req, 'd, Self, Ranges>::consume(
-                reply, writer,
-            )),
-            Err(error) => Err((error, writer)),
-        }
     }
 }
 

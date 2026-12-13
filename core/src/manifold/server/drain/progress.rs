@@ -1,5 +1,3 @@
-use dope_core::driver::schedule::ready;
-
 #[must_use = "admission exhaustion must re-arm the exact connection owner"]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Progress(State);
@@ -21,18 +19,6 @@ impl Progress {
 
     pub const fn is_exhausted(self) -> bool {
         matches!(self.0, State::Exhausted | State::Both)
-    }
-
-    pub fn error<E>(result: Result<Self, E>, wake: ready::Target<'_>) -> Option<E> {
-        match result {
-            Ok(progress) => {
-                if progress.is_exhausted() {
-                    wake.wake();
-                }
-                None
-            }
-            Err(error) => Some(error),
-        }
     }
 
     /// Records work deferred by bounded admission.

@@ -207,7 +207,7 @@ pub(super) fn h3_poll(
     if !waiting.is_empty() {
         arms.extend(quote! {
             #input @ (#(#waiting)|*) => ::core::ops::ControlFlow::Continue(
-                #root.wait::<true>(#input, #h3::manifold::server::task::ingress::head::InputWork::NeedInput),
+                #root.wait(#input, #h3::manifold::server::task::ingress::head::InputWork::NeedInput),
             ),
         });
     }

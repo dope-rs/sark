@@ -7,7 +7,7 @@ use crate::{
     },
     frame::numbers::ErrorCode,
     server::{
-        Buffered, RoutedInput, Selected, lane, payload, response,
+        Buffered, RoutedInput, Selected, lane, response,
         response::guard::Selection,
         task::{
             Admitted, Completion, Connection, Guarded, Resources, identify,
@@ -107,7 +107,7 @@ pub trait Incoming<'d>: Sized {
                                 if TASK {
                                     mode.diagnostic(&error);
                                 }
-                                payload::Error::Body(error).code()
+                                ErrorCode::CODES.body(&error)
                             }
                             flow::PushError::Codec(rejected) => {
                                 if TASK {
@@ -135,7 +135,7 @@ pub trait Incoming<'d>: Sized {
                     }
                     drop(head);
                     selected.retire();
-                    break 'receive (body.release(), payload::Error::Body(error).code());
+                    break 'receive (body.release(), ErrorCode::CODES.body(&error));
                 }
             };
             *selected.get_mut() = done.complete(head, body, ledger, &mut evidence);

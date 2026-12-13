@@ -18,11 +18,12 @@ use o3::{
         keyed::{Cells, Fixed, inline, ring},
     },
 };
+use sark_core::manifold::stream::FRONT;
 
 use crate::{
     link,
     manifold::{self, Credit, flow},
-    stream::{FRONT, Keyed},
+    stream::Keyed,
 };
 
 type Entry = Keyed<credit::Detached<false>>;
@@ -70,18 +71,13 @@ impl Entry {
         incoming: credit::Credit<'scope>,
         recv: &mut scope::Access<'scope, '_, ID, B, TRACKED>,
     ) -> Result<(), Credit> {
-        let held = self.body.len();
-        match self.body.try_admit(incoming, recv) {
-            Ok(merge) => {
-                merge.commit(recv);
-                Ok(())
-            }
-            Err(credit) => Err(Credit::Mismatch {
+        self.body
+            .try_merge(incoming, recv)
+            .map_err(|credit| Credit::Mismatch {
                 stream_id: self.id,
-                held,
+                held: self.body.len(),
                 credit: credit.release_conn(recv).detach(recv),
-            }),
-        }
+            })
     }
 }
 

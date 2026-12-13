@@ -151,7 +151,7 @@ pub fn handler(
 
 /// Defines a synchronous CONNECT session constructor using the same request
 /// projection as an HTTP handler while preserving state-borrowing sessions.
-/// Signature `for<...>` binders follow the lifetime naming requirement of [`handler`].
+/// Signature `for<...>` binders follow the lifetime naming requirement of [`handler`](macro@handler).
 #[proc_macro_attribute]
 pub fn duplex(
     attr: proc_macro::TokenStream,

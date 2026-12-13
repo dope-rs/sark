@@ -16,7 +16,6 @@ use dope::{
 };
 use o3::depot::{capacity::Count, queue::pool};
 use sark_core::{
-    deadline,
     life::session::report::Close,
     manifold::{
         schedule::{self, seat},
@@ -49,20 +48,12 @@ mod store;
 
 pub use error::Error;
 pub(in crate::server) use io::Io;
-use lanes::Kind;
+use lanes::{Plane, PlaneGraph};
 use row::Row;
 use store::Store;
 
 type Queues<'bank, 'd> =
     pool::Paired<'bank, event::DataPayload<'d>, message::Frame<'d>, config::Call, SETS>;
-type Rows<'bank, 'd, G> = schedule::Runtime<
-    Key,
-    call::State<'d, G>,
-    conn::DataBlock,
-    { schedule::LANES },
-    (),
-    Queues<'bank, 'd>,
->;
 type Seats<'bank, 'd, G> = seat::Seats<
     'd,
     Key,
@@ -73,10 +64,9 @@ type Seats<'bank, 'd, G> = seat::Seats<
 >;
 type Initial<'bank, 'd, G> =
     seat::Seats<'d, Key, call::State<'d, G>, conn::DataBlock, { schedule::LANES }, &'bank Marked>;
-type Deadlines<'d> = deadline::Exact<Key, clock::Deadline<'d>>;
 
 fn wake_rows<'d, G: call::Application<'d>, I: run::Family<'d>, const N: usize>(
-    mut rows: [&mut Rows<'_, 'd, G>; N],
+    mut rows: [&mut Seats<'_, 'd, G>; N],
     book: &mut run::Requests<'d, I, { task::WORK_LANES }>,
     native: &mut Connection<'d, event::Retirement, Destination>,
     parent: ready::Target<'d>,
@@ -163,7 +153,7 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
         parent: ready::Target<'d>,
     ) {
         if let Session::Open { seats, .. } = &mut self.session {
-            wake_rows([seats.split().0], book, native, parent);
+            wake_rows([seats], book, native, parent);
         } else {
             wake_rows::<G, _, 0>([], book, native, parent);
         }
@@ -182,7 +172,6 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
             && marks.is_empty(SEMANTIC)
             && marks.is_empty(OUTPUT)
             && marks.is_empty(BLOCKED)
-            && seats.deadline().is_none()
         {
             schedule::Quiescence::Quiet
         } else {
@@ -210,7 +199,7 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
         if let Session::Open { seats, io } = &mut self.session {
             let mut store = Store::new(seats, io, &self.lease);
             if let Some(report) = close.as_deref_mut() {
-                report.exchanges = store.rows.len() as u32;
+                report.exchanges = store.seats.rows().len() as u32;
             }
             store.close(native);
             if let Some(report) = close {
@@ -344,7 +333,7 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
             let progress = self.pass::<ID, X, _, _, _>(
                 &mut input,
                 (owner, work, now, wake),
-                events::Solo(report),
+                &mut *report,
                 &mut total,
                 &mut parsed,
             )?;
@@ -400,7 +389,7 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
                 };
                 let route = events::Service {
                     now,
-                    storage: events::Cold(&mut *self),
+                    storage: &mut *self,
                     store: PhantomData,
                 };
                 match peer.receive(route, ready, &mut events)? {
@@ -416,49 +405,59 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
         }
         let mut released = take(&mut store.io.egress_released);
         'service: loop {
-            if !released
-                && let Some(plane) = store.io.work.next(
-                    readyset,
-                    matches!(parsed, Ok(Poll::Ready(()))) || input.native().has_event(),
-                )
-            {
-                match plane {
-                    Kind::Protocol => 'protocol: {
-                        let Some(ready) = input.next_event(parsed) else {
-                            if let Err(cause) = parsed {
-                                if !cause.is_pressure() {
-                                    let _ = replace(parsed, Ok(Poll::Pending))?;
+            if !released {
+                let mut scan = store.io.work.plane;
+                for _ in 0..PlaneGraph::SLOTS {
+                    let step = match scan.take() {
+                        Plane::Protocol
+                            if matches!(parsed, Ok(Poll::Ready(())))
+                                || input.native().has_event() =>
+                        {
+                            store.io.work.plane = scan;
+                            let Some(ready) = input.next_event(parsed) else {
+                                if let Err(cause) = parsed {
+                                    if !cause.is_pressure() {
+                                        let _ = replace(parsed, Ok(Poll::Pending))?;
+                                    }
+                                    if P::MIXED {
+                                        prior.merge(events.finish());
+                                        events = drain::Events::new(work);
+                                    }
                                 }
-                                if P::MIXED {
-                                    prior.merge(events.finish());
-                                    events = drain::Events::new(work);
-                                }
-                            }
-                            break 'protocol;
-                        };
-                        let route = events::Service {
-                            now,
-                            storage: &mut store,
-                            store: PhantomData,
-                        };
-                        if peer.receive(route, ready, &mut events)?.is_break() {
-                            break 'service;
+                                continue 'service;
+                            };
+                            let route = events::Service {
+                                now,
+                                storage: &mut store,
+                                store: PhantomData,
+                            };
+                            peer.receive(route, ready, &mut events)?
                         }
-                    }
-                    Kind::Semantic => {
-                        if store.semantic(input.native(), &mut events).is_break() {
-                            break;
+                        Plane::Semantic if !readyset.is_empty(SEMANTIC) => {
+                            store.io.work.plane = scan;
+                            store.semantic(input.native(), &mut events)
                         }
-                    }
-                    Kind::Output(row) => {
-                        if store.produce(input.native(), &mut events, row).is_break() {
-                            break;
+                        Plane::Output => {
+                            let retry = if readyset.is_empty(OUTPUT) {
+                                let Some(row) = store.io.work.blocked(readyset) else {
+                                    continue;
+                                };
+                                Some(row)
+                            } else {
+                                None
+                            };
+                            store.io.work.plane = scan;
+                            store.produce(input.native(), &mut events, retry)
                         }
+                        _ => continue,
+                    };
+                    if step.is_break() {
+                        break 'service;
                     }
+                    continue 'service;
                 }
-                continue;
             }
-            peer.wake(store.rows, input.native(), wake);
+            peer.wake(store.seats, input.native(), wake);
             if store
                 .egress(input.native(), owner, peer.report(), released)
                 .is_break()

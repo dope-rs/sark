@@ -1,23 +1,8 @@
-use std::{cell::Cell, num::NonZero};
+use std::num::NonZero;
 
-use dope::core::driver::schedule::clock;
-use o3::{
-    base::time::Positive,
-    buffer::storage,
-    depot::{arena::slab::key, capacity, heap, heap::keyed},
-};
-use sark_core::{
-    deadline::{
-        Phase, Poll,
-        config::Config,
-        control::{Change, Control, Draft, Due, Policy, State},
-        staging::Staging,
-        timeline::Transition,
-    },
-    manifold::stream::Boundary,
-};
+use o3::buffer::storage;
+use sark_core::manifold::stream::Boundary;
 use sark_h3::frame::{self, ErrorCode, Payload};
-use sark_h3::manifold::requests;
 use sark_http::field::{Entry, Lower, Pseudo, Source, Value};
 use sark_http::literal;
 
@@ -318,71 +303,3 @@ pub(crate) struct JsonTree {
 #[sark_fiber::request(ordered)]
 #[json_body(JsonTree)]
 pub(crate) struct TreeReq {}
-
-type Row = key::Handle<requests::Tag>;
-
-pub struct HeadTimer<'a>(pub &'a Cell<Option<Row>>);
-
-pub struct HeadState<'a, 'd> {
-    opened: &'a Cell<Option<Row>>,
-    timers: Control<'d, Row>,
-}
-
-impl<'a, 'd> Policy<'d, Row> for HeadTimer<'a> {
-    type State = HeadState<'a, 'd>;
-
-    fn try_state(&self, capacity: capacity::Count) -> Result<Self::State, heap::Error> {
-        Ok(HeadState {
-            opened: self.0,
-            timers: Config::new(Phase::Head, Positive::from_secs::<3>()).try_state(capacity)?,
-        })
-    }
-}
-
-impl<'d> State<'d, Row> for HeadState<'_, 'd> {
-    const ENABLED: bool = true;
-    type Due = Due<Row>;
-    type Staged = Staging<Row>;
-
-    fn transition(
-        &mut self,
-        key: Row,
-        step: Transition,
-        now: clock::Moment<'d>,
-    ) -> Result<Change, keyed::Error<Row>> {
-        assert_eq!(self.opened.get(), Some(key));
-        assert_eq!(
-            self.timers.deadline().is_some(),
-            step == Transition::HeadAdmitted
-        );
-        self.timers.transition(key, step, now)
-    }
-
-    fn config(&self) -> Option<&Config> {
-        self.timers.config()
-    }
-
-    fn admit(&mut self, key: Row, draft: Draft<'d>) -> Result<Change, keyed::Error<Row>> {
-        let change = self.timers.admit(key, draft)?;
-        assert!(self.opened.replace(Some(key)).is_none());
-        assert!(self.timers.deadline().is_some());
-        Ok(change)
-    }
-
-    fn set_total(&mut self, key: Row, at: clock::Deadline<'d>) -> Result<(), keyed::Error<Row>> {
-        self.timers.set_total(key, at)
-    }
-
-    fn cancel(&mut self, key: Row) -> Change {
-        assert_eq!(self.opened.get(), Some(key));
-        self.timers.cancel(key)
-    }
-
-    fn deadline(&self) -> Option<clock::Deadline<'d>> {
-        self.timers.deadline()
-    }
-
-    fn poll_due(&mut self, now: clock::Moment<'d>) -> Poll<Self::Due> {
-        self.timers.poll_due(now)
-    }
-}

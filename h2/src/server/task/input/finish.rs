@@ -17,9 +17,12 @@ use o3::mem::slot;
 use sark_core::{
     body::flow,
     life,
-    manifold::{self, schedule::ControlTurn, task::response::StreamSlot},
+    manifold::{self, schedule::ControlTurn},
 };
-use sark_http::{field::metadata::section::storage, owner::cause};
+use sark_http::{
+    field::metadata::section::storage, owner::cause, payload::response::dispatch::Emit,
+};
+use sark_task::StreamSlot;
 use std::{borrow::BorrowMut, convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 
 pub(in crate::server::task) fn complete_buffered<
@@ -79,15 +82,13 @@ where
         turn.now.into(),
     );
     let done = 'project: {
-        let (error, encoder) =
-            match <Route as Invoke<'d, S, &mut Value<'d, Route, S>, Infallible>>::serve::<
-                storage::Bytes,
-                _,
-            >(&head, BorrowMut::borrow_mut(&mut value), app, encoder)
-            {
-                Ok(done) => break 'project done,
-                Err(failure) => failure,
-            };
+        let error = match <Route as Invoke<'d, S, &mut Value<'d, Route, S>, Infallible>>::try_invoke::<
+            storage::Bytes,
+        >(&head, BorrowMut::borrow_mut(&mut value), app)
+        {
+            Ok(reply) => break 'project Emit::<'_, 'd, Route, Infallible>::consume(reply, encoder),
+            Err(failure) => failure,
+        };
         drop(encoder);
         drop(head);
         drop(error);
@@ -123,12 +124,11 @@ where
             return ControlTurn::idle();
         }
     };
-    write::commit::<_, X::Evidence, _, _, _, _, N, _, false, TASK>(
+    write::commit::<_, X::Evidence, _, _, _, _, N, TASK>(
         output,
         prepared,
         stored,
         turn.exchange(call),
-        life::Outcome::Completed,
     )
 }
 

@@ -34,15 +34,15 @@ use crate::{
     },
 };
 
-pub struct Parsed<O, H, P, M = request::Layout> {
+pub struct Parsed<'fields, O, H, P, M = request::Layout> {
     pub(super) origin: O,
     pub(super) end: field::End,
     pub(super) layout: M,
     pub(super) params: P,
-    pub(super) fields: super::Query<H>,
+    pub(super) fields: &'fields mut super::Query<H>,
 }
 
-impl<O, H: Copy, P: Copy, M: Copy> Parsed<&O, H, P, M> {
+impl<O, H: Copy, P: Copy, M: Copy> Parsed<'_, &O, H, P, M> {
     pub(in crate::session) fn retained<'input, 'cursor: 'input, 'fresh: 'input, Q, Line>(
         &self,
     ) -> Result<super::HeadData<Q, storage::Shared>, wire::Failure>
@@ -53,24 +53,30 @@ impl<O, H: Copy, P: Copy, M: Copy> Parsed<&O, H, P, M> {
     {
         self.origin.retained(
             self.end.wire_len(),
-            self.layout(),
+            self.layout,
             self.params,
             self.fields.raw,
         )
     }
 }
 
-impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
+impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
+    pub(super) fn reborrow(&mut self) -> Parsed<'_, &O, H, Params, M> {
+        Parsed {
+            origin: &self.origin,
+            end: self.end,
+            layout: self.layout,
+            params: self.params,
+            fields: self.fields,
+        }
+    }
+
     pub fn origin(&self) -> &O {
         &self.origin
     }
 
     pub fn end(&self) -> field::End {
         self.end
-    }
-
-    pub fn layout(&self) -> M {
-        self.layout
     }
 
     pub fn into_origin(self) -> O {
@@ -106,7 +112,7 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
         S: slot::Shape,
         T: num::raw::Word,
     >(
-        self,
+        mut self,
         framing: framing::Admission<(), ()>,
         state: slot::Empty<'_, S, T>,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
@@ -185,20 +191,7 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
 
         region::Seed::scope(&mut (), |seed, ()| {
             let (mut space, reserve) = state.reserve(seed);
-            let Self {
-                origin,
-                end,
-                layout,
-                params,
-                fields,
-            } = self;
-            let mut head = Parsed {
-                origin: &origin,
-                end,
-                layout,
-                params,
-                fields,
-            };
+            let mut head = self.reborrow();
             let turn = &mut *scope.turn;
             let life = &mut *scope.life;
             let exchange = message.exchange;
@@ -234,21 +227,21 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
                 Ok(ControlFlow::Continue((complete, _reserve))) => complete,
                 Ok(ControlFlow::Break(work)) => {
                     return scope.await_body(
-                        origin.into_parts(),
+                        self.origin.into_parts(),
                         framing.expectation(),
                         work,
                         native,
                     );
                 }
                 Err(denied) => {
-                    let (input, source) = origin.into_parts();
+                    let (input, source) = self.origin.into_parts();
                     return scope.reject(input, exchange, source, denied, native);
                 }
             };
             let mut storage = MaybeUninit::uninit();
             let source = slot::Vacant::new(&mut storage).insert('completed: {
-                let error = match origin.borrowed(
-                    end.wire_len(),
+                let error = match head.origin.borrowed(
+                    head.end.wire_len(),
                     head.layout,
                     head.params,
                     head.fields.raw,
@@ -257,7 +250,7 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
                     Err(error) => error,
                 };
                 drop(received);
-                let (input, owner) = origin.into_parts();
+                let (input, owner) = self.origin.into_parts();
                 return scope.reject(input, exchange, owner, error.into(), native);
             });
             let writer = &mut turn.writer;
@@ -267,7 +260,7 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
                     Err(reason) => {
                         drop(received);
                         drop(source);
-                        let (input, owner) = origin.into_parts();
+                        let (input, owner) = self.origin.into_parts();
                         return scope.reject(input, exchange, owner, reason.into(), native);
                     }
                 };
@@ -283,13 +276,13 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
                         Payload::Chunked(chunks) => {
                             let ranges = chunks.take_ranges();
                             let step = 'project: {
-                                let spans = match ranges.try_set(origin.input().as_slice()) {
+                                let spans = match ranges.try_set(head.origin.input().as_slice()) {
                                     Ok(spans) => spans,
                                     Err(error) => {
                                         let error = wire::Failure::Chunk(error.into());
                                         drop(source);
                                         drop(inputs.stream);
-                                        let (input, owner) = origin.into_parts();
+                                        let (input, owner) = self.origin.into_parts();
                                         break 'project turn.denied::<true, _, _, _, _>(
                                             input,
                                             life,
@@ -310,7 +303,7 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
                                                 Err(error) => error,
                                             };
                                         drop(source);
-                                        let (input, backing) = origin.into_parts();
+                                        let (input, backing) = self.origin.into_parts();
                                         reject_decode::<true, POLLED, _, _>(
                                             life,
                                             exchange,
@@ -349,7 +342,7 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
                                         }
                                     }
                                 };
-                                let (input, owner) = origin.into_parts();
+                                let (input, owner) = self.origin.into_parts();
                                 <R::Body as Codec<'d>>::Output::<(), ()>::finish::<true, _>(
                                     (reply, owner),
                                     input.try_prefix(consumed),
@@ -372,7 +365,7 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
                                 Err(rejected) => {
                                     let (pages, error) = rejected.into_parts();
                                     drop(source);
-                                    let (input, backing) = origin.into_parts();
+                                    let (input, backing) = self.origin.into_parts();
                                     drop(pages);
                                     reject_decode::<true, POLLED, _, _>(
                                         life,
@@ -420,7 +413,7 @@ impl<O, H, Params, M: Copy> Parsed<O, H, Params, M> {
                         native, source, value, turn, life, message, inputs,
                     )
                 };
-                let (input, owner) = origin.into_parts();
+                let (input, owner) = self.origin.into_parts();
                 <R::Body as Codec<'d>>::Output::<(), ()>::finish::<true, _>(
                     (reply, owner),
                     input.try_prefix(consumed),

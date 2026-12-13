@@ -1,7 +1,7 @@
 use crate::{
     frame::ErrorCode,
     manifold::{
-        requests::{self, Error},
+        requests,
         server::{lane::Plan, task::ingress::head},
     },
 };
@@ -19,7 +19,7 @@ pub struct Receiver<'a, 'd, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> {
 
 impl<'a, 'd, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Receiver<'a, 'd, X, O, ID> {
     pub(super) fn take(
-        live: super::Occupied<'a, 'd, X::App, X::Retention, ID, O>,
+        live: super::Occupied<'a, 'd, X::App, X::Retention, ID, O, X::Timers>,
         body: super::Incoming<'d, X, ID, O>,
     ) -> Self {
         Self {
@@ -51,7 +51,7 @@ impl<'a, 'd, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Receiver<'a, 'd, 
         self.root.live.remove();
         match result {
             Ok(()) => native.rejected(id, resident, code, life::Outcome::Rejected),
-            Err(error) => native.close(Error::from(error).code()),
+            Err(_) => native.close(ErrorCode::Internal),
         }
     }
 

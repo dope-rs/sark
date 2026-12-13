@@ -71,7 +71,7 @@ where
         T: num::raw::Word,
     >(
         self: Pin<&mut Self>,
-        head: super::RequestHead<O, Self::Schema>,
+        mut parsed: super::RequestHead<'_, O, Self::Schema>,
         framing: framing::Admission<(), ()>,
         state: slot::Empty<'_, S, T>,
         scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
@@ -101,22 +101,9 @@ where
             >,
         Buffered: slot::Path<S, Value = serve::TaskBuffered<'d, Self::Schema, conn::Id<'d, ID>>>,
     {
-        let super::Parsed {
-            origin,
-            end,
-            layout,
-            params,
-            fields,
-        } = head;
-        let mut head = super::Parsed {
-            origin: &origin,
-            end,
-            layout,
-            params,
-            fields,
-        };
         let exchange = message.exchange;
         let outcome = region::Seed::scope(&mut (), |seed, ()| {
+            let mut head = parsed.reborrow();
             let (mut space, reserve) = state.reserve(seed);
             let ((complete, scan), reserve) = match scope.turn.receive.buffered::<
                 true, BUILD, OP, Self, Self::Schema, Self::Buffer, O, ID, W, L, _,
@@ -178,6 +165,7 @@ where
             };
             Ok(ControlFlow::Continue((used, poll)))
         });
+        let origin = parsed.into_origin();
         let (used, poll) = match outcome {
             Ok(ControlFlow::Break(work)) => {
                 return scope.await_body(origin.into_parts(), framing.expectation(), work, native);

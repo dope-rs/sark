@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use sark_core::manifold::schedule;
+use sark_core::manifold::schedule::{self, ControlTurn, DataTurn, WorkClass};
 
 use crate::common::schedule::{Drive, Slot, Step};
 
@@ -50,62 +50,49 @@ impl Drive<Stage> for Writer {
 
     fn turn(&mut self, permit: Self::Permit, mut slot: Slot<'_, Stage>, advance: Step<'_>) {
         assert_eq!(permit.get(), self.remaining + 1);
-        match advance.class() {
-            schedule::WorkClass::Control => {
+        let mut class = advance.class();
+        let step = match class {
+            WorkClass::Control => {
                 self.control += 1;
                 let value = slot.get_mut();
                 match value {
                     Stage::Head if self.control == 1 => {
-                        advance.blocked(
-                            slot,
-                            self.block.unwrap_or(Blocked::Egress),
-                            schedule::WorkClass::Control,
-                        );
+                        DataTurn::Blocked(self.block.unwrap_or(Blocked::Egress))
                     }
                     Stage::Head => {
                         *value = Stage::Body;
-                        advance.progress(
-                            slot,
-                            schedule::WorkClass::Data,
-                            schedule::WorkClass::Control,
-                        );
+                        DataTurn::Progress(WorkClass::Data)
                     }
                     Stage::Fused => {
                         *value = Stage::Body;
                         self.data += 1;
-                        advance.blocked(slot, Blocked::Egress, schedule::WorkClass::Data);
+                        class = WorkClass::Data;
+                        DataTurn::Blocked(Blocked::Egress)
                     }
                     Stage::Body => {
                         self.idle += 1;
-                        advance.idle(slot, schedule::WorkClass::Control);
+                        DataTurn::Idle
                     }
                     Stage::Trailer => {
                         self.closed += 1;
-                        advance.complete(slot, schedule::WorkClass::Control);
+                        DataTurn::Complete
                     }
                 }
             }
-            schedule::WorkClass::Data => {
+            WorkClass::Data => {
                 assert!(matches!(slot.get_mut(), Stage::Body));
                 self.data += 1;
                 if self.data == 1 {
-                    advance.blocked(
-                        slot,
-                        match self.block {
-                            Some(Blocked::Egress) => Blocked::Egress,
-                            _ => Blocked::Stream,
-                        },
-                        schedule::WorkClass::Data,
-                    );
+                    DataTurn::Blocked(match self.block {
+                        Some(Blocked::Egress) => Blocked::Egress,
+                        _ => Blocked::Stream,
+                    })
                 } else {
                     *slot.get_mut() = Stage::Trailer;
-                    advance.progress(
-                        slot,
-                        schedule::WorkClass::Control,
-                        schedule::WorkClass::Data,
-                    );
+                    DataTurn::Progress(WorkClass::Control)
                 }
             }
-        }
+        };
+        advance.account(ControlTurn::from_step(step, class).apply(slot));
     }
 }

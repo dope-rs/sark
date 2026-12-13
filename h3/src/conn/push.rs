@@ -11,7 +11,7 @@ use o3::{
 };
 use sark_http::payload::response::Method;
 
-use crate::qpack::identity::Identity;
+use crate::{qpack::identity::Identity, stream::Keyed};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -52,11 +52,7 @@ pub(in crate::conn) struct History {
     limit: usize,
 }
 
-struct Entry {
-    id: u64,
-    stream: Option<Id>,
-    fields: Option<(Identity, Method)>,
-}
+type Entry = Keyed<Body, u64>;
 
 struct Body {
     stream: Option<Id>,
@@ -80,20 +76,13 @@ impl keyed::Key<Entry> for u64 {
 
     fn make(self, rest: Body) -> Entry {
         Entry {
+            body: rest,
             id: self,
-            stream: rest.stream,
-            fields: rest.fields,
         }
     }
 }
 
-impl keyed::Cell for Entry {
-    fn home(&self) -> u64 {
-        self.id
-    }
-}
-
-impl Entry {
+impl Body {
     fn method(&self) -> Option<Method> {
         Some(self.fields.as_ref()?.1)
     }
@@ -123,7 +112,7 @@ impl History {
         let id = id.get();
         match entry(&mut self.entries, self.plan, id)? {
             map::Entry::Occupied(entry) => {
-                let entry = entry.detach();
+                let entry = &mut entry.detach().body;
                 if entry.stream.is_some() {
                     return Err(Error::Duplicate { push_id: id });
                 }
@@ -141,7 +130,7 @@ impl History {
     }
 
     pub(in crate::conn) fn method(&self, id: u64) -> Option<Method> {
-        self.entries.as_ref()?.get(id)?.method()
+        self.entries.as_ref()?.get(id)?.body.method()
     }
 
     pub(crate) const fn limit(&self) -> usize {
@@ -158,7 +147,7 @@ impl History {
         let id = id.get();
         let slot = entry(&mut self.entries, self.plan, id)?;
         if let map::Entry::Occupied(entry) = &slot
-            && let Some(prior) = &entry.get().fields
+            && let Some(prior) = &entry.get().body.fields
         {
             if *prior != fields {
                 return Err(Error::Mismatch { push_id: id });
@@ -198,7 +187,7 @@ impl Prepared<'_> {
     pub(in crate::conn) fn commit(self) -> Option<Id> {
         let wake = match self.slot {
             map::Entry::Occupied(entry) => {
-                let entry = entry.detach();
+                let entry = &mut entry.detach().body;
                 mem::forget(entry.fields.replace(self.fields));
                 entry.stream
             }

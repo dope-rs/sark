@@ -20,7 +20,6 @@ use o3::{
 };
 use sark_core::{
     body::credit,
-    deadline::{control::Transitions, timeline::Transition},
     life::{
         self, Mode as _,
         session::report::{self, Report as _},
@@ -28,13 +27,14 @@ use sark_core::{
     manifold::{
         schedule::{ControlTurn, DataTurn, WorkClass},
         server::drain::Progress,
-        task::{Chunked, Head, Quota, Storage, response::State},
+        task::{Head, response::State},
     },
 };
 use sark_http::{
     payload::response::dispatch::{self, route::PolicyOf},
     request::Id,
 };
+use sark_task::{Chunked, Quota, Storage};
 
 use crate::{
     conn::DataBlock,
@@ -132,8 +132,6 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
 
         let call = identify(turn.owner, stream);
         turn.mode.observe(life::Event::TaskPollReady(call));
-        let blocked = (carrier.protocol().queued() >= turn.limits.max_outbound_bytes)
-            .then_some(DataBlock::Egress);
         let vacant = match book.requests.try_vacant(stream) {
             Ok(vacant) => vacant,
             Err(_) => {
@@ -143,10 +141,8 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
                 return (Flow::Yield, ControlTurn::idle());
             }
         };
-        if blocked.is_none() && carrier.protocol().is_idle() {
-            if let Some(observer) = turn.mode.observer() {
-                Transitions::transition(observer, call.stream(), Transition::ResponseReady);
-            }
+        if turn.can_reply(carrier) {
+            turn.reply_ready(stream);
             let control = response::Output::complete::<ID, X, Route, Reply>(
                 vacant,
                 request,
@@ -161,14 +157,8 @@ pub trait Queued<'d, ID: Identity + 'd, R: super::Worker<'d, ID>>: Storage<'d> {
             id: request,
             completed: output,
         }));
-        let control = match blocked {
-            Some(blocked) => ControlTurn::from_step(DataTurn::Blocked(blocked), WorkClass::Control),
-            None => ControlTurn::blocked(DataBlock::Egress),
-        }
-        .apply(incoming);
-        if let Some(observer) = turn.mode.observer() {
-            Transitions::transition(observer, call.stream(), Transition::ResponseReady);
-        }
+        let control = ControlTurn::blocked(DataBlock::Egress).apply(incoming);
+        turn.reply_ready(stream);
         (queued_flow(queue, turn.owner, false), control)
     }
 

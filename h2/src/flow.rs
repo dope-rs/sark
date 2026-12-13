@@ -140,7 +140,7 @@ impl Default for Window {
     }
 }
 
-pub struct Pair<'a> {
+pub(crate) struct Pair<'a> {
     pub conn: &'a mut Window,
     pub stream: &'a mut Window,
 }
@@ -170,10 +170,6 @@ type Buffered<'a, 'r, 's, const N: usize, const C: usize> = (
 );
 
 impl<'a> Pair<'a> {
-    pub fn available(&self) -> usize {
-        self.conn.available().min(self.stream.available())
-    }
-
     pub(crate) fn buffered<'r, 's, const N: usize, const C: usize>(
         self,
         stream: crate::Key,

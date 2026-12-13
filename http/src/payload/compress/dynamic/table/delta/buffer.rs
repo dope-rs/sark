@@ -90,10 +90,6 @@ impl Storage {
         let (rows, bytes) = self.0.limits();
         (bytes, rows)
     }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
 }
 
 const _: () = {

@@ -1,8 +1,10 @@
 //! The fixed QPACK field index.
 use sark_http::field::{
-    Origin,
+    self, Origin,
+    date::Stamp,
     metadata::{
         block::{encode::Fixed, table},
+        integer::PrefixedInt,
         map::record,
     },
 };
@@ -10,6 +12,43 @@ use sark_http::literal;
 
 /// Names and value validity are admitted once by the shared HTTP table owner.
 pub(crate) const STATIC: Table<'_> = Table(DATA.0);
+
+pub(super) const DATE: usize = literal!(match STATIC.0.find(record::Entry::new(b"date", b"")) {
+    Some(found) => Ok(named(found.name, Stamp::LEN)),
+    None => Err(()),
+});
+
+const fn named(index: usize, len: usize) -> usize {
+    PrefixedInt::<4>::new(index as u64).encoded_len().get()
+        + PrefixedInt::<7>::new(len as u64).encoded_len().get()
+        + len
+}
+
+pub(super) const fn width<S: field::Source>() -> Option<usize> {
+    let Some((status, fields)) = S::RESPONSE else {
+        return None;
+    };
+    let mut item = status.as_record();
+    let mut rest = fields.entries();
+    let mut bytes = 0;
+    loop {
+        if matches!(item.indexing, field::Indexing::Never) {
+            return None;
+        }
+        let Some(found) = STATIC.0.find(item) else {
+            return None;
+        };
+        bytes += match found.exact {
+            Some(index) => PrefixedInt::<6>::new(index as u64).encoded_len().get(),
+            None => named(found.name, item.value.len()),
+        };
+        let Some((next, tail)) = rest.split_first() else {
+            return Some(bytes);
+        };
+        item = next.as_record();
+        rest = tail;
+    }
+}
 
 pub(crate) struct Table<'a>(table::Table<'a, 99, false>);
 

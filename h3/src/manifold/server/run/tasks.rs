@@ -1,9 +1,7 @@
 use crate::manifold::server::task::ingress::head::Retirement;
 use crate::{
-    conn::io::replies::Pending,
     frame::ErrorCode,
     manifold::{
-        owners::Projection,
         requests,
         server::{
             self,
@@ -15,14 +13,13 @@ use crate::{
 };
 use dope::core::driver::{
     route::KeyTag,
-    schedule::clock::timer::Timer,
-    schedule::ready::node::{Error, owner::Owner},
+    schedule::{clock::timer::Timer, ready::node::owner::Owner},
 };
 use dope_fiber::task::{
     context::wake::RootWaker,
     storage::{
         Scope, fixed,
-        fixed::schedule::{self, entry, queue, queue::Error::Task},
+        fixed::schedule::{self, entry},
     },
 };
 use o3::{
@@ -33,28 +30,19 @@ use o3::{
 use sark_core::{
     body::{admit, credit, flow},
     deadline::timeline::Transition,
-    life::{self, Event, Mode as _, Outcome},
+    life::{self, Event, Mode as _, Outcome, exchange},
     manifold::{
         Invoke, Route,
-        task::{self, Body, response::StreamSlot},
+        task::{self, Body},
     },
-    route::{Reject, Schema},
+    route::{Reject, Schema, fault},
 };
 use sark_http::request::Id;
-use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ops::ControlFlow, pin::Pin};
+use sark_task::{Denial, Quota, StreamSlot};
+use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin};
 
 type Pool<'d, Flat, const ID: u8> =
     schedule::Pool<'d, Flat, KeyTag<ID>, server::Handle<'d, ID>, server::Handle<'d, ID>>;
-
-type Admission<'slot, 'brand, 'd, Flat, const ID: u8> = entry::Admission<
-    'slot,
-    'brand,
-    'd,
-    Flat,
-    KeyTag<ID>,
-    server::Handle<'d, ID>,
-    server::Handle<'d, ID>,
->;
 
 pub struct Tasks<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize> {
     pub scope: Scope<'brand, Pin<&'slot mut Pool<'d, Flat, ID>>>,
@@ -85,23 +73,22 @@ where
                 N,
             >,
         >,
-        queue::Error<server::Handle<'d, ID>>,
+        Reject,
     >;
 
     fn insert(self, source: Option<S>) -> Self::Owner {
         let Some(source) = source else {
             return Ok(None);
         };
-        let Tasks {
-            scope,
-            quota,
-            parent,
-            tag,
-        } = self.tasks;
-        let (admit, quota) = Tasks::<_, Case, ID, N>::admit(scope, quota, parent, self.target)?;
+        let quota = Quota::available(self.tasks.quota).ok_or(Reject::Unavailable)?;
+        let admit = self
+            .tasks
+            .scope
+            .into_admit(Owner::from(self.target.connection()), self.tasks.parent)
+            .map_err(Denial::reject)?;
         let (id, state) = admit.install::<Case>(
             Body {
-                tag,
+                tag: self.tasks.tag,
                 held: true,
                 stream: source,
             },
@@ -114,32 +101,9 @@ where
 impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
     Tasks<'slot, 'brand, 'd, Flat, Case, ID, N>
 {
-    fn admit(
-        scope: Scope<'brand, Pin<&'slot mut Pool<'d, Flat, ID>>>,
-        quota: [&'slot mut u32; N],
-        parent: RootWaker<'d>,
-        target: server::Handle<'d, ID>,
-    ) -> Result<
-        (
-            Admission<'slot, 'brand, 'd, Flat, ID>,
-            task::Available<'slot, N>,
-        ),
-        queue::Error<server::Handle<'d, ID>>,
-    > {
-        let Some(quota) = task::Quota::available(quota) else {
-            return Err(Task(Error::Capacity {
-                requested: NonZero::<usize>::MIN,
-                available: 0,
-            }));
-        };
-        scope
-            .into_admit(Owner::from(target.connection()), parent)
-            .map(|admit| (admit, quota))
-    }
-
     pub fn open<'a, 'scope, R, S, Q, X: Plan<'d, ID>, O: credit::Origin>(
         self,
-        bound: super::Input<'a, 'd, X, O, ID>,
+        mut bound: super::Input<'a, 'd, X, O, ID>,
         input: credit::Loan<super::Buffered<'d, Q, admit::Buffered>, O>,
         app: &S,
         ledger: &mut credit::Ledger<'_, O>,
@@ -176,6 +140,10 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
             body.admit(ledger, &mut evidence)
         };
         let mut output = MaybeUninit::uninit();
+        bound
+            .live
+            .row
+            .transition(Transition::ResponseReady, native.now);
         let response = native.dispatch::<R, S, Q, _, { u8::MAX }>(
             id,
             bound.method(),
@@ -195,8 +163,7 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                         let (task, entry, quota) = stored;
                         let _ = quota.discard(entry);
                         drop(task);
-                        Pending::discard(&reply, native.h3.h3_mut().reply(), (id.target(), None));
-                        drop(reply);
+                        head::discard(native, id, reply);
                         let _ = bound.live.finish(
                             native,
                             id,
@@ -214,26 +181,18 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                     return ControlFlow::Break(());
                 }
                 Err(error) => {
-                    let code = match error {
-                        Task(Error::Capacity { .. }) | queue::Error::IdentityExhausted => {
-                            ErrorCode::ExcessiveLoad
-                        }
-                        Task(Error::ParentStale | Error::WakeHopCeiling { .. })
-                        | queue::Error::Owner(_) => ErrorCode::Internal,
+                    head::discard(native, id, reply);
+                    let codes = fault::Codes {
+                        refused: ErrorCode::ExcessiveLoad,
+                        ..ErrorCode::CODES
                     };
-                    Pending::discard(&reply, native.h3.h3_mut().reply(), (id.target(), None));
-                    drop(reply);
-                    bound.live.remove();
-                    (code, Outcome::Cancelled)
+                    (codes.reject(error), Outcome::Cancelled)
                 }
             },
-            Err(error) => {
-                bound.live.remove();
-                head::abort(native, id, error)
-            }
+            Err(ref failure) => head::abort(native, id, failure),
         };
-        Projection::new(native.life, native.handle).reset(native.conn, id.target(), code);
-        native.retired(id, Retirement::Removed { discard: false }, outcome);
+        bound.live.remove();
+        Retirement::Removed { discard: false }.reset(native, id, code, outcome);
         ControlFlow::Break(())
     }
 
@@ -258,33 +217,21 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                 Task = fixed::Id<'brand, 'd, KeyTag<ID>, external::Key<Epoch>>,
             >,
     {
-        use server::Handle;
-        let target = Handle::from_request(native.handle, id);
-        let token = {
-            let Self {
-                scope,
-                quota,
-                parent,
-                tag,
-            } = self;
-            let (permit, quota) = match Self::admit(scope, quota, parent, target) {
+        let denial = 'admit: {
+            let Some(quota) = Quota::available(self.quota) else {
+                break 'admit Reject::Unavailable;
+            };
+            let target = server::Handle::from_request(native.handle, id);
+            let permit = match self
+                .scope
+                .into_admit(Owner::from(target.connection()), self.parent)
+            {
                 Ok(permit) => permit,
-                Err(error) => {
-                    drop(request);
-                    let fate = bound.live.stop(false);
-                    let code = ErrorCode::CODES.reject(Reject::from(error));
-                    Projection::new(native.life, native.handle).reset(
-                        native.conn,
-                        id.target(),
-                        code,
-                    );
-                    native.retired(id, fate, life::Outcome::Rejected);
-                    return ControlFlow::Break(());
-                }
+                Err(error) => break 'admit error.reject(),
             };
             let (token, queued) = permit.install::<Case>(
                 entry::Future {
-                    tag,
+                    tag: self.tag,
                     future: (*handler.make)((request, *handler.state, *handler.timer)),
                     id: sequence,
                 },
@@ -292,25 +239,26 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
             );
             Return::return_item(queued, ());
             quota.charge();
-            token
-        };
-        let mut selected = bound.live;
-        selected.entry = Entry::Active(token);
-        selected.idle();
-        {
-            use sark_core::life::exchange::Id;
+            let mut selected = bound.live;
+            selected.entry = Entry::Active(token);
+            selected.idle();
 
-            native
-                .life
-                .observe(Event::TaskAdmitted(Id::new(native.handle, id.stream_id())));
-            if native
-                .deadline
-                .stage(id.entry(), Transition::HandlerStarted, native.now)
-                .is_err()
-            {
-                native.close(ErrorCode::Internal);
-            }
-        }
+            native.life.observe(Event::TaskAdmitted(exchange::Id::new(
+                native.handle,
+                id.stream_id(),
+            )));
+            selected
+                .row
+                .transition(Transition::HandlerStarted, native.now);
+            return ControlFlow::Break(());
+        };
+        drop(request);
+        bound.live.stop(false).reset(
+            native,
+            id,
+            ErrorCode::CODES.reject(denial),
+            Outcome::Rejected,
+        );
         ControlFlow::Break(())
     }
 }

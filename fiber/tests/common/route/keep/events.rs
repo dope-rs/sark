@@ -103,7 +103,8 @@ pub const PENDING: [&[u8]; 3] = [
 
 pub const MALFORMED_CHUNK: &[u8] = b"z\r\n";
 
-pub const REJECTED_REQUESTS: [(&[u8], &[u8]); 6] = [
+pub const REJECTED_REQUESTS: [(&[u8], &[u8]); 7] = [
+    (b"GET /ping?x=", b"%zz HTTP/1.1\r\nHost: local\r\n\r\n"),
     (b"GET /ping HTTP/1.1\r", b"X\r\nHost: local\r\n\r\n"),
     (b"GET /ping H\r", b"X"),
     (

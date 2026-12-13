@@ -293,7 +293,7 @@ pub enum StreamError<'d> {
 pub(crate) async fn stream_h<'d>(
     req: StreamReq,
     state: &State<'_>,
-) -> Stream<Chunks<Result<Chunk<'d>, StreamError<'d>>>> {
+) -> Stream<Chunks<Result<Chunk<'d>, StreamError<'d>>>, (), false, status::Code> {
     let before = req.payload.as_slice().as_ptr();
     Yield::new().await;
     let payload = match state

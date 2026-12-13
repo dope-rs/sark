@@ -1,23 +1,18 @@
 //! Allocation-free scheduling over carrier-owned stream records.
 
 pub mod drive;
-mod occupied;
 mod policy;
 mod records;
 mod runtime;
-mod sealed;
 pub mod seat;
 
 use o3::depot::{
     array::Index,
-    capacity,
     map::keyed::exact::{self, phase},
     queue::indexed::lanes::entry,
 };
-pub use occupied::Occupied;
 pub use records::Records;
 pub use runtime::Runtime;
-pub(in crate::manifold::schedule) use sealed::Sealed;
 
 use crate::manifold;
 
@@ -107,7 +102,7 @@ impl WorkClass {
 
     fn park<K: manifold::Key, T, const N: usize>(
         self,
-        slot: &mut Slot<'_, K, T, N>,
+        mut slot: Slot<'_, K, T, N>,
         wait: Wait,
     ) -> Index<N> {
         let lane = self.blocked_lane(Some(wait));
@@ -162,7 +157,7 @@ impl<B: Block> ControlTurn<B> {
             DataTurn::Idle => slot.idle(),
             DataTurn::Progress(next) => slot.move_to_back(next.ready_lane()),
             DataTurn::Blocked(block) => {
-                self.activity.park(&mut slot, block.wait());
+                self.activity.park(slot, block.wait());
             }
         }
         self
@@ -206,38 +201,6 @@ impl<B> Activation<B> {
 pub struct Report {
     pub turns: usize,
     pub completed: usize,
-}
-
-pub trait Limit: Sealed {
-    type Refusal<K: manifold::Key>: From<exact::Refusal<K>>;
-
-    fn check<K: manifold::Key>(usage: Self::Usage, stream: K) -> Result<(), Self::Refusal<K>>;
-}
-
-impl Limit for () {
-    type Refusal<K: manifold::Key> = exact::Refusal<K>;
-
-    fn check<K: manifold::Key>((): Self::Usage, _: K) -> Result<(), Self::Refusal<K>> {
-        Ok(())
-    }
-}
-
-impl Limit for capacity::Count {
-    type Refusal<K: manifold::Key> = Insert<K>;
-
-    fn check<K: manifold::Key>(
-        (used, limit): Self::Usage,
-        stream: K,
-    ) -> Result<(), Self::Refusal<K>> {
-        if used == limit {
-            return Err(Insert::Full {
-                stream,
-                used,
-                limit,
-            });
-        }
-        Ok(())
-    }
 }
 
 /// Exact rejection from one bounded resident-domain insertion.

@@ -173,21 +173,9 @@ pub(super) fn head_entries(
     let env = names.lifetime("env");
     let selected = quote!(<Self as #serve::Head<#env, 'd, #identity, #wire, #mode, #index>>);
     quote! {
-        return match #serve::Scanned::<
-            #selected::Schema, #selected::Admission, #selected::Storage, _,
-        >::scan::<#negot>(
-            #line, #params, #fields,
-            <#selected::Output as #http::payload::response::dispatch::route::PolicyOf>::METHOD,
-        ) {
-            Ok(::core::ops::ControlFlow::Continue(scanned)) => {
-                #selected::finish_head(self, scanned, #root, #turn, #life, #native)
-            }
-            Ok(::core::ops::ControlFlow::Break(input)) => #native.retain(#turn, input, #life),
-            Err(rejected) => {
-                let (input, error) = rejected.into_parts();
-                #turn.reject(input, #life, (), error, #native)
-            },
-        };
+        return #selected::scan::<#negot>(
+            self, #line, #params, #fields, #root, #serve::RequestScope::new(#turn, #life), #native,
+        );
     }
 }
 
