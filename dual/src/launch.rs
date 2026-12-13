@@ -1,7 +1,7 @@
 use crate::{
     Key, Pair,
     tls::{self, Ext as _},
-    watch::{Signal, Stop},
+    watch::{Signal, Stop, Target},
 };
 use dope::{
     core::{
@@ -190,7 +190,7 @@ where
     pub wire: T::Wire,
     pub domains: &'d mut Domains<'g, T>,
     pub keys: Pair<Key<'d, 0>, Key<'d, 2>>,
-    pub watch: Pair<&'a listener::Watch<'d>, &'a Signal<'d>>,
+    pub watch: Pair<&'a listener::Watch<'d>, Target<'a, 'd>>,
     pub log: Log<'a>,
     pub tasks: sark_fiber::Config,
 }
