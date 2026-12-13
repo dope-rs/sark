@@ -42,6 +42,18 @@ impl App {
         paths: &Paths,
         h1: H1<'_>,
     ) -> syn::Result<proc_macro2::TokenStream> {
+        if self.spec.dual.is_some() {
+            match h1 {
+                H1::Available(Some(_)) => {
+                    return Err(syn::Error::new_spanned(
+                        &self.spec.name,
+                        "dual requires define_route or define_task_route",
+                    ));
+                }
+                H1::Available(None) => {}
+                H1::Missing => paths.h2.require()?,
+            }
+        }
         let scope = scope::Scope::new(&mut self.spec);
         let files = files::definitions(paths, scope.spec)?;
         let tokens = serve::build(paths, scope.spec, h1, None);
@@ -54,6 +66,7 @@ impl App {
     ) -> syn::Result<proc_macro2::TokenStream> {
         let decl = inputs::Input {
             grpc: false,
+            dual: false,
             vis: syn::Visibility::Inherited,
             name: local("__SarkValue"),
             generics: syn::Generics::default(),

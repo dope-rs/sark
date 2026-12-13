@@ -828,6 +828,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sark-dual"
+version = "0.42.0"
+dependencies = [
+ "dope",
+ "dope-fiber",
+ "dope-quic",
+ "dope-test",
+ "dope-tls",
+ "o3",
+ "pin-project",
+ "sark",
+ "sark-core",
+ "sark-fiber",
+ "sark-h1",
+ "sark-h2",
+ "sark-h3",
+ "sark-http",
+]
+
+[[package]]
 name = "sark-fiber"
 version = "0.42.0"
 dependencies = [
