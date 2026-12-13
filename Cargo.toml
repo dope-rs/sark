@@ -17,7 +17,7 @@ members = [
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.42.0"
+version = "0.43.0"
 repository = "https://github.com/dope-rs/sark"
 readme = "README.md"
 license = "MIT"
@@ -41,15 +41,15 @@ dope-test = { path = "../dope/layer2/test", version = "0.79.0" }
 pin-project = "1"
 prost = { version = "=0.14.4", default-features = false, features = ["std"] }
 prost-build = "=0.14.4"
-sark-core = { path = "core", version = "0.42.0" }
-sark-gen = { path = "gen", version = "0.42.0" }
-sark-h1 = { path = "h1", version = "0.42.0" }
-sark-ws = { path = "ws", version = "0.42.0" }
-sark-h2 = { path = "h2", version = "0.42.0" }
-sark-h3 = { path = "h3", version = "0.42.0" }
-sark-grpc = { path = "grpc", version = "0.42.0" }
-sark = { path = "sark", version = "0.42.0" }
-sark-client = { path = "client", version = "0.42.0" }
+sark-core = { path = "core", version = "0.43.0" }
+sark-gen = { path = "gen", version = "0.43.0" }
+sark-h1 = { path = "h1", version = "0.43.0" }
+sark-ws = { path = "ws", version = "0.43.0" }
+sark-h2 = { path = "h2", version = "0.43.0" }
+sark-h3 = { path = "h3", version = "0.43.0" }
+sark-grpc = { path = "grpc", version = "0.43.0" }
+sark = { path = "sark", version = "0.43.0" }
+sark-client = { path = "client", version = "0.43.0" }
 
 [profile.release]
 lto = "fat"
