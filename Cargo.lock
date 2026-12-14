@@ -815,7 +815,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sark"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "dope",
  "dope-quic",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "sark-client"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "sark-core"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "dope-core",
  "dope-manifold",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "sark-fiber"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "cartel-pg",
  "cartel-redis",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "sark-gen"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "sark-grpc"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "dope",
  "dope-test",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "sark-grpc-build"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "clap",
  "prost-build",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "sark-h1"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "dope",
  "dope-test",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "sark-h2"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "clap",
  "dope",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "sark-h3"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "dope",
  "dope-quic",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "sark-ws"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "dope",
  "dope-test",
