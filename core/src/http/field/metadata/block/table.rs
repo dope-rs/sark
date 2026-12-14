@@ -134,6 +134,19 @@ impl<'a, const N: usize, const ONE_BASED: bool> Table<'a, N, ONE_BASED> {
         N + ONE_BASED as usize
     }
 
+    pub const fn max_bytes(&self) -> usize {
+        let mut rows = self.entries.as_slice();
+        let mut max = 0;
+        while let Some((&(name, value), rest)) = rows.split_first() {
+            let size = name.len() + value.len();
+            if size > max {
+                max = size;
+            }
+            rows = rest;
+        }
+        max
+    }
+
     pub const fn declared<F: Origin>(&self) -> Option<Option<Match<usize, usize>>> {
         let Some(field) = F::FIELD else { return None };
         Some(self.find(field.as_record()))

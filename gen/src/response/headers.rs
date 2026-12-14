@@ -2,7 +2,7 @@
 
 use std::ops;
 
-use syn::parse;
+use syn::{parse, spanned::Spanned};
 
 use crate::runtime::paths::Paths;
 
@@ -123,7 +123,7 @@ pub(super) fn build(
 
 pub(super) fn declaration(
     paths: &Paths,
-    name: &syn::Ident,
+    name: &impl Spanned,
     fixed: &[(syn::LitStr, syn::LitStr)],
     names: &crate::types::Generics,
     params: proc_macro2::TokenStream,
@@ -193,7 +193,7 @@ pub(super) fn status(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::Expr>>
 
 pub(crate) fn success(
     paths: &Paths,
-    name: &syn::Ident,
+    name: &proc_macro2::TokenStream,
     attrs: &mut Vec<syn::Attribute>,
     names: &crate::types::Generics,
 ) -> syn::Result<Option<proc_macro2::TokenStream>> {

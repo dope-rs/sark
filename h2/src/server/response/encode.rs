@@ -6,9 +6,13 @@ use crate::{
         self,
         machine::streams::{self, encode},
     },
-    server::response::{self, Head},
+    server::{
+        lane,
+        response::{self, Head},
+    },
 };
-use o3::buffer::{hold, segments, storage};
+use o3::buffer::{segments, storage};
+use o3::depot::array::Len;
 use sark_core::{
     http::{
         field::{self, date},
@@ -22,7 +26,7 @@ use sark_core::{
             },
         },
     },
-    life,
+    life::Mode as _,
     manifold::{
         stream::Boundary,
         task::{StreamSlot, response::State},
@@ -36,29 +40,28 @@ type Prepared<'a, 'd, S> =
     Result<(streams::Writer<'a, 'd, Plan, true>, S), (streams::Writer<'a, 'd, Plan>, conn::Error)>;
 
 pub(in crate::server) struct Encoder<
+    'a,
     'head,
     'd,
-    W,
-    M,
+    X,
     A,
-    C,
     R: PolicyOf,
     const FRESH: bool = false,
     const METHOD: u8 = { u8::MAX },
 > {
-    native: W,
+    native: Native<'a, 'd>,
     target: &'head mut Head<'d>,
     id: Option<request::Id<'d>>,
     storage: A,
     stamp: Option<R::Stamp>,
-    mode: PhantomData<(M, C)>,
+    mode: PhantomData<X>,
 }
 
-impl<'head, 'd, W, M, A, C, R: PolicyOf, const FRESH: bool, const METHOD: u8>
-    Encoder<'head, 'd, W, M, A, C, R, FRESH, METHOD>
+impl<'a, 'head, 'd, X, A, R: PolicyOf, const FRESH: bool, const METHOD: u8>
+    Encoder<'a, 'head, 'd, X, A, R, FRESH, METHOD>
 {
     pub(in crate::server) fn new(
-        native: W,
+        native: Native<'a, 'd>,
         target: &'head mut Head<'d>,
         id: Option<request::Id<'d>>,
         storage: A,
@@ -74,56 +77,21 @@ impl<'head, 'd, W, M, A, C, R: PolicyOf, const FRESH: bool, const METHOD: u8>
             mode: PhantomData,
         }
     }
-
-    fn stage<'a, S, V: Body<'d, Infallible>>(
-        native: streams::Writer<'a, 'd, Plan>,
-        target: &mut Head<'d>,
-        id: Option<request::Id<'d>>,
-        storage: A,
-        fields: impl field::Source,
-        value: V,
-        source: Option<S>,
-    ) -> Prepared<'a, 'd, A::Owner>
-    where
-        C: Copy,
-        M: life::Mode<C, crate::Key>,
-        A: StreamSlot<S>,
-    {
-        let boundary = if value.is_empty() && source.is_none() {
-            Boundary::End
-        } else {
-            Boundary::More
-        };
-        let native = native.prepare::<true, _>(fields, boundary)?;
-        if source.is_some() {
-            target.state = State::Streaming;
-        }
-        let value = match value.try_prepare() {
-            Ok(value) => value,
-            Err(error) => return Err((native.discard(), conn::Error::Response(error))),
-        };
-        if let Err(error) = V::store::<false, S, Self>(value, target, id) {
-            return Err((native.discard(), error));
-        }
-        Ok((native, storage.insert(source)))
-    }
 }
 
-impl<'connection, 'head, 'd, M, A, C, R, S, const FRESH: bool, const METHOD: u8>
-    dispatch::Stage<'d, S>
-    for Encoder<'head, 'd, Native<'connection, 'd>, M, A, C, R, FRESH, METHOD>
+impl<'a, 'head, 'd, X, A, R, S, const FRESH: bool, const METHOD: u8> dispatch::Stage<'d, S>
+    for Encoder<'a, 'head, 'd, X, A, R, FRESH, METHOD>
 where
-    C: Copy,
+    X: lane::Plan<'d>,
     R: PolicyOf,
-    M: life::Mode<C, crate::Key>,
     A: StreamSlot<S>,
 {
     type Stamp = R::Stamp;
-    type Entry = Native<'connection, 'd>;
-    type Grant = streams::Writer<'connection, 'd, Plan>;
+    type Entry = Native<'a, 'd>;
+    type Grant = streams::Writer<'a, 'd, Plan>;
     type Target = (&'head mut Head<'d>, Option<request::Id<'d>>);
     type Storage = A;
-    type Done = Result<Prepared<'connection, 'd, A::Owner>, conn::Error>;
+    type Done = Result<Prepared<'a, 'd, A::Owner>, conn::Error>;
     const METHOD: u8 = METHOD;
 
     fn stamp(&self) -> Option<Self::Stamp> {
@@ -182,9 +150,26 @@ where
         value: V,
         source: Option<S>,
     ) -> Self::Done {
-        Ok(Self::stage(
-            native, target, id, storage, fields, value, source,
-        ))
+        let boundary = if value.is_empty() && source.is_none() {
+            Boundary::End
+        } else {
+            Boundary::More
+        };
+        let native = match native.prepare::<true, _>(fields, boundary) {
+            Ok(native) => native,
+            Err(error) => return Ok(Err(error)),
+        };
+        if source.is_some() {
+            target.state = State::Streaming;
+        }
+        let value = match value.try_prepare() {
+            Ok(value) => value,
+            Err(error) => return Ok(Err((native.discard(), conn::Error::Response(error)))),
+        };
+        if let Err(error) = V::store::<false, S, Self>(value, target, id) {
+            return Ok(Err((native.discard(), error)));
+        }
+        Ok(Ok((native, storage.insert(source))))
     }
 
     fn encode<const EXACT: bool>(
@@ -201,36 +186,33 @@ where
             Err(error) => return Ok(Err((native, conn::Error::Size(error.discard().into())))),
         };
         let limit = body.limit();
-        if let Some(grant) = target.pending.try_inline(limit) {
-            let built = grant.body(|row| {
-                if FRESH && EXACT && !M::ENABLED && limit != 0 {
-                    return encode::inline(native, fields, body, row);
-                }
-                let written = match encode::write::<EXACT>(body, row) {
-                    Ok(written) => written,
-                    Err(error) => return Err((native, error)),
+        let direct = if FRESH && !X::Mode::ENABLED {
+            u16::try_from(limit).ok().and_then(NonZero::new)
+        } else {
+            None
+        };
+        if let Ok(extent) = Len::try_from(limit) {
+            let built = if EXACT && let Some(length) = direct {
+                native.inline((&mut target.pending, extent), &fields, body, length)
+            } else {
+                let boundary = match target.pending.spill(extent).body::<EXACT>(body) {
+                    Ok(0) => Boundary::End,
+                    Ok(_) => Boundary::More,
+                    Err(error) => return Ok(Err((native, error))),
                 };
-                let boundary = if written == 0 {
-                    Boundary::End
-                } else {
-                    Boundary::More
-                };
-                native.prepare::<true, _>(fields, boundary)
-            });
+                native.prepare::<true, _>(&fields, boundary)
+            };
             return Ok(match built {
                 Ok(native) => Ok((native, storage.insert(None))),
                 Err(error) => Err(error),
             });
         }
-        let direct = u16::try_from(limit).ok().and_then(NonZero::new);
         let (native, body) = match direct {
-            Some(length) if FRESH && !M::ENABLED => {
-                match encode::direct::<EXACT, _, _, _>(native, &fields, length, body) {
-                    Ok(Ok(native)) => return Ok(Ok((native, storage.insert(None)))),
-                    Ok(Err(rejected)) => rejected,
-                    Err(error) => return Ok(Err(error)),
-                }
-            }
+            Some(length) => match encode::direct::<EXACT, _, _, _>(native, &fields, length, body) {
+                Ok(Ok(native)) => return Ok(Ok((native, storage.insert(None)))),
+                Ok(Err(rejected)) => rejected,
+                Err(error) => return Ok(Err(error)),
+            },
             _ => (native, body),
         };
         let body = if EXACT {
@@ -262,10 +244,10 @@ where
     }
 }
 
-impl<'place, 'd: 'place, W, M, A, C: Copy, R: PolicyOf, S, const FRESH: bool, const METHOD: u8>
-    Destination<'place, 'd, S, Infallible> for Encoder<'_, 'd, W, M, A, C, R, FRESH, METHOD>
+impl<'place, 'd: 'place, X, A, R: PolicyOf, S, const FRESH: bool, const METHOD: u8>
+    Destination<'place, 'd, S, Infallible> for Encoder<'_, '_, 'd, X, A, R, FRESH, METHOD>
 where
-    M: life::Mode<C, crate::Key>,
+    X: lane::Plan<'d>,
 {
     type Place = &'place mut Head<'d>;
     type Stored = Result<(), conn::Error>;
@@ -282,9 +264,6 @@ where
     }
 
     fn allocated(head: Self::Place, body: storage::NonEmpty<storage::Owned>) -> Self::Stored {
-        if M::ENABLED {
-            head.linked = hold::Charge::default();
-        }
         head.pending =
             response::Pending::single(storage::NonEmpty::<storage::Shared>::from(body).into());
         Ok(())
@@ -296,8 +275,6 @@ where
     ) -> Self::Stored {
         if COPIED {
             head.copied = true;
-        } else if M::ENABLED {
-            head.linked = hold::Charge::default();
         }
         head.pending = response::Pending::single(body.into());
         Ok(())
@@ -307,12 +284,8 @@ where
         head: Self::Place,
         body: segments::raw::Data<'d, (), Infallible>,
     ) -> Self::Stored {
-        if M::ENABLED {
-            head.linked = if INPUT {
-                *body.write_charge(&mut MaybeUninit::uninit())
-            } else {
-                hold::Charge::default()
-            };
+        if INPUT && X::Mode::ENABLED {
+            head.linked = *body.write_charge(&mut MaybeUninit::uninit());
         }
         head.pending = response::Pending::from(body);
         Ok(())

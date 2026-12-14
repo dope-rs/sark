@@ -29,7 +29,6 @@ use sark_h1::server::listener;
 
 const MAX_CONNECTIONS: usize = 1024;
 const HTTP_LISTENER_ID: u8 = 0;
-const DATE_UPDATER_ID: u8 = 1;
 const PG_CONNECTOR_ID: u8 = 2;
 const PG_CONNECTIONS: usize = 4;
 const PG_PENDING_REQUESTS_PER_CONNECTION: usize = 16;
@@ -122,7 +121,7 @@ fn serve<'run>(
             Duration::from_secs(30),
         )
         .map_err(|error| BranchError::First(BranchError::Second(error)))?;
-    let plan = server.plan::<KeyTag<DATE_UPDATER_ID>>();
+    let plan = server.plan();
     let mut place = Default::default();
     let mut close = MaybeUninit::uninit();
     let mut failure = None;

@@ -1,9 +1,10 @@
 use proc_macro2::TokenStream;
 use quote::quote;
+use std::iter;
 
 use crate::{
     app::{
-        serve::{self, handle::head},
+        serve::{self, bounds::Schema, handle::head},
         spec,
     },
     runtime::paths::Paths,
@@ -13,34 +14,33 @@ pub(in crate::app::serve) fn egress<M>(
     paths: &Paths,
     spec: &spec::Spec,
     entries: &[serve::RouteSpec<'_, M>],
-    lifetime: &syn::Lifetime,
 ) -> TokenStream {
     let ns_core = &paths.core;
     let state = spec.state.ty();
 
     let bounds = entries.iter().map(|item| {
         let route = &item.entry.route;
-        match item.kind {
-            spec::Kind::Fiber | spec::Kind::Sync | spec::Kind::Stream => quote! {
-                <#route as #ns_core::manifold::Route<#state>>::Bound<#lifetime>
-            },
-            spec::Kind::Duplex => quote! {
-                #ns_core::o3::buffer::resident::bound::AtMost<0>
-            },
+        match item.entry.mode {
+            spec::Mode::Duplex { .. } => quote!(#ns_core::o3::buffer::resident::bound::AtMost<0>),
+            spec::Mode::Sync | spec::Mode::Stream { .. } | spec::Mode::Fiber { .. } => {
+                quote!(<#route as #ns_core::manifold::Route<#state>>::Bound<'d>)
+            }
         }
     });
     let guards = entries
         .iter()
         .flat_map(|item| item.entry.guards.iter())
-        .map(|guard| {
-            quote! {
-                <#guard as #ns_core::route::guard::Guard<#state>>::Egress<#lifetime>
-            }
-        });
-    bounds.chain(guards).fold(
-        quote!(#ns_core::o3::buffer::resident::bound::AtMost<0>),
-        |left, right| quote!(#ns_core::o3::buffer::resident::bound::Max<#left, #right>),
-    )
+        .map(|guard| quote!(<#guard as #ns_core::route::guard::Guard<#state>>::Egress<'d>));
+    let mut count = 0;
+    let mut tail = quote!(#ns_core::o3::buffer::resident::bound::AtMost<0);
+    let max = quote!(#ns_core::o3::buffer::resident::bound::Max<);
+    tail.extend(bounds.chain(guards).flat_map(|leaf| {
+        count += 1;
+        [quote!(>,), leaf]
+    }));
+    iter::repeat_n(max, count)
+        .chain([tail, quote!(>)])
+        .collect()
 }
 
 pub(super) struct Decode {
@@ -84,7 +84,7 @@ impl Decode {
         let scope = spec.scope(entries.iter().map(|item| item.entry));
         let params = scope.declaration();
         let args = scope.application();
-        let ctx_b = spec.scope_bounds(paths, &scope, entries.iter().map(|item| item.entry));
+        let ctx_b = Schema::requests(&scope, entries.iter());
         let head_out = quote!(#head_ty #args);
         let vis = spec.vis.item([head_ty]);
         let mut variants = TokenStream::new();
@@ -148,12 +148,7 @@ impl Decode {
         };
         let full = head.parse(paths, spec, entries, false, None);
         let selected = head.parse(paths, spec, entries, true, None);
-        let bound = egress(
-            paths,
-            spec,
-            entries,
-            &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
-        );
+        let bound = egress(paths, spec, entries);
         let full = quote! {
             fn try_prefixed<const #prefix: ::core::primitive::usize>(
                 &self,

@@ -26,13 +26,13 @@ use crate::{
 
 pub struct Transport<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize> {
     pub(super) scope: &'a mut scope::Access<'scope, 'd, ID, B, TRACKED>,
-    credits: &'a mut credits::Ledger,
+    pub(super) credits: &'a mut credits::Ledger,
     owner: Owner<'scope>,
-    receive_handle: Option<Handle<'scope>>,
+    pub(super) receive_handle: Option<Handle<'scope>>,
 }
 
 pub struct Credit<'scope> {
-    id: Id,
+    pub(super) id: Id,
     pub(super) inner: credit::Credit<'scope>,
 }
 
@@ -128,7 +128,7 @@ impl<'scope> Credit<'scope> {
         handle: Option<Handle<'scope>>,
         id: Id,
     ) -> Result<Receive<'d, Self>, manifold::Error> {
-        let (held, fin) = if let Some(handle) = handle.filter(|handle| handle.id() == id) {
+        let (held, fin) = if let Some(handle) = handle {
             scope.receiver().try_hold_eof(handle)?
         } else {
             let recv = scope.registry().resolve_recv(id)?;
@@ -166,7 +166,8 @@ where
     type Error = manifold::Error;
 
     fn recv_stream(&mut self, id: Id) -> Result<Receive<'d, Self::Credit>, Self::Error> {
-        match Credit::receive(self.scope, self.receive_handle, id)? {
+        let handle = self.receive_handle.filter(|handle| handle.id() == id);
+        match Credit::receive(self.scope, handle, id)? {
             Receive::Finished if self.credits.has_debt(id) => Ok(Receive::Covered),
             input => Ok(input),
         }
@@ -177,9 +178,12 @@ where
         credit: Self::Credit,
     ) -> Result<impl link::Accepted<'d, Self::Credit, Self::Error> + '_, Self::Error> {
         let Credit { id, inner } = credit;
-        Ok(self
-            .credits
-            .try_hold(id, inner, self.scope, self.receive_handle)?)
+        Ok(self.credits.try_hold(
+            id,
+            inner,
+            self.scope,
+            self.receive_handle.filter(|handle| handle.id() == id),
+        )?)
     }
 
     fn reject(&mut self, credit: Self::Credit) {

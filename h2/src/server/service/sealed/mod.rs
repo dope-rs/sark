@@ -6,7 +6,7 @@ use crate::{
         response::status,
         service::{BytesBody, Connection, Incoming, Request, Route},
         task::{
-            run,
+            run::{self, Select as _},
             works::{self, events},
         },
     },
@@ -32,15 +32,17 @@ pub(super) mod route;
 
 type Native<'d> = Connection<'d, rules::RetainRaw, event::Ignore>;
 
-struct Direct<'a, 'b, 'm, 'w, 'd, R: run::Family<'d>, X: lane::Plan<'d>> {
-    router: &'a mut works::Router<'b, R, (), ()>,
-    state: &'a mut run::Requests<'d, R, LANES>,
-    turn: &'a mut run::Turn<'m, 'w, 'd, X>,
+struct Direct<'a, 'row, 'm, 'w, 'd, R, O: credit::Origin, X: lane::Plan<'d>> {
+    router: works::Router<'a, R, (), ()>,
+    book: &'a mut run::Book<'row, Incoming<'d, O>, O, LANES>,
+    turn: run::Turn<'m, 'w, 'd, X>,
 }
 
-impl<'d, ID, H, B, X> events::Dispatch<'d, X> for Direct<'_, '_, '_, '_, 'd, Route<H, B>, X>
+impl<'d, ID, H, B, O, X> events::Dispatch<'d, X>
+    for (&mut Direct<'_, '_, '_, '_, 'd, Route<H, B>, O, X>, ())
 where
     ID: Identity + 'd,
+    O: credit::Origin,
     H: manifold::Route<H, Request = Request, Kind = dispatch::Sync, Stream<'d> = dispatch::Never>,
     for<'value> H: manifold::Invoke<'d, H, &'value mut Option<BytesBody<'d>>, Infallible>,
     B: bound::Bound + 'd,
@@ -61,8 +63,10 @@ where
         delivery: events::Delivery<'_, '_, 'work, 'd, X>,
     ) -> ControlFlow<(), Permit<'work, 'd>> {
         let (native, data, boundary, permit) = delivery.take()?;
-        self.router
-            .receive(self.state, key, native, [data], boundary, self.turn);
+        let (direct, ()) = self;
+        direct
+            .router
+            .receive(direct.book, key, native, [data], boundary, &mut direct.turn);
         ControlFlow::Continue(permit)
     }
 
@@ -74,61 +78,48 @@ where
         boundary: Boundary,
         permit: Permit<'_, 'd>,
     ) -> Result<(), Self::Error> {
-        let Self {
-            router,
-            state,
-            turn,
-        } = self;
+        let Direct { router, book, turn } = self.0;
         let route = router.core.as_ref().get_ref();
-        state.enter(|book| {
-            let (head, length) = match route.try_head(head) {
-                Ok(head) => head,
-                Err(error) => {
-                    if let Err(code) = status::queue::<_, (), _, LANES, false>(
-                        book.requests,
-                        native.egress(),
-                        key,
-                        turn.limits.max_outbound_bytes,
-                        error.status(),
-                        turn.mode,
-                    ) {
-                        close(book, native, key, Some(code));
-                    }
-                    return Ok(());
+        let (head, length) = match route.try_head(head) {
+            Ok(head) => head,
+            Err(error) => {
+                if let Err(code) = status::queue::<_, (), _, LANES, false>(
+                    book.requests,
+                    native.egress(),
+                    key,
+                    turn.limits.max_outbound_bytes,
+                    error.status(),
+                    turn.mode,
+                ) {
+                    close(book, native, key, Some(code));
                 }
-            };
-            let direct = (matches!(boundary, Boundary::End) && !book.requests.has_runnable())
-                .then_some(permit);
-            let mut opening = run::Opening::new(book, native, turn, key, boundary);
-            let start = match opening.body::<body::Segmented, false>(length, usize::MAX) {
-                Ok(start) => start,
-                Err(code) => {
-                    drop(head);
-                    native.egress().cancel(key, code);
-                    return Ok(());
-                }
-            };
-            let result = <Route<H, B> as run::Select<'d, ID, LANES, false>>::start::<
-                H,
-                H,
-                _,
-                _,
-                (),
-                { u8::MAX },
-            >(
-                &mut opening,
-                head.into(),
-                start,
-                (Incoming::Open, Incoming::Ready),
-                direct,
-                &route.handler,
-                (),
-            )?;
-            if let ControlFlow::Break(code) = result {
-                native.egress().cancel(key, code);
+                return Ok(());
             }
-            Ok(())
-        })
+        };
+        let mut opening = run::Opening::new(book, native, turn, key, boundary);
+        let result = match opening.body::<body::Segmented, false>(length, usize::MAX) {
+            Ok(start) => {
+                let direct = (matches!(boundary, Boundary::End)
+                    && !opening.book.requests.has_runnable())
+                .then_some(permit);
+                Route::<H, B>::start::<H, H, O, X, (), { u8::MAX }, 0>(
+                    &mut opening,
+                    head.into(),
+                    start,
+                    direct,
+                    &route.handler,
+                    (),
+                )?
+            }
+            Err(code) => {
+                drop(head);
+                ControlFlow::Break(code)
+            }
+        };
+        if let ControlFlow::Break(code) = result {
+            native.egress().cancel(key, code);
+        }
+        Ok(())
     }
 
     fn trailers(
@@ -139,8 +130,10 @@ where
         boundary: Boundary,
     ) {
         if matches!(boundary, Boundary::End) {
-            self.router
-                .receive(self.state, key, native, [], boundary, self.turn);
+            let (direct, ()) = self;
+            direct
+                .router
+                .receive(direct.book, key, native, [], boundary, &mut direct.turn);
         }
         drop(head);
     }
@@ -152,7 +145,7 @@ where
         _: ErrorCode,
         _: Option<Infallible>,
     ) {
-        self.state.enter(|book| close(book, native, key, None));
+        close(self.0.book, native, key, None);
     }
 
     fn retired(&mut self, write: Infallible) {

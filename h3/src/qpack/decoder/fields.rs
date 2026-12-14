@@ -1,5 +1,3 @@
-use core::marker::PhantomData;
-
 use o3::buffer::{pool, write};
 use sark_core::http::field::{
     Indexing,
@@ -8,16 +6,21 @@ use sark_core::http::field::{
         packed::Decoded,
         section::{
             rules,
-            state::{complete, decode},
+            state::{complete::Sink, decode},
             storage,
         },
     },
 };
 
 use crate::qpack::{
-    Literal,
-    decoder::{Error, ingress, inputs, lines},
+    decoder::{
+        Error,
+        inputs::Input,
+        lines::{self, Line, Name},
+    },
     identity::Identity,
+    literal::{self, Bytes as _},
+    statics,
 };
 
 fn subtract(left: usize, required: usize) -> Result<usize, Error> {
@@ -27,192 +30,166 @@ fn subtract(left: usize, required: usize) -> Result<usize, Error> {
     })
 }
 
-pub(super) struct RawOutput<'a> {
-    fields: &'a mut storage::Writer<Decoded>,
-    remaining: usize,
-}
-
-impl<'a> RawOutput<'a> {
-    pub(super) fn new(fields: &'a mut storage::Writer<Decoded>, left: usize) -> Self {
-        Self {
-            fields,
-            remaining: left,
-        }
-    }
-}
-
-impl lines::Sink for RawOutput<'_> {
-    fn literal<S: crate::Source + ?Sized>(
-        &mut self,
-        name: Name<'_, S>,
-        value: Literal<'_, S>,
-        indexing: Indexing,
-    ) -> Result<(), Error> {
-        let name = match name {
-            Name::Known(name) => Literal::raw_span(name.span()),
-            Name::Literal(name) => name,
-        };
-        let budget = subtract(self.remaining, 32)?;
-        let mut field = self.fields.try_field()?;
-        let limit = name.write_to(&mut field, budget)?;
-        self.remaining = value.write_to(&mut field, limit)?;
-        Ok(field.finish(budget - limit, indexing)?)
-    }
-
-    fn indexed(&mut self, name: block::Named<'_>, value: block::Valued<'_>) -> Result<(), Error> {
-        let name = name.span();
-        let value = value.span();
-        let limit = subtract(subtract(self.remaining, 32)?, name.len())?;
-        self.remaining = subtract(limit, value.len())?;
-        let mut field = self.fields.try_field()?;
-        let (name_a, name_b) = name.parts();
-        write::Sink::write_slice(&mut field, name_a)?;
-        write::Sink::write_slice(&mut field, name_b)?;
-        let (value_a, value_b) = value.parts();
-        write::Sink::write_slice(&mut field, value_a)?;
-        write::Sink::write_slice(&mut field, value_b)?;
-        Ok(field.finish(name.len(), Indexing::Allowed)?)
-    }
-}
-
-pub(crate) struct FieldOutput<'a, P: rules::Policy, C: block::Initial> {
-    state: P::State<C>,
-    writer: storage::Writer<P::Block>,
-    scratch: &'a mut storage::Scratch,
-    remaining: usize,
-    identity: Option<&'a mut Identity>,
-}
-
-pub(super) enum Name<'a, S: crate::Source + ?Sized> {
-    Known(block::Named<'a>),
-    Literal(Literal<'a, S>),
-}
-
-impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
-    pub(crate) fn try_new(
-        pool: &mut pool::Growing,
-        scratch: &'a mut storage::Scratch,
-        kind: block::Kind,
-        connect: block::Connect,
-        left: usize,
-        identity: Option<&'a mut Identity>,
-    ) -> Result<Self, Error> {
-        let lease = pool.try_acquire()?.ok_or(Error::PoolEmpty)?;
-        let writer =
-            storage::Writer::try_new(lease).map_err(|cause| lower::Error::Capacity { cause })?;
-        scratch.clear();
-        Ok(Self {
-            state: <P::State<C> as complete::Sink<P, C>>::new(kind, connect, block::Version::Three),
-            writer,
-            scratch,
-            remaining: left,
-            identity,
-        })
-    }
-
-    pub(crate) fn decode<'source, A: rules::Push, I: inputs::Input<'source>>(
-        &mut self,
-        plan: inputs::DecodePlan<I>,
-        scratch: &mut Scratch,
-        encoder: &ingress::State,
-    ) -> Result<(), Error> {
-        let output = lines::Fields::<P, A, C> {
-            output: self,
-            scratch,
-            push: PhantomData,
-        };
-        plan.decode(encoder, output)
-    }
-
-    pub(crate) fn finish(self) -> Result<decode::Final<P, C>, Error> {
-        <P::State<C> as complete::Sink<P, C>>::finish(self.state, self.writer, self.scratch)
-            .map_err(Into::<lower::Error>::into)
-            .map_err(Into::into)
-    }
-
-    /// Lowers an already materialized static or dynamic table entry directly.
-    /// Indexed fields never acquire `Literal` wrappers and never pass through
-    /// the classification branch used by wire literal names.
-    pub(super) fn push_proven<A: rules::Push>(
-        &mut self,
-        name: block::Named<'_>,
-        value: block::Valued<'_>,
-    ) -> Result<(), Error> {
-        let limit = subtract(subtract(self.remaining, 32)?, name.span().len())?;
-        let left = subtract(limit, value.span().len())?;
-        if let Some(identity) = &mut self.identity {
-            identity.try_field(name.span(), value.span())?;
-        }
-        let decision = <P::State<C> as complete::Sink<P, C>>::select(&mut self.state, name);
-        rules::Validate::value(&mut self.state, value.validation());
-        if let decode::Indexed::Buffered(rule) = decision {
-            <P::State<C> as complete::Sink<P, C>>::push::<A>(
-                &mut self.state,
-                &mut self.writer,
-                self.scratch,
-                rule,
-                name.span(),
-                value,
-                Indexing::Allowed,
-            )
-            .map_err(Into::<lower::Error>::into)?;
-        }
-        self.remaining = left;
-        Ok(())
-    }
-
-    pub(super) fn push<A: rules::Push, S: crate::Source + ?Sized>(
-        &mut self,
-        scratch: &mut Scratch,
-        name: Name<'_, S>,
-        value: Literal<'_, S>,
-        indexing: Indexing,
-    ) -> Result<(), Error> {
-        let budget = subtract(self.remaining, 32)?;
-        let (name, limit) = match name {
-            Name::Known(name) => (name, subtract(budget, name.span().len())?),
-            Name::Literal(name) => name.retained(&mut scratch.name, budget)?,
-        };
-        let decision = <P::State<C> as complete::Sink<P, C>>::select(&mut self.state, name);
-        self.remaining = match (decision, self.identity.as_deref_mut()) {
-            (decode::Indexed::Skip, None) => {
-                let (left, valid) = value.validate(limit)?;
-                rules::Validate::value(&mut self.state, valid);
-                left
+pub(super) fn raw<'a>(
+    input: &mut impl Input,
+    access: &impl lines::Access<'a>,
+    fields: &mut storage::Writer<Decoded>,
+    mut left: usize,
+) -> Result<(), Error> {
+    while let Some(first) = input.lead() {
+        let line = lines::read(input, first, access)?;
+        let budget = subtract(left, 32)?;
+        match line {
+            Line::Indexed(name, value) => {
+                let name = name.span();
+                let value = value.span();
+                left = subtract(subtract(budget, name.len())?, value.len())?;
+                let mut field = fields.try_field()?;
+                let (name_a, name_b) = name.parts();
+                write::Sink::write_slice(&mut field, name_a)?;
+                write::Sink::write_slice(&mut field, name_b)?;
+                let (value_a, value_b) = value.parts();
+                write::Sink::write_slice(&mut field, value_a)?;
+                write::Sink::write_slice(&mut field, value_b)?;
+                field.finish(name.len(), Indexing::Allowed)?;
             }
-            (decision, identity) => {
-                let (value, left): (block::Valued<'_>, _) =
-                    value.retained(&mut scratch.value, limit)?;
-                if let Some(identity) = identity {
-                    identity.try_field(name.span(), value.span())?;
-                }
-                rules::Validate::value(&mut self.state, value.validation());
-                if let decode::Indexed::Buffered(rule) = decision {
-                    <P::State<C> as complete::Sink<P, C>>::push::<A>(
-                        &mut self.state,
-                        &mut self.writer,
-                        self.scratch,
-                        rule,
-                        name.span(),
-                        value,
-                        indexing,
-                    )
-                    .map_err(Into::<lower::Error>::into)?;
-                }
-                left
+            Line::Literal(name, value, indexing) => {
+                let mut field = fields.try_field()?;
+                let limit = match name {
+                    Name::Known(name) => literal::write_name(name.span(), &mut field, budget)?,
+                    Name::Literal(name) => name.write_to(&mut field, budget)?,
+                };
+                left = value.write_to(&mut field, limit)?;
+                field.finish(budget - limit, indexing)?;
             }
-        };
-        Ok(())
+        }
     }
+    Ok(())
 }
 
 #[derive(Default)]
-pub(crate) struct Scratch {
+pub(super) struct Scratch {
     name: Vec<u8>,
     value: Vec<u8>,
+    head: storage::Scratch,
 }
 
-const _: () = {
-    assert!(core::mem::size_of::<RawOutput<'static>>() == 2 * core::mem::size_of::<usize>());
-    assert!(size_of::<Scratch>() == 2 * size_of::<Vec<u8>>());
-};
+pub(crate) struct Storage {
+    pub(super) pool: pool::Growing,
+    pub(super) limit: usize,
+    pub(super) scratch: Scratch,
+}
+
+impl Storage {
+    pub(crate) fn read_static<P: rules::Policy, A: rules::Push, C: block::Initial>(
+        &mut self,
+        input: &mut impl Input,
+        kind: block::Kind,
+        connect: block::Connect,
+        identity: Option<&mut Identity>,
+    ) -> Result<decode::Final<P, C>, Error> {
+        let table = &statics::TABLE;
+        match input.bounded(self.limit) {
+            Some(mut bytes) => self.read::<P, A, C>(&mut bytes, table, kind, connect, identity),
+            None => self.read::<P, A, C>(input, table, kind, connect, identity),
+        }
+    }
+
+    pub(crate) fn read<'a, P: rules::Policy, A: rules::Push, C: block::Initial>(
+        &mut self,
+        input: &mut impl Input,
+        access: &impl lines::Access<'a>,
+        kind: block::Kind,
+        connect: block::Connect,
+        identity: Option<&mut Identity>,
+    ) -> Result<decode::Final<P, C>, Error> {
+        let lease = self.pool.try_acquire()?.ok_or(Error::PoolEmpty)?;
+        self.scratch
+            .read::<P, A, C, _>(input, access, (lease, self.limit), kind, connect, identity)
+    }
+}
+
+impl Scratch {
+    fn read<'a, P: rules::Policy, A: rules::Push, C: block::Initial, I: Input>(
+        &mut self,
+        input: &mut I,
+        access: &impl lines::Access<'a>,
+        (lease, mut left): (pool::Span, usize),
+        kind: block::Kind,
+        connect: block::Connect,
+        mut identity: Option<&mut Identity>,
+    ) -> Result<decode::Final<P, C>, Error> {
+        let mut writer =
+            storage::Writer::try_new(lease).map_err(|cause| lower::Error::Capacity { cause })?;
+        self.head.clear();
+        let mut state = <P::State<C> as Sink<P, C>>::new(kind, connect, block::Version::Three);
+        while let Some(first) = input.lead() {
+            let line = lines::read(input, first, access)?;
+            let budget = if I::Bytes::TRACK {
+                subtract(left, 32)?
+            } else {
+                left
+            };
+            let (name, value, decision, indexing) = match &line {
+                Line::Indexed(name, value) => {
+                    let span = name.span();
+                    if I::Bytes::TRACK {
+                        left = subtract(subtract(budget, span.len())?, value.span().len())?;
+                    }
+                    if let Some(id) = identity.as_deref_mut() {
+                        id.try_field(span, value.span())?;
+                    }
+                    let rule = <P::State<C> as Sink<P, C>>::select(&mut state, *name);
+                    (span, *value, rule, Indexing::Allowed)
+                }
+                Line::Literal(name, value, indexing) => {
+                    let (span, limit, field) = match name {
+                        Name::Known(name) if !I::Bytes::TRACK => (name.span(), budget, *name),
+                        Name::Known(name) => {
+                            let span = name.span();
+                            (span, subtract(budget, span.len())?, *name)
+                        }
+                        Name::Literal(name) => {
+                            let (span, rest) = name.retained(&mut self.name, budget)?;
+                            (span, rest, block::Named::from(span))
+                        }
+                    };
+                    let rule = <P::State<C> as Sink<P, C>>::select(&mut state, field);
+                    if matches!(rule, decode::Indexed::Skip) && identity.is_none() {
+                        let (rest, valid) = value.validate(limit)?;
+                        left = rest;
+                        rules::Validate::value(&mut state, valid);
+                        continue;
+                    }
+                    let (bytes, rest) = value.retained(&mut self.value, limit)?;
+                    let value = block::Valued::from(bytes);
+                    left = rest;
+                    if let Some(id) = identity.as_deref_mut() {
+                        id.try_field(span, bytes)?;
+                    }
+                    (span, value, rule, *indexing)
+                }
+            };
+            rules::Validate::value(&mut state, value.validation());
+            if let decode::Indexed::Buffered(rule) = decision {
+                <P::State<C> as Sink<P, C>>::push::<A>(
+                    &mut state,
+                    &mut writer,
+                    &mut self.head,
+                    rule,
+                    name,
+                    value,
+                    indexing,
+                )
+                .map_err(Into::<lower::Error>::into)?;
+            }
+        }
+        Ok(
+            <P::State<C> as Sink<P, C>>::finish(state, writer, &mut self.head)
+                .map_err(Into::<lower::Error>::into)?,
+        )
+    }
+}
+
+const _: () =
+    assert!(size_of::<Scratch>() == 2 * size_of::<Vec<u8>>() + size_of::<storage::Scratch>());

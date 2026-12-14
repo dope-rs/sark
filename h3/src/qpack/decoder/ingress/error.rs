@@ -14,31 +14,13 @@ pub struct Overflow {
 /// Exact rejection observed while consuming the peer's QPACK encoder stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
-    Position {
-        position: usize,
-        additional: usize,
-        available: usize,
-    },
     Integer(Overflow),
-    CapacityRange {
-        value: u64,
-    },
-    NameRange {
-        value: u64,
-    },
-    ValueRange {
-        value: u64,
-    },
-    StaticReference {
-        index: u64,
-    },
-    DynamicReference {
-        relative: u64,
-        resident: usize,
-    },
-    InsertCount {
-        current: u64,
-    },
+    CapacityRange { value: u64 },
+    NameRange { value: u64 },
+    ValueRange { value: u64 },
+    StaticReference { index: u64 },
+    DynamicReference { relative: u64, resident: usize },
+    InsertCount { current: u64 },
     Capacity(dynamics::Capacity),
     TableCapacity(ledger::Capacity),
     TableInsert(insert::Error),
@@ -46,10 +28,7 @@ pub enum Error {
     ValueEncoding,
     LiteralWrite(ledger::WriteError),
     FeedbackBlocked(stream::Capacity),
-    FeedbackIncrement {
-        pending: u64,
-        additional: u64,
-    },
+    FeedbackIncrement { pending: u64, additional: u64 },
 }
 
 impl From<dynamics::Capacity> for Error {

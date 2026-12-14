@@ -10,7 +10,7 @@ use crate::http::{
         field::{self, syntax},
         framing, switch, target,
     },
-    payload::response::status,
+    payload::response::{dispatch::route::Mounted, status},
 };
 use crate::request::span;
 
@@ -37,6 +37,11 @@ pub trait Admission<S = span::Span>: Default {
 }
 
 impl Admission for () {
+    type Error = Infallible;
+    const FIELDS: bool = false;
+}
+
+impl<R, const METHOD: u8> Admission for Mounted<R, METHOD> {
     type Error = Infallible;
     const FIELDS: bool = false;
 }

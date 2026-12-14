@@ -14,7 +14,7 @@ use sark_core::{
             },
         },
     },
-    request::{Fields, Form, Layout, Slot as _, Target, span::Span},
+    request::{Fields, Form, Layout, Slot as _, Target, Wire, span::Span},
 };
 use sark_core::{request::binding::Parsed, route::Project};
 
@@ -69,7 +69,7 @@ fn defaults_header() {
         let target = Target::from_span(Form::Path, span).expect("request path target");
         let layout = Layout::new(target, None, Some(span));
         let request =
-            Parsed::<_, HdrReq>::try_bind(wire, layout, (), block.0).expect("request head layout");
+            Wire::try_bind::<HdrReq, _>(wire, layout, (), block.0).expect("request head layout");
         let mut body = ();
         let parsed = <HdrReq as Project<'_, &mut ()>>::try_view::<&[u8]>(&request, &mut body)
             .expect("absent header field falls back to default");

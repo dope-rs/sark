@@ -61,6 +61,12 @@ impl Key {
 }
 
 fn sha1_accept(key: &[u8; 24]) -> [u8; 20] {
+    const LAST: [u32; 80] = {
+        let mut words = [0; 80];
+        words[15] = 60 * 8;
+        expand(&mut words);
+        words
+    };
     let mut state = [
         0x6745_2301,
         0xEFCD_AB89,
@@ -68,15 +74,13 @@ fn sha1_accept(key: &[u8; 24]) -> [u8; 20] {
         0x1032_5476,
         0xC3D2_E1F0,
     ];
-    let mut first = [0; 64];
-    first[..24].copy_from_slice(key);
-    first[24..60].copy_from_slice(GUID);
-    first[60] = 0x80;
-    sha1_compress(&mut state, &first);
-
-    let mut second = [0; 64];
-    second[56..].copy_from_slice(&(60_u64 * 8).to_be_bytes());
-    sha1_compress(&mut state, &second);
+    let mut first = [0; 80];
+    load(&mut first, key);
+    load(&mut first[6..], GUID);
+    first[15] = 1 << 31;
+    expand(&mut first);
+    compress(&mut state, &first);
+    compress(&mut state, &LAST);
 
     let mut digest = [0; 20];
     for (chunk, value) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
@@ -85,44 +89,50 @@ fn sha1_accept(key: &[u8; 24]) -> [u8; 20] {
     digest
 }
 
-fn sha1_compress(state: &mut [u32; 5], block: &[u8; 64]) {
-    let mut words = [0; 80];
-    for (word, bytes) in words[..16].iter_mut().zip(block.as_chunks::<4>().0.iter()) {
-        *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+fn load(words: &mut [u32], bytes: &[u8]) {
+    for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*chunk);
     }
-    for index in 16..80 {
+}
+
+const fn expand(words: &mut [u32; 80]) {
+    let mut index = 16;
+    while index < words.len() {
         words[index] =
             (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
                 .rotate_left(1);
+        index += 1;
     }
+}
 
-    let mut a = state[0];
-    let mut b = state[1];
-    let mut c = state[2];
-    let mut d = state[3];
-    let mut e = state[4];
-    for (index, word) in words.iter().enumerate() {
-        let (mix, add) = match index {
-            0..=19 => (((b & c) | ((!b) & d)), 0x5A82_7999),
-            20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-            40..=59 => (((b & c) | (b & d) | (c & d)), 0x8F1B_BCDC),
-            _ => (b ^ c ^ d, 0xCA62_C1D6),
+const CHOOSE: u32 = 0x5A82_7999;
+const MAJORITY: u32 = 0x8F1B_BCDC;
+
+fn compress(state: &mut [u32; 5], words: &[u32; 80]) {
+    let v = rounds::<CHOOSE>(*state, &words[..20]);
+    let v = rounds::<0x6ED9_EBA1>(v, &words[20..40]);
+    let v = rounds::<MAJORITY>(v, &words[40..60]);
+    let v = rounds::<0xCA62_C1D6>(v, &words[60..]);
+    for (sum, part) in state.iter_mut().zip(v) {
+        *sum = sum.wrapping_add(part);
+    }
+}
+
+fn rounds<const K: u32>(mut state: [u32; 5], words: &[u32]) -> [u32; 5] {
+    for &word in words {
+        let [a, b, c, d, e] = state;
+        let mix = match K {
+            CHOOSE => (b & c) | (!b & d),
+            MAJORITY => (b & c) | (b & d) | (c & d),
+            _ => b ^ c ^ d,
         };
         let next = a
             .rotate_left(5)
             .wrapping_add(mix)
             .wrapping_add(e)
-            .wrapping_add(add)
-            .wrapping_add(*word);
-        e = d;
-        d = c;
-        c = b.rotate_left(30);
-        b = a;
-        a = next;
+            .wrapping_add(K)
+            .wrapping_add(word);
+        state = [next, a, b.rotate_left(30), c, d];
     }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
+    state
 }

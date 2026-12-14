@@ -1,13 +1,17 @@
 use std::num::NonZero;
 
 use dope_quic::{
-    stream::{release, send::Buffer},
+    stream::{
+        Charge, release,
+        send::{self, Buffer},
+    },
     wire::varint,
 };
 use o3::{
     buffer::{
         hold::{self, evidence},
-        storage::inline,
+        storage::{self, inline},
+        write::Sink,
     },
     depot::capacity,
     mem::slot,
@@ -17,7 +21,10 @@ use sark_core::http::field::{
     self,
     metadata::{block, section::rules},
 };
-use sark_core::manifold::stream::Boundary;
+use sark_core::{
+    http::payload::response::{Encode, Encoded},
+    manifold::stream::Boundary,
+};
 
 use crate::{
     conn::{
@@ -30,7 +37,8 @@ use crate::{
         },
         output,
     },
-    qpack::ledger,
+    frame::Prefix,
+    qpack::{encoder, ledger, statics},
     stream,
 };
 
@@ -42,17 +50,18 @@ pub enum Error {
 }
 
 pub(crate) trait Frame<'d>: Sized {
-    fn admit(self) -> Result<(output::WriteCharge, impl Into<output::Content<'d>>), (Error, Self)>;
+    fn admit(self) -> Result<(output::WriteCharge, impl Into<output::Content<'d>>), Error>;
 }
 
 impl<'d> Frame<'d> for Buffer<'d> {
-    fn admit(self) -> Result<(output::WriteCharge, impl Into<output::Content<'d>>), (Error, Self)> {
-        Data::try_new(self).map(|body| (body.plan.charge(), body))
+    fn admit(self) -> Result<(output::WriteCharge, impl Into<output::Content<'d>>), Error> {
+        let body = Data::try_new(self).map_err(|failed| failed.0)?;
+        Ok((body.plan.charge(), body))
     }
 }
 
 impl<'d> Frame<'d> for &inline::Bytes {
-    fn admit(self) -> Result<(output::WriteCharge, impl Into<output::Content<'d>>), (Error, Self)> {
+    fn admit(self) -> Result<(output::WriteCharge, impl Into<output::Content<'d>>), Error> {
         Ok((output::WriteCharge::new(self.len(), 0), self))
     }
 }
@@ -100,6 +109,23 @@ pub struct Pending<'d, I> {
 }
 
 impl<'d, I> Pending<'d, I> {
+    pub(super) fn new(
+        initial: I,
+        fields: output::Content<'d>,
+        trailing: Option<Entry<'d>>,
+        boundary: Boundary,
+        charge: output::WriteCharge,
+        section: Option<ledger::Deferred>,
+    ) -> Self {
+        Self {
+            initial,
+            fields: Entry::head(fields, trailing.as_ref(), boundary),
+            trailing,
+            charge,
+            section,
+        }
+    }
+
     pub(crate) fn discard<P: rules::Policy, A: rules::Push, H: block::Initial>(
         &self,
         reply: Reply<'_, 'd, P, A, H>,
@@ -170,18 +196,91 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Reply<'a, 'd, 
         target: stream::Target,
         input: T,
     ) -> Result<M::Projection, (Refusal, T)> {
-        let conn = self.conn;
-        let charge = input.charge();
-        conn.queues
-            .try_write::<M, _, 1, false>(write::Batch::regular([(target, input)], Ok(charge)))
+        self.conn
+            .queues
+            .try_write::<M, _, false>(target, input)
             .map_err(|rejected| {
-                let ([(_, input)], error) = rejected.into_parts();
+                let ((input, _), error) = rejected.into_parts();
                 (error, input)
             })
     }
 }
 
+pub(crate) fn append(
+    lane: &mut inline::Bytes,
+    len: usize,
+    body: impl Encode,
+) -> Result<(), conn::Error> {
+    let data = lane
+        .write_slice(&[0, len as u8])
+        .and_then(|()| lane.try_reserve(len))
+        .map_err(|error| conn::Error::Build(storage::BuildError::Build(error)))?;
+    Encoded::<true>
+        .append(body, data)
+        .map_err(conn::Error::Build)
+}
+
 impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A, block::Plan> {
+    pub(crate) fn indexed<'out, S: field::Source, I>(
+        self,
+        plan: &statics::Indexed,
+        fields: S,
+        (len, body): (usize, impl Encode),
+        limit: &send::Limit,
+        initial: I,
+        output: slot::Vacant<'out, Pending<'d, I>>,
+    ) -> Result<slot::Occupied<'out, Pending<'d, I>>, conn::Error> {
+        let date = fields.dates().next();
+        let mut head = inline::Bytes::new();
+        let mut tail = inline::Bytes::new();
+        let lines = &plan.lines[..plan.len];
+        let width = 2 + lines.len();
+        let header = if let Some(stamp) = date {
+            let (first, rest) = stamp.split_at(inline::CAPACITY - 6 - lines.len());
+            let size = width + statics::DATE_PREFIX.len() + stamp.len();
+            head.write_slices([&[1, size as u8, 0, 0], lines, &statics::DATE_PREFIX, first])
+                .and_then(|()| tail.write_slice(rest))
+        } else {
+            head.write_pair(&[1, width as u8, 0, 0], lines)
+        };
+        header.map_err(|error| conn::Error::prefix_write(inline::CAPACITY, error))?;
+        let wire = head.len() + tail.len() + 2 + len;
+        let segments = 1 + usize::from(!tail.is_empty());
+        let last = if tail.is_empty() {
+            &mut head
+        } else {
+            &mut tail
+        };
+        let joint = last.available() >= len + 2
+            && limit.fits(Charge {
+                wire_bytes: wire,
+                resident_bytes: 0,
+                segments,
+            });
+        let mut data = inline::Bytes::new();
+        append(if joint { last } else { &mut data }, len, body)?;
+        let trailing = (!joint).then(|| Entry::single(Prefix::Inline(data), Boundary::End));
+        encoder::Peer::new(self.conn.settings.peer_settings.as_ref(), ())
+            .indexed::<S>(plan, date.is_some())
+            .map_err(conn::Error::Encode)?;
+        let charge = self.conn.queues.regular(
+            output::WriteCharge::new(wire, 0),
+            1 + usize::from(trailing.is_some()),
+        )?;
+        let fields = output::Content::Wire {
+            prefix: Prefix::Inline(head),
+            payload: (!tail.is_empty()).then_some(Prefix::Inline(tail)),
+        };
+        Ok(output.insert(Pending::new(
+            initial,
+            fields,
+            trailing,
+            Boundary::End,
+            charge,
+            None,
+        )))
+    }
+
     pub fn prepare<'out, S: field::Source>(
         self,
         target: impl Into<stream::Target>,

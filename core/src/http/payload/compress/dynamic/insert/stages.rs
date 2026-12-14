@@ -3,7 +3,7 @@ use core::{marker::PhantomData, ops};
 use o3::{depot::map::ledger, mem::Rejected};
 
 use crate::http::{
-    field::metadata::block,
+    field::metadata::block::{self, table::Entry},
     payload::compress::dynamic::{
         insert::{self, Draft, Writer, write},
         mode::Staged,
@@ -147,20 +147,17 @@ impl<R, N, V> Loan<'_, block::Scan, R, N, V> {
     }
 
     pub fn copy(self, index: usize, phase: V) -> Result<(), insert::Error> {
-        let value = self.0.copy(index).map_err(Rejected::discard)?;
-        value.active.resume(Phase::Value(phase));
+        Loan(self.0.copy(index).map_err(Rejected::discard)?).pending(phase);
         Ok(())
     }
 
-    pub fn set_name(self, name: block::Named<'_>, phase: V) -> Result<(), insert::Error> {
-        let value = self.0.set_name(name).map_err(Rejected::discard)?;
-        value.active.resume(Phase::Value(phase));
+    pub fn set_name(self, entry: Entry<'_, '_>, phase: V) -> Result<(), insert::Error> {
+        Loan(self.0.set_name(entry.name()).map_err(Rejected::discard)?).pending(phase);
         Ok(())
     }
 
     pub fn finish(self, phase: V) -> Result<(), insert::Error> {
-        let value = self.0.finish().map_err(Rejected::discard)?;
-        value.active.resume(Phase::Value(phase));
+        Loan(self.0.finish().map_err(Rejected::discard)?).pending(phase);
         Ok(())
     }
 }

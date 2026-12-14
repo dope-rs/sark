@@ -14,9 +14,9 @@ use dope::core::ring::{Engine, Spec};
 use o3::base::cell::region::Seed;
 use sark_fiber::Throughput;
 use sark_h1::server::run;
-use server::{DATE_UPDATER_ID, HTTP_LISTENER_ID};
+use server::HTTP_LISTENER_ID;
 
 type Reported = <Engine as Spec>::Reported;
 type Grant<'d, const ID: u8> = Seed<'d, <KeyTag<ID> as Identity>::Path>;
 
-type Topology = run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>;
+type Topology = run::Plan<KeyTag<HTTP_LISTENER_ID>, Throughput>;

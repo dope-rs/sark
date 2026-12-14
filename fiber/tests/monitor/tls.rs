@@ -151,12 +151,7 @@ fn shared_driver_tls() {
                                     {
                                         let mut h1_watch = listener::Watch::new();
                                         let (h1, deadline) = h1
-                                            .prepare_in(
-                                                wire::Identity,
-                                                &storage.pinned().get_ref().1,
-                                                driver,
-                                                listen.rank::<0>(),
-                                            )
+                                            .prepare_in(wire::Identity, driver, listen.rank::<0>())
                                             .expect("H1 listener preparation");
                                         let h2 = if phase == Some(deadline::Phase::Total) {
                                             let age = session::Config::try_new(

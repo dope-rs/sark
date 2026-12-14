@@ -37,7 +37,7 @@ impl<'a> Response<'a> {
     }
 
     fn put(&mut self, opcode: u8, data: &[u8]) -> Result<(), consume::Error> {
-        Frame::server(opcode, data).try_write(&mut self.write)
+        Frame::try_server(opcode, data, &mut self.write)
     }
 
     pub(super) fn try_reply<'p>(

@@ -5,10 +5,12 @@ use o3::{
     mem::Rejected,
 };
 
+use sark_core::route::fault;
+
 use crate::{
     conn::{
         self, Refusal,
-        io::{Heads, sealed},
+        io::sealed,
         output::{self, WriteCharge},
     },
     qpack::decoder::state::State,
@@ -24,83 +26,6 @@ pub(crate) mod plan;
 pub(in crate::conn) use credit::Credit;
 pub(crate) use entry::Stage;
 pub(in crate::conn) use entry::{Entry, Fin};
-
-type Regular = Result<WriteCharge, output::Overflow>;
-
-pub(super) struct Batch<T, const N: usize, const FIRST: bool> {
-    heads: Heads<T, N>,
-    regular: Regular,
-    critical: WriteCharge,
-}
-
-impl<T, const N: usize> Batch<T, N, false> {
-    pub(super) fn regular(heads: Heads<T, N>, regular: Regular) -> Self {
-        const { assert!(N != 0) }
-        Self {
-            heads,
-            regular,
-            critical: WriteCharge::default(),
-        }
-    }
-}
-
-impl<T, const N: usize> Batch<T, N, true> {
-    pub(super) fn critical<'d>(heads: Heads<T, N>, regular: Regular) -> Self
-    where
-        T: Stage<'d>,
-    {
-        const { assert!(N > 1) }
-        Self {
-            critical: heads[0].1.charge(),
-            heads,
-            regular,
-        }
-    }
-}
-
-impl<T> Batch<T, 1, true> {
-    pub(super) fn control<'d>(target: stream::Target, entry: T) -> Self
-    where
-        T: Stage<'d>,
-    {
-        Self {
-            critical: entry.charge(),
-            heads: [(target, entry)],
-            regular: Ok(WriteCharge::default()),
-        }
-    }
-
-    pub(super) const fn debit(&self) -> WriteCharge {
-        self.critical
-    }
-}
-
-impl<T, const N: usize, const FIRST: bool> Batch<T, N, FIRST> {
-    pub(super) const fn regular_len<const R: usize>() -> usize {
-        if FIRST {
-            assert!(R == 0);
-            N - 1
-        } else {
-            N * (R + 1)
-        }
-    }
-
-    pub(super) fn into_parts(self) -> (Heads<T, N>, Regular, WriteCharge) {
-        (self.heads, self.regular, self.critical)
-    }
-
-    pub(super) fn publish<'d, M: release::Mode>(
-        self,
-        queues: &mut Queues<'d>,
-    ) -> Result<M::Projection, Refusal>
-    where
-        T: Stage<'d>,
-    {
-        queues
-            .try_write::<M, _, N, FIRST>(self)
-            .map_err(Rejected::discard)
-    }
-}
 
 pub(crate) struct Queues<'d> {
     pub(crate) writes: group::Ledger<output::Write<'d>, 2>,
@@ -124,30 +49,58 @@ pub(in crate::conn) const fn regular_limit(capacity: usize, maximum: usize) -> u
 }
 
 impl<'d> Queues<'d> {
+    pub(super) fn regular(
+        &self,
+        charge: WriteCharge,
+        count: usize,
+    ) -> Result<WriteCharge, conn::Error> {
+        if count > self.regular_write_limit {
+            return Err(conn::Error::QueueRegular(fault::Full {
+                used: 0,
+                added: count,
+                limit: self.regular_write_limit,
+            }));
+        }
+        self.write_budget
+            .check(charge, budget::WriteClass::Regular)?;
+        Ok(charge)
+    }
+
     pub(in crate::conn) fn enqueue<const CRITICAL: bool>(
         &mut self,
         target: stream::Target,
         entry: impl Stage<'d>,
     ) -> Result<(), Refusal> {
-        let [] = if CRITICAL {
-            Batch::control(target, entry).publish::<evidence::Off>(self)?
-        } else {
-            let charge = entry.charge();
-            Batch::regular([(target, entry)], Ok(charge)).publish::<evidence::Off>(self)?
-        };
+        let [] = self
+            .try_write::<evidence::Off, _, CRITICAL>(target, entry)
+            .map_err(Rejected::discard)?;
         Ok(())
     }
 
-    pub(super) fn try_write<M: release::Mode, T: Stage<'d>, const N: usize, const FIRST: bool>(
+    pub(super) fn try_write<M: release::Mode, T: Stage<'d>, const CRITICAL: bool>(
         &mut self,
-        batch: Batch<T, N, FIRST>,
-    ) -> Result<M::Projection, Rejected<Heads<T, N>, Refusal>> {
-        sealed::append::<M, T, (), N, 0, FIRST>(self, batch, [const { [] }; N], ()).map_err(
-            |rejected| {
-                let ((entries, _), Ok(error)) = rejected.into_parts();
-                Rejected::new(entries, error)
-            },
+        target: stream::Target,
+        entry: T,
+    ) -> Result<M::Projection, Rejected<(T, WriteCharge), Refusal>> {
+        let charge = entry.charge();
+        let zero = WriteCharge::default();
+        let (regular, critical) = if CRITICAL {
+            (zero, charge)
+        } else {
+            (charge, zero)
+        };
+        sealed::append::<M, _, _, 1, 0, CRITICAL>(
+            self,
+            [(target, entry)],
+            [[]],
+            Ok(regular),
+            critical,
+            (),
         )
+        .map_err(|rejected| {
+            let (([(_, entry)], _), Ok(error)) = rejected.into_parts();
+            Rejected::new((entry, charge), error)
+        })
     }
 
     pub(crate) fn has_write(&self, feedback: &State) -> bool {

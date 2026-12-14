@@ -28,6 +28,11 @@ pub enum Mode {
 }
 
 impl Mode {
+    fn literal<W: Sink>(self, prefix: u8, name: &[u8], out: &mut W) -> Result<(), W::Error> {
+        out.write_byte(prefix)?;
+        self.write(name, out)
+    }
+
     fn write<W: Sink>(self, bytes: &[u8], out: &mut W) -> Result<(), W::Error> {
         if self == Self::Shortest
             && let Ok(measured) = source::Source::new(bytes).try_measure()

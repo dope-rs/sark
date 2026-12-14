@@ -8,26 +8,43 @@ use crate::{
             self, flat,
             handle::{
                 self,
-                task::body::{Body, Phase, Stage},
+                task::body::{Body, Phase},
             },
         },
-        spec,
     },
     macros::tokens,
-    runtime::paths::{Path, Paths},
+    runtime::paths::Path,
 };
 
 pub(super) fn ready(
-    spec: &spec::Spec,
+    context: &handle::Context<'_, '_, '_>,
     item: &serve::RouteSpec<'_, serve::Mode<'_>>,
     incoming: &syn::Ident,
+    h3: &Path,
+    app: TokenStream,
 ) -> TokenStream {
-    if item.kind == spec::Kind::Stream {
-        let value = spec.state_generics.ident("__value");
-        let ready = Stage::Ready.name(item);
-        quote!(|#value| ::core::result::Result::Ok(#incoming::#ready(#value)))
+    let spec = context.plan.spec;
+    let [root, body, head, ledger, native] = spec
+        .state_generics
+        .idents(["__root", "__body", "__head", "__ledger", "__native"]);
+    if matches!(item.mode, serve::Mode::Stream { .. }) {
+        let ready = Body::Ready.name(item);
+        quote! {
+            let _ = #root.wait(
+                #incoming::#ready(#body.product((), #head)),
+                #h3::manifold::server::task::ingress::head::InputWork::PollRequired,
+            );
+        }
     } else {
-        quote!(::core::result::Result::Err)
+        let route = &item.entry.route;
+        let schema = &item.schema;
+        let method = item.entry.method.response(context.paths);
+        let state = spec.state.ty();
+        quote! {
+            #root.respond::<#route, #state, #schema, { #method as ::core::primitive::u8 }>(
+                #head, #body, #app, #ledger, #native,
+            );
+        }
     }
 }
 
@@ -39,100 +56,113 @@ fn dispatch(root: &syn::Ident, input: &syn::Ident, arms: TokenStream) -> TokenSt
 }
 
 pub(super) fn h3_update(
-    paths: &Paths,
+    incoming: &syn::Ident,
     context: &handle::Context<'_, '_, '_>,
-    data: bool,
+    h3: &Path,
 ) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let incoming = Body::name(spec);
-    let state = spec.state.ty();
+    let core = &context.paths.core;
+    let names = &context.plan.spec.state_generics;
     let [f_core, f_state] = ["core", "state"].map(tokens::local);
-    let [root, input, ledger, native, source, buffers] = names.idents([
+    let [
+        root,
+        input,
+        ledger,
+        native,
+        source,
+        bytes,
+        boundary,
+        prefix,
+        body,
+        head,
+        error,
+    ] = names.idents([
         "__root",
         "__input",
         "__ledger",
         "__native",
         "__source",
-        "__buffers",
+        "__bytes",
+        "__boundary",
+        "__prefix",
+        "__body",
+        "__head",
+        "__error",
     ]);
-    let (task, buffer, extra, late) = if data {
-        (
-            quote!(push_task),
-            quote!(push_buffer),
-            quote!(#source, #buffers,),
-            quote! {
-                drop(#source);
-                #root.late_data(#input, #ledger, #native);
-            },
-        )
-    } else {
-        (
-            quote!(finish_task),
-            quote!(finish_body),
-            TokenStream::new(),
-            quote! {
-                #root.end_error(#input, #ledger, #native, #core::body::Error::InputFinished);
-            },
-        )
-    };
     let mut arms = TokenStream::new();
     let mut ended = Vec::new();
     for item in &context.plan.entries {
-        let schema = &item.schema;
-        match item.kind {
-            spec::Kind::Fiber => {
-                let open = Stage::Receiving(Phase::Open).name(item);
-                let finished = Stage::Receiving(Phase::Finished).name(item);
-                let own =
-                    quote!(<#schema as #core::route::Own<'d, (), ::core::convert::Infallible>>);
-                arms.extend(quote! {
-                    #incoming::#open(#input) => #root.#task::<#own::Codec, _>(
-                        #input, #incoming::#open, #incoming::#finished,
-                        (#ledger, #native), #extra
-                    ),
-                });
+        let task = matches!(item.mode, serve::Mode::Fiber { .. });
+        let (open, finish, resume) = match item.mode {
+            serve::Mode::Fiber { .. } => {
+                let finished = Body::Receiving(Phase::Finished).name(item);
                 ended.push(quote!(#incoming::#finished(_)));
+                let store = quote! {
+                    #root.received(#incoming::#finished(#body.product(#prefix, #head)),
+                        #bytes, #boundary, #native);
+                };
+                (Body::Receiving(Phase::Open), quote!(try_close), store)
             }
-            spec::Kind::Sync | spec::Kind::Stream => {
-                let route = &item.entry.route;
-                let method = item.entry.method.response(paths);
-                let open = Stage::Buffered(Phase::Open).name(item);
-                let ready = ready(spec, item, &incoming);
-                arms.extend(quote! {
-                    #incoming::#open(#input) => #root.#buffer::<
-                        #route, #state, #schema, { #method as ::core::primitive::u8 },
-                    >(
-                        #input, #incoming::#open, #ready,
-                        (self.#f_core.#f_state, #ledger, #native), #extra
-                    ),
-                });
-                if item.kind == spec::Kind::Stream {
-                    let ready = Stage::Ready.name(item);
+            serve::Mode::Sync | serve::Mode::Stream { .. } => {
+                if matches!(item.mode, serve::Mode::Stream { .. }) {
+                    let ready = Body::Ready.name(item);
                     ended.push(quote!(#incoming::#ready(_)));
                 }
+                let complete = ready(context, item, incoming, h3, quote!(self.#f_core.#f_state));
+                (Body::Buffered(Phase::Open), quote!(try_buffered), complete)
             }
-            spec::Kind::Duplex => {}
-        }
+            serve::Mode::Duplex { .. } => continue,
+        };
+        let open = open.name(item);
+        arms.extend(quote! {
+            #incoming::#open(mut #input) => {
+                let mut #root = #root;
+                let (#boundary, #bytes) = match #root.advance::<_, #task>(
+                    #input.body(), #source, #ledger, #native,
+                ) {
+                    ::core::result::Result::Ok(#input) => #input,
+                    ::core::result::Result::Err(#error) => return #root.failed(
+                        #incoming::#open(#input), #error, #ledger, #native,
+                    ),
+                };
+                if #boundary == #core::manifold::stream::Boundary::More {
+                    return #root.received(#incoming::#open(#input), #bytes, #boundary, #native);
+                }
+                let (#prefix, #head, #body) = #input.into_parts();
+                let #body = match #body.#finish() {
+                    ::core::result::Result::Ok(#body) => #body,
+                    ::core::result::Result::Err(#error) => {
+                        let (#body, #error) = #error.into_parts();
+                        return #root.end_error(#incoming::#open(#body.product(#prefix, #head)),
+                            #error, #bytes.is_some(), #ledger, #native);
+                    }
+                };
+                #resume
+            }
+        });
     }
     if !ended.is_empty() {
-        arms.extend(quote! { #input @ (#(#ended)|*) => { #late } });
+        arms.extend(quote! {
+            #input @ (#(#ended)|*) => {
+                let #bytes = #source.is_some();
+                drop(#source);
+                #root.end_error(#input, #core::body::Error::InputFinished, #bytes, #ledger, #native);
+            }
+        });
     }
     dispatch(&root, &input, arms)
 }
 
 pub(super) fn h3_poll(
-    paths: &Paths,
+    incoming: &syn::Ident,
     context: &handle::Context<'_, '_, '_>,
     h3: &Path,
     queued: &syn::Ident,
 ) -> TokenStream {
+    let paths = context.paths;
     let spec = context.plan.spec;
     let names = &spec.state_generics;
     let core = &paths.core;
     let fiber = &paths.fiber;
-    let incoming = Body::name(spec);
     let state = spec.state.ty();
     let [root, input, ledger, native, budget, parent, this] = names.idents([
         "__root", "__input", "__ledger", "__native", "__budget", "__parent", "this",
@@ -148,18 +178,20 @@ pub(super) fn h3_poll(
             serve::Mode::Fiber { task, fiber } => (task, "Future", Some(fiber.slot)),
             serve::Mode::Duplex { .. } => continue,
             mode => {
-                let open = Stage::Buffered(Phase::Open).name(item);
+                let open = Body::Buffered(Phase::Open).name(item);
                 waiting.push(quote!(#incoming::#open(_)));
                 let serve::Mode::Stream { task } = mode else {
                     continue;
                 };
                 if item.entry.method == route::Method::Head {
-                    let ready = Stage::Ready.name(item);
+                    let ready = Body::Ready.name(item);
                     let method = item.entry.method.response(paths);
+                    let [head, body] = names.idents(["__head", "__body"]);
                     arms.extend(quote! {
                         #incoming::#ready(#input) => {
+                            let ((), #head, #body) = #input.into_parts();
                             #root.respond::<#route, #state, #schema, { #method as ::core::primitive::u8 }>(
-                                #input, self.as_ref().get_ref().#f_core.#f_state, #ledger, #native,
+                                #head, #body, self.as_ref().get_ref().#f_core.#f_state, #ledger, #native,
                             );
                             ::core::ops::ControlFlow::Break(())
                         }
@@ -179,25 +211,57 @@ pub(super) fn h3_poll(
             }
         };
         if let Some(slot) = maker {
-            let finished = Stage::Receiving(Phase::Finished).name(item);
-            let open = Stage::Receiving(Phase::Open).name(item);
+            let finished = Body::Receiving(Phase::Finished).name(item);
+            let open = Body::Receiving(Phase::Open).name(item);
             let handler = super::handler(paths, &this, slot);
-            arms.extend(quote! {
-                #incoming::#open(#input) => #root.poll_open::<
-                    <#schema as #core::route::Own<'d, (), ::core::convert::Infallible>>::Codec, _,
-                >(
-                    #input, #incoming::#open, #ledger, #native, #budget,
-                ),
-                #incoming::#finished(#input) => {
-                    let #this = self.as_mut().project().#f_core.project();
-                    #root.poll_task::<#schema, _, _, _, _, _, #count>(
-                        #input, #incoming::#finished, (#ledger, #native), #budget,
-                        #storage, #handler,
-                    )
-                }
-            });
+            let [id, part, evidence, error, value] =
+                names.idents(["__id", "__part", "__evidence", "__error", "__value"]);
+            let work = quote!(#h3::manifold::server::task::ingress::head::InputWork);
+            let install = quote! {
+                let #id = #input.get().prefix;
+                let #value = #core::decode::State::request::<#schema, _, _, _, _>(
+                    #input, #part, #ledger, &mut #evidence,
+                );
+                drop(#evidence);
+                let #this = self.as_mut().project().#f_core.project();
+                #root.install::<#schema, _, _, _, _, _, #count>(
+                    #id, #value, #native, #storage, #handler,
+                )
+            };
+            let wait = quote! {
+                drop(#evidence);
+                ::core::ops::ControlFlow::Continue(
+                    #root.wait(#incoming::#open(#input), #work::NeedInput),
+                )
+            };
+            for (variant, step, part, done) in [
+                (open, quote!(poll_open), quote!(()), wait),
+                (finished, quote!(step_closed), quote!(#part), install),
+            ] {
+                arms.extend(quote! {
+                    #incoming::#variant(mut #input) => {
+                        let mut #evidence = #native.evidence(#root.id());
+                        match #core::body::flow::Codec::#step(
+                            #input.body(), #ledger, &mut #evidence, #budget,
+                        ) {
+                            ::core::task::Poll::Ready(::core::result::Result::Ok(#part)) => { #done }
+                            ::core::task::Poll::Pending => {
+                                drop(#evidence);
+                                ::core::ops::ControlFlow::Continue(
+                                    #root.wait(#incoming::#variant(#input), #work::PollRequired),
+                                )
+                            }
+                            ::core::task::Poll::Ready(::core::result::Result::Err(#error)) => {
+                                drop(#evidence);
+                                #root.step_error(#incoming::#variant(#input), #error, #ledger, #native);
+                                ::core::ops::ControlFlow::Break(())
+                            }
+                        }
+                    }
+                });
+            }
         } else {
-            let ready = Stage::Ready.name(item);
+            let ready = Body::Ready.name(item);
             arms.extend(quote! {
                 #incoming::#ready(#input) => {
                     let #this = self.as_mut().project().#f_core.project();

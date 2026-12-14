@@ -26,7 +26,7 @@ pub trait Value: Copy + Sealed {
     const PRESENT: bool;
     type Bytes<'a>: Copy;
 
-    fn load(clock: &Clock) -> Self;
+    fn project(stamp: &Stamp) -> Self::Bytes<'_>;
     fn at(clock: &Sampled, now: Instant) -> Option<Self>;
     fn value(&self) -> Self::Bytes<'_>;
     fn bytes(value: Self::Bytes<'_>) -> Option<&[u8; Stamp::LEN]>;
@@ -40,7 +40,7 @@ impl Value for Omit {
     const PRESENT: bool = false;
     type Bytes<'a> = Self;
 
-    fn load(_: &Clock) -> Self {
+    fn project(_: &Stamp) -> Self {
         Self
     }
 
@@ -108,24 +108,12 @@ impl Value for Stamp {
     const PRESENT: bool = true;
     type Bytes<'a> = &'a [u8; Self::LEN];
 
-    fn load(clock: &Clock) -> Self {
-        clock.stamp.get()
+    fn project(stamp: &Stamp) -> Self::Bytes<'_> {
+        stamp
     }
 
     fn at(clock: &Sampled, now: Instant) -> Option<Self> {
-        let held = clock.0.get();
-        if let Some((stamp, read)) = held
-            && now.saturating_duration_since(read) < Duration::from_secs(1)
-        {
-            return Some(stamp);
-        }
-        match Clock::read() {
-            Ok(stamp) => {
-                clock.0.set(Some((stamp, now)));
-                Some(stamp)
-            }
-            Err(_) => held.map(|held| held.0),
-        }
+        clock.0.sample::<false>(now)
     }
 
     fn value(&self) -> Self::Bytes<'_> {
@@ -146,23 +134,19 @@ impl ops::Deref for Stamp {
 }
 
 /// Driver-local civil clock for automatic HTTP/1 Date fields.
-pub struct Clock {
-    stamp: Cell<Stamp>,
-}
+pub struct Clock(Cache<Stamp>);
 
 impl Clock {
     pub fn new() -> Result<Self, Error> {
-        Ok(Self {
+        let now = Instant::now();
+        Ok(Self(Cache {
             stamp: Cell::new(Self::read()?),
-        })
+            tick: Cell::new(expiry(now)),
+        }))
     }
 
-    /// Advances the cached stamp when civil time is representable. A failed
-    /// sample leaves the last valid HTTP date intact.
-    pub fn refresh(&self) {
-        if let Ok(stamp) = Self::read() {
-            self.stamp.set(stamp);
-        }
+    pub fn stamp(&self, now: Instant) -> Stamp {
+        self.0.sample::<true>(now)
     }
 
     fn read() -> Result<Stamp, Error> {
@@ -171,9 +155,42 @@ impl Clock {
     }
 }
 
+fn expiry(now: Instant) -> Option<Instant> {
+    now.checked_add(Duration::from_secs(1))
+}
+
+#[derive(Default)]
+struct Cache<S> {
+    stamp: Cell<S>,
+    tick: Cell<Option<Instant>>,
+}
+
+impl<S: Copy + From<Stamp> + Into<Option<Stamp>>> Cache<S> {
+    fn sample<const KEEP: bool>(&self, now: Instant) -> S {
+        let due = match self.tick.get() {
+            Some(next) => now >= next,
+            None => self.stamp.get().into().is_none(),
+        };
+        if due {
+            self.refresh::<KEEP>(now);
+        }
+        self.stamp.get()
+    }
+
+    #[cold]
+    fn refresh<const KEEP: bool>(&self, now: Instant) {
+        if let Ok(stamp) = Clock::read() {
+            self.stamp.set(stamp.into());
+        } else if !KEEP {
+            return;
+        }
+        self.tick.set(expiry(now));
+    }
+}
+
 #[doc(hidden)]
 #[derive(Default)]
-pub struct Sampled(Cell<Option<(Stamp, Instant)>>);
+pub struct Sampled(Cache<Option<Stamp>>);
 
 #[doc(hidden)]
 pub struct Dated<F, V> {
@@ -210,8 +227,8 @@ impl<F: Source, V: Value> Source for Dated<F, V> {
         None => None,
     };
 
-    fn dates(&self) -> usize {
-        self.fields.dates() + usize::from(self.bytes().is_some())
+    fn dates(&self) -> impl Iterator<Item = &[u8; Stamp::LEN]> {
+        self.fields.dates().chain(self.bytes())
     }
 
     fn emit<'field, Out: Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {

@@ -10,28 +10,50 @@ use o3::buffer;
 
 use crate::route::Schema;
 
+pub trait Plan<const OP: usize> {
+    type Request: Schema;
+    const QUERY: bool;
+}
+
+impl<R: Schema> Plan<0> for R {
+    type Request = R;
+    const QUERY: bool = <R::Query as Fields<R>>::READ;
+}
+
 pub trait Fields<R: Schema> {
     type Input<L, V>;
     const READ: bool = true;
 
-    fn parse_input<S: buffer::raw::Source>(
+    fn parse_input<const OP: usize, B: Plan<OP, Request = R>, S: buffer::raw::Source>(
         headers: &mut R::RawHeaders,
         input: &Self::Input<line::Request<S>, line::Parts>,
     ) -> Result<(), R::Error>;
 
-    fn parse_line<S: buffer::raw::Source, P: line::Data>(
+    fn parse_line<
+        const OP: usize,
+        B: Plan<OP, Request = R>,
+        S: buffer::raw::Source,
+        P: line::Data,
+    >(
         headers: &mut R::RawHeaders,
         line: &line::Request<S, P>,
     ) -> Result<(), R::Error> {
         if Self::READ
             && let Some(mut entries) = line.query()
         {
-            Self::parse(headers, &mut entries)?;
+            Self::read::<OP, B, _, _>(headers, &mut entries)?;
         }
         Ok(())
     }
 
     fn parse<const WIRE: bool, P: Syntax>(
+        headers: &mut R::RawHeaders,
+        entries: &mut Entries<'_, WIRE, P>,
+    ) -> Result<(), R::Error> {
+        Self::read::<0, R, _, _>(headers, entries)
+    }
+
+    fn read<const OP: usize, B: Plan<OP, Request = R>, const WIRE: bool, P: Syntax>(
         headers: &mut R::RawHeaders,
         entries: &mut Entries<'_, WIRE, P>,
     ) -> Result<(), R::Error>;
@@ -58,14 +80,14 @@ impl<R: Schema<Query = Self>> Fields<R> for Discard {
     type Input<L, V> = V;
     const READ: bool = false;
 
-    fn parse_input<S: buffer::raw::Source>(
+    fn parse_input<const OP: usize, B: Plan<OP, Request = R>, S: buffer::raw::Source>(
         _: &mut R::RawHeaders,
         _: &line::Parts,
     ) -> Result<(), R::Error> {
         Ok(())
     }
 
-    fn parse<const WIRE: bool, P: Syntax>(
+    fn read<const OP: usize, B: Plan<OP, Request = R>, const WIRE: bool, P: Syntax>(
         _: &mut R::RawHeaders,
         _: &mut Entries<'_, WIRE, P>,
     ) -> Result<(), R::Error> {

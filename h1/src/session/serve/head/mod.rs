@@ -9,20 +9,13 @@ use crate::{
         read,
     },
 };
-use core::{
-    borrow::{Borrow, BorrowMut},
-    pin::Pin,
-};
+use core::{borrow::BorrowMut as _, pin::Pin};
 use dope::{
     core::driver::route::Identity,
     manifold::network::{listener::conn, wire::Spec},
 };
 pub(super) use execute::Execute;
-use o3::{
-    base::num,
-    buffer::{self, storage},
-    mem::slot,
-};
+use o3::{base::num, buffer::storage, mem::slot};
 use sark_core::{
     body::{
         admit,
@@ -30,17 +23,18 @@ use sark_core::{
         ingress,
     },
     life::sequence,
-    route::{self, guard},
+    route::{self, field::query},
 };
 use sark_core::{
     http::{
-        h1::head::{self, line, request::Admitted},
+        h1::{
+            field,
+            head::{self, request::Admitted},
+        },
         payload::response::dispatch::route::PolicyOf,
     },
-    request::Fields,
+    request::{Fields, Read},
 };
-
-type Fresh<'i, 'c, 'f> = line::Request<&'i mut crate::Cursor<'c, 'f>>;
 
 type Buffered<'s, 'd, R, ID, B, Parser, S, T> =
     serve::Selected<'s, serve::BufferedIn<'d, R, conn::Id<'d, ID>, B, Parser>, S, T>;
@@ -55,86 +49,81 @@ where
 {
     type Route;
     type Schema: route::Schema;
+    type Queries: query::Plan<OP, Request = Self::Schema>;
+    type Binding: query::Plan<0, Request = Self::Schema>;
     type Line;
     type Storage: read::Storage<Self::Schema, Self::Line>;
-    type Admission: head::Admission + Copy;
+    type Admission: head::Admission;
     type State;
-    type Guard: guard::Guard<Self::State>;
-    type Method: Copy;
     type Output: PolicyOf;
-    type Input<S: buffer::raw::Source>;
     const LIMIT: Limit;
 
-    fn scan<'turn, 'i, 'c: 'i, 'f: 'i, 'step, 'a, 'w, const NEGOTIATE: bool>(
+    fn run<'turn, 'i, 'c: 'i, 'f: 'i, 'step, 'a, 'w, const NEGOTIATE: bool>(
         self: Pin<&mut Self>,
-        origin: Fresh<'i, 'c, 'f>,
+        origin: serve::Fresh<'i, 'c, 'f>,
         params: <Self::Schema as route::Schema>::RawParams,
-        mut fields: impl BorrowMut<serve::Query<<Self::Schema as Fields>::RawHeaders>>,
+        fields: &mut serve::Query<<Self::Schema as Fields>::RawHeaders>,
         state: <Self::Request as session::Request>::Empty<'_>,
-        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
+        scope: (&mut Turn<'_, 'd, Self, ID, W, L>, &mut L),
         native: Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+    ) -> session::Step<'turn, 'd, Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>>
     where
         'd: 'a + 'w,
         wire::Failure: From<<Self::Admission as head::Admission>::Error>,
-        Fresh<'i, 'c, 'f>: serve::ReadHead<
-                'i,
-                'c,
-                'f,
-                Self::Schema,
-                Self::Storage,
-                Self::Line,
-                Head = Fresh<'i, 'c, 'f>,
-                Wire = &'i mut crate::Cursor<'c, 'f>,
-            > + session::Check<'d, Self::State, Self::Guard, Self::Method>
-            + Borrow<Self::Input<&'i mut crate::Cursor<'c, 'f>>>,
     {
-        let serve::RequestScope { turn, life } = scope;
-        let fields = fields.borrow_mut();
         let mut permit = Self::Admission::default();
-        let (end, head) =
-            match serve::Scanned::<Self::Schema, Self::Admission, Self::Storage, _>::scan::<NEGOTIATE>(
-                &origin,
-                fields,
-                &mut permit,
-                Self::Output::METHOD,
-            ) {
-                Ok(Some(scan)) => scan,
-                Ok(None) => return native.retain(turn, origin.into_source(), life),
-                Err(error) => return turn.reject(origin.into_source(), life, (), error, native),
-            };
-        let scanned = serve::Scanned {
-            parsed: serve::Parsed {
+        let (end, head) = match field::Cursor::request::<
+            Self::Schema,
+            _,
+            <Self::Storage as Read<Self::Schema>>::Layout,
+            NEGOTIATE,
+        >(
+            &origin,
+            128,
+            Self::Output::METHOD,
+            &mut fields.raw,
+            &mut permit,
+        ) {
+            Ok(ready) => ready,
+            Err(None) => return native.retain(scope.0, origin.into_source(), scope.1),
+            Err(Some(cause)) => {
+                return scope
+                    .0
+                    .reject(origin.into_source(), scope.1, (), cause, native);
+            }
+        };
+        self.serve(
+            serve::Parsed {
                 origin,
                 end,
                 layout: head.layout,
                 params,
                 fields,
             },
-            permit,
-            head: Admitted {
+            Admitted {
                 layout: (),
                 framing: head.framing,
                 connection: head.connection,
                 coding: head.coding,
             },
-        };
-        self.finish_head(scanned, state, turn, life, native)
+            permit,
+            state,
+            scope,
+            native,
+        )
     }
 
-    fn finish_head<'turn, 'input, 'cursor: 'input, 'fresh: 'input, 'step, 'a, 'w, O>(
+    fn serve<'turn, 'i, 'c: 'i, 'f: 'i, 'step, 'a, 'w>(
         self: Pin<&mut Self>,
-        scanned: super::Scanned<'_, Self::Schema, Self::Admission, Self::Storage, O>,
+        parsed: serve::RequestHead<'_, serve::Fresh<'i, 'c, 'f>, Self::Schema, Self::Storage>,
+        head: Admitted<()>,
+        permit: Self::Admission,
         state: <Self::Request as session::Request>::Empty<'_>,
-        turn: &mut Turn<'_, 'd, Self, ID, W, L>,
-        life: &mut L,
+        scope: (&mut Turn<'_, 'd, Self, ID, W, L>, &mut L),
         native: Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+    ) -> session::Step<'turn, 'd, Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>>
     where
-        'd: 'a + 'w,
-        O: serve::ReadHead<'input, 'cursor, 'fresh, Self::Schema, Self::Storage, Self::Line>,
-        O::Head: session::Check<'d, Self::State, Self::Guard, Self::Method>
-            + Borrow<Self::Input<O::Wire>>;
+        'd: 'a + 'w;
 
     fn respond<
         'turn,
@@ -161,15 +150,14 @@ where
         scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
         inputs: super::Resources<'env, 'q, Self::State, Zip, P, Q>,
         native: Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+    ) -> session::Step<'turn, 'd, Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>>
     where
         L: deadline::Mode<'d, ID, TransportTag: 'd>,
         B: admit::Extent,
         E: From<ingress::Error>,
         wire::Failure: From<E>,
         Self: Head<'env, 'd, ID, W, L, OP, Schema = R, Storage = <R as route::Schema>::Head>,
-        R: route::Schema,
-        serve::HeadData<R, storage::Shared>: serve::Origin<R, Self::Storage, storage::Shared>,
+        R: route::Schema<Head: read::Storage<R, Self::Line>>,
         P: serve::Reserve<'d, 'q, Q>,
         <R::Body as Codec<'d>>::Output<(), ()>: Execute<
                 'env,
@@ -238,7 +226,7 @@ where
                 return native.idle(turn, None, prefix.into_parts().0, life, None);
             }
         };
-        let value = match flow::Receiver::complete(body) {
+        let mut value = match flow::Receiver::complete(body) {
             Ok(value) => value,
             Err(rejected) => {
                 let (body, error) = rejected.into_parts();
@@ -259,10 +247,10 @@ where
             response,
             id: (),
         };
-        let reply = <R::Body as Codec<'d>>::Output::<(), ()>::execute::<false, storage::Shared, _, _>(
+        let reply = <R::Body as Codec<'d>>::Output::<(), ()>::execute::<false, storage::Shared>(
+            value.borrow_mut(),
             native,
-            head,
-            value,
+            &head,
             turn,
             life,
             message,
@@ -273,8 +261,11 @@ where
                 quota: [],
             },
         );
+        drop(value);
+        let owner = <R::Head as read::Storage<R, Self::Line>>::release(head);
         <R::Body as Codec<'d>>::Output::<(), ()>::finish::<false, _>(
             reply,
+            owner,
             Ok(prefix),
             0,
             scope,

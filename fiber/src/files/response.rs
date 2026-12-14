@@ -15,7 +15,18 @@ use sark_core::{
     literal,
 };
 
-use crate::files::{Coding, Method, Mode};
+use crate::files::{Coding, Error, Finish, Method, Mode, cache};
+
+impl<'p, 'd, const HEAD: bool> Finish<Response<'p, 'd, HEAD>> for Method<HEAD>
+where
+    Self: Mode<'p, 'd>,
+{
+    type Output = Response<'p, 'd, HEAD>;
+
+    fn finish(self, result: Result<Self::Output, Error>) -> Self::Output {
+        result.unwrap_or_else(Error::response)
+    }
+}
 
 pub struct Response<'p, 'd, const HEAD: bool>
 where
@@ -31,6 +42,24 @@ impl<'p, 'd, const HEAD: bool> Response<'p, 'd, HEAD>
 where
     Method<HEAD>: Mode<'p, 'd>,
 {
+    pub(super) fn memory(asset: cache::Asset<'d>) -> Self {
+        Self {
+            status: Code::OK,
+            body: Method::<HEAD>::memory(asset.data, asset.length),
+            mime: asset.mime,
+            coding: asset.coding,
+        }
+    }
+
+    pub(super) fn empty(status: Code) -> Self {
+        Self {
+            status,
+            body: None,
+            mime: literal!(mime(b"text/plain")),
+            coding: Coding::Identity,
+        }
+    }
+
     pub const fn status(&self) -> Code {
         self.status
     }
@@ -98,7 +127,7 @@ impl field::Source<Application> for Fields<'_> {
     }
 }
 
-pub(super) const fn mime(bytes: &[u8]) -> Result<Value<&[u8]>, ()> {
+const fn mime(bytes: &[u8]) -> Result<Value<&[u8]>, ()> {
     match Value::try_bytes(bytes) {
         Ok(value) if bytes.len() <= Fields::MIME_MAX => Ok(value),
         _ => Err(()),

@@ -13,7 +13,6 @@ use dope::manifold::network::listener::{Domain, handler, native, topology::Insta
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
 use dope::manifold::timing;
-use dope::manifold::timing::interval;
 use dope::net::link::egress::data;
 use dope::net::{Listen, tcp::Tcp};
 use dope::runtime::random::HashState;
@@ -31,9 +30,9 @@ use sark_core::http::field::date;
 type Environment<W, P, N, T> = env::Bundle<T, W, P, P, quota::Standard, N>;
 type Installation<'w, ID, W, P, R, D, N, T> = (Install<'w, ID, Environment<W, P, N, T>, R>, D);
 
-type Preparation<'w, 'd, ID, Date, W, P, R, B, K, M, I, D, N, T> = Result<
+type Preparation<'w, 'd, ID, W, P, R, B, K, M, I, D, N, T> = Result<
     (
-        Prepared<'w, 'd, ID, Date, Environment<W, P, N, T>, R, B, K, M, I>,
+        Prepared<'w, 'd, ID, Environment<W, P, N, T>, R, B, K, M, I>,
         D,
     ),
     creation::Error,
@@ -42,7 +41,6 @@ type Preparation<'w, 'd, ID, Date, W, P, R, B, K, M, I, D, N, T> = Result<
 /// Complete HTTP/1 server topology for one listener and Date clock.
 pub struct Plan<
     ListenerId: Identity,
-    DateId: Identity,
     P,
     I = receive::Delivery<receive::Borrowed, false, true>,
     D = policies::Input,
@@ -54,12 +52,11 @@ pub struct Plan<
 {
     listener: Config<ListenerId, P, N, T>,
     bound: Option<T::BoundListener>,
-    input: marker::PhantomData<fn() -> (I, DateId)>,
+    input: marker::PhantomData<fn() -> I>,
     deadline: D,
 }
 
-impl<ListenerId: Identity, DateId: Identity, P, I, D, N: native::Policy, T>
-    Plan<ListenerId, DateId, P, I, D, N, T>
+impl<ListenerId: Identity, P, I, D, N: native::Policy, T> Plan<ListenerId, P, I, D, N, T>
 where
     P: settings::Profile + timing::Policy,
     T: Listen<Prepared: quota::Family>,
@@ -87,7 +84,7 @@ where
     }
 
     /// Replaces the static exchange-deadline policy without changing resources.
-    pub fn policy<U>(self, deadline: U) -> Plan<ListenerId, DateId, P, I, U, N, T> {
+    pub fn policy<U>(self, deadline: U) -> Plan<ListenerId, P, I, U, N, T> {
         Plan {
             listener: self.listener,
             bound: self.bound,
@@ -149,10 +146,9 @@ where
     pub fn prepare_in<'w, 'd, W, R, B, K: Copy, M: exec::Mode>(
         self,
         wire: R,
-        clock: &'w date::Clock,
         driver: &mut driver::Local<'d>,
         seed: region::Seed<'d, ListenerId::Path>,
-    ) -> Preparation<'w, 'd, ListenerId, DateId, W, P, R, B, K, M, I, D, N, T>
+    ) -> Preparation<'w, 'd, ListenerId, W, P, R, B, K, M, I, D, N, T>
     where
         ListenerId: 'd,
         W: wire::Spec + 'd,
@@ -164,12 +160,9 @@ where
         let hash = HashState::new(driver, Domain::for_listener(ListenerId::ID.raw()));
         let (install, deadline) = self.into_install(wire);
         let listener = install.prepare(hash, driver, seed)?;
-        let date = interval::Interval::<DateId>::every_second(driver)?;
         Ok((
             Prepared {
                 listener,
-                clock,
-                date,
                 input: marker::PhantomData,
             },
             deadline,
@@ -177,15 +170,15 @@ where
     }
 }
 
-impl<ListenerId: Identity, DateId: Identity, P, D, N: native::Policy, T>
-    Plan<ListenerId, DateId, P, receive::Delivery<receive::Borrowed, false, true>, D, N, T>
+impl<ListenerId: Identity, P, D, N: native::Policy, T>
+    Plan<ListenerId, P, receive::Delivery<receive::Borrowed, false, true>, D, N, T>
 where
     P: settings::Profile + timing::Policy,
     T: Listen<Prepared: quota::Family>,
 {
     pub fn gated_scoped(
         self,
-    ) -> Plan<ListenerId, DateId, P, receive::Delivery<receive::Scoped, true, true>, D, N, T> {
+    ) -> Plan<ListenerId, P, receive::Delivery<receive::Scoped, true, true>, D, N, T> {
         Plan {
             listener: self.listener,
             bound: self.bound,
@@ -195,8 +188,8 @@ where
     }
 }
 
-impl<ListenerId: Identity, DateId: Identity, P, I, D, N: native::Policy, T> settings::Resource
-    for Plan<ListenerId, DateId, P, I, D, N, T>
+impl<ListenerId: Identity, P, I, D, N: native::Policy, T> settings::Resource
+    for Plan<ListenerId, P, I, D, N, T>
 where
     P: settings::Profile + timing::Policy,
     T: Listen<Prepared: quota::Family>,
@@ -207,8 +200,6 @@ where
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         use dope::manifold::network::listener::topology::Layout;
 
-        let needs = Layout::<ListenerId, I, N>::new(self.listener.listener.connections())
-            .include_in(needs)?;
-        timing::TimerLayout::<DateId>::NEW.include_in(needs)
+        Layout::<ListenerId, I, N>::new(self.listener.listener.connections()).include_in(needs)
     }
 }

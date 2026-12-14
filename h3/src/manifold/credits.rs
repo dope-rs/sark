@@ -1,6 +1,6 @@
 //! QUIC stream-credit ownership for HTTP/3 manifold sessions.
 
-use std::num::NonZero;
+use std::{num::NonZero, ops::ControlFlow};
 
 use dope_quic::{
     conn::{
@@ -28,6 +28,8 @@ use crate::{
 
 type Entry = Keyed<credit::Detached<false>>;
 type Slot<'a> = inline::Occupied<'a, Entry, ring::Count<'a>>;
+type Free<'a> = inline::Vacant<'a, Entry, Id, ring::Count<'a>>;
+type Loan<'a, 's> = map::Entry<Slot<'a>, (Free<'a>, credit::Credit<'s, false>)>;
 
 type Rows = Box<[Option<Entry>]>;
 type Seats = Fixed<Option<Entry>, FRONT>;
@@ -92,6 +94,39 @@ impl Ledger {
         self.entries.get(id).is_some_and(|row| !row.body.is_empty())
     }
 
+    fn admit<'s, const ID: u8, B: stream::Recv, const TRACKED: usize>(
+        &mut self,
+        id: Id,
+        credit: credit::Credit<'s>,
+        recv: &mut scope::Access<'s, '_, ID, B, TRACKED>,
+    ) -> Result<Loan<'_, 's>, Credit> {
+        Ok(match self.entries.entry(id) {
+            Err(Full) => {
+                return Err(Credit::Capacity {
+                    stream_id: id,
+                    credit: credit.release_conn(recv).detach(recv),
+                });
+            }
+            Ok(map::Entry::Occupied(mut entry)) => {
+                entry.get_mut().try_merge(credit, recv)?;
+                map::Entry::Occupied(entry)
+            }
+            Ok(map::Entry::Vacant(entry)) => map::Entry::Vacant((entry, credit.release_conn(recv))),
+        })
+    }
+
+    pub(super) fn settle<'s, const ID: u8, B: stream::Recv, const TRACKED: usize>(
+        &mut self,
+        credit: flow::Credit<'s>,
+        recv: &mut scope::Access<'s, '_, ID, B, TRACKED>,
+    ) -> Result<ControlFlow<()>, Credit> {
+        let map::Entry::Vacant((_slot, credit)) = self.admit(credit.id, credit.inner, recv)? else {
+            return Ok(ControlFlow::Break(()));
+        };
+        credit.release(recv);
+        Ok(ControlFlow::Continue(()))
+    }
+
     pub(super) fn try_hold<
         'a,
         'scope,
@@ -106,18 +141,9 @@ impl Ledger {
         recv: &'a mut scope::Access<'scope, 'd, ID, B, TRACKED>,
         handle: Option<Handle<'scope>>,
     ) -> Result<impl link::Accepted<'d, flow::Credit<'scope>, manifold::Error> + 'a, Credit> {
-        let entry = match self.entries.entry(id) {
-            Err(Full) => {
-                return Err(Credit::Capacity {
-                    stream_id: id,
-                    credit: credit.release_conn(recv).detach(recv),
-                });
-            }
-            Ok(map::Entry::Occupied(mut entry)) => {
-                entry.get_mut().try_merge(credit, recv)?;
-                entry
-            }
-            Ok(map::Entry::Vacant(entry)) => entry.insert(credit.release_conn(recv).detach(recv)),
+        let entry = match self.admit(id, credit, recv)? {
+            map::Entry::Occupied(entry) => entry,
+            map::Entry::Vacant((slot, credit)) => slot.insert(credit.detach(recv)),
         };
         Ok(Held {
             entry,

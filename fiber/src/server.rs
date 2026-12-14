@@ -43,8 +43,8 @@ type Outcome<'p, Q> = Result<
     Failure<'p, Build<Infallible>, Requested<Q>, &'p ExecutionError, <Q as Startup>::Error, Q>,
 >;
 
-type InputPlan<ID, Date, P, N, T> =
-    Plan<ID, Date, P, receive::Delivery<receive::Borrowed, false, true>, policies::Input, N, T>;
+type InputPlan<ID, P, N, T> =
+    Plan<ID, P, receive::Delivery<receive::Borrowed, false, true>, policies::Input, N, T>;
 
 pub trait Serve<S, N: native::Listen<T> = native::Fixed, T: Listen<Prepared: quota::Family> = Tcp>:
     Sized
@@ -52,14 +52,14 @@ pub trait Serve<S, N: native::Listen<T> = native::Fixed, T: Listen<Prepared: quo
     type Config;
     type Input: receive::Resources;
 
-    fn plan<ID: Identity, Date: Identity, P: settings::Profile + timing::Policy>(
-        plan: InputPlan<ID, Date, P, N, T>,
-    ) -> Plan<ID, Date, P, Self::Input, policies::Input, N, T>;
+    fn plan<ID: Identity, P: settings::Profile + timing::Policy>(
+        plan: InputPlan<ID, P, N, T>,
+    ) -> Plan<ID, P, Self::Input, policies::Input, N, T>;
 
-    fn run<'a, 'w, 'c, 'env: 'd, 'd: 'w + 'a + 'c, W, ID, Date, P, Wire, D, Q, Report, E>(
+    fn run<'a, 'w, 'c, 'env: 'd, 'd: 'w + 'a + 'c, W, ID, P, Wire, D, Q, Report, E>(
         state: &'a S,
         config: Self::Config,
-        plan: Plan<ID, Date, P, Self::Input, D, N, T>,
+        plan: Plan<ID, P, Self::Input, D, N, T>,
         wire: Wire,
         clock: &'c date::Clock,
         core: &mut life::Core<'env, 'd, Q, Report>,
@@ -71,7 +71,6 @@ pub trait Serve<S, N: native::Listen<T> = native::Fixed, T: Listen<Prepared: quo
     where
         W: wire::Spec + 'd,
         ID: Identity + 'd,
-        Date: Identity,
         P: settings::Profile + timing::Policy,
         Wire: change::Prepare<'w, 'd, ID, W>,
         D: policies::Policy<'d, ID>,
@@ -107,7 +106,7 @@ impl<'p, Q: Startup> Place<'p, Q> {
 
     pub fn run<A, S, C, T>(
         &'p mut self,
-        plan: InputPlan<KeyTag<0>, KeyTag<1>, crate::Throughput, native::Fixed, T>,
+        plan: InputPlan<KeyTag<0>, crate::Throughput, native::Fixed, T>,
         context: C,
         state: S,
         config: A::Config,

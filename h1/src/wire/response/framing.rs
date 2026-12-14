@@ -52,7 +52,7 @@ fn write_length<const SHORT: bool, const PAD: bool>(
     digits: &Digits<SHORT, PAD>,
 ) -> Result<(), Error> {
     if digits
-        .try_group(&mut out.reborrow(), [CONTENT_LENGTH], [consts::CRLF])
+        .try_frame(&mut out.reborrow(), [CONTENT_LENGTH], [consts::CRLF], b"")
         .is_ok()
     {
         return Ok(());

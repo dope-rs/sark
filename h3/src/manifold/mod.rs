@@ -1,5 +1,5 @@
 //! Fiber-free manifold integration for HTTP/3 over dope-quic.
-use std::{marker, mem, num};
+use std::{marker, mem, num, ops::ControlFlow};
 
 use crate::conn::io::replies::Pending;
 use conn::{
@@ -16,7 +16,10 @@ use dope_quic::{
 use encoder::pending::Initial;
 use o3::mem::slot;
 use sark_core::http::{
-    field::metadata::{block, section::rules},
+    field::metadata::{
+        block,
+        section::{rules, state::decode::Head},
+    },
     owner::cause,
 };
 use sark_core::life;
@@ -113,110 +116,121 @@ pub struct Notification<'conn> {
     invariant: marker::PhantomData<fn(&'conn mut ()) -> &'conn mut ()>,
 }
 
-pub(in crate::manifold) struct BoundNote<'conn> {
+fn select<'scope, 'd, const ID: u8, B: Recv, const TRACKED: usize>(
+    session: &mut Session<'d, impl rules::Policy, impl block::Initial>,
+    quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
     event: Event,
-    owner: Owner<'conn>,
-    handle: Option<Handle<'conn>>,
+    key: Option<Key>,
+) -> Result<(Owner<'scope>, Option<Handle<'scope>>), Error> {
+    let owner = session.bind_scope(quic)?.owner();
+    let bound = match event {
+        Event::Writable => None,
+        Event::Readable { id } | Event::Reset { id, .. } | Event::Stopped { id, .. } => match key {
+            Some(key) => Some(owner.bind(quic, Local::new(id, key))?),
+            None => {
+                let handle = quic.registry().handle(id);
+                if handle.is_none() && matches!(event, Event::Readable { .. }) {
+                    return Err(stream::Error::InvalidStream.into());
+                }
+                handle
+            }
+        },
+    };
+    Ok((owner, bound))
 }
 
-impl<'scope> BoundNote<'scope> {
-    pub(in crate::manifold) fn drive<
-        'd,
-        const PREPARE: bool,
-        P: rules::Policy,
-        H: block::Initial,
-        const ID: u8,
-        B,
-        C: Copy,
-        O: life::Mode<C, Id>,
-        const TRACKED: usize,
-    >(
-        self,
-        session: &mut Session<'d, P, H>,
-        quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
-        life: &mut O,
-        handle: C,
-    ) -> Result<Option<report::Report>, Error>
-    where
-        B: Retain<'d>,
-    {
-        let Self {
-            event,
-            owner,
-            handle: bound,
-        } = self;
-        let key = bound.map(|handle| handle.local().key());
-        let (id, result, cause) = match event {
-            Event::Writable => {
-                session.h3.session.set_gate(Gate::Open)?;
+fn ingest<
+    'd,
+    const PREPARE: bool,
+    P: rules::Policy,
+    H: block::Initial,
+    C: Copy,
+    const ID: u8,
+    const TRACKED: usize,
+>(
+    net: &mut flow::Transport<'d, '_, '_, ID, impl Retain<'d>, TRACKED>,
+    h3: &mut crate::conn::Connection<'d, P, rules::RejectPush, H>,
+    event: Event,
+    life: &mut impl life::Mode<C, Id>,
+    handle: C,
+    mut head: Option<&mut Option<Head<P, H>>>,
+) -> Result<Option<report::Report>, Error> {
+    let bound = net.receive_handle;
+    let token = resident_token(bound.map(|handle| handle.local().key()))?;
+    let (id, result, cause) = match event {
+        Event::Writable => {
+            h3.session.set_gate(Gate::Open)?;
+            return Ok(None);
+        }
+        Event::Readable { id } => {
+            if let Some(handle) = bound
+                && handle.try_attach(net.scope)? == Attach::Added
+                && PREPARE
+                && H::REQUEST
+                && id.kind() == Kind::ClientBidi
+            {
+                net.scope.sender().try_prepare(handle)?;
+            }
+            let token = token.unwrap_or_else(|| id.into());
+            if let Some((credit, bytes)) =
+                Pump::new(net, h3).pump(id, Some(token), head.as_deref_mut())?
+            {
+                let accepted = net.credits.settle(credit, net.scope);
+                if matches!(accepted, Ok(ControlFlow::Continue(()))) {
+                    return Ok(None);
+                }
+                if let Some(head) = head.and_then(Option::take) {
+                    h3.events().restore(id, token, head, Some(bytes))?;
+                }
+                if let Err(error) = accepted {
+                    return Err(error.into());
+                }
+                Pump::new(net, h3).credit()?;
+            }
+            if id.direction() == Direction::Uni
+                && let Some(handle) = bound
+                && !Status::new(h3).contains(handle.local())
+            {
+                handle.try_release(net.scope)?;
+            }
+            let cap = h3.qpack.qpack_encoder.maximum();
+            if cap == 0 || h3.control().has_encoder() {
                 return Ok(None);
             }
-            Event::Readable { id } => {
-                if let Some(handle) = bound
-                    && handle.try_attach(quic)? == Attach::Added
-                    && PREPARE
-                    && H::REQUEST
-                    && id.kind() == Kind::ClientBidi
-                {
-                    quic.sender().try_prepare(handle)?;
-                }
-                let mut net =
-                    flow::Transport::new(quic, &mut session.receive_credits, owner, bound);
-                if let Some(key) = key {
-                    Pump::new(&mut net, &mut session.h3).token(id, key.raw().get())?;
-                } else {
-                    Pump::new(&mut net, &mut session.h3).event(id)?;
-                }
-                if id.direction() == Direction::Uni
-                    && let Some(handle) = bound
-                    && !Status::new(&session.h3).contains(handle.local())
-                {
-                    handle.try_release(net.scope)?;
-                }
-                if session.h3.control().has_encoder() {
-                    return Ok(None);
-                }
-                let cap = session.h3.qpack.qpack_encoder.maximum();
-                if cap == 0 {
-                    return Ok(None);
-                }
-                let mut opened = net.pump::<true, _, _, _, _>(&mut session.h3, life, handle)?;
-                let bound = net.scope.sender().open_handle(Direction::Uni)?;
-                session.h3.control().open_encoder(resident_target(bound))?;
-                let next = net.pump::<true, _, _, _, _>(&mut session.h3, life, handle)?;
-                opened = opened.merged(next);
-                session.h3.control().set_capacity(cap)?;
-                return Ok(Some(opened));
-            }
-            Event::Reset {
-                id,
-                error_code: code,
-            } => (
-                id,
-                io::Receive::new(&mut session.h3).reset(id, resident_token(key)?, code),
-                cause::Staging::Reset,
-            ),
-            Event::Stopped {
-                id,
-                error_code: code,
-            } => (
-                id,
-                io::Receive::new(&mut session.h3).stop(id, resident_token(key)?, code),
-                cause::Staging::PeerRetired,
-            ),
-        };
-        let charge = result.map_err(|(error, retired)| {
-            owners::Projection::new(life, handle).retired(id, retired, cause);
-            error
-        })?;
-        owners::Projection::new(life, handle).retired(id, charge, cause);
-        if let Some(handle) = bound {
-            handle.try_attach(quic)?;
+            let opened = net.pump::<true, _, _, _, _>(h3, life, handle)?;
+            let bound = net.scope.sender().open_handle(Direction::Uni)?;
+            h3.control().open_encoder(resident_target(bound))?;
+            let next = net.pump::<true, _, _, _, _>(h3, life, handle)?;
+            h3.control().set_capacity(cap)?;
+            return Ok(Some(opened.merged(next)));
         }
-        Ok(None)
+        Event::Reset {
+            id,
+            error_code: code,
+        } => (
+            id,
+            io::Receive::new(h3).reset(id, token, code),
+            cause::Staging::Reset,
+        ),
+        Event::Stopped {
+            id,
+            error_code: code,
+        } => (
+            id,
+            io::Receive::new(h3).stop(id, token, code),
+            cause::Staging::PeerRetired,
+        ),
+    };
+    let charge = result.map_err(|(error, retired)| {
+        owners::Projection::new(life, handle).retired(id, retired, cause);
+        error
+    })?;
+    owners::Projection::new(life, handle).retired(id, charge, cause);
+    if let Some(handle) = bound {
+        handle.try_attach(net.scope)?;
     }
+    Ok(None)
 }
-
 impl<'conn> Notification<'conn> {
     pub fn resident(event: stream::BoundEvent<'conn>) -> Self {
         Self {
@@ -224,41 +238,6 @@ impl<'conn> Notification<'conn> {
             key: event.key(),
             invariant: marker::PhantomData,
         }
-    }
-
-    pub(in crate::manifold) fn bind<
-        'd,
-        P: rules::Policy,
-        H: block::Initial,
-        const ID: u8,
-        B: Recv,
-        const TRACKED: usize,
-    >(
-        self,
-        session: &mut Session<'d, P, H>,
-        quic: &mut scope::Access<'conn, 'd, ID, B, TRACKED>,
-    ) -> Result<BoundNote<'conn>, Error> {
-        let owner = session.bind_scope(quic)?.owner();
-        let handle = match self.event {
-            Event::Writable => None,
-            Event::Readable { id } | Event::Reset { id, .. } | Event::Stopped { id, .. } => {
-                match self.key {
-                    Some(key) => Some(owner.bind(quic, Local::new(id, key))?),
-                    None => {
-                        let handle = quic.registry().handle(id);
-                        if handle.is_none() && matches!(self.event, Event::Readable { .. }) {
-                            return Err(stream::Error::InvalidStream.into());
-                        }
-                        handle
-                    }
-                }
-            }
-        };
-        Ok(BoundNote {
-            event: self.event,
-            owner,
-            handle,
-        })
     }
 }
 

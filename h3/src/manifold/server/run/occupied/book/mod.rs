@@ -2,7 +2,7 @@ use crate::{
     conn::{event::Cancellation, io::replies::Pending},
     frame::ErrorCode,
     manifold::{
-        self, Phase,
+        self,
         requests::{self, exchange::Stop},
         server::{
             failure, lane::Plan, rotation, run, session::retire, startup, task::ingress::head,
@@ -31,6 +31,9 @@ pub(in crate::manifold) use entries::Entries;
 pub(in crate::manifold::server::run) use entries::Slot;
 
 pub(super) const LANES: usize = 2;
+
+type Input<'a, 'd, A, M, const ID: u8, O, E> =
+    (run::Occupied<'a, 'd, A, M, ID, O, E>, &'a run::Buffers<'d>);
 
 pub(super) const fn lane_index<const WAIT: bool>() -> Index<LANES> {
     if WAIT {
@@ -81,31 +84,46 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, E: Clock<'
         L: rotation::State<'d>,
     {
         self.account.enter(|entries, mut ledger| {
-            let Some((live, buffers)) = entries.resolve(owner, boundary == Boundary::End) else {
+            let Some(input) = entries.resolve(owner, false) else {
                 return failure::unbound(native.life, native.conn, owner);
             };
-            let id = live.id();
-            let mut reserved = match live.entry.phase() {
-                Phase::Reserved => run::Input { live },
-                Phase::Stopped => {
-                    if boundary == Boundary::End {
-                        live.remove();
-                        if let Err(code) = retire::slot(native.h3, native.conn, id, false) {
-                            native.close(code);
-                        }
-                    }
-                    return;
-                }
-                _ => return native.close(ErrorCode::Internal),
-            };
-            if let Err(rotation::Admission::Draining { .. }) = rotation.admit(id.stream_id()) {
-                return reserved
-                    .live
-                    .reject_input(ErrorCode::RequestRejected, native);
-            }
-            reserved.live.method = head.control().method();
-            A::h3_begin(app, head, reserved, &mut ledger, buffers, native, boundary);
+            Self::start(input, boundary, head, app, rotation, &mut ledger, native);
         });
+    }
+
+    pub(in crate::manifold::server) fn start<X, O: credit::Origin>(
+        (mut live, buffers): Input<'_, 'd, A, M, ID, O, E>,
+        boundary: Boundary,
+        head: decode::Head<A::Plan>,
+        app: &A,
+        rotation: &mut impl rotation::State<'d>,
+        ledger: &mut credit::Ledger<'_, O>,
+        native: &mut head::Head<'_, '_, 'd, X, ID>,
+    ) where
+        X: Plan<'d, ID, App = A, Retention = M, Timers = E>,
+    {
+        let id = live.id();
+        if boundary == Boundary::End {
+            live.finished = true;
+        }
+        match live.entry {
+            run::Entry::Reserved => {}
+            run::Entry::Stopped => {
+                if boundary == Boundary::End {
+                    live.remove();
+                    if let Err(code) = retire::slot(native.h3, native.conn, id, false) {
+                        native.close(code);
+                    }
+                }
+                return;
+            }
+            _ => return native.close(ErrorCode::Internal),
+        }
+        if let Err(rotation::Admission::Draining { .. }) = rotation.admit(id.stream_id()) {
+            return live.reject_input(ErrorCode::RequestRejected, native);
+        }
+        live.method = head.control().method();
+        app.h3_begin(head, run::Input { live }, ledger, buffers, native, boundary);
     }
 
     /// Consumes every entry and its credit and queue roots before certifying closure.

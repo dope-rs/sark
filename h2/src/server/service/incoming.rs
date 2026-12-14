@@ -3,8 +3,9 @@ use crate::{
     frame::numbers,
     server::{
         Buffered, Selected, response,
+        response::opening::Opening,
         service::{Connection, Fields},
-        task::run,
+        task::{Phase, run},
     },
 };
 use sark_core::http::{field::metadata::section::rules, payload::response::status::Code};
@@ -14,12 +15,41 @@ use sark_core::{
     manifold::{schedule::LANES, task::response::State},
 };
 
+type Loan<'d, O> = credit::Loan<Buffered<'d, Fields, body::Segmented>, O>;
+type Ready<'d> = Buffered<'d, Fields, body::Segmented, admit::Buffered>;
+
 pub enum Incoming<'d, O: credit::Origin> {
-    Open(credit::Loan<Buffered<'d, Fields, body::Segmented>, O>),
-    Ready(Buffered<'d, Fields, body::Segmented, admit::Buffered>),
+    Open { loan: Loan<'d, O> },
+    Ready { request: Ready<'d> },
     Status { code: Code },
     Head { head: response::Head<'d> },
     Body(response::Pending<'d>),
+}
+
+impl<'d, O: credit::Origin> Opening<0, Loan<'d, O>> for Incoming<'d, O> {
+    fn from_open(value: Loan<'d, O>) -> Self {
+        Self::Open { loan: value }
+    }
+
+    fn open_mut(&mut self) -> &mut Loan<'d, O> {
+        let Self::Open { loan: body } = self else {
+            unreachable!("open")
+        };
+        body
+    }
+
+    fn into_open(self) -> Loan<'d, O> {
+        let Self::Open { loan: body } = self else {
+            unreachable!("open")
+        };
+        body
+    }
+}
+
+impl<'d, O: credit::Origin> Phase<0, Ready<'d>> for Incoming<'d, O> {
+    fn from_end(value: Ready<'d>) -> Self {
+        Self::Ready { request: value }
+    }
 }
 
 impl<'d, O: credit::Origin> run::Incoming<'d> for Incoming<'d, O> {
@@ -58,7 +88,7 @@ impl<'d, O: credit::Origin> run::Incoming<'d> for Incoming<'d, O> {
 
 impl<'d, O: credit::Origin> run::Reset<'d, O> for Incoming<'d, O> {
     fn release(self) -> credit::Release<O> {
-        let Self::Open(body) = self else {
+        let Self::Open { loan: body } = self else {
             unreachable!("credit")
         };
         body.release()
@@ -79,10 +109,10 @@ impl<'d, O: credit::Origin> run::Reset<'d, O> for Incoming<'d, O> {
         M: life::Mode<C, crate::Key>,
     {
         match input {
-            Self::Open(body) => body
+            Self::Open { loan: body } => body
                 .release()
                 .try_abandon(ledger, &mut mode.body(exchange::Id::new(owner, key)))?,
-            Self::Ready(..) | Self::Status { .. } => drop(input),
+            Self::Ready { .. } | Self::Status { .. } => drop(input),
             Self::Head { head } => {
                 <Self as run::Incoming<'d>>::release::<_, _, _, LOCAL, CLOSED>(
                     conn.egress(),

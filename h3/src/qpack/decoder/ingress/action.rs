@@ -1,43 +1,33 @@
 use sark_core::http::field::metadata::{block, integer, strings};
 
-use crate::qpack::decoder::ingress::{Idle, Loan};
+use crate::qpack::decoder::ingress::{Idle, Literal, Loan};
 
 #[derive(Clone, Copy)]
 pub(super) enum Ready {
     Instruction,
-    SetCapacity(integer::Continuation),
-    Duplicate(integer::Continuation),
-    DynamicName(integer::Continuation),
-    StaticName(integer::Continuation),
-    PlainName(integer::Continuation),
-    HuffmanName(integer::Continuation),
+    Number(Op, integer::Continuation),
     Commit(u64),
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Value {
     Header,
-    PlainLength(integer::Continuation),
-    HuffmanLength(integer::Continuation),
-    Literal(strings::Cursor),
+    Length(strings::Encoding, integer::Continuation),
+    Literal(Literal),
     Commit,
 }
 
 pub(super) enum Action<'a> {
-    SetCapacity(Idle<'a>),
-    Duplicate(Idle<'a>),
-    NameReference {
-        table: Idle<'a>,
-        location: Location,
-    },
-    LiteralName {
-        table: Idle<'a>,
-        encoding: strings::Encoding,
-    },
-    LiteralValue {
-        table: Loan<'a, block::Value>,
-        encoding: strings::Encoding,
-    },
+    Instruction(Idle<'a>, Op),
+    Value(Loan<'a, block::Value>, strings::Encoding),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Op {
+    Capacity,
+    Duplicate,
+    Reference(Location),
+    Literal(strings::Encoding),
 }
 
 #[derive(Clone, Copy)]
@@ -46,23 +36,22 @@ pub(super) enum Location {
     Static,
 }
 
-impl Action<'_> {
-    pub(super) fn pending(self, number: integer::Continuation) {
-        match self {
-            Self::SetCapacity(table) => table.pending(Ready::SetCapacity(number)),
-            Self::Duplicate(table) => table.pending(Ready::Duplicate(number)),
-            Self::NameReference { table, location } => table.pending(match location {
-                Location::Dynamic => Ready::DynamicName(number),
-                Location::Static => Ready::StaticName(number),
-            }),
-            Self::LiteralName { table, encoding } => table.pending(match encoding {
-                strings::Encoding::Plain => Ready::PlainName(number),
-                strings::Encoding::Huffman => Ready::HuffmanName(number),
-            }),
-            Self::LiteralValue { table, encoding } => table.pending(match encoding {
-                strings::Encoding::Plain => Value::PlainLength(number),
-                strings::Encoding::Huffman => Value::HuffmanLength(number),
-            }),
+impl Op {
+    pub(super) fn decode(first: u8) -> (Self, u8) {
+        if first & 0x80 != 0 {
+            let location = if first & 0x40 == 0 {
+                Location::Dynamic
+            } else {
+                Location::Static
+            };
+            return (Self::Reference(location), 0x3f);
         }
+        let op = match first & 0x60 {
+            0 => Self::Duplicate,
+            0x20 => Self::Capacity,
+            0x40 => Self::Literal(strings::Encoding::Plain),
+            _ => Self::Literal(strings::Encoding::Huffman),
+        };
+        (op, 0x1f)
     }
 }

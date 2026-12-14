@@ -56,17 +56,12 @@ pub use reply::Reply;
 pub use stream::Stream;
 pub use tasks::Tasks;
 
-type Inbound<'d, Q, P> = flow::Receiver<'d, <Q as route::Schema>::Body, (), Infallible, P>;
-
 type Incoming<'d, X, const ID: u8, O> =
     <<X as Plan<'d, ID>>::App as Application<'d, ID>>::Incoming<O>;
 
-type Buffered<'d, Q, P> = slot::Product<
-    (),
-    (),
-    <<Q as route::Schema>::Head as request::Projection<Q>>::Data<Bytes>,
-    Inbound<'d, Q, P>,
->;
+type Inbound<'d, Q, P> = flow::Receiver<'d, <Q as route::Schema>::Body, (), Infallible, P>;
+type Projected<Q> = <<Q as route::Schema>::Head as request::Projection<Q>>::Data<Bytes>;
+type Buffered<'d, Q, P> = slot::Product<(), (), Projected<Q>, Inbound<'d, Q, P>>;
 
 type Session<'d, X, L, const ID: u8> = server::Session<
     'd,
@@ -151,9 +146,10 @@ pub struct Buffers<'d> {
     segments: segments::raw::Inbox<'d>,
 }
 
-pub struct Data<'d> {
-    pub source: Option<segments::raw::Data<'d, (), Infallible>>,
-    pub boundary: Boundary,
+pub struct Data<'a, 'd> {
+    source: Option<segments::raw::Data<'d, (), Infallible>>,
+    boundary: Boundary,
+    buffers: &'a Buffers<'d>,
 }
 
 pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID>> {
@@ -181,28 +177,17 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         G: credit::Origin,
         X: Plan<'d, ID, App = Self>;
 
-    fn push_input<'a, 'scope, G, X>(
+    fn update_input<'a, 'scope, G, X>(
         &self,
         input: Receiver<'a, 'd, X, G, ID>,
         ledger: &mut credit::Ledger<'_, G>,
         native: &mut head::Head<'_, 'scope, 'd, X, ID>,
-        data: Data<'d>,
-        buffers: &Buffers<'d>,
+        data: Option<Data<'_, 'd>>,
     ) where
         Self: 'a,
         G: credit::Origin,
         X: Plan<'d, ID, App = Self>,
         X::Recv: Retain<'d>;
-
-    fn finish_input<'a, 'scope, G, X>(
-        &self,
-        input: Receiver<'a, 'd, X, G, ID>,
-        ledger: &mut credit::Ledger<'_, G>,
-        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
-    ) where
-        Self: 'a,
-        G: credit::Origin,
-        X: Plan<'d, ID, App = Self>;
 
     fn poll_input<'a, 'scope, G, X>(
         self: Pin<&mut Self>,
@@ -256,7 +241,9 @@ pub(in crate::manifold) fn finish_input<'d, 'scope, X: Plan<'d, ID>, const ID: u
     terminal: Option<Handle<'scope>>,
     app: &X::App,
     native: &mut head::Head<'_, 'scope, 'd, X, ID>,
-) {
+) where
+    X::Recv: Retain<'d>,
+{
     book.account.enter(|entries, mut ledger| {
         let Some((mut live, _)) = entries.resolve(owner, true) else {
             let Some(resident) = terminal else {
@@ -296,7 +283,7 @@ pub(in crate::manifold) fn finish_input<'d, 'scope, X: Plan<'d, ID>, const ID: u
             Entry::Incoming(_) => {
                 let input = entry.incoming();
                 let receiver = Receiver::take(live, input);
-                X::App::finish_input(app, receiver, &mut ledger, native);
+                app.update_input(receiver, &mut ledger, native, None);
             }
             Entry::Duplex(state) => match state.input.finish() {
                 Ok(()) => live.wake_if_idle(),
@@ -325,16 +312,15 @@ pub(in crate::manifold) fn push_input<'d, 'scope, X: Plan<'d, ID>, const ID: u8>
             entry @ Entry::Incoming(_) => {
                 let input = entry.incoming();
                 let receiver = Receiver::take(live, input);
-                return X::App::push_input(
-                    app,
+                return app.update_input(
                     receiver,
                     &mut ledger,
                     native,
-                    Data {
+                    Some(Data {
                         source: data,
                         boundary,
-                    },
-                    buffers,
+                        buffers,
+                    }),
                 );
             }
             Entry::Duplex(state) => {

@@ -18,9 +18,7 @@ use common::{
     server::{MAX_CONNECTIONS, Plan, peer::Endpoint as _},
 };
 use dope::{
-    core::{driver::route::KeyTag, executor::session::OBSERVE},
-    manifold::network::wire,
-    manifold::{network::listener, timing::interval::Interval},
+    core::executor::session::OBSERVE, manifold::network::listener, manifold::network::wire,
     runtime::random::HashState,
 };
 use dope_test::harness::server::Pair;
@@ -38,7 +36,6 @@ use sark_core::{
 };
 use sark_fiber::Config;
 use sark_h1::http::{CONTINUE_100, codec::canned};
-use sark_h1::server::run;
 
 #[test]
 fn stream_pipelines() {
@@ -229,9 +226,7 @@ fn late_failure_closes() {
                         let mut watch = listener::Watch::new();
                         let (watched, wait) = watch.split();
                         let listener = prepared.build(app, watched, session.driver(), domains).expect("listener build");
-                        let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
-                        let root = run::Root::new(listener, &clock, date);
-                        let outcome = OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
+                        let outcome = OBSERVE.run(session, listener, (), |app| app.drive_until((), wait));
                         let (drive, shutdown) = watch.finish(outcome).expect("session");
                         assert!(shutdown.is_none(), "{shutdown:?}");
                         let _ = drive.expect("drive");

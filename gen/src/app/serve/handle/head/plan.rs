@@ -92,6 +92,19 @@ pub(in crate::app::serve::handle) fn build<M>(
             }
         })
         .collect();
+    let bindings = entries
+        .iter()
+        .zip(&params)
+        .enumerate()
+        .map(|(index, (item, param))| {
+            let query = item.entry.request.query;
+            quote! {
+                impl #decls #ns_core::route::field::query::Plan<#index> for #policy #args {
+                    type Request = #param;
+                    const QUERY: ::core::primitive::bool = #query;
+                }
+            }
+        });
     let variants: Vec<_> = entries.iter().map(|item| &item.prepared).collect();
     let matcher = spec
         .route_plan
@@ -116,7 +129,7 @@ pub(in crate::app::serve::handle) fn build<M>(
     });
     let names = Names {
         prepared_ident: prepared,
-        head_plan_ident: policy,
+        head_plan_ident: policy.clone(),
         head_plan: policy_t,
         head_route_ident: choice,
         head_selection_ident: select,
@@ -174,6 +187,7 @@ pub(in crate::app::serve::handle) fn build<M>(
 
         quote! {
             #path_ty
+            #(#bindings)*
             enum #route #decls {
                 #( #variants )*
             }

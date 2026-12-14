@@ -4,7 +4,7 @@ use crate::{
         handle::{
             self,
             task::{
-                h2::{Input, request::response_storage, select, streams},
+                h2::{Input, request::response_storage, streams},
                 handler,
             },
         },
@@ -29,7 +29,7 @@ pub(super) fn task_events(
     let core = &paths.core;
     let phase = &def.phase;
     let lanes = super::lanes(h2);
-    let [value, data, boundary] = names.idents(["__value", "__data", "__boundary"]);
+    let [data, boundary] = names.idents(["__data", "__boundary"]);
     let input = quote!(#current.row);
     let ledger = quote!(#current.ledger);
     let conn = quote!(#current.native);
@@ -40,10 +40,10 @@ pub(super) fn task_events(
     let incoming = quote!(<Self::Incoming<#origin> as #h2::server::task::run::Incoming<'d>>);
     let mut arms = TokenStream::new();
     let mut outputs = quote!(#phase::Status(_) | #phase::Head(_) | #phase::Body(..));
-    if def.end {
+    if context.plan.tasks.bodies {
         outputs.extend(quote!(| #phase::End));
     }
-    if def.task {
+    if context.plan.tasks.streams {
         outputs.extend(quote!(| #phase::Task));
     }
     for plan in &def.routes {
@@ -51,18 +51,20 @@ pub(super) fn task_events(
         if let Some((fixed, ..)) = &plan.fixed {
             outputs.extend(quote!(| #phase::#fixed(..)));
         }
-        let route = (&plan.open, &plan.done, &plan.head, &plan.codec, true);
+        let route = (&plan.row, &plan.codec, true);
         let guarded = plan
             .guard
             .iter()
-            .map(|guard| (&guard.open, &guard.done, &guard.head, &plan.buffer, false));
-        for (open, done, head, codec, admitted) in iter::once(route).chain(guarded) {
-            let project = select(phase, open, &value);
-            let Some(done) = done else {
+            .map(|guard| (&guard.row, &plan.buffer, false));
+        for (row, codec, admitted) in iter::once(route).chain(guarded) {
+            let open = &row.open;
+            let head = &row.head;
+            let index = row.case;
+            let Some(done) = &row.done else {
                 arms.extend(quote! {
                     #phase::#open(_) => {
-                        #h2::server::response::opening::Duplex::<#head,#h2::conn::event::Buf<'d>>::receive::<_,_,_,_,#count>(
-                            #input, #project, #data, #boundary, #conn, #turn.owner, #turn.mode,
+                        #h2::server::response::opening::Duplex::<#head,#h2::conn::event::Buf<'d>>::receive::<_,_,_,_,#count,#index>(
+                            #input, #data, #boundary, #conn, #turn.owner, #turn.mode,
                         );
                     }
                 });
@@ -85,8 +87,8 @@ pub(super) fn task_events(
                 arms.extend(quote! {
                     #phase::#open(_) => {
                         #streams
-                        return #storage.consume::<_, #schema, _, _, _, _, _, #quota, #count>(
-                            #current, (#project, #project), #phase::#done, #data, #boundary, #handler,
+                        return #storage.consume::<_, #schema, _, _, _, _, _, #quota, #count, #index>(
+                            #current, #data, #boundary, #handler,
                         );
                     }
                     #phase::#done(_) => {
@@ -107,8 +109,8 @@ pub(super) fn task_events(
             };
             arms.extend(quote! {
                 #phase::#open(_) => {
-                    #incoming::receive::<_, _, #codec, #head, #lanes, true, #count, #admitted>(
-                        #current, #project, #project, #phase::#done, #data, #boundary,
+                    #incoming::receive::<_, _, #codec, #head, _, #lanes, true, #count, #index>(
+                        #current, #data, #boundary,
                     );
                 }
                 #phase::#done(_) => { #finished }
@@ -154,11 +156,11 @@ pub(super) fn task_response(
     let lanes = super::lanes(h2);
     let [row, this, storage, origin] = names.idents(["__input", "this", "__storage", "__Origin"]);
     let [conn, value, vacant, id] = names.idents(["__connection", "__value", "__vacant", "__id"]);
-    let duplex = context.plan.duplex.ty(paths, true);
+    let duplex = &context.sessions.mux.ty;
     let [f_state, f_tasks] = ["state", "tasks"].map(local);
     let quotas = super::quotas(context.plan.quotas.len(), &this);
     let scope = quote!(#fiber::task::Slot(#this.#f_tasks.reborrow()));
-    let (out_p, out_e) = if def.end || !context.exec.fibers().is_empty() {
+    let (out_p, out_e) = if !context.exec.queued.is_empty() {
         (
             quote!(let #this=#router.core.as_mut().project();),
             quote!(::core::ops::ControlFlow::Continue((#scope, #quotas, &mut *#router.registry, &mut *#router.index))),
@@ -178,19 +180,20 @@ pub(super) fn task_response(
         }
     };
     let mut arms = TokenStream::new();
-    for (case, plan) in def.routes.iter().enumerate() {
+    for plan in &def.routes {
+        let case = plan.row.case;
         let item = plan.item;
         let schema = &item.schema;
-        let open = &plan.open;
+        let open = &plan.row.open;
         let route = &item.entry.route;
         if let Some(guard) = &plan.guard {
-            let open = &guard.open;
-            let done = guard.done.iter();
+            let open = &guard.row.open;
+            let done = guard.row.done.iter();
             arms.extend(quote!(#phase::#open(_) #(| #phase::#done(_))* => { #idle }));
         }
         match &item.mode {
             serve::Mode::Sync | serve::Mode::Stream { .. } => {
-                let Some(done) = &plan.done else {
+                let Some(done) = &plan.row.done else {
                     unreachable!("ready")
                 };
                 let source =
@@ -211,7 +214,7 @@ pub(super) fn task_response(
                 });
             }
             serve::Mode::Fiber { .. } => {
-                let Some(done) = &plan.done else {
+                let Some(done) = &plan.row.done else {
                     unreachable!("build")
                 };
                 arms.extend(quote!(#phase::#open(_) | #phase::#done(_) => { #idle }));
@@ -231,7 +234,7 @@ pub(super) fn task_response(
             }
             serve::Mode::Duplex { family } => {
                 let family = family.index();
-                let head = &plan.head;
+                let head = &plan.row.head;
                 let opening = quote!(#h2::server::response::opening::Duplex::<#head, #h2::conn::event::Buf<'d>>);
                 let code = quote!(#core::http::payload::response::status::Code);
                 if item.entry.mode.is_upgrade() {
@@ -271,7 +274,7 @@ pub(super) fn task_response(
             }
         });
     }
-    if def.task {
+    if context.plan.tasks.streams {
         arms.extend(quote! {
             #phase::Task => {
                 let #this = #router.core.as_mut().project();
@@ -281,7 +284,7 @@ pub(super) fn task_response(
             }
         });
     }
-    if def.end {
+    if context.plan.tasks.bodies {
         arms.extend(quote! {
             #phase::End => #output::<'_, 'd, _, #lanes, #stage::Occupied, false, true>::end(
                 #row, #conn.egress(), #turn.owner, #turn.mode, #turn.report,

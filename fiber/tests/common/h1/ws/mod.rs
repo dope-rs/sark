@@ -8,10 +8,7 @@ use std::{convert::Infallible, fmt, io, time::Duration};
 use dope::{
     core::{
         BranchError, Errno,
-        driver::{
-            route::{KeyTag, table::conn},
-            settings::errors,
-        },
+        driver::{route::table::conn, settings::errors},
         executor::session::{self, OBSERVE},
         io::socket::{self, Listener, option},
     },
@@ -21,7 +18,6 @@ use dope::{
             listener::{Domain, ExecutionError, Watch, config},
             wire,
         },
-        timing::interval::Interval,
     },
     net::{link::egress, tcp},
     runtime::{
@@ -38,7 +34,7 @@ use sark_core::life::{self, audit, mode};
 use sark_fiber::Config;
 use sark_h1::server::{
     listener::{self, bind},
-    run::{Root, prepare},
+    run::prepare,
 };
 use sark_ws::{
     frame,
@@ -211,10 +207,7 @@ impl Plan {
                 let listener = prepared
                     .build(app, handle, session.driver(), domains)
                     .map_err(Start::Create)?;
-                let date =
-                    Interval::<KeyTag<1>>::every_second(session.driver()).map_err(Start::Create)?;
-                let root = Root::new(listener, &clock, date);
-                let done = OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
+                let done = OBSERVE.run(session, listener, (), |app| app.drive_until((), wait));
                 let (drive, shutdown) = watcher.finish(done).map_err(Start::Session)?;
                 assert!(shutdown.is_none(), "{shutdown:?}");
                 drive.map_err(Start::Drive)

@@ -77,8 +77,6 @@ impl Handler {
             args::Args::Target(target) => (None, Some(target)),
         };
         let body = Body::take(&mut fun.sig.generics)?;
-        let marker = names::marker(&fun.sig.ident);
-        let vis = fun.vis.clone();
         let mode = match (entry, fun.sig.asyncness.as_ref()) {
             (Entry::Handler, None) => Mode::Native,
             (Entry::Handler, Some(_)) => Mode::Task,
@@ -96,35 +94,16 @@ impl Handler {
                 "body type parameters require a synchronous handler",
             ));
         }
-        if target.is_some() && !matches!(mode, Mode::Task) {
+        if target.is_some() && matches!(mode, Mode::Duplex) {
             return Err(syn::Error::new_spanned(
                 &fun.sig,
-                "impl target requires an async handler",
+                "duplex does not accept an impl target",
             ));
         }
-        let attrs = if target.is_some() {
-            if let Some(attr) = fun.attrs.iter().find(|attr| {
-                [
-                    "gzip",
-                    "max_body",
-                    "skip",
-                    "status",
-                    "header",
-                    "header_static",
-                ]
-                .iter()
-                .any(|name| attr.path().is_ident(name))
-            }) {
-                return Err(syn::Error::new_spanned(
-                    attr,
-                    "impl target cannot redefine route metadata",
-                ));
-            }
-            None
-        } else {
-            Some(configs::Attrs::take(&mut fun.attrs)?)
-        };
-        if attrs.as_ref().is_some_and(|attrs| attrs.required_gzip) {
+        let count = fun.attrs.len();
+        let attrs = configs::Attrs::take(&mut fun.attrs)?;
+        let inherit = target.is_some() && matches!(mode, Mode::Task) && fun.attrs.len() == count;
+        if attrs.required_gzip {
             if !matches!(mode, Mode::Native) {
                 return Err(syn::Error::new_spanned(
                     &fun.sig,
@@ -194,7 +173,8 @@ impl Handler {
                 None => syn::Error::new_spanned(&fun.sig.ident, message),
             });
         }
-        if Generics::bind_driver(&mut fun.sig.generics).is_some() && !matches!(mode, Mode::Task) {
+        let bound = Generics::bind_driver(&mut fun.sig.generics);
+        if bound.is_some() && !matches!(mode, Mode::Task) {
             return Err(syn::Error::new_spanned(
                 &fun.sig.generics,
                 "driver placeholders in state bounds require an async handler",
@@ -227,7 +207,7 @@ impl Handler {
             Vec::new()
         };
         let regions = Lifetimes::new(&state).named();
-        generics.include(regions.iter().cloned());
+        generics.include(regions.iter().cloned().chain(bound));
         generics.reserve().visit_signature(&fun.sig);
         for arg in input.typed.iter().flatten() {
             generics.reserve().visit_pat_type(arg);
@@ -249,32 +229,30 @@ impl Handler {
         let params = &generics.parameters;
         let bounds = &generics.predicates;
         let state_ty = input.state_param();
-        let success = if target.is_none() {
-            headers::success(paths, &marker, &mut fun.attrs, &generics)?
-        } else {
-            None
+        let (name, item) = match target {
+            Some(target) => (quote::quote!(#target), TokenStream::new()),
+            None => {
+                let marker = names::marker(&fun.sig.ident);
+                let callable = &fun.sig.ident;
+                let vis = &fun.vis;
+                let item = quote::quote! {
+                    #vis struct #marker {}
+                    #vis use self::#marker as #callable;
+                };
+                (quote::quote!(#marker), item)
+            }
         };
-        let metadata = attrs.map(|attrs| {
+        let success = headers::success(paths, &name, &mut fun.attrs, &generics)?;
+        let metadata = (!inherit || success.is_some()).then(|| {
             configs::build(
                 paths,
-                &marker,
+                &name,
                 &TokenStream::new(),
                 matches!(mode, Mode::Native).then_some(&output),
                 retained.is_some(),
                 &attrs,
             )
         });
-        let callable = fun.sig.ident.clone();
-        let item = target.is_none().then(|| {
-            quote::quote! {
-                #vis struct #marker {}
-                #vis use self::#marker as #callable;
-            }
-        });
-        let name = match target {
-            Some(target) => quote::quote!(#target),
-            None => quote::quote!(#marker),
-        };
         let route = if matches!(mode, Mode::Duplex) {
             TokenStream::new()
         } else {
@@ -287,7 +265,7 @@ impl Handler {
             } else {
                 quote::quote!(<#(#lts,)* #(#params,)* #state_ty>)
             };
-            let driver = regions
+            let driver = lts
                 .iter()
                 .find(|lifetime| matches!(mode, Mode::Task) && lifetime.ident.unraw() == "d")
                 .unwrap_or(&out_d);

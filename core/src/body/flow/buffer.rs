@@ -15,6 +15,17 @@ use segments::assembly::{self, total};
 
 type Selection<O, R, E> = Result<ControlFlow<O, R>, E>;
 
+fn decimal<const WHOLE: bool>(fields: &mut [AsciiU64], bytes: &[u8]) {
+    for field in fields {
+        let text = text::Ascii::new(bytes);
+        field.value = if WHOLE {
+            text.parse_u64()
+        } else {
+            text.extend_u64(field.value)
+        };
+    }
+}
+
 pub trait Buffer<'d>: Seal + Sized {
     type Storage<I: Copy, R: Copy>: Default;
     type Closed<I: Copy, R: Copy>: From<Self::Storage<I, R>>;
@@ -51,10 +62,13 @@ pub trait Buffer<'d>: Seal + Sized {
     ) -> credit::Amount {
         credit::Amount::default()
     }
+    fn whole(bytes: &[u8]) -> Self::Scan {
+        let mut scan = Self::Scan::default();
+        decimal::<true>(scan.as_mut(), bytes);
+        scan
+    }
     fn scan(scan: &mut Self::Scan, bytes: &[u8]) {
-        for scan in scan.as_mut() {
-            scan.value = text::Ascii::new(bytes).extend_u64(scan.value);
-        }
+        decimal::<false>(scan.as_mut(), bytes);
     }
     fn push(
         source: &mut Self::Storage<(), ()>,

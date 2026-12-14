@@ -7,7 +7,7 @@ use crate::{
         response::encode,
         task::{
             Connection, WORK_LANES, identify,
-            input::{finish, reject, write},
+            input::{reject, write},
             registry, response, run,
             works::{self, queued_flow},
         },
@@ -31,7 +31,7 @@ use sark_core::{
     },
     request::Id,
 };
-use std::{convert::Infallible, ops::ControlFlow, task::Poll};
+use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, task::Poll};
 
 pub trait Terminal<'d, Route, Reply, Flat: Storage, const METHOD: u8>
 where
@@ -66,10 +66,11 @@ where
         let owner = turn.owner;
         let key = incoming.key();
         let call = identify(owner, key);
-        let mut output = response::Output::empty(incoming, life::Outcome::Completed);
+        let mut place = MaybeUninit::uninit();
+        let mut output = response::Output::empty(&mut place, incoming, life::Outcome::Completed);
         let code = 'unwritten: {
             let (writer, code) = 'unprepared: {
-                let encoder = encode::Encoder::<_, X::Mode, _, X::Conn, Route, false, METHOD>::new(
+                let encoder = encode::Encoder::<X, _, Route, false, METHOD>::new(
                     (carrier.egress(), key),
                     output.head(),
                     Some(head.id),
@@ -88,17 +89,27 @@ where
                         break 'unwritten run::failure(turn, call, error);
                     }
                 };
-                let Some(receipt) = receipt else {
-                    return finish::complete::<ID, _, _, _, N, Stage>(
-                        output, ready, binding, quota, turn,
-                    );
+                let (writer, progress, end) = if let Some(receipt) = receipt {
+                    let mut record = Self::record::<R>(receipt);
+                    if Stage::FRESH {
+                        record.target().report.finish();
+                    }
+                    let source = (record.idle(), binding, Quota::new(quota));
+                    let (writer, progress) = ready.commit();
+                    (writer, progress, ControlFlow::Continue(source))
+                } else {
+                    let (writer, progress) = ready.commit();
+                    if let Err(ref error) = progress {
+                        drop(output);
+                        break 'unprepared (writer, run::failure(turn, call, error));
+                    }
+                    run::release(binding, quota);
+                    (
+                        writer,
+                        progress,
+                        ControlFlow::Break(life::Outcome::Completed),
+                    )
                 };
-                let mut record = Self::record::<R>(receipt);
-                if Stage::FRESH {
-                    record.target().report.finish();
-                }
-                let source = (record.idle(), binding, Quota::new(quota));
-                let (writer, progress) = ready.commit();
                 return write::head::<
                     _,
                     event::Retirement,
@@ -110,13 +121,7 @@ where
                     Stage,
                     false,
                     true,
-                >(
-                    output,
-                    writer,
-                    progress,
-                    turn.exchange(call),
-                    ControlFlow::Continue(source),
-                );
+                >(output, writer, progress, turn.exchange(call), end);
             };
             run::release(binding, quota);
             if let Some(retired) = writer.reset::<event::Retirement>(code) {

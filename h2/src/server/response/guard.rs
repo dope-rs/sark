@@ -4,7 +4,7 @@ use crate::{
     server::{
         Buffered, Connection, ParsedHead, RequestHead, Vacant,
         lane::Plan,
-        response::opening::Duplex,
+        response::opening::{Duplex, Opening},
         task::{input::guard::check, run},
     },
 };
@@ -33,17 +33,17 @@ where
     Q::Head: request::Read<Q>,
     O: credit::Origin,
 {
-    pub fn open<G, S, X>(
+    pub fn open<G, S, X, const CASE: usize>(
         self,
         method: &Method,
         app: &S,
-        next: impl FnOnce(credit::Loan<Buffered<'d, RequestHead<Q>, Q::Body>, O>) -> I,
         ledger: &mut credit::Ledger<'_, O>,
         carrier: &mut Connection<'d, X::Fields>,
         turn: &mut run::Turn<'_, '_, 'd, X>,
     ) -> ControlFlow<ErrorCode>
     where
         G: Guard<S>,
+        I: Opening<CASE, credit::Loan<Buffered<'d, RequestHead<Q>, Q::Body>, O>>,
         X: Plan<'d, Evidence = event::Retirement>,
     {
         let ((), head, body) = self.input.into_parts();
@@ -59,22 +59,21 @@ where
             Ok(allowed) => allowed,
             Err(control) => return control,
         };
-        row.insert(next(body.product((), head)));
+        row.insert(I::from_open(body.product((), head)));
         ControlFlow::Continue(())
     }
 }
 
 impl<'d, I, Q: Schema> Selection<'_, I, Duplex<ParsedHead<Q>, event::Buf<'d>>> {
-    pub fn duplex<G, S, X>(
+    pub fn duplex<G, S, X, const CASE: usize>(
         self,
         method: &Method,
         app: &S,
-        next: impl FnOnce(Duplex<RequestHead<Q>, event::Buf<'d>>) -> I,
         carrier: &mut Connection<'d, X::Fields>,
         turn: &mut run::Turn<'_, '_, 'd, X>,
     ) -> ControlFlow<ErrorCode>
     where
-        I: run::Incoming<'d>,
+        I: run::Incoming<'d> + Opening<CASE, Duplex<RequestHead<Q>, event::Buf<'d>>>,
         Q::Head: request::Read<Q>,
         G: Guard<S>,
         X: Plan<'d, Evidence = event::Retirement>,
@@ -87,7 +86,7 @@ impl<'d, I, Q: Schema> Selection<'_, I, Duplex<ParsedHead<Q>, event::Buf<'d>>> {
             Err(control) => return control,
         };
         let key = row.key();
-        row.insert(next(Duplex {
+        row.insert(I::from_open(Duplex {
             head,
             nonempty_content_length: input.nonempty_content_length,
             body,

@@ -9,7 +9,7 @@ use std::{array, convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 use dope_quic::{
     conn::stream::resident,
     stream::{
-        Charge, release,
+        release,
         send::{self, admit},
     },
 };
@@ -19,19 +19,16 @@ use o3::{
     depot::{heap::packed, queue::group},
     mem::{Rejected, slot},
 };
-use sark_core::http::{
-    field::metadata::{block, section::rules},
-    payload::response::dispatch::chunk::Chunk,
-};
-use sark_core::{manifold::stream::Boundary, route::fault::Full};
+use sark_core::http::field::metadata::{block, section::rules};
+use sark_core::route::fault::Full;
 
 use crate::{
     conn::{
         self, Refusal,
         io::{
-            Heads, Prepared,
-            replies::{Frame, Pending, Reply},
-            write::{Batch, Entry, Queues, Stage, budget::WriteClass, plan::Plan},
+            Heads,
+            replies::{Pending, Reply},
+            write::{Queues, Stage, budget::WriteClass},
         },
         output,
     },
@@ -99,14 +96,18 @@ pub(in crate::conn::io) fn append<
     const CRITICAL: bool,
 >(
     queues: &mut Queues<'d>,
-    batch: Batch<T, K, CRITICAL>,
+    heads: Heads<T, K>,
     tails: [[T; R]; K],
+    regular: Result<output::WriteCharge, output::Overflow>,
+    critical: output::WriteCharge,
     section: S,
 ) -> Append<M::Projection, T, K, R, S::Cancelled> {
-    let (heads, regular, critical) = batch.into_parts();
     let entries = (heads, tails);
     let lane = WriteClass::Regular.lane();
-    let added = const { Batch::<T, K, CRITICAL>::regular_len::<R>() };
+    let added = const {
+        assert!(K > 0 && (!CRITICAL || R == 0));
+        K * (R + 1) - CRITICAL as usize
+    };
     let count = if added != 0 {
         let queued = queues.writes.lane_len(lane);
         let limit = queues.regular_write_limit;
@@ -207,15 +208,15 @@ pub(in crate::conn::io) fn append<
             };
             let identity = target.identity();
             runs = loop {
-                let write = value.into_write(identity);
+                let (place, lent) = seat.vacant();
+                let write = place.insert(value.into_write(identity));
                 if !critical && let [total] = retained {
                     let charge = write.content.retained();
                     total.logical += charge.logical;
                     total.resident += charge.resident;
                     total.owners += charge.owners;
                 }
-                let (place, lent) = seat.vacant();
-                (value, seat) = match lent.insert(place.insert(write)).next() {
+                (value, seat) = match lent.insert(write).next() {
                     ControlFlow::Continue(cell) => cell,
                     ControlFlow::Break(runs) => break runs,
                 };
@@ -228,130 +229,6 @@ pub(in crate::conn::io) fn append<
         live.publish();
     }
     Ok(retained)
-}
-
-pub(crate) fn defer<'s, 'd, I>(
-    prepared: slot::Occupied<'_, Prepared<'_, 'd>>,
-    output: slot::Vacant<'s, Pending<'d, I>>,
-    initial: I,
-    body: Option<impl Frame<'d>>,
-    boundary: Boundary,
-) -> Result<slot::Occupied<'s, Pending<'d, I>>, conn::Error> {
-    let body = match body.map(Frame::admit).transpose() {
-        Ok(body) => body,
-        Err((error, _)) => {
-            prepared.into_inner().discard();
-            return Err(conn::Error::Reply(error));
-        }
-    };
-    let (prepared, charge, _) = stage::<false>(prepared, body.as_ref().map(|body| body.0))?;
-    defer_staged(
-        prepared,
-        charge,
-        output,
-        initial,
-        body.map(|stage| stage.1),
-        [boundary; 2],
-    )
-}
-
-#[must_use = "defer the staged response"]
-pub(crate) struct Resident<'p, 'a, 'd> {
-    prepared: slot::Occupied<'p, Prepared<'a, 'd>>,
-    charge: output::WriteCharge,
-    body: Option<Plan<Chunk<'d>>>,
-}
-
-pub(crate) fn resident<'p, 'a, 'd>(
-    prepared: slot::Occupied<'p, Prepared<'a, 'd>>,
-    plan: Plan<Chunk<'d>>,
-    limit: &send::Limit,
-) -> Result<(Resident<'p, 'a, 'd>, Option<Chunk<'d>>), conn::Error> {
-    let charge = plan.charge();
-    let fits = limit.fits(Charge {
-        wire_bytes: charge.wire_bytes,
-        resident_bytes: charge.resident_bytes,
-        segments: 2,
-    });
-    let (prepared, charge, trailing) = stage::<true>(prepared, fits.then_some(charge))?;
-    let (body, source) = if trailing {
-        (Some(plan), None)
-    } else {
-        (None, Some(plan.into_payload()))
-    };
-    Ok((
-        Resident {
-            prepared,
-            charge,
-            body,
-        },
-        source,
-    ))
-}
-
-impl<'d> Resident<'_, '_, 'd> {
-    pub(crate) fn defer<'s, I>(
-        self,
-        output: slot::Vacant<'s, Pending<'d, I>>,
-        initial: I,
-    ) -> Result<slot::Occupied<'s, Pending<'d, I>>, conn::Error> {
-        defer_staged(
-            self.prepared,
-            self.charge,
-            output,
-            initial,
-            self.body.map(Plan::into_content),
-            [Boundary::More, Boundary::End],
-        )
-    }
-}
-
-fn stage<'p, 'a, 'd, const FALLBACK: bool>(
-    prepared: slot::Occupied<'p, Prepared<'a, 'd>>,
-    body: Option<output::WriteCharge>,
-) -> Result<
-    (
-        slot::Occupied<'p, Prepared<'a, 'd>>,
-        output::WriteCharge,
-        bool,
-    ),
-    conn::Error,
-> {
-    match prepared.stage::<FALLBACK>(body) {
-        Ok((charge, trailing)) => Ok((prepared, charge, trailing)),
-        Err(error) => {
-            prepared.into_inner().discard();
-            Err(error)
-        }
-    }
-}
-
-fn defer_staged<'s, 'd, I>(
-    mut prepared: slot::Occupied<'_, Prepared<'_, 'd>>,
-    charge: output::WriteCharge,
-    output: slot::Vacant<'s, Pending<'d, I>>,
-    initial: I,
-    body: Option<impl Into<output::Content<'d>>>,
-    [head_end, body_end]: [Boundary; 2],
-) -> Result<slot::Occupied<'s, Pending<'d, I>>, conn::Error> {
-    if let Err(error) = prepared.get_mut().stage_qpack() {
-        prepared.into_inner().discard();
-        return Err(error);
-    }
-    let fields = prepared.into_inner().fields;
-    let trailing = body.map(|body| Entry::new(body.into(), body_end));
-    let boundary = if trailing.is_some() {
-        Boundary::More
-    } else {
-        head_end
-    };
-    Ok(output.insert(Pending {
-        initial,
-        fields: Entry::new(fields.content, boundary),
-        trailing,
-        charge,
-        section: fields.qpack.apply::<false>().1,
-    }))
 }
 
 pub(crate) fn send<'s, 'd, M: release::Mode, I>(
@@ -371,14 +248,17 @@ pub(crate) fn send<'s, 'd, M: release::Mode, I>(
         .section
         .as_ref()
         .map(|token| (&mut conn.qpack.qpack_encoder, token));
-    let batch = Batch::regular([(target, &mut owner.fields)], Ok(owner.charge));
+    let heads = [(target, &mut owner.fields)];
+    let charge = Ok(owner.charge);
+    let zero = output::WriteCharge::default();
     let queues = &mut conn.queues;
     let attempt = match &mut owner.trailing {
-        None => {
-            append::<M, _, _, 1, 0, false>(queues, batch, [[]], section).map_err(Rejected::discard)
-        }
-        Some(trailing) => append::<M, _, _, 1, 1, false>(queues, batch, [[trailing]], section)
+        None => append::<M, _, _, 1, 0, false>(queues, heads, [[]], charge, zero, section)
             .map_err(Rejected::discard),
+        Some(trailing) => {
+            append::<M, _, _, 1, 1, false>(queues, heads, [[trailing]], charge, zero, section)
+                .map_err(Rejected::discard)
+        }
     };
     match attempt {
         Ok(retained) => Ok(Admission::Written(&mut owner.initial, retained)),

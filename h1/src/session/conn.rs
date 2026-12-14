@@ -178,7 +178,7 @@ where
                 if self.response.reason.is_some() || self.can_resume() {
                     let mode = switch::Mode::Http;
                     let sent = self.sent(mode);
-                    worker.send::<true, _, _>(self, id, ctx, driver, mode, sent)
+                    worker.send::<true, _, _>(self, (id, now), ctx, driver, mode, sent)
                 } else {
                     let _ =
                         worker.poll::<true, _, _>(&mut self.response, ctx, driver, Polling::Ready);
@@ -439,7 +439,9 @@ impl<'d, R: Request, A: output::Activity, S, T: Engine<'d>> Conn<'d, R, A, S, T>
         let now = worker.life.begin(driver.driver_ref().clock().now());
         let (result, progress) = 'read: {
             let (error, cause) = match mode {
-                switch::Mode::Http => break 'read worker.run(self, id, ctx, fresh, driver, tail),
+                switch::Mode::Http => {
+                    break 'read worker.run(self, (id, now), ctx, fresh, driver, tail);
+                }
                 switch::Mode::Switching(kind) => {
                     match pump::Operation::Switch(kind).write(&mut self.recv, fresh) {
                         Ok(()) => break 'read (Run::Continue, Default::default()),

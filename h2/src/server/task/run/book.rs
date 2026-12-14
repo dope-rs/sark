@@ -4,7 +4,7 @@ use crate::{
     server::{
         lane::Plan,
         response::{self, status},
-        task::{Connection, WORK_LANES, identify, response::Deadline, timers::Due, works::Router},
+        task::{Connection, WORK_LANES, identify, works::Router},
     },
 };
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
@@ -13,12 +13,10 @@ use sark_core::{
     http::{field::metadata::section::rules, owner::cause, payload::response::status::Code},
     life::{self, Mode, exchange, session::report::Close},
     manifold::{
-        deadline::{self, control},
-        schedule::{Records, Runtime},
+        schedule::{Records, Runtime, Wake},
         stream::Boundary,
     },
 };
-use std::pin::Pin;
 
 pub struct Book<'a, I, O: credit::Origin, const N: usize> {
     pub(in crate::server) requests: &'a mut Runtime<crate::Key, I, DataBlock, N>,
@@ -26,6 +24,23 @@ pub struct Book<'a, I, O: credit::Origin, const N: usize> {
 }
 
 impl<I, O: credit::Origin, const N: usize> Book<'_, I, O, N> {
+    pub(in crate::server) fn flow_wakes<'d, F: rules::Policy, E: event::Evidence>(
+        &mut self,
+        native: &mut Connection<'d, F, E>,
+    ) {
+        while let Some(wake) = native.poll_wake() {
+            self.requests.wake(wake);
+        }
+    }
+
+    pub fn wake_egress(&mut self) {
+        self.requests.wake_egress();
+    }
+
+    pub fn wake(&mut self, wake: Wake<crate::Key>) -> usize {
+        self.requests.wake(wake)
+    }
+
     pub(in crate::server) fn settled(&self, count: usize, close: Option<&mut Close>) {
         if let Some(report) = close {
             report.exchanges += count as u32;
@@ -114,71 +129,6 @@ impl<I, O: credit::Origin> Book<'_, I, O, WORK_LANES> {
             turn.mode,
         ) {
             self.rejected(conn, router, key, code, turn);
-        }
-    }
-
-    pub fn expire<'d, ID, R, M, S, F>(
-        &mut self,
-        router: Pin<&mut R>,
-        tasks: &mut R::Registry,
-        conn: conn::Id<'d, ID>,
-        index: &mut R::Index,
-        carrier: &mut Connection<'d, F>,
-        mode: &mut control::Project<'_, 'd, M, S, crate::Key>,
-    ) -> Deadline
-    where
-        ID: Identity + 'd,
-        I: super::Reset<'d, O>,
-        R: super::Worker<'d, ID, Incoming<O> = I>,
-        M: Mode<conn::Id<'d, ID>, crate::Key>,
-        S: control::State<'d, crate::Key, Due: Into<Due>>,
-        F: rules::Policy,
-    {
-        let due = match mode.poll_expiry() {
-            deadline::Poll::Idle => return Deadline::Ready,
-            deadline::Poll::Renewed => return Deadline::Wake,
-            deadline::Poll::Expired(due) => due,
-        };
-        match due.into() {
-            Due::Exchange { key, phase } => {
-                let xchg = identify(conn, key);
-                let mut expiry = None;
-                if let Some(task) = R::take_task(tasks, index, key) {
-                    expiry = Some(xchg.begin_expiry(mode, phase));
-                    R::cancel(router, task, xchg, mode);
-                }
-                match self.requests.occupied(key) {
-                    Some(entry) => {
-                        if expiry.is_none() {
-                            expiry = Some(xchg.begin_expiry(mode, phase));
-                        }
-                        response::entry::<_, _, _, _, O, WORK_LANES, true, false>(
-                            entry,
-                            &mut self.body_credit,
-                            carrier,
-                            conn,
-                            key,
-                            mode,
-                            numbers::ErrorCode::Cancel,
-                        );
-                    }
-                    None => {
-                        let done = if expiry.is_some() {
-                            carrier.egress().retire(key, numbers::ErrorCode::Cancel)
-                        } else {
-                            carrier.ingress().cancel(key, numbers::ErrorCode::Cancel)
-                        };
-                        if let Some(write) = done {
-                            write.release(mode, conn, cause::Staging::Reset);
-                        }
-                    }
-                }
-                if let Some(expiry) = expiry {
-                    expiry.finish(mode.mode);
-                }
-                Deadline::Expired
-            }
-            Due::Critical => Deadline::Critical,
         }
     }
 

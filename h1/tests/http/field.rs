@@ -129,12 +129,12 @@ fn validates_second_host() {
             &mut (),
         );
         match result {
-            Ok(None) => assert_eq!(expected, None),
-            Err(Error::Field {
+            Err(None) => assert_eq!(expected, None),
+            Err(Some(Error::Field {
                 start,
                 available: len,
                 cause: Host(error),
-            }) => assert_eq!(
+            })) => assert_eq!(
                 (start, len, Some(error)),
                 (first.len(), tail.len(), expected)
             ),

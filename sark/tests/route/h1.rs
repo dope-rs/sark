@@ -14,7 +14,7 @@ use sark::core::body::admit::{Length, Plan, Retention};
 
 #[test]
 fn retained_metadata() {
-    use sark::core::request::{Read, binding::Parsed};
+    use sark::core::request::{Read, Wire};
 
     let wire = b"POST http://origin.example/echo/item-42?q=1 HTTP/1.1\r\nHost: ignored.example\r\nContent-Length: 13\r\n\r\nborrowed-body";
     let payload = b"borrowed-body";
@@ -46,9 +46,8 @@ fn retained_metadata() {
             let head = owner.project(0..hlen).expect("head range");
             let matched = path.get(head.as_ref()).expect("request path");
             let capture = route::PathCapture::new(matched, 6..13).expect("item capture");
-            let parsed =
-                Parsed::<_, ParamReq<'static>>::try_bind(head, layout, [capture].into(), ())
-                    .expect("request layout");
+            let parsed = Wire::try_bind::<ParamReq<'static>, _>(head, layout, [capture].into(), ())
+                .expect("request layout");
             let body = track
                 .try_body(
                     segments::raw::Data::new(Shared::<resident::State<'_>>::from(tail))

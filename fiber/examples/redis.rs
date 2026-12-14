@@ -15,7 +15,6 @@ pub mod store;
 
 const MAX_CONNECTIONS: usize = 1024;
 const HTTP_LISTENER_ID: u8 = 0;
-const DATE_UPDATER_ID: u8 = 1;
 const REDIS_CONNECTOR_ID: u8 = 2;
 const VISIT_KEY: &[u8] = b"sark:visits";
 #[sark::response(exact)]

@@ -23,7 +23,7 @@ pub(crate) use sealed::Sealed;
 pub enum Content<'d> {
     Wire {
         prefix: Prefix,
-        payload: Option<Vec<u8>>,
+        payload: Option<Prefix>,
     },
     Data {
         length: VarInt,
@@ -52,20 +52,34 @@ pub(in crate::conn) const fn data_head(length: VarInt) -> usize {
 
 impl Content<'_> {
     pub(in crate::conn) fn charge(&self) -> WriteCharge {
+        let (head, tail, _) = self.parts::<false>();
+        head.join(tail)
+    }
+
+    pub(in crate::conn) fn parts<const SEND: bool>(&self) -> (WriteCharge, WriteCharge, usize) {
         match self {
             Self::Wire { prefix, payload } => {
-                let head = prefix.charge();
-                payload.as_ref().map_or(head, |bytes| {
-                    WriteCharge::new(
-                        head.wire_bytes + bytes.len(),
-                        head.resident_bytes + bytes.capacity(),
-                    )
-                })
+                let tail = payload
+                    .as_ref()
+                    .map_or_else(WriteCharge::default, Stage::charge);
+                (prefix.charge(), tail, usize::from(tail.wire_bytes != 0))
             }
-            Self::Data { length, payload } => WriteCharge::new(
-                data_head(*length) + length.get() as usize,
-                payload.as_ref().map_or(0, Buffer::resident),
-            ),
+            Self::Data { length, payload } => {
+                let len = length.get() as usize;
+                let (held, segments) = match payload {
+                    Some(Buffer::Retained(data)) if SEND => {
+                        let (resident, count, _) = data.measure::<true>();
+                        (resident, count.get() as usize)
+                    }
+                    Some(bytes) => (bytes.resident(), usize::from(len != 0)),
+                    None => (0, 0),
+                };
+                (
+                    WriteCharge::new(data_head(*length), 0),
+                    WriteCharge::new(len, held),
+                    segments,
+                )
+            }
         }
     }
 
@@ -81,14 +95,13 @@ impl Content<'_> {
     }
 }
 
-pub(in crate::conn) fn wire_retained(prefix: &Prefix, payload: Option<&Vec<u8>>) -> hold::Charge {
-    let head = match prefix {
+fn wire_retained(prefix: &Prefix, payload: Option<&Prefix>) -> hold::Charge {
+    let retained = |part: &Prefix| match part {
         Prefix::Inline(_) => hold::Charge::default(),
         Prefix::Owned(bytes) => hold::Charge::from_owner(bytes.len(), bytes.capacity()),
     };
-    let tail = payload.map_or_else(hold::Charge::default, |bytes| {
-        hold::Charge::from_owner(bytes.len(), bytes.capacity())
-    });
+    let head = retained(prefix);
+    let tail = payload.map_or_else(hold::Charge::default, retained);
     hold::Charge::from_commit(
         head.logical + tail.logical,
         head.resident + tail.resident,
@@ -227,6 +240,13 @@ impl Overflow {
 }
 
 impl WriteCharge {
+    pub(in crate::conn) const fn join(self, tail: Self) -> Self {
+        Self::new(
+            self.wire_bytes + tail.wire_bytes,
+            self.resident_bytes + tail.resident_bytes,
+        )
+    }
+
     pub(crate) const fn new(wire: usize, stored: usize) -> Self {
         Self {
             wire_bytes: wire,

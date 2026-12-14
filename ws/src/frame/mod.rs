@@ -97,6 +97,43 @@ impl Header {
             10
         }
     }
+
+    fn try_write<N: buffer::raw::Length>(
+        self,
+        out: &mut write::raw::Slice<'_, impl BorrowMut<N>, N>,
+        payload: &[u8],
+    ) -> Result<(), consume::Error> {
+        self.pair(out, payload, &[])?.copy();
+        Ok(())
+    }
+
+    fn pair<'a, 'p, N: buffer::raw::Length, const K: usize>(
+        self,
+        out: &'a mut write::raw::Slice<'_, impl BorrowMut<N>, N>,
+        payload: &'p [u8],
+        key: &[u8; K],
+    ) -> Result<Pair<'p, &'a mut N>, consume::Error> {
+        let len = payload.len();
+        let first = self.first;
+        let bit = u8::from(K != 0) << 7;
+        match self.width {
+            2 => Pair::try_new(out, &[first, bit | len as u8], &[], key, payload),
+            4 => Pair::try_new(
+                out,
+                &[first, bit | 126],
+                &(len as u16).to_be_bytes(),
+                key,
+                payload,
+            ),
+            _ => Pair::try_new(
+                out,
+                &[first, bit | 127],
+                &(len as u64).to_be_bytes(),
+                key,
+                payload,
+            ),
+        }
+    }
 }
 
 const _: () = assert!(size_of::<Plan>() == 2 * size_of::<usize>());
@@ -226,12 +263,7 @@ impl Plan {
         } else {
             Header::width(data.len())
         };
-        Frame {
-            header: Header::new(opcode, true, width),
-            payload: data,
-            mask: None,
-        }
-        .try_write(&mut output)
+        Header::new(opcode, true, width).try_write(&mut output, data)
     }
 
     pub(crate) fn capacity(payload: num::NonZero<u32>) -> num::NonZero<usize> {
@@ -271,12 +303,12 @@ impl<'p> Frame<'p> {
     /// Server responses supply fixed text/binary opcodes, a two-byte close, or
     /// an admitted inbound control request. Those callers retain the opcode
     /// and control-payload proofs; every response is final and unmasked.
-    pub(crate) fn server(opcode: u8, payload: &'p [u8]) -> Self {
-        Self {
-            header: Header::new(opcode, true, Header::width(payload.len())),
-            payload,
-            mask: None,
-        }
+    pub(crate) fn try_server(
+        opcode: u8,
+        payload: &'p [u8],
+        output: &mut write::raw::Slice<'_, &mut usize>,
+    ) -> Result<(), consume::Error> {
+        Header::new(opcode, true, Header::width(payload.len())).try_write(output, payload)
     }
 
     const fn wire_len(&self) -> usize {
@@ -289,46 +321,17 @@ impl<'p> Frame<'p> {
         Ok(output.len())
     }
 
-    pub(crate) fn try_write<N: buffer::raw::Length>(
+    fn try_write<N: buffer::raw::Length>(
         self,
         output: &mut write::raw::Slice<'_, impl BorrowMut<N>, N>,
     ) -> Result<(), consume::Error> {
-        match self.mask {
-            Some(key) => {
-                let mut pair = self.pair(output, &key)?;
-                Key::new(key).copy(pair.parts());
-                pair.commit();
-            }
-            None => self.pair(output, &[])?.copy(),
-        }
+        let Some(key) = self.mask else {
+            return self.header.try_write(output, self.payload);
+        };
+        let mut pair = self.header.pair(output, self.payload, &key)?;
+        Key::new(key).copy(pair.parts());
+        pair.commit();
         Ok(())
-    }
-
-    fn pair<'a, N: buffer::raw::Length, const K: usize>(
-        self,
-        out: &'a mut write::raw::Slice<'_, impl BorrowMut<N>, N>,
-        key: &[u8; K],
-    ) -> Result<Pair<'p, &'a mut N>, consume::Error> {
-        let len = self.payload.len();
-        let first = self.header.first;
-        let bit = u8::from(K != 0) << 7;
-        match self.header.width {
-            2 => Pair::try_new(out, &[first, bit | len as u8], &[], key, self.payload),
-            4 => Pair::try_new(
-                out,
-                &[first, bit | 126],
-                &(len as u16).to_be_bytes(),
-                key,
-                self.payload,
-            ),
-            _ => Pair::try_new(
-                out,
-                &[first, bit | 127],
-                &(len as u64).to_be_bytes(),
-                key,
-                self.payload,
-            ),
-        }
     }
 
     /// Builds one exact-capacity shared owner. A masked payload is read and

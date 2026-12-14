@@ -9,7 +9,7 @@ mod lifetime;
 
 pub(crate) mod lengths;
 
-pub(crate) use generics::Generics;
+pub(crate) use generics::{Generics, Names};
 pub(crate) use imports::Imports;
 pub(super) use lifetime::Lifetimes;
 

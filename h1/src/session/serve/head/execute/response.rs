@@ -114,13 +114,14 @@ pub(super) fn immediate<
     D,
     S,
 >(
-    mut native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+    mut native: session::Native<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+    mut end: usize,
     fixed: [fixed::Body<'d>; N],
     source: S,
     scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
     message: serve::Message<conn::Id<'d, ID>, ()>,
     position: serve::Consumption<'_, '_, '_>,
-) -> session::Step<'step, 'turn, 'd>
+) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
 where
     ID: Identity,
     W: Spec + 'd,
@@ -144,18 +145,18 @@ where
         body.map(|body| body.len()),
     );
     session::retire(life, exchange, &mut turn.writer.capture, source);
-    if let Some(body) = body
-        && Sink::write_slice(&mut native.get_mut().header(), body.as_slice()).is_err()
-    {
-        let (native, done) = native.take();
-        let staged = write::Turn::stage(native, body.as_slice());
-        return done.finish(turn.complete(input, staged, life));
+    if let Some(body) = body {
+        let mut out = native.get_mut().header();
+        if Sink::write_slice(&mut out, body.as_slice()).is_err() {
+            let staged = write::Turn::stage(native, body.as_slice());
+            return session::Step::Break(turn.complete(input, staged, life));
+        }
+        end = out.len();
     }
     if discard == 0 || turn.receive.discard == 0 {
-        native.again()
+        session::Step::Continue(session::Next(session::Ready(native), end))
     } else {
-        let (native, done) = native.take();
-        done.finish(turn.finish(input, native, None))
+        session::Step::Break(turn.finish(input, native, None))
     }
 }
 

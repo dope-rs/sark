@@ -33,7 +33,7 @@ use crate::{
     server::{Place, Serve},
 };
 
-type Plan = run::Plan<KeyTag<0>, KeyTag<1>, Throughput>;
+type Plan = run::Plan<KeyTag<0>, Throughput>;
 
 /// A worker's first failure with its output error, or an output error after a clean run.
 type Worker<E = Option<io::Error>> = BranchError<E, io::Error>;

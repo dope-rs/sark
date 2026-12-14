@@ -143,73 +143,69 @@ where
         W: wire::Spec + 'w,
         X: lane::Plan<'d, Conn = Id<'d, ID>, Fields = Self::Fields, Evidence = event::Ignore>,
     {
-        let native = input.native();
-        let mut mode = Disabled(());
-        let mut turn =
-            run::Turn::<lane::Bundle<'d, ID, Disabled, X::Report, X::Fields, event::Ignore>> {
-                owner: turn.owner,
-                limits: turn.limits,
-                work: turn.work,
-                now: turn.now,
-                clock: turn.clock,
-                wake: turn.wake,
-                mode: &mut mode,
-                report: turn.report,
+        state.enter(|book| {
+            let mut direct = super::Direct {
+                router: works::Router {
+                    core: self,
+                    registry: &mut (),
+                    index: &mut (),
+                },
+                book,
+                turn: run::Turn::<
+                    lane::Bundle<'d, ID, Disabled, X::Report, X::Fields, event::Ignore>,
+                > {
+                    owner: turn.owner,
+                    limits: turn.limits,
+                    work: turn.work,
+                    now: turn.now,
+                    clock: turn.clock,
+                    wake: turn.wake,
+                    mode: &mut Disabled(()),
+                    report: turn.report,
+                },
             };
-        let mut router = works::Router {
-            core: self,
-            registry: &mut (),
-            index: &mut (),
-        };
-        if matches!(egress, schedule::Egress::Released) {
-            state.flow_wakes(native);
-            state.wake_egress();
-            if native.has_event() || native.is_blocked() {
-                router.pump::<_, _, LANES, true, false>(state, native, &mut turn);
-            } else {
-                router.pump::<_, _, LANES, false, false>(state, native, &mut turn);
-            }
-        }
-        let mut total = drain::Progress::default();
-        loop {
-            let mut events = drain::Events::new(turn.work);
-            let mut parsed = Ok(Poll::Ready(()));
-            while let Some(ready) = input.next_event(&mut parsed) {
-                let direct = super::Direct {
-                    router: &mut router,
-                    state,
-                    turn: &mut turn,
-                };
-                if <_ as events::Dispatch<'d, _>>::receive(direct, ready, &mut events)?.is_break() {
-                    state.flow_wakes(input.native());
-                    total.merge(events.finish());
-                    return Ok(total);
+            if matches!(egress, schedule::Egress::Released) {
+                let native = input.native();
+                let super::Direct { router, book, turn } = &mut direct;
+                book.flow_wakes(native);
+                book.requests.wake_egress();
+                if native.has_event() || native.is_blocked() {
+                    router.pump::<_, _, _, LANES, true, false>(book, native, turn);
+                } else {
+                    router.pump::<_, _, _, LANES, false, false>(book, native, turn);
                 }
             }
-            let parsed = match parsed {
-                Err(cause) if !cause.is_pressure() => return Err(cause.into()),
-                other => other,
-            };
-            let native = input.native();
-            let mut progress = events.finish();
-            state.flow_wakes(native);
-            if router
-                .pump::<_, _, LANES, false, false>(state, native, &mut turn)
-                .turns
-                != 0
-            {
-                progress.record();
+            let mut total = drain::Progress::default();
+            loop {
+                let mut events = drain::Events::new(direct.turn.work);
+                let mut parsed = Ok(Poll::Ready(()));
+                let intake = events::drain(&mut input, &mut events, &mut direct, &mut parsed)?;
+                let mut progress = events.finish();
+                let native = input.native();
+                let super::Direct { router, book, turn } = &mut direct;
+                book.flow_wakes(native);
+                if intake.is_break() {
+                    total.merge(progress);
+                    return Ok(total);
+                }
+                if router
+                    .pump::<_, _, _, LANES, false, false>(book, native, turn)
+                    .turns
+                    != 0
+                {
+                    progress.record();
+                }
+                if native.has_event() || book.requests.has_runnable() {
+                    turn.wake.wake();
+                }
+                total.merge(progress);
+                match parsed {
+                    Err(_) if progress.has_drained() => {}
+                    Err(cause) => return Err(cause.into()),
+                    Ok(_) => return Ok(total),
+                }
             }
-            if native.has_event() || state.has_runnable() {
-                turn.wake.wake();
-            }
-            total.merge(progress);
-            match parsed {
-                Err(_) if progress.has_drained() => {}
-                Err(cause) => return Err(cause.into()),
-                Ok(_) => return Ok(total),
-            }
-        }
+        })
     }
 
     fn activity(state: &Self::State, egress: schedule::Egress) -> schedule::Quiescence {
@@ -275,30 +271,12 @@ where
         X::Report: run::Diagnostics<Id<'d, ID>, X::Mode, Self::Evidence, false>,
     {
         match current.row.get() {
-            Incoming::Open(_) => <Incoming<'d, O> as run::Incoming<'d>>::receive::<
-                O,
-                X,
-                body::Segmented,
-                Fields,
-                LANES,
-                false,
-                DATA,
-                true,
-            >(
-                current,
-                |row| match row {
-                    Incoming::Open(value) => value,
-                    _ => unreachable!("open"),
-                },
-                |row| match row {
-                    Incoming::Open(value) => value,
-                    _ => unreachable!("open"),
-                },
-                Incoming::Ready,
-                data,
-                boundary,
-            ),
-            Incoming::Ready(_) => {
+            Incoming::Open { .. } => {
+                run::Incoming::receive::<O, X, body::Segmented, Fields, _, LANES, false, DATA, 0>(
+                    current, data, boundary,
+                )
+            }
+            Incoming::Ready { .. } => {
                 for data in data {
                     data.discard();
                 }
@@ -312,7 +290,7 @@ where
                 }
             }
             Incoming::Status { .. } | Incoming::Head { .. } | Incoming::Body(_) => {
-                <Incoming<'d, O> as run::Incoming<'d>>::output::<_, _, LANES, DATA, false>(
+                run::Incoming::output::<_, _, LANES, DATA, false>(
                     current.row,
                     data,
                     boundary,
@@ -339,11 +317,11 @@ where
             ..
         } = current;
         match row.get() {
-            Incoming::Ready(_) => {
+            Incoming::Ready { .. } => {
                 if !conn.protocol().is_idle() {
                     return schedule::ControlTurn::blocked(conn::DataBlock::Egress).apply(row);
                 }
-                let (Incoming::Ready(product), vacant) = row.take() else {
+                let (Incoming::Ready { request: product }, vacant) = row.take() else {
                     unreachable!("ready")
                 };
                 <Self as run::Select<'d, ID, LANES, false>>::respond::<H, H, O, X, (), { u8::MAX }>(
@@ -355,7 +333,7 @@ where
                     turn,
                 )
             }
-            Incoming::Open(_) => schedule::ControlTurn::idle().apply(row),
+            Incoming::Open { .. } => schedule::ControlTurn::idle().apply(row),
             Incoming::Status { code } => {
                 let code = *code;
                 Head::reject::<_, Self::Evidence, _, _, _, LANES, false>(

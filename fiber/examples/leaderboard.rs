@@ -16,7 +16,6 @@ use scores::Scores;
 const BOARD_KEY: &[u8] = b"sark:leaderboard";
 const MAX_CONNECTIONS: usize = 1024;
 const HTTP_LISTENER_ID: u8 = 0;
-const DATE_UPDATER_ID: u8 = 1;
 const REDIS_CONNECTOR_ID: u8 = 2;
 
 mod error;

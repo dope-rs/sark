@@ -81,7 +81,8 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Egress<'session, 'd, P, 
     where
         B: stream::Retain<'d>,
     {
-        self.flush_with::<false, _, _, _>(quic, &mut mode::Disabled(()), ())
+        let owner = self.session.bind_scope(quic)?.owner();
+        self.flush_with::<false, _, _, _>(quic, owner, &mut mode::Disabled(()), ())
             .map(report::Report::flush)
     }
 
@@ -94,22 +95,24 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Egress<'session, 'd, P, 
     where
         B: stream::Retain<'d>,
     {
-        self.flush_with::<true, _, _, _>(quic, &mut mode::Disabled(()), ())
+        let owner = self.session.bind_scope(quic)?.owner();
+        self.flush_with::<true, _, _, _>(quic, owner, &mut mode::Disabled(()), ())
             .map(report::Report::flush)
     }
 
     pub(in crate::manifold) fn flush_with<
+        'scope,
         const SETTLE: bool,
         const ID: u8,
         C: Copy,
         const TRACKED: usize,
     >(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, impl stream::Retain<'d>, TRACKED>,
+        quic: &mut scope::Access<'scope, 'd, ID, impl stream::Retain<'d>, TRACKED>,
+        owner: Owner<'scope>,
         life: &mut impl life::Mode<C, Id>,
         handle: C,
     ) -> Result<report::Report, manifold::Error> {
-        let owner = self.session.bind_scope(quic)?.owner();
         let mut net = flow::Transport::new(quic, &mut self.session.receive_credits, owner, None);
         net.pump::<SETTLE, _, _, _, _>(&mut self.session.h3, life, handle)
     }

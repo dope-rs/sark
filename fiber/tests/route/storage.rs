@@ -9,11 +9,40 @@ use std::{
 
 use crate::common::{
     route::{
+        body::stream::HeadOnly,
         chunked::{peer::Peer, wire::Request},
         glue::storage::{self, GlobalBudgetApp, MixedStorageApp},
     },
     server::{MAX_CONNECTIONS, Plan, Retained, peer::Endpoint as _},
 };
+
+#[test]
+fn serves_unqueued_head() {
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| Plan::serve::<HeadOnly>(plan, context, listener),
+        |bind| {
+            let length = u64::MAX;
+            let request =
+                format!("HEAD /?n={length} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            let wire = bind
+                .try_eof(request.as_bytes(), Duration::from_secs(2))
+                .expect("HEAD");
+            let (head, body) = str::from_utf8(&wire)
+                .expect("response")
+                .split_once("\r\n\r\n")
+                .expect("head");
+            let declared = format!("content-length: {length}");
+            assert!(head.starts_with("HTTP/1.1 200 "));
+            assert!(
+                head.lines()
+                    .any(|line| line.eq_ignore_ascii_case(&declared))
+            );
+            assert!(body.is_empty());
+        },
+    )
+    .expect("direct HEAD");
+}
 
 #[test]
 fn heterogeneous_routes() {

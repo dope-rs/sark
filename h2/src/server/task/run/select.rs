@@ -1,3 +1,4 @@
+use crate::server::response::opening::Opening;
 use crate::server::{RoutedInput, Vacant};
 use crate::{
     conn::{Error, event},
@@ -5,7 +6,7 @@ use crate::{
     server::{
         RequestHead,
         lane::Plan,
-        task::{Admitted, Connection, Request, Value, response, works::Router},
+        task::{Admitted, Connection, Phase, Request, Value, response, works::Router},
     },
 };
 use dope::core::driver::{route::Identity, schedule::app::Permit};
@@ -45,19 +46,17 @@ pub trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool = true>
         X: Plan<'d, Conn = Id<'d, ID>, Evidence = Self::Evidence>,
         X::Report: super::Diagnostics<Id<'d, ID>, X::Mode, Self::Evidence, TASK>;
 
-    fn start<'turn, Route, S, O: credit::Origin, X, A, const METHOD: u8>(
+    fn start<'turn, Route, S, O: credit::Origin, X, A, const METHOD: u8, const CASE: usize>(
         opening: &mut super::Opening<'_, '_, '_, '_, 'd, Self::Incoming<O>, O, X, N>,
         head: RequestHead<Route::Request>,
         start: admit::Start,
-        cases: (
-            impl FnOnce(credit::Loan<Request<'d, Route::Request>, O>) -> Self::Incoming<O>,
-            impl FnOnce(Admitted<'d, Route::Request>) -> Self::Incoming<O>,
-        ),
         permit: Option<Permit<'turn, 'd>>,
         app: &S,
         storage: A,
     ) -> Result<ControlFlow<numbers::ErrorCode>, crate::conn::Error>
     where
+        Self::Incoming<O>: Opening<CASE, credit::Loan<Request<'d, Route::Request>, O>>
+            + Phase<CASE, Admitted<'d, Route::Request>>,
         Route: for<'v> manifold::Invoke<'d, S, &'v mut Value<'d, Route, S>, Infallible>,
         X: Plan<'d, Conn = Id<'d, ID>, Evidence = Self::Evidence>,
         X::Report: super::Diagnostics<Id<'d, ID>, X::Mode, Self::Evidence, TASK>,
@@ -80,12 +79,11 @@ pub trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool = true>
                 };
             }
         };
-        let control = buffered::<_, Route, _, _, _, _, N, TASK, false, METHOD>(
+        let control = buffered::<_, Route, _, _, _, _, N, TASK, false, METHOD, CASE>(
             row,
             (&book.body_credit, carrier, turn),
             head,
             start,
-            cases,
             permit,
             (app, storage),
         );

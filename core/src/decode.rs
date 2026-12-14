@@ -29,6 +29,18 @@ pub enum FieldError<E> {
     Schema(E),
 }
 
+impl<E> FieldError<E> {
+    pub fn into_schema<C>(self) -> Result<E, HeadError<C>> {
+        Err(match self {
+            Self::BadRequest => HeadError::BadRequest,
+            Self::Storage(error) => HeadError::Storage(error),
+            Self::Slot(error) => HeadError::Slot(error),
+            Self::Span(error) => HeadError::Span(error),
+            Self::Schema(error) => return Ok(error),
+        })
+    }
+}
+
 /// Terminal semantic failure while preparing a request head.
 #[derive(PartialEq, Eq)]
 #[repr(u8)]

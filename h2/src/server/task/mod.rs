@@ -67,54 +67,55 @@ type Value<'d, R, S> =
 
 type BufferedBody<'d, C> = flow::Receiver<'d, C, Infallible, Infallible, admit::Buffered>;
 
-pub trait Completion<'d, I, H, C: flow::Buffer<'d>, O: credit::Origin, const ADMIT: bool> {
-    fn complete(
-        self,
-        head: H,
-        body: credit::Loan<BufferedBody<'d, C>, O>,
-        ledger: &mut credit::Ledger<'_, O>,
-        evidence: &mut impl credit::Evidence,
-    ) -> I;
+pub trait Phase<const CASE: usize, T>: Sized {
+    fn from_end(value: T) -> Self;
 }
 
-impl<'d, I, H, C, O, F> Completion<'d, I, H, C, O, true> for F
-where
-    C: flow::Buffer<'d>,
-    O: credit::Origin,
-    F: FnOnce(Buffered<'d, H, C, admit::Buffered>) -> I,
-{
-    fn complete(
-        self,
+pub trait BufferedEnd<'d, H, C: flow::Buffer<'d>, O: credit::Origin> {
+    const ADMIT: bool;
+
+    fn finish(
         head: H,
         body: credit::Loan<BufferedBody<'d, C>, O>,
         ledger: &mut credit::Ledger<'_, O>,
         evidence: &mut impl credit::Evidence,
-    ) -> I {
+    ) -> Self;
+}
+
+impl<'d, H, C: flow::Buffer<'d>, O: credit::Origin> BufferedEnd<'d, H, C, O>
+    for Buffered<'d, H, C, admit::Buffered>
+{
+    const ADMIT: bool = true;
+
+    fn finish(
+        head: H,
+        body: credit::Loan<BufferedBody<'d, C>, O>,
+        ledger: &mut credit::Ledger<'_, O>,
+        evidence: &mut impl credit::Evidence,
+    ) -> Self {
         let body = body.admit(ledger, evidence);
         credit::Mutation::BuildReady.record(evidence);
-        self(slot::Product {
+        Self {
             tag: (),
             prefix: (),
             head,
             body,
-        })
+        }
     }
 }
 
-impl<'d, I, H, C, O, F> Completion<'d, I, H, C, O, false> for F
-where
-    C: flow::Buffer<'d>,
-    O: credit::Origin,
-    F: FnOnce(credit::Loan<Buffered<'d, H, C, admit::Buffered>, O>) -> I,
+impl<'d, H, C: flow::Buffer<'d>, O: credit::Origin> BufferedEnd<'d, H, C, O>
+    for credit::Loan<Buffered<'d, H, C, admit::Buffered>, O>
 {
-    fn complete(
-        self,
+    const ADMIT: bool = false;
+
+    fn finish(
         head: H,
         body: credit::Loan<BufferedBody<'d, C>, O>,
         _: &mut credit::Ledger<'_, O>,
         _: &mut impl credit::Evidence,
-    ) -> I {
-        self(body.product((), head))
+    ) -> Self {
+        body.product((), head)
     }
 }
 

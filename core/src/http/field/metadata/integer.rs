@@ -32,7 +32,7 @@ impl Continuation {
         }
     }
 
-    pub(super) fn try_feed(&mut self, input: &mut &[u8]) -> Result<ControlFlow<u64>, Overflow> {
+    pub fn try_feed(&mut self, input: &mut &[u8]) -> Result<ControlFlow<u64>, Overflow> {
         while let Some((&byte, tail)) = input.split_first() {
             *input = tail;
             if let ControlFlow::Break(value) = self.try_push(byte)? {

@@ -4,21 +4,17 @@ use std::{convert::Infallible, fmt, mem::take, pin};
 
 use crate::{
     Key,
-    conn::{Error, ingress::PrefacePhase, machine::ops, outputs},
+    conn::{Error, ingress::PrefacePhase, outputs},
     server::{
         app::{self, link},
         runtime::{
             self,
             app::{App, Http1, Link, State, flow},
-            input,
         },
     },
 };
 use dope::{
-    core::{
-        driver,
-        driver::{Seed, route::Identity, schedule::clock},
-    },
+    core::driver::{self, Seed, route::Identity},
     manifold::{
         app::receive::{self, limits::Budget},
         network::{
@@ -113,9 +109,6 @@ where
     ) -> Result<Self::Conn, Infallible> {
         Ok(Protocol::Preface(Prefix::default()))
     }
-    fn deadline(self: pin::Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
     fn is_blocked(
         self: pin::Pin<&Self>,
         state: &Self::Conn,
@@ -169,27 +162,8 @@ where
         match state {
             Protocol::Http1(state) => self.project().http.drain(state, conn, driver),
             Protocol::Http2(state) => {
-                let drain = state.begin();
-                let complete = matches!(drain, ops::Drain::Complete)
-                    || state.carrier.state().lifecycle().is_closing();
-                let this = self.project();
-                let h2 = this.h2.project();
-                if state.carrier.protocol().queued() != 0 || complete {
-                    flow::flush::<ID, A, _, _, _, control::Disabled, _>(
-                        &state.app,
-                        &mut state.carrier,
-                        &mut conn,
-                        driver,
-                        None,
-                        h2.mode,
-                        h2.fault,
-                    );
-                }
-                if complete {
-                    handler::Drain::Complete
-                } else {
-                    handler::Drain::Pending
-                }
+                let this = self.project().h2.project();
+                flow::drain(this.mode, this.fault, state, &mut conn, driver)
             }
             Protocol::Preface(_) => handler::Drain::Discard,
         }
@@ -211,18 +185,7 @@ where
     {
         let this = self.project();
         match state {
-            Protocol::Http2(state) => {
-                let mut source = input::Source::new(input);
-                flow::turn::<false, _, _, _, _, _, _, _>(
-                    this.h2,
-                    state,
-                    &mut conn,
-                    driver,
-                    Some(&mut source),
-                    schedule::Egress::Unchanged,
-                );
-                source.settle()
-            }
+            Protocol::Http2(state) => flow::ingress(this.h2, state, &mut conn, input, 0, driver),
             Protocol::Http1(state) => {
                 let Some(head) = input else {
                     return Ok(receive::Outcome::Continue);
@@ -272,23 +235,14 @@ where
                         if partial {
                             conn.cancel();
                         }
-                        let result = match head.consume_max(count) {
-                            Ok(rest) => {
-                                let mut source = input::Source::new(rest);
-                                flow::turn::<false, _, _, _, _, _, _, _>(
-                                    this.h2,
-                                    &mut selected,
-                                    &mut conn,
-                                    driver,
-                                    Some(&mut source),
-                                    schedule::Egress::Unchanged,
-                                );
-                                source.settle()
-                            }
-                            Err(cause) => {
-                                Ok(receive::Outcome::Failed(receive::Failure::Input(cause)))
-                            }
-                        };
+                        let result = flow::ingress(
+                            this.h2,
+                            &mut selected,
+                            &mut conn,
+                            Some(head),
+                            count,
+                            driver,
+                        );
                         *state = Protocol::Http2(selected);
                         result
                     }
@@ -435,45 +389,22 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID, H, A, P, I> events::Closing<'w, 'd, ID, Self>
-    for Cleartext<H, App<'d, ID, A, wire::Identity, P, mode::Disabled, control::Disabled>>
+impl<'w, 'd: 'w, ID, H, T> events::Closing<'w, 'd, ID, Self> for Cleartext<H, T>
 where
     ID: Identity + 'd,
-    I: receive::Mode<wire::Identity>,
-    H: Http1<
-            'w,
-            'd,
-            ID,
-            Wire = wire::Identity,
-            Native = native::Fixed,
-            Input = I,
-            TransportTag = [u8; 0],
-            EgressTag = [u8; 0],
-            EgressMode = exec::Guaranteed<A::Egress>,
-        >,
-    A: app::Spec<'d, ID, Due: From<Infallible>>,
-    A::Build: fmt::Debug,
-    P: Report<
-            conn::Id<'d, ID>,
-            Key,
-            Error,
-            Sink: link::Wire<'d, wire::Identity, ID, runtime::Build<A::Build>>,
-        >,
-    H::Egress: outputs::Carry<'d>,
+    H: Application<'w, 'd, ID>,
+    T: Application<'w, 'd, ID>,
+    Self: Application<'w, 'd, ID, Conn = Protocol<H::Conn, T::Conn>>,
 {
     fn closing(
         self: pin::Pin<&mut Self>,
-        state: &mut Protocol<H::Conn, State<'d, ID, A, control::Disabled>>,
+        state: &mut Protocol<H::Conn, T::Conn>,
         end: events::End<'_, 'd, ID>,
     ) {
-        if let events::End::Closing { id, cause } = end {
+        if let events::End::Closing { .. } = end {
             match state {
-                Protocol::Http1(state) => {
-                    events::End::Closing { id, cause }.dispatch::<H>(self.project().http, state)
-                }
-                Protocol::Http2(state) => {
-                    events::End::Closing { id, cause }.dispatch::<_>(self.project().h2, state)
-                }
+                Protocol::Http1(state) => end.dispatch::<H>(self.project().http, state),
+                Protocol::Http2(state) => end.dispatch::<T>(self.project().h2, state),
                 Protocol::Preface(_) => {}
             }
         }

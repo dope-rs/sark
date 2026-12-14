@@ -236,11 +236,6 @@ pub(in crate::server) fn release<T, const N: usize>(
     Quota::new(quota).refund();
 }
 
-pub enum Outcome {
-    Idle,
-    Ingress,
-}
-
 pub trait Diagnostics<C: Copy, M, E: event::Evidence, const TASK: bool>:
     Report<C, crate::Key, crate::conn::Error>
 {

@@ -226,14 +226,13 @@ fn timer_floor_covers_all() {
                 let layout = Needs::from_tree(&plan)
                     .and_then(|needs| needs.apply_to(baseline))
                     .map_err(core::BranchError::Second)?;
-                assert!(layout.schedule().timers().count().get() > MAX_CONNECTIONS);
+                assert_eq!(layout.schedule().timers().count().get(), MAX_CONNECTIONS);
                 let mut reports = Plan::reports(layout);
                 Executor(context, layout)
                     .try_run(&mut reports, |core, domains, root| {
                         let (prepared, deadline) = plan
                             .prepare_in(
                                 wire::Identity,
-                                &clock,
                                 core.driver(),
                                 root.split().1.split().1.rank::<0>(),
                             )

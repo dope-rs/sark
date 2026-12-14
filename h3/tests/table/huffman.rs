@@ -1,8 +1,28 @@
 use dope_test::alloc::Tracker;
+use o3::depot::map::ledger::WriteError;
 use sark_core::{http::field::metadata::strings::Encoding, literal};
-use sark_h3::qpack::encoder::Encoder;
+use sark_h3::qpack::{
+    decoder::{Decoder, ingress::error::Error},
+    encoder::Encoder,
+};
 
 use crate::common::field::entry;
+
+#[test]
+fn fragmented_insert() {
+    let mut decoder = Decoder::try_dynamic(256, 35).expect("table");
+    assert_eq!(decoder.ingest(b"\x3f\x04\x41x\x82\x00"), Ok(6));
+    assert_eq!(
+        decoder.ingest(&[1]),
+        Err(Error::LiteralWrite(WriteError::Capacity {
+            required: 36,
+            limit: 35,
+        }))
+    );
+    assert_eq!(decoder.ingest(b"\x41x\x81\x00"), Err(Error::ValueEncoding));
+    assert_eq!(decoder.ingest(b"\x61\x07\x81\x07"), Ok(4));
+    assert_eq!(decoder.insert_count(), 1);
+}
 
 #[test]
 fn huffman_wire_reuses() {

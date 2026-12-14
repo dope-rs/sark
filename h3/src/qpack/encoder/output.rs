@@ -20,10 +20,13 @@ impl Output {
         source: &S,
         encoding: strings::Encoding,
     ) -> Result<(), encoder::Error> {
-        if let Some(bytes) = const { statics::width::<S>() }
+        if let Some((bytes, _)) = const { statics::layout::<S>() }
             && matches!(encoding, strings::Encoding::Plain)
         {
-            alloc::Global.try_grow(&mut self.lines, bytes + source.dates() * statics::DATE)?;
+            alloc::Global.try_grow(
+                &mut self.lines,
+                bytes + source.dates().count() * statics::DATE,
+            )?;
         }
         Ok(())
     }

@@ -22,15 +22,23 @@ pub(crate) mod seal;
 
 pub const PREFIX: usize = 2 * size_of::<[u32; 2]>() + size_of::<u64>() + 1;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Destination {
     #[default]
+    Unset,
     Http,
-    Grpc,
+    Grpc {
+        first: bool,
+    },
 }
 
 impl rules::RawSelection for Destination {
-    const CONTENT_TYPE: Option<(Self, &'static [u8])> = Some((Self::Grpc, GRPC_MEDIA_TYPE));
+    const CONTENT_TYPE: Option<rules::Media<'static, Self>> = Some(rules::Media {
+        base: GRPC_MEDIA_TYPE,
+        other: Self::Http,
+        first: Self::Grpc { first: true },
+        later: Self::Grpc { first: false },
+    });
 }
 pub(crate) use fields::{Failure, Terminal, Trailers, Valid};
 

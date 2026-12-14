@@ -10,7 +10,6 @@ use crate::{
         self, InputError,
         head::Connection,
         parsing::{Reason, Rejection},
-        recv::BODY_CAPACITY,
         response,
     },
 };
@@ -22,7 +21,7 @@ use dope::{
         wire::Spec,
     },
 };
-use o3::buffer::{bytes::window::Snapshot, resident::bound, storage, write::consume::Consume as _};
+use o3::buffer::{resident::bound, storage, write::consume::Consume as _};
 use sark_core::{
     body::{admit, credit, flow},
     http::{
@@ -33,12 +32,12 @@ use sark_core::{
     life::{exchange, sequence},
     manifold::duplex::{self, machine::Machine},
     request::{self, Read, Wire, span::Span},
-    route::{Project, Schema},
+    route::{Project, Schema, field::query},
 };
 use sark_ws::server;
 
 pub struct Turn<'a, 'd, A, S, T: switch::Engine<'d>, C, K> {
-    pub clock: &'a date::Clock,
+    pub stamp: &'a date::Stamp,
     pub id: K,
     pub receive: &'a mut serve::Receive,
     pub writer: session::Writer<'a, 'd, A, S, C>,
@@ -51,14 +50,14 @@ pub struct Turn<'a, 'd, A, S, T: switch::Engine<'d>, C, K> {
 impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity, L>
     serve::RequestScope<'_, Turn<'_, 'd, A, S, T, C, conn::Id<'d, ID>>, L>
 {
-    pub fn reject<'step, 'turn, W, D, Source>(
+    pub fn reject<'step, 'turn, 'a, 'w, W, D, Source>(
         self,
         input: &mut crate::Cursor<'_, '_>,
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
         source: Source,
         reason: Rejection<'d>,
-        native: session::Ready<'step, 'turn, '_, '_, 'd, D, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+        native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
     where
         W: Spec + 'd,
         D: session::Dispatch<'d, ID, W, L, Activity = A, Switch = T>,
@@ -68,13 +67,13 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
             .denied::<true, _, _, _, _>(input, self.life, exchange, source, reason, native)
     }
 
-    pub(super) fn await_body<'step, 'turn, W, D, Source>(
+    pub(super) fn await_body<'step, 'turn, 'a, 'w, W, D, Source>(
         self,
         (input, source): (&mut crate::Cursor<'_, '_>, Source),
         expect: expect::Decision,
         pending: bool,
-        native: session::Ready<'step, 'turn, '_, '_, 'd, D, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+        native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
     where
         W: Spec + 'd,
         D: session::Dispatch<'d, ID, W, L, Activity = A, Switch = T>,
@@ -85,10 +84,10 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         let turn = self.turn;
         turn.writer.capture = Default::default();
         if expect.is_continue() {
-            let (native, done) = native.take();
+            let native = native.0;
             if let Err(error) = turn.settle(input, None) {
                 drop(native);
-                return done.finish(Err(error));
+                return session::Step::Break(Err(error));
             }
             let sent = turn.writer.finish_fixed(
                 native,
@@ -97,7 +96,7 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
                 turn.id,
                 turn.writer.connection,
             );
-            done.finish(Ok(sent.map(|()| Flow::Continue)))
+            session::Step::Break(Ok(sent.map(|()| Flow::Continue)))
         } else {
             native.idle(turn, pending, input, self.life, None)
         }
@@ -106,11 +105,14 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
     pub fn upgrade<
         'step,
         'turn,
+        'a,
+        'w,
         'input,
         'cursor: 'input,
         'fresh: 'input,
         'env,
         const FAMILY: usize,
+        B,
         D,
         R,
         State,
@@ -127,8 +129,8 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         message: serve::Message<conn::Id<'d, ID>, ()>,
         protocol: ([u8; 28], Option<Span>, Option<Span>),
         app: &'env State,
-        mut native: session::Ready<'step, 'turn, '_, '_, 'd, D, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+        mut native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
     where
         'd: 'env,
         W: Spec + 'd,
@@ -148,14 +150,8 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
                 &'value mut <<R::Request as Schema>::Body as flow::Buffer<'d>>::Ready<'frame>,
             >,
         <R::Request as Schema>::Head: Read<R::Request>,
-        O: serve::ReadHead<
-                'input,
-                'cursor,
-                'fresh,
-                R::Request,
-                Wire,
-                line::Request<Snapshot<BODY_CAPACITY>>,
-            >,
+        B: query::Plan<0, Request = R::Request>,
+        O: serve::ReadHead<'input, 'cursor, 'fresh, B, Wire>,
         O::Head: Borrow<line::Request<O::Wire>>,
     {
         use server::app::Sink;
@@ -213,7 +209,7 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
                 };
                 let handler = raw.handler();
                 if let Err(error) =
-                    server::Response::upgrade_into(native.get_mut().header(), &accept)
+                    server::Response::upgrade_into(native.0.get_mut().header(), &accept)
                 {
                     handler.failed(server::Error::Capacity(error));
                     break 'open Rejection::Failed(wire::Failure::Output(
@@ -241,17 +237,16 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
                     let raw = Machine::new(D::construct(raw));
                     drop(parsed);
                     let (input, source) = origin.into_parts();
-                    let (native, done) = native.take();
                     drop(source);
-                    return done.finish(entry::stage::<true, true, D, ID, W, L>(
+                    return session::Step::Break(entry::stage::<true, true, D, ID, W, L>(
                         self,
                         message,
                         input.try_prefix(consumed),
                         raw,
-                        native,
+                        native.0,
                     ));
                 };
-                native.get_mut().truncate(self.turn.writer.checkpoint);
+                native.0.get_mut().truncate(self.turn.writer.checkpoint);
                 denied
             };
             drop(parsed);
@@ -267,14 +262,14 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
 impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity>
     Turn<'_, 'd, A, S, T, C, conn::Id<'d, ID>>
 {
-    pub fn reject<'step, 'turn, W, L, D, Source>(
+    pub fn reject<'step, 'turn, 'a, 'w, W, L, D, Source>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
         life: &mut L,
         source: Source,
         reason: impl Into<Rejection<'d>>,
-        native: session::Ready<'step, 'turn, '_, '_, 'd, D, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+        native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
     where
         W: Spec + 'd,
         D: session::Dispatch<'d, ID, W, L, Activity = A, Switch = T>,
@@ -284,15 +279,15 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         self.denied::<true, _, _, _, _>(input, life, exchange, source, reason.into(), native)
     }
 
-    pub(in crate::session) fn denied<'step, 'turn, const HEAD: bool, W, L, D, Source>(
+    pub(in crate::session) fn denied<'step, 'turn, 'a, 'w, const HEAD: bool, W, L, D, Source>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
         life: &mut L,
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
         source: Source,
         reason: Rejection<'d>,
-        native: session::Ready<'step, 'turn, '_, '_, 'd, D, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+        native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
     where
         W: Spec + 'd,
         D: session::Dispatch<'d, ID, W, L, Activity = A, Switch = T>,

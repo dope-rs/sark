@@ -74,8 +74,13 @@ impl<'a> Lifetimes<'a> {
     }
 
     pub(crate) fn named(&self) -> Vec<syn::Lifetime> {
-        let mut named: Vec<syn::Lifetime> = Vec::new();
-        self.visit(|lifetime| {
+        let mut named = Vec::new();
+        Self::collect_into(&mut named).visit_type(self.ty);
+        named
+    }
+
+    pub(crate) fn collect_into(named: &mut Vec<syn::Lifetime>) -> impl for<'ast> Visit<'ast> + '_ {
+        Free::new(move |lifetime: Option<&syn::Lifetime>| {
             let Some(lifetime) = lifetime else { return };
             let name = lifetime.ident.unraw();
             if name != "_"
@@ -84,8 +89,7 @@ impl<'a> Lifetimes<'a> {
             {
                 named.push(lifetime.clone());
             }
-        });
-        named
+        })
     }
 
     pub(crate) fn driver(&self) -> syn::Result<bool> {

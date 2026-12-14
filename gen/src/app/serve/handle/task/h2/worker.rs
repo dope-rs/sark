@@ -5,7 +5,7 @@ use crate::{
     app::serve::{
         flat,
         handle::{
-            self, decode, dispatch, head,
+            self, dispatch, head,
             task::h2::{self, input::task_input},
             tasks::{self, h2::emit},
         },
@@ -32,7 +32,7 @@ pub(in crate::app::serve::handle::task) fn build(
     let core_id = &context.core_ident;
     let shape = &dispatch.shape;
     let bounds = &shape.base_bounds;
-    let env = names.lifetime("env");
+    let env = &context.plan.env;
     let brand = names.lifetime("brand");
     let [id, wire, mode, lane] = names.idents(["__ID", "__W", "__M", "__X"]);
     let turn = names.lifetime("__turn");
@@ -67,7 +67,7 @@ pub(in crate::app::serve::handle::task) fn build(
     let queue_t = &h2_queue.ty;
     let call_a = shape.core.with_native(&prepared, &id, &wire, queue_t);
     let ctor = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
-    let (input, incoming, def) = task_input(paths, context);
+    let (input, incoming, def) = task_input(paths, context, &calls.sources);
     let (life_op, rows) = h2::task(paths, context, parser, h2, &input, queue_t, &ctor);
     let request = quote!(#core_id #call_a);
     let actual_b = quote!(#bounds #routes #makers);
@@ -142,12 +142,7 @@ pub(in crate::app::serve::handle::task) fn build(
         )
     };
     let plan = &parser.names.head_plan;
-    let egress = decode::egress(
-        paths,
-        context.plan.spec,
-        &context.plan.entries,
-        &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
-    );
+    let egress = &context.plan.egress;
     let app = h2::application(paths, context, h2);
     let lanes = h2::lanes(h2);
     let origin = names.ident("__Origin");

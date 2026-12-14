@@ -13,6 +13,8 @@ use crate::{
     conn::{
         event,
         ingress::events,
+        machine::ops::state,
+        outputs,
         registry::{record::Active, states},
     },
     frame::numbers,
@@ -32,19 +34,30 @@ pub(super) enum Outcome<'a, 'd, P: rules::Policy, E: event::Evidence, R: block::
     ),
 }
 
-fn rejected<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Evidence>(
+pub(super) fn finish<'d, F: rules::Policy, E: event::Evidence, R: block::Initial>(
+    done: Outcome<'_, 'd, F, E, R>,
+    state: &mut state::State<R>,
+    egress: &mut outputs::Egress<'d>,
+) -> Result<(), conn::Error> {
+    match done {
+        Outcome::Done => Ok(()),
+        Outcome::Reset(key, error, notify) => state.finish_reset(egress, key, error, notify),
+    }
+}
+
+pub(super) fn rejected<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Evidence>(
     entry: states::Transition<'_>,
     slot: super::Slot<'a, 'd, R, F, E>,
     check: Option<event::Rejected>,
     error: numbers::ErrorCode,
-    queued: bool,
     pending: &mut states::Pending,
 ) -> Outcome<'a, 'd, F, E, R> {
     let notify = match Endpoint::of::<R>() {
         Endpoint::Client => true,
         Endpoint::Server => matches!(entry.get().section(), Section::Trailing),
     };
-    let (key, _) = entry.reset(error, pending, queued && notify);
+    let queued = matches!(Endpoint::of::<R>(), Endpoint::Server) && notify;
+    let (key, _) = entry.reset(error, pending, queued);
     let reset = if notify {
         Some(events::Reset::new(slot, check))
     } else {
@@ -73,7 +86,6 @@ fn advance<R: block::Initial>(
     framing: block::Framing,
     control: Option<&R>,
     boundary: Boundary,
-    queued: bool,
 ) -> Result<stream::State, Failure> {
     let interim = control.is_some_and(block::Initial::is_interim);
     if interim && matches!(boundary, Boundary::End) {
@@ -107,7 +119,7 @@ fn advance<R: block::Initial>(
     if !interim {
         record.finish_head();
     }
-    if queued && matches!(boundary, Boundary::End) {
+    if matches!(Endpoint::of::<R>(), Endpoint::Server) && matches!(boundary, Boundary::End) {
         record.queue_end();
     }
     Ok(next)
@@ -118,15 +130,13 @@ pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Ev
     decoded: (Final<F, R>, Admission),
     slot: super::Slot<'a, 'd, R, F, E>,
     boundary: Boundary,
-    queued: bool,
     pending: &mut states::Pending,
 ) -> Result<Outcome<'a, 'd, F, E, R>, conn::Error> {
     let (key, record) = entry.parts();
     let cause = 'apply: {
         let next = match decoded {
             (Final::Initial(fields, framing), Admission::Admitted) => {
-                let next = match advance(record, framing, Some(fields.control()), boundary, queued)
-                {
+                let next = match advance(record, framing, Some(fields.control()), boundary) {
                     Ok(next) => next,
                     Err(cause) => break 'apply cause,
                 };
@@ -138,7 +148,7 @@ pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Ev
                 next
             }
             (Final::Other(fields, framing), Admission::Admitted) => {
-                let next = match advance::<R>(record, framing, None, boundary, queued) {
+                let next = match advance::<R>(record, framing, None, boundary) {
                     Ok(next) => next,
                     Err(cause) => break 'apply cause,
                 };
@@ -165,7 +175,6 @@ pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Ev
                     slot,
                     check,
                     numbers::ErrorCode::ProtocolError,
-                    queued,
                     pending,
                 ));
             }
@@ -177,8 +186,6 @@ pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Ev
     };
     match cause {
         Failure::Transition(cause) => Err(conn::Error::Transition(key.id(), cause)),
-        Failure::Reset(code) => Ok(rejected::<R, F, E>(
-            entry, slot, None, code, queued, pending,
-        )),
+        Failure::Reset(code) => Ok(rejected::<R, F, E>(entry, slot, None, code, pending)),
     }
 }

@@ -70,7 +70,7 @@ type Entry<'d> = Keyed<Body<'d>>;
 
 pub(in crate::conn) struct Body<'d> {
     pub(super) recv: Recv<'d>,
-    state: State,
+    pub(super) state: State,
 }
 
 impl<'d> Body<'d> {
@@ -127,17 +127,6 @@ impl State {
 }
 
 impl<'d> Entry<'d> {
-    pub(super) fn input(&mut self) -> Input<'_, 'd> {
-        let request = match &mut self.body.state {
-            State::Request(state) => Some(state),
-            State::Uni | State::Unknown | State::Push(_) => None,
-        };
-        Input {
-            recv: &mut self.body.recv,
-            request,
-        }
-    }
-
     pub(super) fn release_data(&mut self) -> Result<(), conn::Error> {
         if let Some(state) = self.body.state.message_mut()
             && state.data_barrier.is_held()
@@ -176,9 +165,19 @@ impl<'d> Entry<'d> {
     }
 }
 
-pub(in crate::conn::io::ingress) struct Input<'a, 'd> {
-    pub(in crate::conn::io::ingress) recv: &'a mut Recv<'d>,
-    pub(in crate::conn::io::ingress) request: Option<&'a mut state::State>,
+type Slot<'a, 'd> = inline::Occupied<'a, Entry<'d>, ring::Count<'a>>;
+
+pub(in crate::conn::io::ingress) enum Input<'a, 'd> {
+    Live(Slot<'a, 'd>),
+    New(inline::Vacant<'a, Entry<'d>, Id, ring::Count<'a>>),
+    Uni(inline::Vacant<'a, Entry<'d>, Id>),
+    Critical(&'a mut Recv<'d>),
+}
+
+impl Input<'_, '_> {
+    pub(in crate::conn::io::ingress) fn is_live(&self) -> bool {
+        matches!(self, Self::Live(_) | Self::Critical(_))
+    }
 }
 
 const _: () =
@@ -228,50 +227,29 @@ impl<'d> Table<'d> {
 
     pub(in crate::conn::io::ingress) fn receive(
         &mut self,
-        pool: &Pool<'d>,
         id: Id,
-        supplied: Option<event::Token>,
     ) -> Result<Option<Input<'_, 'd>>, conn::Error> {
         let active = self.entries.len();
         let entry = match direction(id)? {
             Direction::Bidi => {
                 let capacity = self.limit.get();
                 match admit(id, active, capacity, self.entries.entry(id))? {
-                    map::Entry::Occupied(slot) => slot.detach(),
-                    map::Entry::Vacant(slot) => {
-                        let recv = Recv::try_new(pool, supplied.unwrap_or_else(|| id.into()))?;
-                        let state = State::Request(state::State::default());
-                        return Ok(Some(slot.insert(Body { recv, state }).detach().input()));
-                    }
+                    map::Entry::Occupied(slot) => slot,
+                    map::Entry::Vacant(slot) => return Ok(Some(Input::New(slot))),
                 }
             }
             Direction::Uni => {
                 let capacity = self.uni_capacity();
                 if let Some(recv) = self.critical.recv_mut(id) {
-                    if recv.wait.is_some() {
-                        return Ok(None);
-                    }
-                    recv.verify(supplied)?;
-                    return Ok(Some(Input {
-                        recv,
-                        request: None,
-                    }));
+                    return Ok(recv.wait.is_none().then_some(Input::Critical(recv)));
                 }
                 match admit(id, active, capacity, self.entries.rest_mut().entry(id))? {
-                    map::Entry::Occupied(slot) => slot.detach(),
-                    map::Entry::Vacant(slot) => {
-                        let recv = Recv::try_new(pool, supplied.unwrap_or_else(|| id.into()))?;
-                        let state = State::Uni;
-                        return Ok(Some(slot.insert(Body { recv, state }).detach().input()));
-                    }
+                    map::Entry::Occupied(slot) => slot.into(),
+                    map::Entry::Vacant(slot) => return Ok(Some(Input::Uni(slot))),
                 }
             }
         };
-        if entry.is_blocked() {
-            return Ok(None);
-        }
-        entry.body.recv.verify(supplied)?;
-        Ok(Some(entry.input()))
+        Ok((!entry.get().is_blocked()).then_some(Input::Live(entry)))
     }
 
     pub(in crate::conn) fn outgoing(
@@ -324,8 +302,8 @@ impl<'d> Table<'d> {
         }
     }
 
-    pub(super) fn entry_mut(&mut self, id: Id) -> Option<&mut Entry<'d>> {
-        self.entries.get_mut(id)
+    pub(super) fn occupied(&mut self, id: Id) -> Option<Slot<'_, 'd>> {
+        self.entries.occupied(id)
     }
 
     pub(super) fn uni_mut(&mut self, id: Id) -> Option<Uni<'_, 'd>> {
@@ -395,16 +373,7 @@ impl<'d> Table<'d> {
         let entry = self.entries.remove(id).ok_or(conn::Error::StreamMissing {
             stream_id: id.get(),
         })?;
-        let buffered = crate::Source::len(&entry.body.recv.buf);
-        let credit = entry.body.recv.credit();
-        if buffered != 0 || credit == conn::CreditMode::Held {
-            return Err(conn::Error::StreamResidual {
-                stream_id: id.get(),
-                buffered,
-                held: credit,
-            });
-        }
-        Ok(Status::Open)
+        entry.body.recv.closed(id)
     }
 
     pub(in crate::conn) fn is_critical(&self, id: Id) -> bool {

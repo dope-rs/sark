@@ -8,10 +8,10 @@ use crate::{
             handle::{
                 Context,
                 h1::{
-                    app::chunk::headers::{head_entries, response_storage},
+                    app::chunk::headers::{complete, head_entries, response_storage},
                     plan::{H1Plan, Layouts, Wait},
                 },
-                head::target,
+                head::{self, target},
             },
             task::Task,
         },
@@ -47,7 +47,7 @@ fn resume(
     ]);
     let [life, native, this] = names.idents(["lifecycle", "native", "this"]);
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
-    let env = names.lifetime("env");
+    let env = &context.plan.env;
     let args = quote!(#env, 'd, #identity, #wire, #mode, #index);
     let head = quote!(<Self as #serve::Head<#args>>);
     let task = quote!(<Self as #serve::Task<#args>>);
@@ -151,12 +151,13 @@ pub(super) fn arms(
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let path = format_ident!("{}HeadPath", context.plan.spec.name);
+    let policy = head::policy_ty(context.plan.spec, &plan.source.entries);
     let h1 = &paths.h1;
     let params = names.ident("params");
     let [stage, fields] = names.idents(["__head_stage", "__query_fields"]);
-    let [input, line] = names.idents(["input", "line"]);
+    let line = names.ident("line");
     let proof = tokens::local("__proof");
-    let empty = quote!(let #fields = #h1::session::serve::Query::default(););
+    let empty = quote!(#h1::session::serve::Query::default());
     let mut fresh = TokenStream::new();
     let mut cases = BTreeMap::new();
     let mut receive = Vec::new();
@@ -166,11 +167,10 @@ pub(super) fn arms(
         let scalar = target::is_scalar(item.entry);
         let eager = item.entry.request.query && scalar;
         let take = if scalar {
-            let loan = eager.then(|| quote!(ref mut));
             quote! {
-                let (#params, #loan #fields) = match #stage {
+                let (#params, ref mut #fields) = match #stage {
                     ::core::ops::ControlFlow::Continue((_, #params, _)) =>
-                        (*#params, #h1::session::serve::Query::default()),
+                        (*#params, #empty),
                     ::core::ops::ControlFlow::Break(query) =>
                         ((), #h1::session::serve::Query::ready::<#request>(query)),
                 };
@@ -179,17 +179,15 @@ pub(super) fn arms(
             quote! {
                 let (_, #params, _) = #stage;
                 let #params = *#params;
-                #empty
+                let #fields = &mut #empty;
             }
         };
         let pattern = quote!(#path::#variant(#stage));
         let fresh_e = head_entries(paths, context, index, item);
         if !context.plan.spec.route_plan.has_params(index) {
-            let (open, reader, close) = if eager {
+            let (storage, reader, ready) = if eager {
                 (
-                    quote!(let mut #fields = #h1::session::serve::Eager::<#request>(
-                        #h1::session::serve::Query::default(),
-                    );),
+                    quote!(let mut #fields = #h1::session::serve::QueryFields::<#index, #policy>(#empty);),
                     quote!(::core::option::Option::Some(&mut #fields)),
                     quote!(let #fields = &mut #fields.0;),
                 )
@@ -197,20 +195,22 @@ pub(super) fn arms(
                 (
                     TokenStream::new(),
                     quote!(::core::option::Option::<&mut ::core::convert::Infallible>::None),
-                    empty.clone(),
+                    quote!(let #fields = &mut #empty;),
                 )
             };
-            let arm = quote! {
-                #open
-                let #line = match #proof {
+            let parsed = complete(
+                &line,
+                quote!(match #proof {
                     #core::http::h1::head::line::Delimiter::Space(proof) => proof.matched(),
                     #core::http::h1::head::line::Delimiter::Query(proof) => proof.queried(#reader),
-                };
-                if let ::core::option::Option::Some(#line) = #line {
-                    #close
-                    let #params = ();
-                    #fresh_e
-                }
+                }),
+            );
+            let arm = quote! {
+                #storage
+                #parsed
+                #ready
+                let #params = ();
+                #fresh_e
             };
             cases.insert(index, arm);
         }
@@ -219,7 +219,7 @@ pub(super) fn arms(
             receive.push(resume(context, direct, index, item, row, wait));
         }
     }
-    let exact = tree::line(&context.plan.spec.route_plan, paths, &input, &cases);
+    let exact = tree::line(&context.plan.spec.route_plan, paths, &cases);
     let receive = if receive.is_empty() {
         TokenStream::new()
     } else {

@@ -27,7 +27,11 @@ fn routes_mixed_media() {
     let mut client = Connection::<block::Response>::try_new().expect("client");
     let mut server =
         Connection::<block::Plan, RetainRaw<PREFIX, Destination>>::try_new().expect("server");
-    for (first, last, selected) in [(http, grpc, true), (grpc, http, true), (http, http, false)] {
+    for (first, last, selected) in [
+        (http, grpc, Destination::Grpc { first: false }),
+        (grpc, http, Destination::Grpc { first: true }),
+        (http, http, Destination::Http),
+    ] {
         client
             .egress()
             .request([method, scheme, path, host, first, te, last], Boundary::End)
@@ -52,7 +56,7 @@ fn routes_mixed_media() {
             }
             let event = server.next_event().expect("published event");
             if let Event::Head { head, .. } = event.get() {
-                assert_eq!(matches!(head.selection(), Destination::Grpc), selected);
+                assert_eq!(*head.selection(), selected);
                 event.discard();
                 break;
             }

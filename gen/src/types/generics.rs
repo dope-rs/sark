@@ -19,7 +19,7 @@ pub(crate) struct Generics {
     pub(crate) lifetimes: Vec<Lifetime>,
     pub(crate) parameters: Vec<GenericParam>,
     pub(crate) predicates: Vec<WherePredicate>,
-    references: Vec<(syn::Ident, bool)>,
+    references: Names,
 }
 
 impl Generics {
@@ -51,7 +51,7 @@ impl Generics {
         let mut output = Self {
             lifetimes: Vec::new(),
             parameters: Vec::new(),
-            references: Vec::new(),
+            references: Names::default(),
             predicates: input
                 .where_clause
                 .into_iter()
@@ -97,11 +97,7 @@ impl Generics {
     }
 
     pub(crate) fn is_used_by<'a>(&self, types: impl IntoIterator<Item = &'a syn::Type>) -> bool {
-        let mut names = Vec::new();
-        let mut visitor = Names {
-            names: &mut names,
-            opaque: false,
-        };
+        let mut visitor = Names::default();
         for ty in types {
             visitor.visit_type(ty);
         }
@@ -109,85 +105,71 @@ impl Generics {
             || self
                 .lifetimes
                 .iter()
-                .any(|value| names.contains(&(value.ident.unraw(), true)))
-            || self.parameters.iter().any(|param| has_param(&names, param))
+                .any(|value| visitor.names.contains(&(value.ident.unraw(), true)))
+            || self
+                .parameters
+                .iter()
+                .any(|param| has_param(&visitor.names, param))
     }
 
-    pub(crate) fn used_by<'a>(
-        &self,
-        types: impl IntoIterator<Item = &'a syn::Type>,
-        exprs: impl IntoIterator<Item = &'a syn::Expr>,
-        all: bool,
-    ) -> Self {
-        let mut names = Vec::new();
-        let mut visitor = Names {
-            names: &mut names,
-            opaque: false,
-        };
-        for ty in types {
-            visitor.visit_type(ty);
-        }
-        for expr in exprs {
-            visitor.visit_expr(expr);
-        }
-        if all {
-            for bound in &self.predicates {
-                visitor.visit_where_predicate(bound);
-            }
-        }
-        let mut opaque = visitor.opaque;
-        let mut included = vec![all; self.predicates.len()];
-        loop {
-            let count = names.len();
-            for (index, bound) in self.predicates.iter().enumerate() {
-                if included[index] {
+    pub(crate) fn project(&self, mut used: Names, limits: Names) -> (Self, Self) {
+        let mut core = self.clone();
+        let mut included = vec![false; self.predicates.len()];
+        while !used.opaque {
+            let count = used.names.len();
+            for (keep, bound) in included.iter_mut().zip(&self.predicates) {
+                if *keep {
                     continue;
                 }
-                let mut subject = Vec::new();
-                let mut visitor = Names {
-                    names: &mut subject,
-                    opaque: false,
-                };
+                let mut subject = Names::default();
                 match bound {
-                    WherePredicate::Type(value) => visitor.visit_type(&value.bounded_ty),
-                    WherePredicate::Lifetime(value) => visitor.visit_lifetime(&value.lifetime),
-                    _ => {
-                        opaque = true;
-                    }
+                    WherePredicate::Type(value) => subject.visit_type(&value.bounded_ty),
+                    WherePredicate::Lifetime(value) => subject.visit_lifetime(&value.lifetime),
+                    _ => return (core, self.clone()),
                 }
-                opaque |= visitor.opaque;
-                if opaque || subject.iter().any(|name| names.contains(name)) {
-                    included[index] = true;
-                    let mut visitor = Names {
-                        names: &mut names,
-                        opaque: false,
-                    };
-                    visitor.visit_where_predicate(bound);
-                    opaque |= visitor.opaque;
+                if subject.opaque {
+                    return (core, self.clone());
+                }
+                if subject.names.iter().any(|name| used.names.contains(name)) {
+                    *keep = true;
+                    used.visit_where_predicate(bound);
                 }
             }
-            if opaque {
-                return self.clone();
-            }
-            if names.len() == count {
+            if used.names.len() == count {
                 break;
             }
         }
-        let mut output = self.clone();
-        for param in &self.parameters {
-            output.reserve().visit_generic_param(param);
+        if used.opaque {
+            return (core, self.clone());
         }
-        output
-            .lifetimes
+        for param in &self.parameters {
+            core.reserve().visit_generic_param(param);
+        }
+        let end = used.names.len();
+        let opaque = limits.opaque
+            || self.predicates.iter().zip(&included).any(|(bound, keep)| {
+                if !keep {
+                    used.visit_where_predicate(bound);
+                }
+                used.opaque
+            });
+        let ctors = if opaque {
+            self.clone()
+        } else {
+            used.names.extend(limits.names);
+            core.clone().select(&used.names)
+        };
+        let mut included = included.into_iter();
+        core.predicates
+            .retain(|_bound| included.next() == Some(true));
+        (core.select(&used.names[..end]), ctors)
+    }
+
+    fn select(mut self, names: &[(syn::Ident, bool)]) -> Self {
+        self.lifetimes
             .retain(|value| names.contains(&(value.ident.unraw(), true)));
-        output.parameters.retain(|param| has_param(&names, param));
-        output.predicates = output
-            .predicates
-            .into_iter()
-            .zip(included)
-            .filter_map(|(bound, used)| used.then_some(bound))
-            .collect();
-        output
+        self.parameters.retain(|param| has_param(names, param));
+        self
     }
 
     pub(crate) fn include(&mut self, lives: impl IntoIterator<Item = Lifetime>) {
@@ -235,11 +217,8 @@ impl Generics {
         })
     }
 
-    pub(crate) fn reserve(&mut self) -> impl for<'ast> Visit<'ast> + '_ {
-        Names {
-            names: &mut self.references,
-            opaque: false,
-        }
+    pub(crate) fn reserve(&mut self) -> &mut Names {
+        &mut self.references
     }
 
     fn mark<const N: usize>(&self, names: &[&str; N], hits: &mut [bool; N]) {
@@ -288,7 +267,7 @@ impl Used<'_> {
         for bound in &scope.predicates {
             self.visit_where_predicate(bound);
         }
-        for (name, _) in &scope.references {
+        for (name, _) in &scope.references.names {
             self.visit_ident(name);
         }
     }
@@ -304,12 +283,24 @@ impl<'ast> Visit<'ast> for Used<'_> {
     }
 }
 
-struct Names<'a> {
-    names: &'a mut Vec<(syn::Ident, bool)>,
+#[derive(Clone, Default)]
+pub(crate) struct Names {
+    names: Vec<(syn::Ident, bool)>,
     opaque: bool,
 }
 
-impl<'ast> Visit<'ast> for Names<'_> {
+impl Names {
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.names.extend_from_slice(&other.names);
+        self.opaque |= other.opaque;
+    }
+
+    pub(crate) fn has_driver(&self) -> bool {
+        self.opaque || self.names.iter().any(|(name, life)| *life && name == "d")
+    }
+}
+
+impl<'ast> Visit<'ast> for Names {
     fn visit_ident(&mut self, ident: &'ast syn::Ident) {
         self.names.push((ident.unraw(), false));
     }

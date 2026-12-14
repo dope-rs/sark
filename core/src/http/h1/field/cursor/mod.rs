@@ -30,7 +30,7 @@ mod section;
 use capture::Capture;
 use section::Section;
 
-type Parsed<E, A, L> = Result<Option<(End, Admitted<L>)>, head::Error<E, A>>;
+type Parsed<E, A, L> = Result<(End, Admitted<L>), Option<head::Error<E, A>>>;
 
 enum Read {
     Field(usize),
@@ -184,7 +184,7 @@ impl Cursor {
             };
             let Some(bounds) = Bounds::host(value).map_err(failure)? else {
                 section.partial::<R::Error, A::Error>()?;
-                return Ok(None);
+                return Err(None);
             };
             let span = bounds.span(pos + 5);
             host.record(span.is_empty(), Some(span))
@@ -200,8 +200,8 @@ impl Cursor {
         let prefix = match next {
             ControlFlow::Break(stop) => {
                 return match section.finish(stop)? {
-                    ControlFlow::Break(end) => Ok(Some((end, Admitted::from_host(line, host)?))),
-                    ControlFlow::Continue(_) => Ok(None),
+                    ControlFlow::Break(end) => Ok((end, Admitted::from_host(line, host)?)),
+                    ControlFlow::Continue(_) => Err(None),
                 };
             }
             ControlFlow::Continue(field) => field,
@@ -216,8 +216,8 @@ impl Cursor {
             version: line.version(),
         };
         match section.following::<R, A, NEGOTIATE>(&mut capture, word, prefix)? {
-            ControlFlow::Break(end) => Ok(Some((end, fields.try_admit(line, method)?))),
-            ControlFlow::Continue(_) => Ok(None),
+            ControlFlow::Break(end) => Ok((end, fields.try_admit(line, method)?)),
+            ControlFlow::Continue(_) => Err(None),
         }
     }
 

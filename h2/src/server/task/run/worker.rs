@@ -2,9 +2,10 @@ use crate::{
     conn::event,
     frame::numbers,
     server::{
-        self, Selected, lane, response,
+        self, Selected, lane,
+        response::{self, opening::Opening},
         task::{
-            Connection, Guarded, Product, Resources, Tasks, WORK_LANES, identify,
+            Connection, Guarded, Phase, Product, Resources, Tasks, WORK_LANES, identify,
             input::{admit::opened, seed},
             registry,
             works::{self, BUILD_LANE},
@@ -152,14 +153,14 @@ pub trait Worker<'d, ID: Identity + 'd>:
                 Evidence = event::Retirement,
             >;
 
-    fn open<'row, 'slot, P, Q, O, F, M, Case>(
+    fn open<'row, 'slot, P, Q, O, F, M, Case, const CASE: usize>(
         mut row: Selected<'row, Self::Incoming<O>, WORK_LANES>,
-        view: impl FnOnce(&mut Self::Incoming<O>) -> &mut credit::Loan<Product<'d, Q, admit::Open>, O>,
         ledger: &mut credit::Ledger<'_, O>,
         carrier: &mut Connection<'d, F>,
         storage: super::Streams<'slot, 'd, P, ID, Case, &'slot mut <P::Value as Storage>::Quotas>,
         mode: &mut M,
     ) where
+        Self::Incoming<O>: Opening<CASE, credit::Loan<Product<'d, Q, admit::Open>, O>>,
         O: credit::Origin,
         Q: route::Own<'d, Infallible, Infallible>,
         F: rules::Policy,
@@ -168,7 +169,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
     {
         let call = identify(storage.connection, row.key());
         let progress = flow::Codec::poll_open(
-            view(row.get_mut()).body(),
+            row.get_mut().open_mut().body(),
             ledger,
             &mut mode.body(call),
             body::DEFAULT_BUILD_STEP_BUDGET,
@@ -178,15 +179,15 @@ pub trait Worker<'d, ID: Identity + 'd>:
         );
     }
 
-    fn guard_open<'row, Q, G, S, O, X>(
+    fn guard_open<'row, Q, G, S, O, X, const CASE: usize>(
         selected: Guarded<'row, 'd, Self::Incoming<O>, Q, O, admit::Open>,
         method: &Method,
         app: &S,
         ids: &Seq<'d>,
-        recv: impl FnOnce(credit::Loan<Product<'d, Q, admit::Open>, O>) -> Self::Incoming<O>,
         (ledger, carrier, turn): Resources<'_, '_, '_, 'd, &mut credit::Ledger<'_, O>, X>,
     ) -> ControlFlow<numbers::ErrorCode>
     where
+        Self::Incoming<O>: Opening<CASE, credit::Loan<Product<'d, Q, admit::Open>, O>>,
         Q: route::Own<'d, Infallible, Infallible>,
         Q::Head: request::Read<Q>,
         G: Guard<S>,
@@ -198,7 +199,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         ) {
             Ok((row, value)) => {
                 let pending = !value.get().body.is_empty();
-                let mut row = row.insert(recv(value));
+                let mut row = row.insert(Self::Incoming::<O>::from_open(value));
                 if pending {
                     row.move_to_back(Index::at::<BUILD_LANE>());
                 }
@@ -223,11 +224,11 @@ pub trait Worker<'d, ID: Identity + 'd>:
         X,
         const TOTAL: usize,
         const QUOTA: usize,
+        const CASE: usize,
     >(
         selected: Guarded<'row, 'd, Self::Incoming<O>, Q, O, admit::Buffered>,
         method: &Method,
         ids: &Seq<'d>,
-        recv: impl FnOnce(credit::Loan<Product<'d, Q, admit::Finished>, O>) -> Self::Incoming<O>,
         storage: Tasks<'task, 'd, P, ID, Case, TOTAL>,
         handler: Handler<'_, 'env, 'd, K, S>,
         (ledger, carrier, turn): Resources<'_, '_, '_, 'd, &mut credit::Ledger<'_, O>, X>,
@@ -236,6 +237,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         ControlTurn<crate::conn::DataBlock>,
     )
     where
+        Self::Incoming<O>: Phase<CASE, credit::Loan<Product<'d, Q, admit::Finished>, O>>,
         'd: 'env,
         O: credit::Origin,
         Q: route::Own<'d, Infallible, Infallible>,
@@ -259,10 +261,9 @@ pub trait Worker<'d, ID: Identity + 'd>:
             Ok(ready) => ready,
             Err(control) => return (control, ControlTurn::idle()),
         };
-        let turn = storage.finished::<_, Q, O, Future, S, K, X::Fields, X::Mode, QUOTA>(
+        let turn = storage.finished::<_, Q, O, Future, S, K, X::Fields, X::Mode, QUOTA, CASE>(
             row,
             value,
-            recv,
             ledger,
             (carrier, turn.mode),
             handler,

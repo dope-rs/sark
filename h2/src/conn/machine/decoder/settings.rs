@@ -9,7 +9,6 @@ use crate::{
     block::Initial,
     conn::{self, ingress::headers, ingress::input, machine::ops::state, outputs},
     frame::{self, controls::Settings, layout, numbers, numbers::SettingId},
-    stream,
 };
 
 pub(super) fn apply<'d, R, C>(
@@ -23,14 +22,7 @@ where
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
 {
     let idle = egress.headers.idle().ok_or(conn::Error::HeaderBusy)?;
-    let ack = layout::Header {
-        length: numbers::Length::ZERO,
-        kind: numbers::Type::Settings,
-        flags: numbers::Flags(numbers::Flags::ACK),
-        stream_id: stream::Id::CONNECTION,
-    }
-    .wire_bytes();
-    let append = egress.outbound.try_append([&ack])?;
+    let append = egress.outbound.try_append([&Settings::ACK])?;
     let mut next = state.peer;
     let mut minimum: Option<u32> = None;
     let total = frame::HEADER_LEN + header.length.into_usize();

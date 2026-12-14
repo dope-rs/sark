@@ -18,7 +18,7 @@ type Ready<'p, Q, E> = Result<
 >;
 
 pub(super) fn prepare<'p, 'run, E>(
-    plan: &Plan<KeyTag<0>, KeyTag<1>, Throughput>,
+    plan: &Plan<KeyTag<0>, Throughput>,
     provider: &impl Resource,
     context: Context<'run>,
     place: &'p mut domain::Place<Shutdown<'run>>,

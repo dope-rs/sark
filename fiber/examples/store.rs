@@ -30,9 +30,7 @@ use sark_core::{
 use sark_fiber::{Throughput, run::Log, server::Place};
 use sark_h1::server::listener;
 
-use crate::{
-    DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, REDIS_CONNECTOR_ID, error::Error, input,
-};
+use crate::{HTTP_LISTENER_ID, MAX_CONNECTIONS, REDIS_CONNECTOR_ID, error::Error, input};
 
 type Setup = BranchError<plan::Error, BranchError<Option<io::Error>, io::Error>>;
 
@@ -94,7 +92,7 @@ impl Server {
             Plan::new(),
         )
         .map_err(BranchError::First)?;
-        let plan = server.plan::<KeyTag<DATE_UPDATER_ID>>();
+        let plan = server.plan();
         let mut place = Default::default();
         let mut close = MaybeUninit::uninit();
         let mut failure = None;

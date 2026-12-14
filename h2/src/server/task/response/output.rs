@@ -16,7 +16,7 @@ use dope::core::driver::route::Identity;
 use dope::manifold::network::listener::conn;
 use o3::{
     depot::map::keyed::exact::phase::{Occupied, Vacant},
-    mem::{Lease, Return, lease},
+    mem::{Lease, Return, lease, slot},
 };
 use sark_core::{
     http::{
@@ -32,7 +32,7 @@ use sark_core::{
     },
     request::Id,
 };
-use std::{convert::Infallible, ops::ControlFlow};
+use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 
 struct Retire<'r, I, const N: usize, Stage: super::Finish, T> {
     row: super::Row<'r, I, N, Stage>,
@@ -52,7 +52,7 @@ pub struct Output<
     'd,
     I: run::Incoming<'d>,
     const N: usize,
-    Stage: super::Source<'d, I, TAGGED>,
+    Stage: super::Source<'row, 'd, I, TAGGED>,
     const HEAD: bool,
     const TAGGED: bool,
     const FROM_HEAD: bool = HEAD,
@@ -65,7 +65,7 @@ impl<
     'd,
     I: run::Incoming<'d>,
     const N: usize,
-    Stage: super::Source<'d, I, TAGGED>,
+    Stage: super::Source<'row, 'd, I, TAGGED>,
     const HEAD: bool,
     const TAGGED: bool,
     const FROM_HEAD: bool,
@@ -91,16 +91,20 @@ impl<'row, 'd, I: run::Incoming<'d>, const N: usize, const HEAD: bool>
     }
 }
 
-impl<'row, 'd, I: run::Incoming<'d>, const N: usize, Stage: super::Finish>
+impl<'row, 'd: 'row, I: run::Incoming<'d>, const N: usize, Stage: super::Finish>
     Output<'row, 'd, I, N, Stage, true, false>
 {
     pub(in crate::server) fn empty(
+        place: &'row mut MaybeUninit<response::Head<'d>>,
         row: super::Row<'row, I, N, Stage>,
         outcome: life::Outcome,
     ) -> Self {
-        let head = response::Head::new(State::Complete(outcome), response::Count::Pending);
+        let payload = slot::Vacant::new(place).insert(response::Head::new(
+            State::Complete(outcome),
+            response::Count::Pending,
+        ));
         Self {
-            lane: Lease::open(Retire { row, payload: head }, ()),
+            lane: Lease::open(Retire { row, payload }, ()),
         }
     }
 }
@@ -110,7 +114,7 @@ impl<
     'd,
     I: run::Incoming<'d>,
     const N: usize,
-    Stage: super::Source<'d, I, TAGGED>,
+    Stage: super::Source<'row, 'd, I, TAGGED>,
     const TAGGED: bool,
 > Output<'row, 'd, I, N, Stage, true, TAGGED>
 {
@@ -129,7 +133,7 @@ impl<
     'd,
     I: run::Incoming<'d>,
     const N: usize,
-    Stage: super::Source<'d, I, TAGGED>,
+    Stage: super::Source<'row, 'd, I, TAGGED>,
     const TAGGED: bool,
     const FROM_HEAD: bool,
 > Output<'row, 'd, I, N, Stage, false, TAGGED, FROM_HEAD>
@@ -253,7 +257,7 @@ impl<'d, I: run::Incoming<'d>, const N: usize> Output<'_, 'd, I, N, Occupied, fa
     }
 }
 
-impl<'row, 'd, I: run::Incoming<'d>> Output<'row, 'd, I, WORK_LANES, Vacant, true, false> {
+impl<'row, 'd: 'row, I: run::Incoming<'d>> Output<'row, 'd, I, WORK_LANES, Vacant, true, false> {
     pub fn complete<ID, X, Route, Reply>(
         row: super::Row<'row, I, WORK_LANES, Vacant>,
         id: Id<'d>,
@@ -271,8 +275,9 @@ impl<'row, 'd, I: run::Incoming<'d>> Output<'row, 'd, I, WORK_LANES, Vacant, tru
         use response::encode::Encoder;
         let key = row.key();
         let call = identify(turn.owner, key);
-        let mut output = Self::empty(row, life::Outcome::Completed);
-        let encoder = Encoder::<_, X::Mode, (), X::Conn, Route>::new(
+        let mut place = MaybeUninit::uninit();
+        let mut output = Output::empty(&mut place, row, life::Outcome::Completed);
+        let encoder = Encoder::<X, (), Route>::new(
             (carrier.borrow(), key),
             output.head(),
             Some(id),
@@ -280,40 +285,18 @@ impl<'row, 'd, I: run::Incoming<'d>> Output<'row, 'd, I, WORK_LANES, Vacant, tru
             turn.clock,
             turn.now.into(),
         );
-        let (prepared, stored) =
-            match <Reply as Emit<'d, 'd, Route, Infallible>>::consume(value, encoder) {
-                Ok(Ok(parts)) => parts,
-                Ok(Err((writer, error))) => {
-                    return write::head::<
-                        _,
-                        event::Retirement,
-                        _,
-                        _,
-                        _,
-                        Infallible,
-                        _,
-                        _,
-                        false,
-                        true,
-                    >(
-                        output,
-                        writer,
-                        Err(error),
-                        turn.exchange(call),
-                        ControlFlow::Break(life::Outcome::Completed),
-                    );
-                }
-                Err(error) => {
-                    drop(output);
-                    let code = run::failure(turn, call, &error);
-                    reject::close::<_, _, true>(carrier, call, code, turn.mode);
-                    return ControlTurn::idle();
-                }
-            };
+        let prepared = match <Reply as Emit<'d, 'd, Route, Infallible>>::consume(value, encoder) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                drop(output);
+                let code = run::failure(turn, call, &error);
+                reject::close::<_, _, true>(carrier, call, code, turn.mode);
+                return ControlTurn::idle();
+            }
+        };
         write::commit::<_, event::Retirement, _, _, _, _, WORK_LANES, true>(
             output,
             prepared,
-            stored,
             turn.exchange(call),
         )
     }

@@ -154,11 +154,6 @@ impl Head {
             let request = &item.schema;
             let variant = &item.prepared;
             let fault = quote!(#core::decode::FieldError);
-            let schema_e = if item.entry.request.any() {
-                quote!(#core::decode::HeadError::Schema(#cause::#variant(#error)))
-            } else {
-                quote!(match #error {})
-            };
             let query = item.entry.request.query;
             let read = if planned {
                 quote!(#core::request::binding::Parsed::<_, #request>::tagged::<#query>(
@@ -172,14 +167,14 @@ impl Head {
             };
             let field_e = if native.is_some() {
                 quote!(break #schema #error;)
+            } else if item.entry.request.any() {
+                quote!(return ::core::result::Result::Err(
+                    #error.into_schema::<Self::Cause>()
+                        .map(#cause::#variant)
+                        .map(#core::decode::HeadError::Schema)?
+                );)
             } else {
-                quote!(return ::core::result::Result::Err(match #error {
-                    #fault::BadRequest => #core::decode::HeadError::BadRequest,
-                    #fault::Storage(#error) => #core::decode::HeadError::Storage(#error),
-                    #fault::Slot(#error) => #core::decode::HeadError::Slot(#error),
-                    #fault::Span(#error) => #core::decode::HeadError::Span(#error),
-                    #fault::Schema(#error) => #schema_e,
-                });)
+                quote!(match #error.into_schema::<Self::Cause>()? {})
             };
             let reader = if item.entry.guards.is_empty() {
                 quote!(<#request as #core::route::Schema>::Head)
@@ -211,7 +206,9 @@ impl Head {
                 } else if native.is_some() {
                     quote!(break #schema #fault::Schema(#error);)
                 } else {
-                    quote!(return ::core::result::Result::Err(#schema_e);)
+                    quote!(return ::core::result::Result::Err(
+                        #core::decode::HeadError::Schema(#cause::#variant(#error))
+                    );)
                 };
                 quote! {
                     match #input.map_break(<#reader as #core::request::binding::Compressed<#request>>::from_query) {

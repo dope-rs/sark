@@ -28,11 +28,6 @@ use o3::{
 };
 use sark_core::http::field::metadata::block::{Content, Initial};
 
-pub(crate) enum Update {
-    Applied,
-    Past(Past),
-}
-
 /// Zero-storage proof that PUSH_PROMISE has a valid associated request.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) struct Association(());
@@ -67,9 +62,12 @@ impl<R: Initial> Streams<R> {
         history: &History<R>,
         proof: stream::Nonzero,
         delta: numbers::Increment,
-    ) -> Result<Update, conn::Error> {
+    ) -> Result<(), conn::Error> {
         let Some(mut held) = self.store.table.occupied(proof) else {
-            return Ok(Update::Past(history.classify(proof)));
+            return match history.classify(proof) {
+                Past::Closed => Ok(()),
+                Past::Idle => Err(conn::Error::Protocol(conn::Protocol::Idle(proof.get()))),
+            };
         };
         let active = &mut held.get_mut().active;
         let blocked = active.send_window.is_stalled();
@@ -86,7 +84,7 @@ impl<R: Initial> Streams<R> {
         if blocked && !active.send_window.is_stalled() {
             Queued::push_back(&mut held);
         }
-        Ok(Update::Applied)
+        Ok(())
     }
 
     pub(crate) fn adjust_send(
@@ -118,7 +116,7 @@ impl<R: Initial> Streams<R> {
     }
 
     pub(crate) fn begin_reset(&mut self, key: crate::Key, error: numbers::ErrorCode) -> Begin {
-        let Some(entry) = Transition::checked(&mut self.store, key) else {
+        let Some(entry) = key.locate(&mut self.store) else {
             return Begin::Inactive;
         };
         entry.reset(error, &mut self.pending, false);
@@ -209,30 +207,29 @@ impl<'a> From<registry::Held<'a>> for Transition<'a> {
     }
 }
 
+pub(in crate::conn) trait Locate {
+    fn locate<R: Initial>(self, store: &mut Store<R>) -> Option<Transition<'_>>;
+}
+
+impl Locate for stream::Nonzero {
+    fn locate<R: Initial>(self, store: &mut Store<R>) -> Option<Transition<'_>> {
+        store.table.occupied(self).map(Transition)
+    }
+}
+
+impl Locate for crate::Key {
+    fn locate<R: Initial>(self, store: &mut Store<R>) -> Option<Transition<'_>> {
+        store.held(self).map(Transition)
+    }
+}
+
 impl<'a> Transition<'a> {
     pub(in crate::conn) fn find<R: Initial>(
         store: &'a mut Store<R>,
         history: &History<R>,
         proof: stream::Nonzero,
     ) -> Result<Self, Past> {
-        match Self::named(store, proof) {
-            Some(row) => Ok(row),
-            None => Err(history.classify(proof)),
-        }
-    }
-
-    pub(in crate::conn) fn named<R: Initial>(
-        store: &'a mut Store<R>,
-        proof: stream::Nonzero,
-    ) -> Option<Self> {
-        Some(Self(store.table.occupied(proof)?))
-    }
-
-    pub(in crate::conn) fn checked<R: Initial>(
-        store: &'a mut Store<R>,
-        key: crate::Key,
-    ) -> Option<Self> {
-        Some(Self(store.held(key)?))
+        proof.locate(store).ok_or_else(|| history.classify(proof))
     }
 
     pub(crate) fn key(&self) -> crate::Key {

@@ -1,11 +1,6 @@
 //! Frame header layout and header-bearing payload fields.
 
-use std::mem::MaybeUninit;
-
-use o3::{
-    buffer,
-    buffer::{segments::queue, write},
-};
+use o3::buffer::write;
 use sark_core::manifold::stream::Boundary;
 
 use crate::{
@@ -21,7 +16,6 @@ pub struct Header {
     pub stream_id: stream::Id,
 }
 
-/// The decoded length and unsupported type byte of a complete frame header.
 pub(crate) struct Unknown {
     pub(crate) length: numbers::Length,
     pub(crate) actual: u8,
@@ -38,27 +32,15 @@ impl Header {
         Self::read(buf).map_err(|error| numbers::ParseError::BadType(error.actual))
     }
 
-    pub(crate) fn assemble<C: buffer::raw::Retained>(
-        source: queue::Array<'_, C, HEADER_LEN>,
-    ) -> Result<Self, Unknown> {
-        Self::read(source.read(&mut MaybeUninit::uninit()))
-    }
-
-    /// Decodes a header whose complete wire length is already proved.
     pub(crate) fn read(buf: &[u8; HEADER_LEN]) -> Result<Self, Unknown> {
-        let length = numbers::Length::from_wire(buf[0], buf[1], buf[2]);
-        let kind = numbers::Type::from_u8(buf[3]).map_err(|actual| Unknown { length, actual })?;
-        let flags = numbers::Flags::new(buf[4]);
-        let stream = stream::Id::from_wire(u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]));
-        Ok(Self {
-            length,
-            kind,
-            flags,
-            stream_id: stream,
-        })
+        let prefix = Prefix::read(buf);
+        let length = prefix.length;
+        let kind =
+            numbers::Type::from_u8(prefix.actual).map_err(|actual| Unknown { length, actual })?;
+        Ok(prefix.finish(kind))
     }
 
-    pub fn wire_bytes(&self) -> [u8; HEADER_LEN] {
+    pub const fn wire_bytes(&self) -> [u8; HEADER_LEN] {
         let len = numbers::low24(self.length.into_u32());
         let stream = self.stream_id.wire_bytes();
         [
@@ -89,25 +71,12 @@ impl Header {
         }
     }
 
-    pub(crate) fn plain_block<'a>(
-        wire: &[u8; HEADER_LEN],
-        bytes: &'a [u8],
-        max: numbers::Limit,
-    ) -> Option<(Self, &'a [u8], &'a [u8])> {
+    pub(crate) fn is_plain(&self) -> bool {
         use numbers::Flags;
 
-        if wire[3] != numbers::Type::Headers as u8
-            || wire[4] & (Flags::END_HEADERS | Flags::PADDED | Flags::PRIORITY)
-                != Flags::END_HEADERS
-        {
-            return None;
-        }
-        let header = Self::read(wire).ok()?;
-        if header.length.into_u32() > max.into_u32() {
-            return None;
-        }
-        let (payload, tail) = bytes.split_at_checked(header.length.into_usize())?;
-        Some((header, payload, tail))
+        self.kind == numbers::Type::Headers
+            && self.flags.0 & (Flags::END_HEADERS | Flags::PADDED | Flags::PRIORITY)
+                == Flags::END_HEADERS
     }
 
     pub(crate) fn check_conn(&self) -> Result<(), numbers::ParseError> {
@@ -118,6 +87,38 @@ impl Header {
                 kind: self.kind,
                 actual: self.stream_id,
             })
+        }
+    }
+}
+
+pub(crate) struct Prefix<'a> {
+    pub(crate) length: numbers::Length,
+    actual: u8,
+    tail: &'a [u8; 5],
+}
+
+impl<'a> Prefix<'a> {
+    pub(crate) fn read(wire: &'a [u8; HEADER_LEN]) -> Self {
+        let [high, middle, low, actual, tail @ ..] = wire;
+        Self {
+            length: numbers::Length::from_wire(*high, *middle, *low),
+            actual: *actual,
+            tail,
+        }
+    }
+
+    pub(crate) fn header(self) -> Option<Header> {
+        let kind = numbers::Type::from_u8(self.actual).ok()?;
+        Some(self.finish(kind))
+    }
+
+    fn finish(self, kind: numbers::Type) -> Header {
+        let [flags, stream @ ..] = self.tail;
+        Header {
+            length: self.length,
+            kind,
+            flags: numbers::Flags::new(*flags),
+            stream_id: stream::Id::from_wire(u32::from_be_bytes(*stream)),
         }
     }
 }

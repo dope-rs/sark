@@ -4,6 +4,7 @@ use crate::{
     Key,
     conn::{
         Error,
+        machine::ops,
         outputs::{self, transfer::listener},
     },
     frame::numbers,
@@ -12,13 +13,14 @@ use crate::{
         lane,
         runtime::{
             self,
-            app::{App, Carrier, State},
+            app::{App, State},
             input,
-            output::{self, End},
+            output::End,
         },
         task::{Transport, response::Deadline, run, timers},
     },
 };
+use dope::manifold::app::receive;
 use dope::{
     core::driver::{self, route::Identity, schedule::clock},
     manifold::network::{
@@ -30,7 +32,7 @@ use dope::{
             conn::{self, deadline},
             handler,
         },
-        wire,
+        wire::{self, receive::scoped},
     },
     net::link::egress::data,
 };
@@ -69,15 +71,49 @@ type Timed<'a, 'd, ID, A, P, M, D> = lane::Bundle<
     <A as app::Spec<'d, ID>>::Evidence,
 >;
 
-pub(super) fn flush<'d, 'w, ID, A, W, P, M, D, B>(
-    app: &A::State,
-    native: &mut Carrier<'d, ID, A>,
+pub(super) fn ingress<'s, 'w, 'd, ID, A, W, P, M, D, B>(
+    host: pin::Pin<&mut App<'d, ID, A, W, P, M, D>>,
+    state: &mut State<'d, ID, A, D>,
     conn: &mut Context<'_, 'w, 'd, ID, A, W, B, M>,
+    head: Option<scoped::Head<'s, 'w, 'd, W, ID::Path>>,
+    consumed: usize,
     driver: &mut driver::Local<'d>,
-    error: Option<(numbers::ErrorCode, Stated)>,
+) -> Result<receive::Outcome, scoped::Pending<'s>>
+where
+    ID: Identity + 'd,
+    A: app::Spec<'d, ID>,
+    A::Build: fmt::Debug,
+    W: wire::Spec + 'd,
+    P: Report<conn::Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
+    M: Transport<'d, ID>,
+    D: control::Policy<'d, Key, timers::Critical<'d>>,
+    D::State: control::State<'d, Key, Due: Into<A::Due>>,
+    'd: 'w,
+    'w: 's,
+    B: data::Payload<'d> + outputs::Carry<'d>,
+{
+    let mut source = input::Source::new(head, consumed);
+    if consumed != 0 && source.advance().is_break() {
+        return source.settle();
+    }
+    turn::<false, _, _, _, _, _, _, _>(
+        host,
+        state,
+        conn,
+        driver,
+        Some(&mut source),
+        schedule::Egress::Unchanged,
+    );
+    source.settle()
+}
+
+pub(super) fn drain<'w, 'd, ID, A, W, P, M, D, B>(
     mode: &mut M,
     fault: &mut P,
-) -> output::Progress
+    state: &mut State<'d, ID, A, D>,
+    conn: &mut Context<'_, 'w, 'd, ID, A, W, B, M>,
+    driver: &mut driver::Local<'d>,
+) -> handler::Drain
 where
     ID: Identity + 'd,
     A: app::Spec<'d, ID>,
@@ -89,72 +125,22 @@ where
     'd: 'w,
     B: data::Payload<'d> + outputs::Carry<'d>,
 {
-    let end = match error {
-        Some((code, cause)) => {
-            native.goaway(code);
-            End::Close(cause)
+    let (status, end) = match state.begin() {
+        ops::Drain::Complete => (handler::Drain::Complete, End::Closing),
+        ops::Drain::Pending if !state.carrier.protocol().has_output() => {
+            return handler::Drain::Pending;
         }
-        None => State::<'d, ID, A, D>::settle(app, native),
+        ops::Drain::Pending => (
+            handler::Drain::Pending,
+            State::<'d, ID, A, D>::finish(&state.app, &mut state.carrier),
+        ),
     };
-    match listener::finish(native.egress(), conn, driver, end, mode) {
-        Ok(progress) => progress,
-        Err((cause, progress)) => {
-            if !A::FAULT {
-                mode.diagnostic(&cause);
-            } else {
-                fault.external(Scope::Connection(conn.id()), &cause);
-            }
-            progress
-        }
-    }
-}
-
-fn fail<'d, 'w, ID, A, W, P, M, D, B>(
-    host: pin::Pin<&mut App<'d, ID, A, W, P, M, D>>,
-    state: &mut State<'d, ID, A, D>,
-    conn: &mut Context<'_, 'w, 'd, ID, A, W, B, M>,
-    driver: &mut driver::Local<'d>,
-    error: app::Error<A::Failure>,
-) where
-    ID: Identity + 'd,
-    A: app::Spec<'d, ID>,
-    A::Build: fmt::Debug,
-    W: wire::Spec + 'd,
-    P: Report<conn::Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
-    M: Transport<'d, ID>,
-    D: control::Policy<'d, Key, timers::Critical<'d>>,
-    'd: 'w,
-    B: data::Payload<'d> + outputs::Carry<'d>,
-{
-    let this = host.project();
-    let close = match error.connection() {
-        Some(Error::Deadline(_) | Error::CriticalDeadline) => Stated::Timeout,
-        Some(_) => Stated::Protocol,
-        None => Stated::Application,
-    };
-    let code = match error {
-        app::Error::Connection(cause) if !A::FAULT => {
-            this.mode.diagnostic(&cause);
-            cause.code()
-        }
-        cause => {
-            cause.report(this.fault, Scope::Connection(conn.id()));
-            numbers::ErrorCode::from(&cause)
-        }
-    };
-    flush::<ID, A, W, P, M, D, B>(
-        &state.app,
-        &mut state.carrier,
-        conn,
-        driver,
-        Some((code, close)),
-        this.mode,
-        this.fault,
-    );
+    listener::finish::<A, _, _, _, _>(state.carrier.egress(), conn, driver, end, mode, fault);
+    status
 }
 
 pub(super) fn turn<'s, 'w, 'd, const TIMEOUT: bool, ID, A, W, P, M, D, B>(
-    mut host: pin::Pin<&mut App<'d, ID, A, W, P, M, D>>,
+    host: pin::Pin<&mut App<'d, ID, A, W, P, M, D>>,
     state: &mut State<'d, ID, A, D>,
     conn: &mut Context<'_, 'w, 'd, ID, A, W, B, M>,
     driver: &mut driver::Local<'d>,
@@ -185,41 +171,24 @@ where
         .has_ready()
         .then(|| work.share::<2>());
     let now = driver.driver_ref().clock().now();
-    let mut this = host.as_mut().project();
+    let mut this = host.project();
     let native = &mut state.carrier;
     let app = &mut state.app;
     let cfg = &this.plan.config;
-    let clock = &*this.clock;
     let mut view = control::Project::new(this.mode, &mut state.deadlines, now);
     let expiry = this
         .app
         .as_mut()
         .expire(app, native, id, &mut view, &mut egress);
-    let mut drive = |router: pin::Pin<&mut A>,
-                     app: &mut A::State,
-                     native: &mut Carrier<'d, ID, A>,
-                     source: Option<&mut input::Source<'s, 'w, 'd, W, ID::Path>>,
-                     driver: &mut driver::Local<'d>,
-                     view: &mut control::Project<'_, 'd, M, D::State, crate::Key>,
-                     fault: &mut P,
-                     egress| {
-        router.drive::<W, Timed<'_, 'd, ID, A, P, M, D>>(
-            app,
-            input::Ingress::new((native, source)),
-            this.execution,
-            run::Turn {
-                owner: id,
-                work,
-                now,
-                clock,
-                wake,
-                mode: view,
-                report: fault,
-                limits: cfg,
-            },
-            driver,
-            egress,
-        )
+    let turn = run::Turn::<Timed<'_, 'd, ID, A, P, M, D>, _> {
+        owner: id,
+        limits: cfg,
+        work,
+        now,
+        clock: this.clock,
+        wake,
+        mode: &mut view,
+        report: this.fault,
     };
     let mut result = match expiry {
         Deadline::Ready if native.state().lifecycle().is_closing() => {
@@ -228,14 +197,16 @@ where
             }
             Ok(drain::Progress::default())
         }
-        Deadline::Ready => drive(
-            this.app.as_mut(),
+        Deadline::Ready => this.app.as_mut().drive::<W, _>(
             app,
-            native,
-            source.as_deref_mut(),
+            input::Ingress::new((native, source.as_deref_mut())),
+            this.execution,
+            run::Turn {
+                mode: turn.mode,
+                report: turn.report,
+                ..turn
+            },
             driver,
-            &mut view,
-            this.fault,
             egress,
         ),
         _ => Ok(drain::Progress::default()),
@@ -256,36 +227,46 @@ where
     if let Err(error) = &result
         && error.connection().is_some_and(Error::is_pressure)
         && native.is_blocked()
-        && ((source.is_some() && (native.protocol().queued() != 0 || resume))
-            || (!conn.control().is_closing()
-                && (native.protocol().queued() != 0
-                    || matches!(conn.pending(), egress::Pending::Present))))
     {
-        result = Ok(drain::Progress::default());
+        let input = source.is_some();
+        let open = !conn.control().is_closing();
+        if (input && resume)
+            || ((input || open) && native.protocol().has_output())
+            || (open && matches!(conn.pending(), egress::Pending::Present))
+        {
+            result = Ok(drain::Progress::default());
+        }
     }
     if resume {
         wake.wake();
     }
     if A::ARM_AFTER_FLUSH && result.is_ok() && matches!(expiry, Deadline::Ready) {
-        loop {
-            let posted = flush::<ID, A, W, P, M, D, B>(
-                app, native, conn, driver, None, view.mode, this.fault,
+        while let Some(end) = State::<'d, ID, A, D>::settle(app, native) {
+            let posted = listener::finish::<A, _, _, _, _>(
+                native.egress(),
+                conn,
+                driver,
+                end,
+                turn.mode.mode,
+                turn.report,
             );
-            if matches!(posted, output::Progress::Blocked) {
+            if posted == schedule::Egress::Unchanged {
                 break;
             }
             if native.state().lifecycle().is_closing() {
                 continue;
             }
-            match drive(
-                this.app.as_mut(),
+            match this.app.as_mut().drive::<W, _>(
                 app,
-                native,
-                None,
+                input::Ingress::new((native, None)),
+                this.execution,
+                run::Turn {
+                    mode: turn.mode,
+                    report: turn.report,
+                    ..turn
+                },
                 driver,
-                &mut view,
-                this.fault,
-                schedule::Egress::Released,
+                posted,
             ) {
                 Ok(progress) => {
                     if progress.is_exhausted() {
@@ -296,7 +277,7 @@ where
                     if error.connection().is_some_and(Error::is_pressure)
                         && native.is_blocked()
                         && !conn.control().is_closing()
-                        && (native.protocol().queued() != 0
+                        && (native.protocol().has_output()
                             || matches!(conn.pending(), egress::Pending::Present)) => {}
                 Err(error) => {
                     result = Err(error);
@@ -323,7 +304,30 @@ where
         if let Some(source) = source {
             source.discard();
         }
-        fail(host, state, conn, driver, error);
+        let close = match error.connection() {
+            Some(Error::Deadline(_) | Error::CriticalDeadline) => Stated::Timeout,
+            Some(_) => Stated::Protocol,
+            None => Stated::Application,
+        };
+        let code = match error {
+            app::Error::Connection(cause) if !A::FAULT => {
+                this.mode.diagnostic(&cause);
+                cause.code()
+            }
+            cause => {
+                cause.report(this.fault, Scope::Connection(conn.id()));
+                numbers::ErrorCode::from(&cause)
+            }
+        };
+        native.goaway(code);
+        listener::finish::<A, _, _, _, _>(
+            native.egress(),
+            conn,
+            driver,
+            End::Close(close),
+            this.mode,
+            this.fault,
+        );
         return handler::Timeout::CloseAfter;
     }
     let closing = native.state().lifecycle().is_closing();
@@ -337,12 +341,12 @@ where
         );
         if !TIMEOUT && let Err(cause) = try_sync(deadline, conn) {
             conn.reject(conn::Failure::Deadline(cause));
-            flush::<ID, A, W, P, M, D, B>(
-                app,
-                native,
+            native.goaway(numbers::ErrorCode::InternalError);
+            listener::finish::<A, _, _, _, _>(
+                native.egress(),
                 conn,
                 driver,
-                Some((numbers::ErrorCode::InternalError, Stated::Timeout)),
+                End::Close(Stated::Timeout),
                 this.mode,
                 this.fault,
             );
@@ -361,9 +365,16 @@ where
         wake.wake();
     }
     if !A::ARM_AFTER_FLUSH
-        && (native.protocol().queued() != 0 || native.state().lifecycle().is_goaway())
+        && let Some(end) = State::<'d, ID, A, D>::settle(app, native)
     {
-        flush::<ID, A, W, P, M, D, B>(app, native, conn, driver, None, this.mode, this.fault);
+        listener::finish::<A, _, _, _, _>(
+            native.egress(),
+            conn,
+            driver,
+            end,
+            this.mode,
+            this.fault,
+        );
     }
     if TIMEOUT && !(A::ARM_AFTER_FLUSH && native.state().lifecycle().is_closing()) {
         handler::Timeout::Continue(due.map_or(handler::Deadline::Clear, handler::Deadline::Arm))

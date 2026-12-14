@@ -1,4 +1,5 @@
 //! The fixed QPACK field index.
+use o3::buffer::storage::inline;
 use sark_core::{
     http::field::{
         self, Origin,
@@ -9,16 +10,29 @@ use sark_core::{
             map::record,
         },
     },
+    http::payload::compress::dynamic::ENTRY_OVERHEAD,
     literal,
 };
 
 /// Names and value validity are admitted once by the shared HTTP table owner.
-pub(crate) const STATIC: Table<'_> = Table(DATA.0);
+pub(crate) static TABLE: Table<'_> = Table(DATA.0);
 
-pub(super) const DATE: usize = literal!(match STATIC.0.find(record::Entry::new(b"date", b"")) {
-    Some(found) => Ok(named(found.name, Stamp::LEN)),
+const DATE_NAME: usize = literal!(match TABLE.0.find(record::Entry::new(b"date", b"")) {
+    Some(found) => Ok(found.name),
     None => Err(()),
 });
+pub(crate) const DATE_PREFIX: [u8; 2] = {
+    assert!(DATE_NAME < 15 && Stamp::LEN < 127);
+    [0x50 | DATE_NAME as u8, Stamp::LEN as u8]
+};
+pub(super) const DATE: usize = DATE_PREFIX.len() + Stamp::LEN;
+const MAX_LINES: usize = 2 * inline::CAPACITY - 4 - DATE;
+
+pub(crate) struct Indexed {
+    pub(crate) lines: [u8; MAX_LINES],
+    pub(crate) len: usize,
+    pub(crate) size: usize,
+}
 
 const fn named(index: usize, len: usize) -> usize {
     PrefixedInt::<4>::new(index as u64).encoded_len().get()
@@ -26,36 +40,64 @@ const fn named(index: usize, len: usize) -> usize {
         + len
 }
 
-pub(super) const fn width<S: field::Source>() -> Option<usize> {
+pub(crate) const fn layout<S: field::Source>() -> Option<(usize, Option<Indexed>)> {
     let Some((status, fields)) = S::RESPONSE else {
         return None;
     };
     let mut item = status.as_record();
     let mut rest = fields.entries();
-    let mut bytes = 0;
+    let mut lines = [0; MAX_LINES];
+    let mut len = 0;
+    let mut size = 0;
+    let mut indexed = true;
     loop {
         if matches!(item.indexing, field::Indexing::Never) {
             return None;
         }
-        let Some(found) = STATIC.0.find(item) else {
+        let Some(found) = TABLE.0.find(item) else {
             return None;
         };
-        bytes += match found.exact {
-            Some(index) => PrefixedInt::<6>::new(index as u64).encoded_len().get(),
-            None => named(found.name, item.value.len()),
-        };
+        size += ENTRY_OVERHEAD + item.name.len() + item.value.len();
+        match found.exact {
+            Some(index) => {
+                let width = PrefixedInt::<6>::new(index as u64).encoded_len().get();
+                if len + width <= MAX_LINES {
+                    if width == 1 {
+                        lines[len] = 0xc0 | index as u8;
+                    } else {
+                        lines[len] = 0xff;
+                        lines[len + 1] = (index - 63) as u8;
+                    }
+                }
+                len += width;
+            }
+            None => {
+                indexed = false;
+                len += named(found.name, item.value.len());
+            }
+        }
         let Some((next, tail)) = rest.split_first() else {
-            return Some(bytes);
+            break;
         };
         item = next.as_record();
         rest = tail;
     }
+    let plan = if indexed
+        && len <= MAX_LINES
+        && let Some(section) = S::EXACT_SECTION
+        && section.size() <= size + ENTRY_OVERHEAD + b"date".len() + Stamp::LEN
+    {
+        Some(Indexed { lines, len, size })
+    } else {
+        None
+    };
+    Some((len, plan))
 }
 
 pub(crate) struct Table<'a>(table::Table<'a, 99, false>);
 
 impl Fixed<99, false, 2> for Table<'_> {
-    const TABLE: &'static table::Table<'static, 99, false> = &STATIC.0;
+    const TABLE: &'static table::Table<'static, 99, false> = &TABLE.0;
 
     fn group(name: &[u8]) -> Option<&table::Group<'_, 2>> {
         group(name)
@@ -201,14 +243,11 @@ const DATA: (table::Table<'_, 99, false>, [table::Group<'_, 2>; 52]) =
     ]));
 
 impl<'a> Table<'a> {
+    pub(crate) const MAX_BYTES: usize = DATA.0.max_bytes();
+
     pub(crate) fn resolve(&self, index: u64) -> Result<table::Entry<'_, 'a>, Error> {
-        let raw = index;
-        if raw > usize::MAX as u64 {
-            return Err(Error::Reference { index: raw });
-        }
-        self.0
-            .get(raw as usize)
-            .ok_or(Error::Reference { index: raw })
+        let raw = usize::try_from(index).map_err(|_range| Error::Reference { index })?;
+        self.0.get(raw).ok_or(Error::Reference { index })
     }
 }
 

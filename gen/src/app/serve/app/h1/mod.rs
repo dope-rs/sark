@@ -1,11 +1,9 @@
 mod run;
 
-use std::iter;
-
 use crate::{
     app::{
         inputs::Serving,
-        serve::{self, duplex, flat, handle},
+        serve::{self, duplex, handle},
         spec::{Driver, State},
     },
     macros::tokens::local,
@@ -25,6 +23,8 @@ pub(super) fn extras<'source, 'spec>(
     plan: &handle::H1Plan<'source, 'spec>,
     prep: &proc_macro2::TokenStream,
     task_f: &proc_macro2::TokenStream,
+    brand: Option<&proc_macro2::TokenStream>,
+    counts: Option<&proc_macro2::TokenStream>,
     entry: Option<&Serving>,
 ) -> Extras {
     use quote::quote;
@@ -77,7 +77,6 @@ pub(super) fn extras<'source, 'spec>(
     let ns_h1 = &paths.h1;
     let spec = source.spec;
     let infer = spec.is_inferred();
-    let v_makers = symbols.ident("__makers");
     let vis = spec.vis.member();
     let schema = &source.schema.checks;
     let state_ty = spec.state.ty();
@@ -94,6 +93,7 @@ pub(super) fn extras<'source, 'spec>(
     let (prod_p, prod_arg, out_mark) = if infer {
         let (futures, makers) = exec.producers();
         let arg = active.then(|| {
+            let v_makers = symbols.ident("__makers");
             let makers = makers.clone();
             quote!(#v_makers: (#(#makers,)*),)
         });
@@ -108,21 +108,10 @@ pub(super) fn extras<'source, 'spec>(
             quote!(fn() -> (#(#out_ty,)* #(#bound_ty,)*),),
         )
     } else {
-        let inferred = iter::repeat_n(quote!(_, _), exec.outputs().count());
-        (None, None, quote!(fn() -> (#(#inferred,)*),))
+        (None, None, quote!(fn() -> (),))
     };
-    let branded = plan.has_tasks(exec);
-    let brand = branded.then(|| {
-        quote!(
-            #v_brand: #ns_fiber::o3::base::cell::region::Token<#ns_fiber::o3::base::cell::region::Identity<#g_brand>>,
-        )
-    });
-    let startup = branded.then(|| {
-        let counts = flat::counts(paths, source, exec);
+    let startup = counts.map(|counts| {
         quote! {
-            let #v_tasks = #ns_fiber::o3::depot::capacity::Count::new(
-                #v_config.capacity().min(u32::MAX as usize) as u32,
-            );
             #counts
             let #v_tasks = #ns_fiber::dope_fiber::task::storage::fixed::Slab::try_with(#v_tasks)
                 .map_err(#ns_h1::server::listener::bind::Error::Allocation)?;
@@ -132,8 +121,8 @@ pub(super) fn extras<'source, 'spec>(
     let duplex = plan.source.duplex.state();
     let input = duplex.input_type(paths);
     let config = duplex.config(paths);
-    let egress = &plan.egress_bound;
-    let output = plan.output(paths);
+    let egress = &plan.egress.mode;
+    let output = &plan.egress.output;
     let (unpack, retained) = match duplex {
         duplex::State::Disabled => (quote!(), quote!(())),
         duplex::State::Enabled => (
@@ -144,14 +133,25 @@ pub(super) fn extras<'source, 'spec>(
     let stamp = duplex.stamp(
         quote!(#n_clock),
         retained,
-        plan.upgrade.then(|| quote!(::std::vec::Vec::new())),
+        plan.source
+            .duplex
+            .upgrade
+            .then(|| quote!(::std::vec::Vec::new())),
     );
-    let (fields, init, owned, gzip) = if source
+    let mut sync = source
         .entries
         .iter()
-        .any(|route| matches!(route.mode, serve::Mode::Sync))
-    {
-        let coding = plan.compression(paths);
+        .filter(|entry| matches!(entry.mode, serve::Mode::Sync))
+        .map(|entry| &entry.entry.route)
+        .peekable();
+    let (fields, init, owned, gzip) = if sync.peek().is_some() {
+        let coding = quote! {
+            <#ns_h1::wire::output::Select<{
+                false #( ||
+                    <#sync as #ns_core::http::payload::response::dispatch::route::PolicyOf>::POLICY.allows_gzip()
+                )*
+            }> as #ns_h1::wire::output::Selected>::Compression
+        };
         (
             quote!(#f_gzip: <#g_store as #ns_fiber::manifold::runtime::Storage>::Protocol<#coding>,),
             quote!(#f_gzip: (),),
@@ -184,9 +184,11 @@ pub(super) fn extras<'source, 'spec>(
             >
         }
     });
-    let out_mode = (!infer).then(|| quote!(
-        EgressMode = #ns_fiber::dope::manifold::network::conn::egress::exec::Guaranteed<#egress>,
-    ));
+    let out_mode = (!infer).then(|| {
+        quote!(
+            EgressMode = #egress,
+        )
+    });
     let ctor_out = quote! {
         ::core::result::Result<
             impl #ns_fiber::dope::manifold::network::listener::handler::Application<

@@ -17,7 +17,7 @@ use sark_core::{
     body::{self, admit, credit, flow},
     life::{self, sequence},
     request::BindError,
-    route,
+    route::{self, field::query},
 };
 
 pub(super) mod buffers;
@@ -131,7 +131,7 @@ impl Input {
         input: &mut crate::Cursor<'_, '_>,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+    ) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
     where
         'd: 'a + 'w,
         W: Spec + 'd,
@@ -160,7 +160,7 @@ impl Input {
                 drop(event);
                 selected.retag::<Next>();
                 if !input.as_ref().is_empty() {
-                    return native.again();
+                    return session::Step::Continue(session::Next(native, turn.writer.checkpoint));
                 }
                 false
             }
@@ -201,6 +201,7 @@ pub(super) fn buffer_task<
     'd,
     R,
     Line,
+    B,
     O,
 >(
     head: &serve::RequestHead<'_, &O, R>,
@@ -211,7 +212,8 @@ pub(super) fn buffer_task<
 ) -> Prepared<'d, R::Ready, R::Fields, R::Codec>
 where
     R: route::Own<'d>,
-    O: serve::ReadHead<'input, 'cursor, 'fresh, R, R::Head, Line>,
+    B: query::Plan<0, Request = R>,
+    O: serve::ReadHead<'input, 'cursor, 'fresh, B, R::Head>,
     R::Head: Storage<R, Line>,
 {
     let (consumed, received) = complete;
@@ -249,7 +251,7 @@ where
                     (owner, source)
                 }
                 (Payload::Streamed(pages, _), _) => {
-                    let head = head.retained::<R, Line>()?;
+                    let head = head.retained::<R, B>()?;
                     let body = match flow::Ingress::<'d, serve::BodyBuffer<'d, R::Codec>>::into_body(
                         pages, track, scan,
                     ) {
@@ -272,7 +274,7 @@ where
                     | Payload::Discarded(_),
                     _,
                 ) => {
-                    let head = head.retained::<R, Line>()?;
+                    let head = head.retained::<R, B>()?;
                     break 'source (head, None);
                 }
             };

@@ -16,7 +16,7 @@ pub mod encoder;
 pub(crate) mod identity;
 pub(crate) mod ledger;
 mod literal;
-mod statics;
+pub(crate) mod statics;
 pub mod stream;
 
 pub(crate) use literal::Literal;

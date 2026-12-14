@@ -6,10 +6,8 @@ use crate::conn::{
 };
 
 pub(crate) struct Borrowed<'a, 'd, R: hold::raw::Retain<'d>> {
-    pub(super) source: &'a buffer::View<'a, R>,
+    pub(super) source: buffer::View<'a, R>,
     pub(super) budget: &'a resident::Budget<'d, R::Payer>,
-    pub(super) bytes: &'a [u8],
-    pub(super) offset: usize,
     pub(super) consumed: &'a mut usize,
     pub(super) payloads: &'a event::Payloads<'d>,
 }
@@ -19,31 +17,28 @@ impl<'d, R: hold::raw::Retain<'d>> Source<'d, storage::Shared<resident::State<'d
 {
     fn copy<const N: usize>(&self, start: usize, target: &mut [u8; N]) -> Result<(), conn::Error> {
         let bytes = self
-            .bytes
+            .source
+            .as_slice()
             .get(start..)
             .and_then(<[u8]>::first_chunk::<N>)
             .ok_or(conn::Error::InputRange {
                 offset: start,
                 need: N,
-                have: self.bytes.len(),
+                have: self.source.len(),
             })?;
         *target = *bytes;
         Ok(())
     }
 
     fn retain_data(&self, start: usize, len: usize) -> Result<event::DataPayload<'d>, conn::Error> {
-        let end = start
+        let source = start
             .checked_add(len)
-            .filter(|end| *end <= self.bytes.len())
+            .and_then(|end| self.source.get(start..end))
             .ok_or(conn::Error::InputRange {
                 offset: start,
                 need: len,
-                have: self.bytes.len(),
+                have: self.source.len(),
             })?;
-        let source = self
-            .source
-            .try_get(self.offset + start..self.offset + end)
-            .map_err(hold::Error::from)?;
         self.payloads.try_scoped(source, self.budget)
     }
 
@@ -51,10 +46,10 @@ impl<'d, R: hold::raw::Retain<'d>> Source<'d, storage::Shared<resident::State<'d
         &mut self,
         total: usize,
     ) -> Result<Frame<'_, storage::Shared<resident::State<'d>>>, conn::Error> {
-        consume::Error::check(total, self.bytes.len()).map_err(conn::Error::Consume)?;
+        consume::Error::check(total, self.source.len()).map_err(conn::Error::Consume)?;
         Ok(Frame::Borrowed {
+            total: *self.consumed + total,
             consumed: self.consumed,
-            total: self.offset + total,
         })
     }
 }

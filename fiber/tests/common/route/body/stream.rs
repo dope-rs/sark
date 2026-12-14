@@ -138,6 +138,12 @@ pub(crate) fn counted(request: Extent) -> Stream<Counted<'d>, (), true> {
     Counted::reply(request.n)
 }
 
+sark_fiber::define_route! {
+    pub HeadOnly: () => {
+        HEAD "/" => request(query) stream(capacity = 1) counted,
+    }
+}
+
 #[sark_fiber::handler]
 pub(crate) async fn counted_later(request: Extent) -> Stream<Counted<'d>, (), true> {
     Yield::new().await;

@@ -131,6 +131,7 @@ impl<'a> Settings<'a> {
         params: &[],
         length: numbers::Length::ZERO,
     };
+    pub const ACK: [u8; HEADER_LEN] = Self::header(frame::Ack::Complete, numbers::Length::ZERO);
 
     pub fn new(ack: frame::Ack, params: &'a [u8]) -> Option<Self> {
         if (matches!(ack, frame::Ack::Complete) && !params.is_empty())
@@ -155,15 +156,18 @@ impl<'a> Settings<'a> {
         Ok(settings)
     }
 
-    pub fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
-        let header = layout::Header {
-            length: self.length,
+    pub(crate) const fn header(ack: frame::Ack, length: numbers::Length) -> [u8; HEADER_LEN] {
+        layout::Header {
+            length,
             kind: numbers::Type::Settings,
-            flags: numbers::Flags::new(self.ack.flags()),
+            flags: numbers::Flags::new(ack.flags()),
             stream_id: stream::Id::CONNECTION,
         }
-        .wire_bytes();
-        out.write_slices([&header, self.params])
+        .wire_bytes()
+    }
+
+    pub fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
+        out.write_slices([&Self::header(self.ack, self.length), self.params])
     }
 
     pub fn iter(&self) -> SettingsIter<'a> {

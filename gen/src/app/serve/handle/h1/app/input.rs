@@ -52,15 +52,15 @@ pub(super) fn receive(
         quote!(&*#date)
     };
     let worker = quote!(&mut #h1::session::Worker { app: #this.#f_core, life: #this.#f_life, clock: #clockref });
-    let scratch = if plan.upgrade {
+    let scratch = if plan.source.duplex.upgrade {
         quote!([&mut #date.2])
     } else if enabled {
         quote!([&mut #buffer])
     } else {
         quote!([])
     };
-    let storage =
-        (enabled && !plan.upgrade).then(|| quote!(let mut #buffer = ::std::vec::Vec::new();));
+    let storage = (enabled && !plan.source.duplex.upgrade)
+        .then(|| quote!(let mut #buffer = ::std::vec::Vec::new();));
     let recv_fn = if enabled {
         quote! {
             fn retention(&self) -> #receive::limits::Budget { self.#f_stamp.1 }
@@ -185,9 +185,9 @@ pub(super) fn audit(
             }
         }
     };
-    let active = if !plan.has_tasks(context.exec) {
+    let active = if context.exec.queued.is_empty() {
         quote!((0, 0))
-    } else if plan.streaming {
+    } else if context.plan.tasks.bodies {
         quote!(#running.audit())
     } else {
         let h1 = &paths.h1;

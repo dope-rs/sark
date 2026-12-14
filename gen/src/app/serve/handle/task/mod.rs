@@ -3,11 +3,7 @@ use crate::{
         bounds::Schema,
         duplex::Connect,
         flat,
-        handle::{
-            self, decode, dispatch, head,
-            task::{body::Body, h2::worker},
-            tasks,
-        },
+        handle::{self, dispatch, head, task::h2::worker, tasks},
     },
     macros::tokens::local,
     runtime::paths::Paths,
@@ -29,7 +25,6 @@ pub(super) fn build(
     ctx: &handle::Context<'_, '_, '_>,
     disp: &dispatch::Dispatch,
     parser: &head::Head,
-    body: &Body,
     h2_queue: &flat::Flat,
     h3_queue: &flat::Flat,
 ) -> proc_macro2::TokenStream {
@@ -39,28 +34,25 @@ pub(super) fn build(
 
     let ns_core = &paths.core;
 
-    let spec = ctx.plan.spec;
     let name = &ctx.name;
     let def = &disp.shape.generic_def;
     let pdef = &disp.shape.protocol_generic_def;
     let args = &disp.shape.generic_use;
     let mux = &disp.shape.multiplexed_generic_use;
-    let bdef = &body.definition;
     let duplex = &ctx.plan.duplex;
-    let raw = duplex.ty(paths, true);
-    let ctor_b = spec.requests(
-        paths,
-        spec.route_specs
-            .iter()
-            .filter(|entry| !matches!(entry.mode, crate::app::spec::Mode::Sync)),
-    );
+    let raw = match &ctx.sessions.mux.ty {
+        Some(ty) => ty,
+        None => &quote!(#ns_core::manifold::duplex::Never),
+    };
+    let ctor_b = &ctx.exec.ctors;
     let ctor_f = &ctx.exec.slab_bounds;
     let ctors = duplex.constructors(
         paths,
+        &ctx.plan.env,
         def,
         &quote!(#name #args),
         &quote!(#ctor_b #(#ctor_f)*),
-        true,
+        &ctx.sessions.mux,
     );
     let app_b = quote! {
         #ctor_b
@@ -79,14 +71,9 @@ pub(super) fn build(
     let methods = owners(ctx, fibers, &g_target);
     let plan_def = &parser.plan;
     let plan = &parser.names.head_plan;
-    let egress = decode::egress(
-        paths,
-        spec,
-        &ctx.plan.entries,
-        &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
-    );
+    let egress = &ctx.plan.egress;
     let (h2_def, native) = worker::build(paths, ctx, disp, parser, h2_queue);
-    let quic = h3(ctx, disp, parser, body, h3_queue, fibers);
+    let (bdef, quic) = h3(ctx, disp, parser, h3_queue, fibers);
     quote! {
         #h2_def
         #bdef
@@ -191,14 +178,13 @@ fn h3(
     context: &handle::Context<'_, '_, '_>,
     dispatch: &dispatch::Dispatch,
     parser: &head::Head,
-    body: &Body,
     h3_queue: &flat::Flat,
     fibers: bool,
-) -> proc_macro2::TokenStream {
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
     use quote::quote;
     let paths = context.paths;
     let Some((h3, calls)) = &context.h3 else {
-        return proc_macro2::TokenStream::new();
+        return Default::default();
     };
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
@@ -214,11 +200,11 @@ fn h3(
 
     let routes = &calls.routes;
     let makers = &calls.makers;
-    let incoming = &body.h3;
-    let release = &body.release;
     let input = names.ident("__input");
     let [origin, id, lane, rotation, auth] =
         names.idents(["__Origin", "__H3_ID", "__X", "__Lifetime", "__Auth"]);
+    let [task, row] = names.idents(["__task", "__H3Row"]);
+    let (bdef, incoming, release) = body::build(context, &row, &origin, &calls.sources);
     let [loan, scope] = names.lives(["__loan", "__scope"]);
     let params = shape.parameters(quote!(const #id: u8,));
     let key = quote!(#fiber::dope::core::driver::route::KeyTag<#id>);
@@ -241,11 +227,9 @@ fn h3(
     } else {
         (&task_id, None)
     };
-    let task = names.ident("__task");
-    let begin = ingress::build(paths, context, parser, h3);
-    let push = route::h3_update(paths, context, true);
-    let poll = route::h3_poll(paths, context, h3, &h3_queue.name);
-    let finish = route::h3_update(paths, context, false);
+    let begin = ingress::build(&row, context, parser, h3);
+    let update = route::h3_update(&row, context, h3);
+    let poll = route::h3_poll(&row, context, h3, &h3_queue.name);
     let [
         root,
         ledger,
@@ -277,11 +261,10 @@ fn h3(
             #loan, 'd, #lane, #origin, #id
         >);
     let ledger = quote!(#ledger: &mut #core::body::credit::Ledger<'_, #origin>);
-    let buffers = quote!(#buffers: &#h3::manifold::server::run::Buffers<'d>);
     let native = quote!(#native: &mut #h3::manifold::server::task::ingress::head::Head<
             '_, #scope, 'd, #lane, #id,
         >);
-    quote! {
+    let quic = quote! {
         impl #params #h3::manifold::server::run::Application<'d, #id> for #request
         where #actual_b {
             type Task = #task_id;
@@ -300,22 +283,21 @@ fn h3(
             fn h3_begin<#inputs>(
                 &self,
                 #head: #core::http::field::metadata::section::state::decode::Head<Self::Plan>,
-                #root: #h3::manifold::server::run::Input<
+                mut #root: #h3::manifold::server::run::Input<
                     #loan, 'd, #lane, #origin, #id, true,
                 >,
                 #ledger,
-                #buffers,
+                #buffers: &#h3::manifold::server::run::Buffers<'d>,
                 #native,
                 #boundary: #core::manifold::stream::Boundary,
             ) where #bounds { #begin }
-            fn push_input<#inputs,>(
+            fn update_input<#inputs>(
                 &self,
                 #receiver,
                 #ledger,
                 #native,
-                #source: #h3::manifold::server::run::Data<'d>,
-                #buffers,
-            ) where #bounds #retain { #push }
+                #source: ::core::option::Option<#h3::manifold::server::run::Data<'_, 'd>>,
+            ) where #bounds #retain { #update }
             fn poll_input<#inputs,>(
                 #mutable self: ::core::pin::Pin<&mut Self>,
                 #receiver,
@@ -325,12 +307,6 @@ fn h3(
                 #parent: #fiber::dope::core::driver::schedule::ready::Target<'d>,
             ) -> ::core::ops::ControlFlow<(), Option<#h3::manifold::requests::Id>>
             where #bounds { #poll }
-            fn finish_input<#inputs,>(
-                &self,
-                #receiver,
-                #ledger,
-                #native,
-            ) where #bounds { #finish }
             fn drive_tasks<
                 #scope, #turn, #lane, #rotation, #auth,
             >(
@@ -358,5 +334,6 @@ fn h3(
                 >,
             { #drive }
         }
-    }
+    };
+    (bdef, quic)
 }

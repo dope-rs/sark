@@ -73,7 +73,7 @@ impl<'p, 'd> Mode<'p, 'd> for Method<true> {
     }
 }
 
-type Read<'d> = read::Read<read::Release<storage::Owned<resident::Budget<'d>>>>;
+type Read<'d> = fs::ReadRequest<fs::Release<storage::Owned<resident::Budget<'d>>>>;
 
 pub struct Body<'p, 'd> {
     input: Input<'p, 'd>,
@@ -163,7 +163,7 @@ impl<'p, 'd> Reading<'p, 'd> {
         file: fs::File,
         offset: fs::Offset,
     ) -> Result<Read<'d>, Error> {
-        read::Read::try_allocate(
+        fs::ReadRequest::try_allocate(
             file,
             budget,
             transfer::NonZero::fixed_size::<CHUNK_BYTES>(),

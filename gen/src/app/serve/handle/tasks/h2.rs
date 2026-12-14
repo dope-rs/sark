@@ -70,7 +70,7 @@ pub(in crate::app::serve::handle) fn emit(
     let mut heads = Vec::new();
     let mut calls = Vec::new();
     let other = quote!(::core::unreachable!("head"));
-    for task in context.exec.queued() {
+    for &task in &context.exec.queued {
         let (n, quota) = flat::quota(task.quota(), quote!(#quotas));
         if task.is_stream() {
             let terminal = terminal(h2, context, queued, task);

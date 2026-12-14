@@ -1,9 +1,10 @@
 use crate::{
     Key,
-    conn::{self, event, machine::ready},
+    conn::{self, event},
     frame::numbers,
     server::{
-        Connection, Incoming, lane, response,
+        Connection, Incoming, app, lane, response,
+        runtime::input,
         task::{
             WORK_LANES, run,
             works::{self, BUILD_LANE},
@@ -12,7 +13,7 @@ use crate::{
 };
 use dope::{
     core::driver::{route::Identity, schedule::app::Permit},
-    manifold::network::listener::conn::Id,
+    manifold::network::{listener::conn::Id, wire},
 };
 use o3::depot::array::Index;
 use sark_core::{
@@ -27,7 +28,7 @@ use sark_core::{
         stream::Boundary,
     },
 };
-use std::{convert::Infallible, ops::ControlFlow};
+use std::{convert::Infallible, mem, ops::ControlFlow, task::Poll};
 
 pub trait Stream<'d, F: rules::Policy, E: event::Evidence>: Sized {
     fn data(self, conn: &mut Connection<'d, F, E>, data: event::DataPayload<'d>, end: Boundary);
@@ -110,71 +111,55 @@ pub trait Dispatch<'d, X: lane::Plan<'d>>: Sized {
         mut self,
         ready: Incoming<'_, 'd, X::Fields, X::Evidence>,
         events: &mut Events<'_, 'd>,
-    ) -> Result<ControlFlow<(), Self::Open>, Self::Error>
-    where
-        X::Evidence: event::Evidence<Retired: Copy>,
-    {
-        match ready.get() {
-            event::Event::Data {
-                stream_id: sid,
-                boundary,
-                ..
-            } => {
-                let (key, end) = (*sid, *boundary);
-                if self.data(key, Delivery { ready, events, end }).is_break() {
-                    return Ok(ControlFlow::Break(()));
-                }
+    ) -> Result<ControlFlow<(), Self::Open>, Self::Error> {
+        if let event::Event::Data {
+            stream_id: key,
+            boundary,
+            ..
+        } = ready.get()
+        {
+            let (key, end) = (*key, *boundary);
+            if self.data(key, Delivery { ready, events, end }).is_break() {
+                return Ok(ControlFlow::Break(()));
             }
-            event::Event::Head {
-                stream_id: sid,
-                boundary,
+            return Ok(ControlFlow::Continue(Self::Open::default()));
+        }
+        let Some(permit) = events.permit() else {
+            return Ok(ControlFlow::Break(()));
+        };
+        if X::Mode::ENABLED
+            && let event::Event::StreamReset {
+                validation: Some(cause),
                 ..
+            } = ready.get()
+            && let Some((_, mode)) = self.session()
+        {
+            mode.diagnostic(cause);
+        }
+        let (event, native) = ready.consume();
+        match event {
+            event::Event::Head {
+                stream_id: key,
+                head,
+                boundary,
             } => {
-                let Some(permit) = events.permit() else {
-                    return Ok(ControlFlow::Break(()));
-                };
-                let (key, end) = (*sid, *boundary);
-                let Ok((head, native)) = ready.finish_head::<ready::RequestHead>() else {
-                    unreachable!("head")
-                };
                 return self
-                    .head(native, key, head, end, permit)
+                    .head(native, key, head, boundary, permit)
                     .map(ControlFlow::Continue);
             }
-            _ if events.permit().is_none() => return Ok(ControlFlow::Break(())),
             event::Event::Trailers {
-                stream_id: sid,
+                stream_id: key,
+                head,
                 boundary,
-                ..
-            } => {
-                let (key, end) = (*sid, *boundary);
-                let Ok((head, native)) = ready.finish_head::<ready::TrailersHead>() else {
-                    unreachable!("trailers")
-                };
-                self.trailers(native, key, head, end);
-            }
+            } => self.trailers(native, key, head, boundary),
             event::Event::StreamReset {
-                stream_id: sid,
+                stream_id: key,
                 error,
                 retired,
-                validation: check,
-            } => {
-                if X::Mode::ENABLED
-                    && let Some(cause) = check
-                    && let Some((_, mode)) = self.session()
-                {
-                    mode.diagnostic(cause);
-                }
-                let (key, code, retired) = (*sid, *error, *retired);
-                self.reset(ready.discard(), key, code, retired);
-            }
-            event::Event::EgressRetired { write } => {
-                let write = *write;
-                ready.discard();
-                self.retired(write);
-            }
+                ..
+            } => self.reset(native, key, error, retired),
+            event::Event::EgressRetired { write } => self.retired(write),
             event::Event::PrefaceComplete => {
-                ready.discard();
                 if let Some((owner, mode)) = self.session() {
                     mode.observe(life::Event::SessionEstablished(owner));
                 }
@@ -183,12 +168,45 @@ pub trait Dispatch<'d, X: lane::Plan<'d>>: Sized {
             | event::Event::PushPromise { .. }
             | event::Event::SettingsApplied
             | event::Event::SettingsAck
-            | event::Event::Ping { .. } => {
-                ready.discard();
-            }
+            | event::Event::Ping { .. } => {}
+            event::Event::Data { .. } => unreachable!("data"),
         }
         Ok(ControlFlow::Continue(Self::Open::default()))
     }
+}
+
+pub(in crate::server) fn drain<'s, 'w, 'd, ID, W, X, D>(
+    input: &mut input::Ingress<
+        '_,
+        's,
+        'w,
+        'd,
+        ID,
+        impl app::Spec<'d, ID, Fields = X::Fields, Evidence = X::Evidence>,
+        W,
+    >,
+    events: &mut Events<'_, 'd>,
+    direct: &mut D,
+    parsed: &mut Result<Poll<()>, conn::Error>,
+) -> Result<ControlFlow<()>, conn::Error>
+where
+    'd: 'w,
+    ID: Identity + 'd,
+    W: wire::Spec + 'w,
+    X: lane::Plan<'d, Conn = Id<'d, ID>>,
+    for<'a> (&'a mut D, ()): Dispatch<'d, X, Open = (), Error = conn::Error>,
+{
+    while let Some(ready) = input.next_event(parsed) {
+        if (&mut *direct, ()).receive(ready, events)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    if let Err(error) = parsed
+        && !error.is_pressure()
+    {
+        let _ = mem::replace(parsed, Ok(Poll::Pending))?;
+    }
+    Ok(ControlFlow::Continue(()))
 }
 
 pub trait Routes<'d, ID, R, X>: Sized
@@ -212,41 +230,21 @@ where
         permit: Permit<'_, 'd>,
         router: &mut works::Router<'_, R, R::Registry, R::Index>,
     ) -> Result<Self::Open, Self::Error>;
-
-    fn receive(
-        self,
-        ready: Incoming<'_, 'd, X::Fields, event::Retirement>,
-        events: &mut Events<'_, 'd>,
-        book: &mut run::Requests<'d, R, WORK_LANES>,
-        router: &mut works::Router<'_, R, R::Registry, R::Index>,
-        turn: &mut run::Turn<'_, '_, 'd, X>,
-    ) -> Result<ControlFlow<(), Self::Open>, Self::Error> {
-        Dispatch::receive(
-            Mixed {
-                routes: self,
-                book,
-                router,
-                turn,
-            },
-            ready,
-            events,
-        )
-    }
 }
 
-struct Mixed<'a, 'r, 'm, 'w, 'd, ID, R, X, T>
+pub struct Session<'a, 'b, 'r, 'm, 'w, 'd, ID, R, O: credit::Origin, X>
 where
     ID: Identity + 'd,
     R: run::Worker<'d, ID>,
     X: lane::Plan<'d, Conn = Id<'d, ID>>,
 {
-    routes: T,
-    book: &'a mut run::Requests<'d, R, WORK_LANES>,
-    router: &'a mut works::Router<'r, R, R::Registry, R::Index>,
-    turn: &'a mut run::Turn<'m, 'w, 'd, X>,
+    pub book: &'a mut run::Book<'b, R::Incoming<O>, O, WORK_LANES>,
+    pub router: &'a mut works::Router<'r, R, R::Registry, R::Index>,
+    pub turn: &'a mut run::Turn<'m, 'w, 'd, X>,
 }
 
-impl<'d, ID, R, X, T> Dispatch<'d, X> for Mixed<'_, '_, '_, '_, 'd, ID, R, X, T>
+impl<'d, ID, R, O: credit::Origin, X, T> Dispatch<'d, X>
+    for (&mut Session<'_, '_, '_, '_, '_, 'd, ID, R, O, X>, T)
 where
     ID: Identity + 'd,
     R: run::Worker<'d, ID>,
@@ -261,33 +259,37 @@ where
         key: Key,
         delivery: Delivery<'_, '_, 'work, 'd, X>,
     ) -> ControlFlow<(), Permit<'work, 'd>> {
-        if let Some(row) = self.routes.stream(key) {
+        let (session, routes) = self;
+        if let Some(row) = routes.stream(key) {
             let (native, data, end, permit) = delivery.take()?;
             row.data(native, data, end);
             return ControlFlow::Continue(permit);
         }
-        self.book.enter(|book| {
-            let row = book.requests.entry(key).map(Occupied::into_inner);
-            if let Some(row) = &row
-                && row.lane() == Some(Index::at::<BUILD_LANE>())
-            {
-                return ControlFlow::Break(());
-            }
-            let (native, data, end, permit) = delivery.take()?;
-            if let Some(row) = row {
-                let action = self.router.dispatch::<ID, _, _, WORK_LANES, 0, true, 1, 1>(
+        let book = &mut *session.book;
+        let row = book.requests.entry(key).map(Occupied::into_inner);
+        if let Some(row) = &row
+            && row.lane() == Some(Index::at::<BUILD_LANE>())
+        {
+            return ControlFlow::Break(());
+        }
+        let (native, data, end, permit) = delivery.take()?;
+        if let Some(row) = row {
+            let action = R::data(
+                session.router,
+                run::Input {
                     row,
-                    &mut book.body_credit,
+                    ledger: &mut book.body_credit,
                     native,
-                    self.turn,
-                    [([data], end)],
-                );
-                book.requests.account(action);
-            } else {
-                data.discard();
-            }
-            ControlFlow::Continue(permit)
-        })
+                    turn: session.turn,
+                },
+                [data],
+                end,
+            );
+            book.requests.account(action);
+        } else {
+            data.discard();
+        }
+        ControlFlow::Continue(permit)
     }
 
     fn head(
@@ -298,14 +300,13 @@ where
         end: Boundary,
         permit: Permit<'_, 'd>,
     ) -> Result<Self::Open, Self::Error> {
-        self.book.enter(|book| {
-            self.routes.head(
-                head,
-                &mut run::Opening::new(book, native, self.turn, key, end),
-                permit,
-                self.router,
-            )
-        })
+        let (session, routes) = self;
+        routes.head(
+            head,
+            &mut run::Opening::new(session.book, native, session.turn, key, end),
+            permit,
+            session.router,
+        )
     }
 
     fn trailers(
@@ -315,28 +316,29 @@ where
         head: Head<X::Fields, ()>,
         end: Boundary,
     ) {
-        if let Some(row) = self.routes.stream(key) {
+        let (session, routes) = self;
+        if let Some(row) = routes.stream(key) {
             row.trailers(native, head, end);
-        } else if matches!(end, Boundary::End) {
-            self.book.enter(|book| {
-                let Some(row) = book.requests.entry(key) else {
-                    return;
-                };
-                self.turn
-                    .mode
-                    .observe(life::Event::InputFinished(exchange::Id::new(
-                        self.turn.owner,
-                        key,
-                    )));
-                let action = self.router.dispatch::<ID, _, _, WORK_LANES, 0, true, 0, 1>(
-                    row.into_inner(),
-                    &mut book.body_credit,
+        } else if matches!(end, Boundary::End)
+            && let Some(row) = session.book.requests.entry(key)
+        {
+            let turn = &mut *session.turn;
+            turn.mode
+                .observe(life::Event::InputFinished(exchange::Id::new(
+                    turn.owner, key,
+                )));
+            let action = R::data(
+                session.router,
+                run::Input {
+                    row: row.into_inner(),
+                    ledger: &mut session.book.body_credit,
                     native,
-                    self.turn,
-                    [([], end)],
-                );
-                book.requests.account(action);
-            });
+                    turn,
+                },
+                [],
+                end,
+            );
+            session.book.requests.account(action);
         }
     }
 
@@ -347,12 +349,7 @@ where
         code: numbers::ErrorCode,
         retired: Option<event::Retirement>,
     ) {
-        let Self {
-            routes,
-            book,
-            router,
-            turn,
-        } = self;
+        let (Session { book, router, turn }, routes) = self;
         let row = routes.stream(key);
         if row.is_none()
             && let Some(observer) = turn.mode.observer()
@@ -367,10 +364,7 @@ where
             return;
         }
         let call = exchange::Id::new(turn.owner, key);
-        let mut active = book.enter(|book| {
-            let Some(row) = book.requests.entry(key) else {
-                return false;
-            };
+        let mut active = if let Some(row) = book.requests.entry(key) {
             response::entry::<_, _, _, _, _, WORK_LANES, false, false>(
                 row.into_inner(),
                 &mut book.body_credit,
@@ -381,7 +375,9 @@ where
                 code,
             );
             true
-        });
+        } else {
+            false
+        };
         if let Some(task) = R::take_task(router.registry, router.index, key) {
             router.core.as_mut().cancel(task, call, turn.mode);
             active = true;
@@ -392,11 +388,15 @@ where
     }
 
     fn retired(&mut self, write: event::Retirement) {
-        write.release(self.turn.mode, self.turn.owner, cause::Staging::PeerRetired);
+        write.release(
+            self.0.turn.mode,
+            self.0.turn.owner,
+            cause::Staging::PeerRetired,
+        );
     }
 
     fn session(&mut self) -> Option<(X::Conn, &mut X::Mode)> {
-        Some((self.turn.owner, self.turn.mode))
+        Some((self.0.turn.owner, self.0.turn.mode))
     }
 }
 

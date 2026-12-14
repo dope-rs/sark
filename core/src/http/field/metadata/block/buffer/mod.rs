@@ -1,12 +1,14 @@
 use o3::{alloc, buffer::write::Sink};
 
 use crate::http::field::metadata::{
+    Decoded,
     block::{Name, Named, Scan, Validation, Value, Valued},
+    hpack::huffman::{decoder::Decoder, source},
     map::record::Span,
 };
 
 mod sealed;
-pub(super) use sealed::Sealed;
+pub(in super::super) use sealed::Sealed;
 
 /// The two native metadata scanners accepted by retained buffers.
 pub trait Scanner: Sealed + Copy + for<'a> Extend<&'a u8> {
@@ -60,6 +62,28 @@ impl<S: Scanner> Buffer<S> {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.state = State::Partial(S::EMPTY);
+    }
+
+    pub(in super::super) fn huffman(
+        &mut self,
+        input: &[u8],
+        limit: usize,
+    ) -> Decoded<bool, alloc::Error> {
+        self.clear();
+        if input.len() <= limit.min(self.bytes.capacity()) / 2 {
+            let mut scan = S::EMPTY;
+            let staged = Decoder::stage(input, &mut self.bytes, &mut scan)?;
+            let len = staged.commit().len();
+            self.state = State::Partial(scan);
+            return Ok((true, len));
+        }
+        let (writer, len) = source::Encoded::new(input)
+            .write_to(self.writer(limit))
+            .map_err(|failure| {
+                failure.sink.rollback();
+                (failure.cause, failure.progress)
+            })?;
+        Ok((writer.is_retained(), len))
     }
 
     pub fn copy_prefix(&mut self, prefix: Prefix<'_, S>) -> Result<(), alloc::Error> {

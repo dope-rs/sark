@@ -1,15 +1,15 @@
 use core::{mem::MaybeUninit, ops::ControlFlow};
 
 use crate::block::Initial;
-use o3::buffer::{self, resident, storage, write::consume::Consume as _};
+use o3::buffer::{self, resident, storage};
 use sark_core::http::field::metadata::section::rules;
 use sark_core::life::session;
 
 use crate::{
-    Endpoint, conn,
+    conn,
     conn::{
         event,
-        ingress::{events, header, headers, input, input::Refill},
+        ingress::{header, headers, input, input::Refill},
         machine::ops::state,
         outputs,
         registry::{history, states},
@@ -17,10 +17,7 @@ use crate::{
     frame,
 };
 
-use crate::conn::machine::decoder::{
-    complete::{self, Outcome},
-    fresh,
-};
+use crate::conn::machine::decoder::{complete, fresh};
 
 pub(super) fn run<'a, 'd, R, F, C, A, E>(
     input: &mut input::FrameInput<'d, C>,
@@ -86,10 +83,7 @@ where
             }
             offset = end;
         }
-        input
-            .bytes
-            .try_consume(offset)
-            .map_err(conn::Error::Consume)?;
+        input.consume(offset)?;
         if matches!(input.refill(source)?, Refill::Exhausted) {
             return Ok(ControlFlow::Break(event));
         }
@@ -106,10 +100,7 @@ where
     } = kind
     {
         headers.finish_drop()?;
-        input
-            .bytes
-            .try_consume(total)
-            .map_err(conn::Error::Consume)?;
+        input.consume(total)?;
         let entry = match states::Transition::find(&mut active.store, past, stream) {
             Ok(entry) => entry,
             Err(_) => {
@@ -119,21 +110,11 @@ where
                     .map(|()| ControlFlow::Continue(()));
             }
         };
-        let notify = events::Reset::new(event, None);
-        let (key, _) = entry.reset(
-            error,
-            &mut active.pending,
-            matches!(Endpoint::of::<R>(), Endpoint::Server),
-        );
-        return state
-            .finish_reset(egress, key, error, Some(notify))
-            .map(|()| ControlFlow::Continue(()));
+        let done = complete::rejected(entry, event, None, error, &mut active.pending);
+        return complete::finish(done, state, egress).map(|()| ControlFlow::Continue(()));
     }
     let ready = headers.finish()?;
-    input
-        .bytes
-        .try_consume(total)
-        .map_err(conn::Error::Consume)?;
+    input.consume(total)?;
     match kind {
         headers::Kind::Headers { boundary, .. } => {
             let done = match states::Transition::find(&mut active.store, past, stream) {
@@ -142,7 +123,6 @@ where
                     ready,
                     event,
                     boundary,
-                    matches!(Endpoint::of::<R>(), Endpoint::Server),
                     &mut active.pending,
                 )?,
                 Err(past) => {
@@ -153,12 +133,7 @@ where
                     };
                 }
             };
-            match done {
-                Outcome::Done => Ok(()),
-                Outcome::Reset(key, error, notify) => {
-                    state.finish_reset(egress, key, error, notify)
-                }
-            }
+            complete::finish(done, state, egress)
         }
         headers::Kind::PushPromise {
             promised: push,

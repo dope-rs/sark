@@ -5,7 +5,6 @@ use dope::core::driver::schedule::clock::timer::delay;
 use dope::{
     core::{
         client::provider,
-        driver::route::KeyTag,
         executor::{Build as _, session},
         io::socket::Listener,
         topology::lending,
@@ -13,7 +12,6 @@ use dope::{
     manifold::{
         self,
         network::{listener, wire},
-        timing::interval::Interval,
     },
     runtime::{process, random::HashState},
 };
@@ -25,14 +23,13 @@ use sark_core::{
     manifold::deadline,
 };
 use sark_fiber::{Config, server::Build};
-use sark_h1::server::run;
 
 use crate::common::{
     Topology,
     client::Shutdown,
     h1::retained::NestedReq,
     route::keep::events::{Log, Recorded},
-    server::{DATE_UPDATER_ID, MAX_CONNECTIONS, Plan},
+    server::{MAX_CONNECTIONS, Plan},
     support::Reply,
 };
 
@@ -134,11 +131,8 @@ impl State {
                     let listener = prepared
                         .build(app, &watch, session.driver(), domains)
                         .map_err(manifold::BuildError::Create)?;
-                    let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
-                        .map_err(manifold::BuildError::Create)?;
-                    let root = run::Root::new(listener, &clock, date);
                     let outcome =
-                        session::OBSERVE.run(session, root, Duration::from_secs(2), |app| {
+                        session::OBSERVE.run(session, listener, Duration::from_secs(2), |app| {
                             app.run(()).map(ControlFlow::Continue)
                         });
                     Ok(watch.finish(outcome))

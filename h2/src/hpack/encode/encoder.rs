@@ -11,7 +11,7 @@ use sark_core::http::{
                 table::{Group, Table},
             },
             hpack::statics,
-            integer,
+            integer::PrefixedInt,
             map::record::{Entry, Match},
         },
     },
@@ -39,7 +39,7 @@ impl Fixed<61, true, 1> for Encoder {
 }
 
 fn write_index<W: write::Sink>(index: usize, out: &mut W) -> Result<bool, W::Error> {
-    integer::PrefixedInt::<7>::new(index as u64).try_encode(0x80, out)?;
+    PrefixedInt::<7>::new(index as u64).try_encode(0x80, out)?;
     Ok(false)
 }
 
@@ -144,9 +144,9 @@ impl Encoder {
         if let Some(minimum) = self.pending_minimum {
             let n = self.max_size_setting;
             if minimum != n {
-                integer::PrefixedInt::<5>::new(minimum as u64).try_encode(0x20, out)?;
+                PrefixedInt::<5>::new(minimum as u64).try_encode(0x20, out)?;
             }
-            integer::PrefixedInt::<5>::new(n as u64).try_encode(0x20, out)?;
+            PrefixedInt::<5>::new(n as u64).try_encode(0x20, out)?;
         }
         Ok(())
     }
@@ -164,13 +164,8 @@ impl Encoder {
         connect: Connect,
         method: Option<&mut response::Method>,
     ) -> Result<(), fields::Error<consume::Error>> {
-        let prefix = self.prefix(out).map_err(fields::Error::Write);
-        let draft = self.journal.draft();
-        if let Err(error) = prefix {
-            draft.finish();
-            return Err(error);
-        }
-        fields::emit(draft, out, limit, connect, method, source)
+        self.prefix(out).map_err(fields::Error::Write)?;
+        fields::emit(self.journal.draft(), out, limit, connect, method, source)
     }
 
     pub(crate) fn discard(&mut self) {
@@ -225,29 +220,23 @@ impl Encoder {
         match name_id {
             Some(index) => {
                 if indexed {
-                    integer::PrefixedInt::<6>::new(index as u64).try_encode(0x40, out)?;
+                    PrefixedInt::<6>::new(index as u64).try_encode(0x40, out)?;
                 } else {
-                    integer::PrefixedInt::<4>::new(index as u64).try_encode(0, out)?;
+                    PrefixedInt::<4>::new(index as u64).try_encode(0, out)?;
                 }
             }
-            None => {
-                out.write_byte(if indexed { 0x40 } else { 0 })?;
-                mode.write(header.name, out)?;
-            }
+            None => mode.literal(if indexed { 0x40 } else { 0 }, header.name, out)?,
         }
         Ok(true)
     }
 
-    pub(in crate::hpack::encode) fn encode_name<W, F: Origin>(
+    pub(super) fn encode_name<W: write::Sink, F: Origin>(
         draft: &delta::Draft<'_>,
         name: &[u8],
         indexing: field::Indexing,
         out: &mut W,
         mode: Mode,
-    ) -> Result<(), W::Error>
-    where
-        W: write::Sink,
-    {
+    ) -> Result<(), W::Error> {
         let name_id = match Self::find::<F, false>(name, &[]) {
             Some(found) => Some(found.name),
             None if draft.max_size() == 0 => None,
@@ -260,11 +249,8 @@ impl Encoder {
             field::Indexing::Never => 0x10,
         };
         match name_id {
-            Some(index) => integer::PrefixedInt::<4>::new(index as u64).try_encode(prefix, out),
-            None => {
-                out.write_byte(prefix)?;
-                mode.write(name, out)
-            }
+            Some(index) => PrefixedInt::<4>::new(index as u64).try_encode(prefix, out),
+            None => mode.literal(prefix, name, out),
         }
     }
 }

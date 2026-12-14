@@ -1,5 +1,8 @@
 use dope_quic::wire::stream::{Direction, Id};
-use sark_core::http::field::metadata::{block, section::rules};
+use sark_core::http::field::metadata::{
+    block,
+    section::{rules, state::decode::Head},
+};
 use sark_core::manifold::stream::Boundary;
 
 mod control;
@@ -15,7 +18,10 @@ use crate::{
         event,
         io::{
             Resume,
-            ingress::{self, Parts, receive::Recv},
+            ingress::{
+                self, Parts,
+                receive::{Extent, Recv, Segment},
+            },
         },
     },
     link::Status,
@@ -51,7 +57,7 @@ pub(super) fn drive<'d, const HELD: bool, P: rules::Policy, A: rules::Push, H: b
 ) -> Result<(), conn::Error> {
     let (mut parts, streams) = Parts::split(conn);
     if HELD || id.direction() == Direction::Bidi {
-        let entry = match streams.entry_mut(id) {
+        let mut slot = match streams.occupied(id) {
             Some(entry) => entry,
             None if HELD => return Ok(()),
             None => {
@@ -60,6 +66,7 @@ pub(super) fn drive<'d, const HELD: bool, P: rules::Policy, A: rules::Push, H: b
                 });
             }
         };
+        let entry = slot.get_mut();
         if HELD {
             entry.release_data()?;
             if parts.ingress.receive_credits.is_full() {
@@ -71,11 +78,11 @@ pub(super) fn drive<'d, const HELD: bool, P: rules::Policy, A: rules::Push, H: b
                 return parts.park(id, &mut entry.body.recv);
             }
         }
-        let input = entry.input();
-        if let Some(state) = input.request {
-            let read = request(&mut parts, id, input.recv, state);
-            return complete(&mut parts, streams, id, Resume::Ready, read).map(drop);
+        let action = read(&mut parts, id, &mut entry.body, Resume::Ready, None);
+        if matches!(action, Action::Close(_)) {
+            slot.clear();
         }
+        return action.finish(conn, id, Resume::Ready).map(drop);
     }
     unidirectional(&mut parts, streams, id, Resume::Ready).map(drop)
 }
@@ -112,63 +119,135 @@ fn rejected<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
     Ok(Status::Suspended)
 }
 
-pub(super) struct Request {
-    released: usize,
-    held: bool,
-    boundary: Boundary,
-    wake: Option<Id>,
+pub(crate) enum Action {
+    Keep(Status),
+    Close(Result<Status, conn::Error>),
+    Fail(conn::Error),
+    Wake(Id, usize, Resume, Option<Status>),
+    Uni,
 }
 
-pub(super) fn request<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
+pub(super) fn feed<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
+    parts: &mut Parts<'_, 'd, P, A, H>,
+    input: table::Input<'_, 'd>,
+    id: Id,
+    token: Option<event::Token>,
+    extent: Extent<impl Segment<'d>>,
+    head: Option<&mut Option<Head<P, H>>>,
+) -> Result<Action, conn::Error> {
+    use table::{Body, Input, State};
+    let other = match input {
+        Input::Live(mut slot) => {
+            let body = &mut slot.get_mut().body;
+            body.recv.verify(token)?;
+            body.recv.append(extent)?;
+            let action = read(parts, id, body, Resume::Idle, None);
+            if matches!(action, Action::Close(_)) {
+                slot.clear();
+            }
+            return Ok(action);
+        }
+        Input::New(slot) => {
+            let head = head.filter(|_head| {
+                parts.ingress.waiters.is_empty()
+                    && parts.qpack.blocked.is_empty()
+                    && (parts.qpack.qpack_encoder.maximum() == 0
+                        || parts.session.qpack_encoder.is_some())
+            });
+            let recv = Recv::try_new(&parts.ingress.segments, token.unwrap_or_else(|| id.into()))?;
+            let mut body = Body {
+                recv,
+                state: State::Request(state::State::default()),
+            };
+            let result = body
+                .recv
+                .append(extent)
+                .map(|()| read(parts, id, &mut body, Resume::Idle, head));
+            if !matches!(result, Ok(Action::Close(_))) {
+                slot.insert(body);
+            }
+            return result;
+        }
+        Input::Uni(slot) => {
+            let recv = Recv::try_new(&parts.ingress.segments, token.unwrap_or_else(|| id.into()))?;
+            &mut slot
+                .insert(Body {
+                    recv,
+                    state: State::Uni,
+                })
+                .detach()
+                .body
+                .recv
+        }
+        Input::Critical(recv) => {
+            recv.verify(token)?;
+            recv
+        }
+    };
+    other.append(extent)?;
+    Ok(Action::Uni)
+}
+
+fn read<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
     parts: &mut Parts<'_, 'd, P, A, H>,
     id: Id,
-    recv: &mut Recv<'d>,
-    state: &mut state::State,
-) -> Result<Request, conn::Error> {
+    body: &mut table::Body<'d>,
+    resume: Resume,
+    mut head: Option<&mut Option<Head<P, H>>>,
+) -> Action {
+    let (recv, table::State::Request(state)) = body.parts() else {
+        return Action::Uni;
+    };
     let boundary = recv.boundary;
     let mut released = 0;
-    let (status, wake) =
-        match state::ingest::<false, _, _, _>(parts, id, recv, state, 0, boundary, &mut released) {
-            Ok(result) => result,
-            Err(error) => {
-                parts.release(id, released, Resume::Idle)?;
-                return Err(error);
-            }
-        };
-    Ok(Request {
-        released,
-        held: status == Status::Suspended,
-        boundary,
-        wake,
-    })
+    let target = state::Delivery::Request(head.as_deref_mut());
+    let read =
+        state::ingest::<false, P, A, H>(parts, id, recv, state, target, boundary, &mut released);
+    let (status, wake) = match read {
+        Ok(result) => result,
+        Err(error) => {
+            let receipt = parts.release(id, released, Resume::Idle);
+            return Action::Fail(receipt.err().unwrap_or(error));
+        }
+    };
+    let (resume, status) = settle(status == Status::Suspended, boundary, resume);
+    if let Some(ready) = wake {
+        return Action::Wake(ready, released, resume, status);
+    }
+    if head.is_none_or(|out| out.is_none())
+        && let Err(error) = parts.release(id, released, resume)
+    {
+        return Action::Fail(error);
+    }
+    match status {
+        Some(status) => Action::Keep(status),
+        None => Action::Close(recv.closed(id)),
+    }
 }
 
-pub(super) fn complete<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
-    parts: &mut Parts<'_, 'd, P, A, H>,
-    streams: &mut table::Table<'d>,
-    id: Id,
-    resume: Resume,
-    read: Result<Request, conn::Error>,
-) -> Result<Status, conn::Error> {
-    let Request {
-        released,
-        held,
-        boundary,
-        wake,
-    } = match read {
-        Ok(read) => read,
-        Err(error) => return rejected(parts, streams, id, error),
-    };
-    if let Some(ready) = wake
-        && let Some(recv) = streams.recv_mut(ready)
-    {
-        parts.park(ready, recv)?;
-    }
-    let (resume, status) = settle(held, boundary, resume);
-    parts.release(id, released, resume)?;
-    match status {
-        Some(status) => Ok(status),
-        None => streams.close(id),
+impl Action {
+    pub(crate) fn finish<P: rules::Policy, A: rules::Push, H: block::Initial>(
+        self,
+        conn: &mut conn::Connection<'_, P, A, H>,
+        id: Id,
+        resume: Resume,
+    ) -> Result<Status, conn::Error> {
+        let (mut parts, streams) = Parts::split(conn);
+        let (ready, released, resume, status) = match self {
+            Self::Keep(status) => return Ok(status),
+            Self::Close(result) => return result,
+            Self::Fail(error) => return rejected(&mut parts, streams, id, error),
+            Self::Uni => return unidirectional(&mut parts, streams, id, resume),
+            Self::Wake(ready, released, resume, status) => (ready, released, resume, status),
+        };
+        if let Some(recv) = streams.recv_mut(ready) {
+            parts.park(ready, recv)?;
+        }
+        parts.release(id, released, resume)?;
+        match status {
+            Some(status) => Ok(status),
+            None => streams.close(id),
+        }
     }
 }
 

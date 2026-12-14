@@ -1,19 +1,27 @@
 use crate::{
-    conn::{DataBlock, event},
-    server::task::{Connection, WORK_LANES, run::Book, works::BUILD_LANE},
+    conn::DataBlock,
+    frame::numbers,
+    server::response,
+    server::task::{
+        Connection, WORK_LANES, identify, response::Deadline, run::Book, timers::Due,
+        works::BUILD_LANE,
+    },
 };
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use o3::{
     alloc,
     depot::{array::Index, map},
 };
-use sark_core::http::field::metadata::section::rules;
+use sark_core::http::{field::metadata::section::rules, owner::cause};
 use sark_core::{
     body::credit,
     life::{self, Mode, Observer, audit},
-    manifold::schedule::{self, Runtime, Wake},
+    manifold::{
+        deadline::{self, control},
+        schedule::{self, Runtime},
+    },
 };
-use std::marker::PhantomData;
+use std::{marker::PhantomData, pin::Pin};
 
 pub struct Requests<'d, R: super::Family<'d>, const N: usize> {
     pub(in crate::server) rows: credit::Account<'d, Self>,
@@ -46,31 +54,8 @@ impl<'d, R: super::Family<'d>, const N: usize> Requests<'d, R, N> {
         })
     }
 
-    pub(in crate::server) fn flow_wakes<F: rules::Policy, E: event::Evidence>(
-        &mut self,
-        native: &mut Connection<'d, F, E>,
-    ) {
-        self.rows.enter(|rows, _ledger| {
-            while let Some(wake) = native.poll_wake() {
-                rows.wake(wake);
-            }
-        });
-    }
-
-    pub(in crate::server) fn is_vacant(&self, lane: Index<N>) -> bool {
-        self.rows.inspect(|rows| rows.is_vacant(lane))
-    }
-
-    pub(in crate::server) fn has_runnable(&self) -> bool {
-        self.rows.inspect(|rows| rows.has_runnable())
-    }
-
     pub fn progress(&self, egress: schedule::Egress) -> schedule::Quiescence {
         self.rows.inspect(|rows| rows.progress(egress))
-    }
-
-    pub fn wake(&mut self, wake: Wake<crate::Key>) -> usize {
-        self.rows.enter(|rows, _ledger| rows.wake(wake))
     }
 
     pub fn wake_egress(&mut self) {
@@ -79,6 +64,69 @@ impl<'d, R: super::Family<'d>, const N: usize> Requests<'d, R, N> {
 }
 
 impl<'d, R: super::Family<'d>> Requests<'d, R, WORK_LANES> {
+    pub fn expire<ID, M, S, F>(
+        &mut self,
+        router: Pin<&mut R>,
+        tasks: &mut R::Registry,
+        conn: conn::Id<'d, ID>,
+        index: &mut R::Index,
+        carrier: &mut Connection<'d, F>,
+        mode: &mut control::Project<'_, 'd, M, S, crate::Key>,
+    ) -> Deadline
+    where
+        ID: Identity + 'd,
+        R: super::Worker<'d, ID>,
+        M: Mode<conn::Id<'d, ID>, crate::Key>,
+        S: control::State<'d, crate::Key, Due: Into<Due>>,
+        F: rules::Policy,
+    {
+        let due = match mode.poll_expiry() {
+            deadline::Poll::Idle => return Deadline::Ready,
+            deadline::Poll::Renewed => return Deadline::Wake,
+            deadline::Poll::Expired(due) => due,
+        };
+        let Due::Exchange { key, phase } = due.into() else {
+            return Deadline::Critical;
+        };
+        let task = R::take_task(tasks, index, key);
+        self.enter(|book| {
+            let row = book.requests.occupied(key);
+            let xchg = identify(conn, key);
+            let expiry = if task.is_some() || row.is_some() {
+                Some(xchg.begin_expiry(mode, phase))
+            } else {
+                None
+            };
+            if let Some(task) = task {
+                R::cancel(router, task, xchg, mode);
+            }
+            if let Some(row) = row {
+                response::entry::<_, _, _, _, _, WORK_LANES, true, false>(
+                    row,
+                    &mut book.body_credit,
+                    carrier,
+                    conn,
+                    key,
+                    mode,
+                    numbers::ErrorCode::Cancel,
+                );
+            } else {
+                let done = if expiry.is_some() {
+                    carrier.egress().retire(key, numbers::ErrorCode::Cancel)
+                } else {
+                    carrier.ingress().cancel(key, numbers::ErrorCode::Cancel)
+                };
+                if let Some(write) = done {
+                    write.release(mode, conn, cause::Staging::Reset);
+                }
+            }
+            if let Some(expiry) = expiry {
+                expiry.finish(mode.mode);
+            }
+            Deadline::Expired
+        })
+    }
+
     pub fn retired<ID: Identity + 'd, F, M>(
         &self,
         index: &R::Index,
@@ -100,7 +148,7 @@ impl<'d, R: super::Family<'d>> Requests<'d, R, WORK_LANES> {
             .inspect(|rows| (rows.len(), !rows.is_vacant(Index::at::<BUILD_LANE>())));
         let empty = len == 0;
         let req_ok = empty && count == 0;
-        let res_ok = empty && carrier.protocol().queued() == 0;
+        let res_ok = empty && !carrier.protocol().has_output();
         Observer::audit(
             observer,
             owner,

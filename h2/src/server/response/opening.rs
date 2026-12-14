@@ -41,14 +41,15 @@ pub struct Duplex<H, B> {
     pub boundary: Boundary,
 }
 
-pub trait Opening<T, const CASE: usize> {
+pub trait Opening<const CASE: usize, T>: Sized {
+    fn from_open(value: T) -> Self;
+    fn open_mut(&mut self) -> &mut T;
     fn into_open(self) -> T;
 }
 
 impl<'d, H> Duplex<H, event::Buf<'d>> {
-    pub fn receive<I, C: Copy, F, M, const DATA: usize>(
+    pub fn receive<I: Opening<CASE, Self>, C: Copy, F, M, const DATA: usize, const CASE: usize>(
         mut row: Selected<'_, I, WORK_LANES>,
-        select: impl FnOnce(&mut I) -> &mut Self,
         data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
         carrier: &mut Connection<'d, F>,
@@ -65,7 +66,7 @@ impl<'d, H> Duplex<H, event::Buf<'d>> {
             run::progress(call, boundary, mode);
         }
         let result = 'applied: {
-            let product = select(row.get_mut());
+            let product = row.get_mut().open_mut();
             if product.boundary == Boundary::End {
                 for data in data {
                     data.discard();
@@ -119,15 +120,14 @@ impl<'d, H> Duplex<H, event::Buf<'d>> {
         )
     }
 
-    pub(in crate::server) fn initialize<I>(
+    pub(in crate::server) fn initialize<I: Opening<CASE, Self>, const CASE: usize>(
         row: Vacant<'_, I, WORK_LANES>,
         head: H,
         length: Option<usize>,
         boundary: Boundary,
-        make: impl FnOnce(Self) -> I,
         lane: Index<WORK_LANES>,
     ) {
-        row.insert(make(Self {
+        row.insert(I::from_open(Self {
             head,
             nonempty_content_length: matches!(length, Some(1..)),
             body: event::Buf::new(),
@@ -143,7 +143,7 @@ impl<'d, H> Duplex<H, event::Buf<'d>> {
         turn: &mut run::Turn<'_, '_, 'd, X>,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
-        I: run::Incoming<'d> + Held<input::State<'d, D, event::Buf<'d>>> + Opening<Self, CASE>,
+        I: run::Incoming<'d> + Held<input::State<'d, D, event::Buf<'d>>> + Opening<CASE, Self>,
         'd: 'env,
         D: duplex::Session<'d>,
         Q: route::Schema,

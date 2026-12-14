@@ -168,8 +168,7 @@ impl Tasks {
             let mut #tasks = #this.#f_tasks.reborrow();
         };
         let mut calls = Vec::new();
-        let mut bodies = false;
-        for task in context.exec.queued() {
+        for &task in &context.exec.queued {
             let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
             let quota = quote!(#core::manifold::task::Quota::new(#quota));
             let body = task.route.is_streaming();
@@ -190,7 +189,6 @@ impl Tasks {
                 }));
             }
             if body {
-                bodies = true;
                 calls.push(Call::Body(quote! {
                     <Self as #h3::manifold::server::run::Body<'d, #lane, #id>>::poll(
                         #state, #outcome, #requeue, (#driver, #life), #quota, #conns, #parent,
@@ -207,7 +205,7 @@ impl Tasks {
         let stop = quote!(::core::ops::ControlFlow::Break(()));
         let next = quote!(::core::ops::ControlFlow::Continue(()));
         let storage = quote!(<Self::Queued as #core::manifold::task::Storage>);
-        let resume = if bodies {
+        let resume = if context.plan.tasks.bodies {
             quote! {
                 #scope
                 let Some(mut #entry) = #tasks.entry(#task) else { return #stop };

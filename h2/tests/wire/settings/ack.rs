@@ -96,8 +96,9 @@ fn scoped_ack_pressure() {
         drop(owner);
         assert_eq!(pool.available(), 1);
         assert_eq!(budget.resident(), 0);
-        for part in wire[..9].chunks(4) {
-            let owner = storage::Shared::try_copy(part).expect("ACK fragment");
+        let unknown = [0, 0, 1, 0x99, 0, 0, 0, 0, 0, 1];
+        for part in [unknown.as_slice()].into_iter().chain(wire[..9].chunks(4)) {
+            let owner = storage::Shared::try_copy(part).expect("control fragment");
             let _ = server
                 .ingress()
                 .borrow_scope(&owner, &mut consumed)

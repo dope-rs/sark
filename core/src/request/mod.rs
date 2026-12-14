@@ -3,7 +3,10 @@
 use std::{borrow::Borrow, convert::Infallible, mem, num::NonZero, ops};
 
 use dope_core::driver::schedule::sequence;
-use o3::{buffer::storage::Shared, mem::rc};
+use o3::{
+    buffer::storage::Shared,
+    mem::{Rejected, rc},
+};
 
 use crate::{
     body,
@@ -15,7 +18,7 @@ use crate::{
         h1::head::request,
     },
     request::frame::proof,
-    route,
+    route::{self, field::query::Plan},
 };
 
 pub mod binding;
@@ -345,6 +348,24 @@ pub trait Read<R: route::Schema>: binding::Compressed<R> {
 }
 
 pub enum Wire {}
+
+impl Wire {
+    pub fn try_bind<B: Plan<0>, O>(
+        owner: O,
+        layout: Layout,
+        params: <B::Request as route::Schema>::RawParams,
+        headers: <B::Request as Fields>::RawHeaders,
+    ) -> Result<<Self as Projection<B::Request>>::Data<O>, Rejected<O, BindError>>
+    where
+        O: Source + Into<<O as Source>::Storage> + From<<O as Source>::Storage>,
+    {
+        if layout.target_in(owner.as_ref()).is_none() {
+            return Err(Rejected::new(owner, BindError::Layout(Error::InvalidRange)));
+        }
+        binding::select::<B, _>(owner, layout, params, headers)
+    }
+}
+
 pub struct Values<T, O = ()> {
     pub value: T,
     pub owner: O,

@@ -1,6 +1,9 @@
 use crate::{
     app::{
-        serve::handle::{self, task::h2::Input},
+        serve::handle::{
+            self,
+            task::h2::{Input, input::Variant},
+        },
         spec,
     },
     runtime::paths::Paths,
@@ -13,9 +16,9 @@ pub(super) fn incoming_definition(
     context: &handle::Context<'_, '_, '_>,
     input: &Input<'_>,
     ty: &TokenStream,
-    decl: &TokenStream,
-    preds: &TokenStream,
+    (decl, preds): (&TokenStream, &TokenStream),
     mut variants: TokenStream,
+    phases: Vec<(Variant, Option<Variant>)>,
 ) -> TokenStream {
     let h2 = &paths.h2;
     let core = &paths.core;
@@ -38,8 +41,8 @@ pub(super) fn incoming_definition(
     let body = quote!(#core::manifold::task::response::State);
     let mut markers = TokenStream::new();
     for (enabled, end, name) in [
-        (input.end, true, quote!(End)),
-        (input.task, false, quote!(Task)),
+        (context.plan.tasks.bodies, true, quote!(End)),
+        (context.plan.tasks.streams, false, quote!(Task)),
     ] {
         if enabled {
             variants.extend(quote!(#name,));
@@ -50,21 +53,27 @@ pub(super) fn incoming_definition(
             });
         }
     }
-    for (case, route) in input.routes.iter().enumerate() {
-        if route.done.is_some() || route.item.entry.mode.is_upgrade() {
-            continue;
-        }
-        let (open, head) = (&route.open, &route.head);
-        let opening = quote!(#h2::server::response::opening);
-        let data = quote!(#opening::Duplex<#head, #h2::conn::event::Buf<'d>>);
+    for (case, (Variant(open, active), end)) in phases.into_iter().enumerate() {
         markers.extend(quote! {
-            impl #decl #opening::Opening<#data, #case> for #ty #preds {
-                fn into_open(self) -> #data {
+            impl #decl #h2::server::response::opening::Opening<#case,#active> for #ty #preds {
+                fn from_open(#value: #active) -> Self { Self::#open(#value) }
+                fn open_mut(&mut self) -> &mut #active {
+                    let Self::#open(#value) = self else { ::core::unreachable!("phase") };
+                    #value
+                }
+                fn into_open(self) -> #active {
                     let Self::#open(#value) = self else { ::core::unreachable!("phase") };
                     #value
                 }
             }
         });
+        if let Some(Variant(done, end)) = end {
+            markers.extend(quote! {
+                impl #decl #h2::server::task::Phase<#case,#end> for #ty #preds {
+                    fn from_end(#value: #end) -> Self { Self::#done(#value) }
+                }
+            });
+        }
     }
     let fixed = input.routes.iter().filter_map(|route| {
         let (name, reply, case) = route.fixed.as_ref()?;

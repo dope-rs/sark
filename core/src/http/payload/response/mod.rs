@@ -3,7 +3,8 @@
 use o3::buffer::{
     self,
     resident::bound::{AtMost, Unbounded},
-    segments, storage,
+    segments,
+    storage::{self, inline},
     write::{self, Sink, consume},
 };
 
@@ -116,6 +117,16 @@ impl Encoded<false> {
 }
 
 impl Encoded<true> {
+    pub fn append(
+        self,
+        body: impl Encode,
+        mut out: inline::Append<'_>,
+    ) -> Result<(), storage::BuildError<consume::Error>> {
+        self.write(body, write::raw::Slice::new(out.as_mut()))?;
+        out.commit();
+        Ok(())
+    }
+
     pub fn build(
         self,
         body: impl Encode,

@@ -15,7 +15,7 @@ use sark_h1::server::{listener, run};
 use dope::core::BranchError;
 
 pub(super) const CONNECTIONS: usize = 1024;
-pub(super) fn plan(bind: SocketAddr) -> run::Plan<KeyTag<0>, KeyTag<1>, Throughput> {
+pub(super) fn plan(bind: SocketAddr) -> run::Plan<KeyTag<0>, Throughput> {
     listener::Config::tcp(
         bind,
         conn::Capacity::fixed::<CONNECTIONS>(),
@@ -25,7 +25,7 @@ pub(super) fn plan(bind: SocketAddr) -> run::Plan<KeyTag<0>, KeyTag<1>, Throughp
 }
 
 pub(super) fn serve<A, C>(
-    plan: run::Plan<KeyTag<0>, KeyTag<1>, Throughput>,
+    plan: run::Plan<KeyTag<0>, Throughput>,
     context: C,
     tasks: usize,
 ) -> Result<executor::Requested<C::Shutdown>, BranchError<Option<io::Error>, io::Error>>

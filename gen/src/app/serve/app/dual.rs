@@ -46,7 +46,7 @@ pub(super) fn build(
             quote!(#launch::Http),
             quote! {
                 let (#plan, #input) = #p.plan.tcp.prepare_in(
-                    #p.wire, &#p.owner.0, #d, #p.keys.tcp,
+                    #p.wire, #d, #p.keys.tcp,
                 ).map_err(#bind::Tcp)?;
                 let #router = Self::try_new::<#wire::Identity, #fiber::KeyTag<0>, _, _, _>(
                     #tc #s, #p.tasks, #core::life::mode::Disabled(()),

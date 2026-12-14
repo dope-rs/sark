@@ -77,7 +77,7 @@ where
         A: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
         let build = conns.has_ready();
-        let source = match self.work.find(|source| match source {
+        let source = match self.work.slots().find(|&source| match source {
             Work::Build => build,
             Work::Task => is_ready(task.as_ref().project_ref().router),
         }) {

@@ -184,46 +184,36 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
 
     pub fn start<C: flow::Buffer<'d>, G: credit::Origin>(
         &mut self,
-        input: &run::Input<'_, 'd, X, G, ID, true>,
+        input: &mut run::Input<'_, 'd, X, G, ID, true>,
         length: Option<usize>,
         max: usize,
         buffers: &run::Buffers<'d>,
         boundary: Boundary,
     ) -> Result<admit::Start, ErrorCode> {
-        match admit::Plan::try_framed::<C>(length, max, buffers.request.bytes, boundary) {
-            Ok(start) => Ok(start),
-            Err(error) => {
-                if boundary == Boundary::End {
-                    self.input_end(input);
-                }
-                Err(ErrorCode::CODES.body(&error))
-            }
-        }
+        let start = admit::Plan::try_framed::<C>(length, max, buffers.request.bytes, boundary)
+            .map_err(|error| {
+                self.input_end(input, boundary);
+                ErrorCode::CODES.body(&error)
+            })?;
+        self.admitted(input, boundary);
+        Ok(start)
     }
 
-    pub fn fail_start<'input, G: credit::Origin>(
-        &mut self,
-        root: run::Input<'input, 'd, X, G, ID, true>,
-        code: ErrorCode,
-    ) {
-        let mut root = root.vacant();
-        root.reserve();
-        root.reject_input(code, self);
-    }
-
-    pub fn input_end<G>(&mut self, input: &run::Input<'_, 'd, X, G, ID, true>)
+    pub fn input_end<G>(&mut self, input: &run::Input<'_, 'd, X, G, ID, true>, boundary: Boundary)
     where
         G: credit::Origin,
     {
         use sark_core::life::exchange::Id;
 
-        self.life.observe(Event::InputFinished(Id::new(
-            self.handle,
-            input.id().stream_id(),
-        )));
+        if boundary == Boundary::End {
+            self.life.observe(Event::InputFinished(Id::new(
+                self.handle,
+                input.id().stream_id(),
+            )));
+        }
     }
 
-    pub(in crate::manifold::server) fn evidence(
+    pub fn evidence(
         &mut self,
         id: requests::Id,
     ) -> <X::Mode as Mode<X::Conn, stream::Id>>::Body<'_> {
@@ -272,10 +262,24 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
         Q::Body: flow::Buffer<'d>,
     {
         let mut place = MaybeUninit::uninit();
-        let body = slot::Vacant::new(&mut place).insert(body);
-        match flow::Receiver::complete(body) {
-            Ok(mut value) => {
-                let writer = Encoder::<_, _, _, R, METHOD, Failure>::new(
+        let mut value = match flow::Receiver::complete(slot::Vacant::new(&mut place).insert(body)) {
+            Ok(value) => value,
+            Err(failed) => {
+                drop(head);
+                drop(failed);
+                return Err(Failure::Rejected(
+                    ErrorCode::CODES.reject(Reject::Unavailable),
+                ));
+            }
+        };
+        let response = match <R as Invoke<'d, S, _, Infallible>>::try_invoke::<Bytes>(
+            &head,
+            BorrowMut::borrow_mut(&mut value),
+            app,
+        ) {
+            Ok(reply) => Emit::<'_, 'd, R, Infallible>::consume(
+                reply,
+                Encoder::<_, _, _, R, METHOD, Failure>::new(
                     self.h3.h3_mut(),
                     self.conn.send_limit(),
                     id.target(),
@@ -283,31 +287,16 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
                     (output, storage),
                     response::State::Complete(life::Outcome::Completed),
                     (self.clock, self.now.into()),
-                );
-                let response = match <R as Invoke<'d, S, _, Infallible>>::try_invoke::<Bytes>(
-                    &head,
-                    BorrowMut::borrow_mut(&mut value),
-                    app,
-                ) {
-                    Ok(reply) => Emit::<'_, 'd, R, Infallible>::consume(reply, writer),
-                    Err(error) => {
-                        drop(writer);
-                        drop(error);
-                        Err(Failure::Rejected(ErrorCode::Internal))
-                    }
-                };
-                drop(head);
-                drop(value);
-                response
+                ),
+            ),
+            Err(error) => {
+                drop(storage);
+                drop(error);
+                Err(Failure::Rejected(ErrorCode::Internal))
             }
-            Err(failed) => {
-                let (body, _error) = failed.into_parts();
-                let code = ErrorCode::CODES.reject(Reject::Unavailable);
-                drop(head);
-                drop(body);
-                Err(Failure::Rejected(code))
-            }
-        }
+        };
+        drop(head);
+        response
     }
 
     pub fn close(&mut self, code: ErrorCode) {
@@ -380,21 +369,17 @@ impl<'scope, 'd, X: Plan<'d, ID>, const ID: u8> Head<'_, 'scope, 'd, X, ID> {
     ) -> Result<ControlFlow<(), response::State>, ErrorCode> {
         use life::exchange::Id;
         let flow = Id::new(self.handle, id.stream_id());
-        let sent = sealed::send::<X::Retention, _>(owner, self.h3.h3_mut(), id.target())
-            .map_err(|error| failure::response(self.life, self.handle, id, &error))?;
         use sealed::Admission;
-        let (initial, charge) = match sent {
-            Admission::Held => return Ok(ControlFlow::Break(())),
-            Admission::Written(initial, charge) => (initial, charge),
-            Admission::Cancelled => {
-                return Ok(ControlFlow::Continue(response::State::Complete(
-                    life::Outcome::Cancelled,
-                )));
-            }
-        };
-        Ok(ControlFlow::Continue(
-            initial.committed(charge, self.life, flow),
-        ))
+        match sealed::send::<X::Retention, _>(owner, self.h3.h3_mut(), id.target()) {
+            Ok(Admission::Held) => Ok(ControlFlow::Break(())),
+            Ok(Admission::Written(initial, charge)) => Ok(ControlFlow::Continue(
+                initial.committed(charge, self.life, flow),
+            )),
+            Ok(Admission::Cancelled) => Ok(ControlFlow::Continue(response::State::Complete(
+                life::Outcome::Cancelled,
+            ))),
+            Err(error) => Err(self.error(id, error)),
+        }
     }
 
     pub(in crate::manifold) fn status<'s>(

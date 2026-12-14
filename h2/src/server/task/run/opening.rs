@@ -4,9 +4,9 @@ use crate::{
     server::{
         ParsedHead, RequestHead, Target, Vacant,
         lane::Plan,
-        response::opening::Duplex,
+        response::opening::{self, Duplex},
         task::{
-            self, Admitted, Connection, Product, Request, Tasks, Value, WORK_LANES, Waiting,
+            self, Admitted, Connection, Phase, Product, Request, Tasks, Value, WORK_LANES, Waiting,
             input::{admit, guard, start},
             response,
             works::{ADMISSION_LANE, BUILD_LANE, Router},
@@ -131,20 +131,30 @@ where
             .then_some(permit)
     }
 
-    pub fn start<'task, 'env, Q, P, Case, Future, S, K, const TOTAL: usize, const QUOTA: usize>(
+    pub fn start<
+        'task,
+        'env,
+        Q,
+        P,
+        Case,
+        Future,
+        S,
+        K,
+        const TOTAL: usize,
+        const QUOTA: usize,
+        const CASE: usize,
+    >(
         &mut self,
         head: RequestHead<Q>,
         start: Start,
         ids: &Seq<'d>,
-        cases: (
-            impl FnOnce(credit::Loan<Product<'d, Q, Open>, O>) -> I,
-            impl FnOnce(credit::Loan<Product<'d, Q, Finished>, O>) -> I,
-        ),
         storage: Tasks<'task, 'd, P, ID, Case, TOTAL>,
         handler: Handler<'_, 'env, 'd, K, S>,
     ) -> Result<ControlFlow<numbers::ErrorCode>, Error>
     where
-        I: super::Incoming<'d>,
+        I: super::Incoming<'d>
+            + opening::Opening<CASE, credit::Loan<Product<'d, Q, Open>, O>>
+            + Phase<CASE, credit::Loan<Product<'d, Q, Finished>, O>>,
         'd: 'env,
         Q: route::Own<'d, Infallible, Infallible>,
         P: entry::Scope<'d, Target = Target<'d, ID>>,
@@ -161,36 +171,33 @@ where
                 return admit::rejected::<Q>(failure, head, id).map(ControlFlow::Break);
             }
         };
-        let turn = start::launch::<_, _, Q, O, _, _, _, _, _, _, TOTAL, QUOTA>(
+        let turn = start::launch::<_, _, Q, O, _, _, _, _, _, _, TOTAL, QUOTA, CASE>(
             row,
             (&mut self.book.body_credit, self.native, self.turn),
             head,
             id,
             start,
-            cases,
             (storage, handler),
         );
         self.book.requests.account(turn);
         Ok(ControlFlow::Continue(()))
     }
 
-    pub fn buffered<'turn, Route, G, S, A, const METHOD: u8>(
+    pub fn buffered<'turn, Route, G, S, A, const METHOD: u8, const CASE: usize, const WAIT: usize>(
         &mut self,
         head: ParsedHead<Route::Request>,
         start: Start,
-        (method, waiting, end, open, ready): (
-            &Method,
-            impl FnOnce(credit::Loan<Waiting<'d, Route::Request>, O>) -> I,
-            impl FnOnce(credit::Loan<Waiting<'d, Route::Request, Buffered>, O>) -> I,
-            impl FnOnce(credit::Loan<Request<'d, Route::Request>, O>) -> I,
-            impl FnOnce(Admitted<'d, Route::Request>) -> I,
-        ),
+        method: &Method,
         permit: Option<Permit<'turn, 'd>>,
         app: &S,
         storage: A,
     ) -> Result<ControlFlow<numbers::ErrorCode>, Error>
     where
-        I: super::Incoming<'d>,
+        I: super::Incoming<'d>
+            + opening::Opening<CASE, credit::Loan<Request<'d, Route::Request>, O>>
+            + Phase<CASE, Admitted<'d, Route::Request>>
+            + opening::Opening<WAIT, credit::Loan<Waiting<'d, Route::Request>, O>>
+            + Phase<WAIT, credit::Loan<Waiting<'d, Route::Request, Buffered>, O>>,
         Route: for<'v> manifold::Invoke<'d, S, &'v mut Value<'d, Route, S>, Infallible>,
         <Route::Request as route::Schema>::Head: request::Read<Route::Request>,
         G: Guard<S>,
@@ -205,24 +212,24 @@ where
             S,
             O,
             _,
+            WAIT,
         >(
             self.book.requests.try_vacant(self.key),
             (self.native, self.turn),
             head,
             start,
-            (method, waiting, end),
+            method,
             &self.book.body_credit,
             app,
         ) {
             ControlFlow::Continue(ready) => ready,
             ControlFlow::Break(result) => return result,
         };
-        let control = start::buffered::<I, Route, S, O, _, A, WORK_LANES, true, true, METHOD>(
+        let control = start::buffered::<I, Route, S, O, _, A, WORK_LANES, true, true, METHOD, CASE>(
             row,
             (&self.book.body_credit, self.native, self.turn),
             head,
             start,
-            (open, ready),
             permit,
             (app, storage),
         );
@@ -242,23 +249,23 @@ where
         K,
         const TOTAL: usize,
         const QUOTA: usize,
+        const CASE: usize,
+        const WAIT: usize,
     >(
         &mut self,
         head: ParsedHead<Q>,
         start: Start,
         ids: &Seq<'d>,
-        (method, waiting, end, open, done): (
-            &Method,
-            impl FnOnce(credit::Loan<Waiting<'d, Q, Open, task::Buffer<'d, Q>>, O>) -> I,
-            impl FnOnce(credit::Loan<Waiting<'d, Q, Buffered, task::Buffer<'d, Q>>, O>) -> I,
-            impl FnOnce(credit::Loan<Product<'d, Q, Open>, O>) -> I,
-            impl FnOnce(credit::Loan<Product<'d, Q, Finished>, O>) -> I,
-        ),
+        method: &Method,
         storage: Tasks<'task, 'd, P, ID, Case, TOTAL>,
         handler: Handler<'_, 'env, 'd, K, S>,
     ) -> Result<ControlFlow<numbers::ErrorCode>, Error>
     where
-        I: super::Incoming<'d>,
+        I: super::Incoming<'d>
+            + opening::Opening<CASE, credit::Loan<Product<'d, Q, Open>, O>>
+            + Phase<CASE, credit::Loan<Product<'d, Q, Finished>, O>>
+            + opening::Opening<WAIT, credit::Loan<Waiting<'d, Q, Open, task::Buffer<'d, Q>>, O>>
+            + Phase<WAIT, credit::Loan<Waiting<'d, Q, Buffered, task::Buffer<'d, Q>>, O>>,
         'd: 'env,
         Q: route::Own<'d, Infallible, Infallible>,
         Q::Head: request::Read<Q>,
@@ -268,12 +275,12 @@ where
         Case: Charge<[u32; TOTAL], QUOTA>,
         K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
     {
-        let (row, head, start) = match guard::select::<I, Q, task::Buffer<'d, Q>, G, S, O, _>(
+        let (row, head, start) = match guard::select::<I, Q, task::Buffer<'d, Q>, G, S, O, _, WAIT>(
             self.book.requests.try_vacant(self.key),
             (self.native, self.turn),
             head,
             start,
-            (method, waiting, end),
+            method,
             &self.book.body_credit,
             *handler.state,
         ) {
@@ -283,13 +290,12 @@ where
         let Ok(id) = ids.try_next() else {
             return Ok(ControlFlow::Break(numbers::ErrorCode::RefusedStream));
         };
-        let turn = start::launch::<_, _, Q, O, _, _, _, _, _, _, TOTAL, QUOTA>(
+        let turn = start::launch::<_, _, Q, O, _, _, _, _, _, _, TOTAL, QUOTA, CASE>(
             row,
             (&mut self.book.body_credit, self.native, self.turn),
             head,
             id,
             start,
-            (open, done),
             (storage, handler),
         );
         self.book.requests.account(turn);
@@ -313,45 +319,46 @@ where
         row
     }
 
-    pub fn duplex<H>(
+    pub fn duplex<H, const CASE: usize>(
         &mut self,
         head: H,
         length: Option<usize>,
-        open: impl FnOnce(Duplex<H, event::Buf<'d>>) -> I,
-    ) -> Result<ControlFlow<numbers::ErrorCode>, Error> {
+    ) -> Result<ControlFlow<numbers::ErrorCode>, Error>
+    where
+        I: opening::Opening<CASE, Duplex<H, event::Buf<'d>>>,
+    {
         let row = Self::reserve(self.book.requests, self.key, self.boundary, self.turn)
             .map_err(Error::Incoming)?;
         let lane = WorkClass::Control
             .egress_lane(self.native.protocol().queued() >= self.turn.limits.max_outbound_bytes);
-        Duplex::initialize(row, head, length, self.boundary, open, lane);
+        Duplex::initialize::<I, CASE>(row, head, length, self.boundary, lane);
         if let Some(observer) = self.turn.mode.observer() {
             Transitions::transition(observer, self.key, Transition::ResponseReady);
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    pub fn guard_duplex<Q: route::Schema, G: Guard<S>, S>(
+    pub fn guard_duplex<Q: route::Schema, G: Guard<S>, S, const CASE: usize, const WAIT: usize>(
         &mut self,
         head: ParsedHead<Q>,
         length: Option<usize>,
         method: &Method,
-        waiting: impl FnOnce(Duplex<ParsedHead<Q>, event::Buf<'d>>) -> I,
-        open: impl FnOnce(Duplex<RequestHead<Q>, event::Buf<'d>>) -> I,
         app: &S,
     ) -> Result<ControlFlow<numbers::ErrorCode>, Error>
     where
         Q::Head: request::Read<Q>,
+        I: opening::Opening<CASE, Duplex<RequestHead<Q>, event::Buf<'d>>>
+            + opening::Opening<WAIT, Duplex<ParsedHead<Q>, event::Buf<'d>>>,
     {
         let row = Self::reserve(self.book.requests, self.key, self.boundary, self.turn);
         let ready = guard::can_write(self.native, self.turn.limits.max_outbound_bytes);
         if !ready {
             let row = row.map_err(Error::Incoming)?;
-            Duplex::initialize(
+            Duplex::initialize::<I, WAIT>(
                 row,
                 head,
                 length,
                 self.boundary,
-                waiting,
                 Index::at::<ADMISSION_LANE>(),
             );
             return Ok(ControlFlow::Continue(()));
@@ -361,12 +368,11 @@ where
                 Ok(checked) => checked,
                 Err(control) => return Ok(control),
             };
-        Duplex::initialize(
+        Duplex::initialize::<I, CASE>(
             row,
             head,
             length,
             self.boundary,
-            open,
             WorkClass::Control.ready_lane(),
         );
         if let Some(observer) = self.turn.mode.observer() {

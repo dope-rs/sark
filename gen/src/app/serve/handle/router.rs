@@ -30,7 +30,7 @@ pub(in crate::app) fn build(
         .enumerate()
         .map(|(index, entry)| {
             let schema = entry.schema(paths, spec.state.ty(), &env);
-            serve::RouteSpec::new(index, entry, spec::Kind::Sync, (), schema)
+            serve::RouteSpec::new(index, entry, (), schema)
         })
         .collect::<Vec<_>>();
     let entries = &entries;

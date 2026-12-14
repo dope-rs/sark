@@ -1,13 +1,17 @@
 use std::mem;
 
-use o3::buffer::write::{self, consume};
+use o3::buffer::write::{self, Init as _, consume, measured::Plan};
 use sark_core::http::{
     field::date::Value,
     h1::{
         field,
         head::{line, request::Coding},
     },
-    payload::response::{Content, declared::Head, dispatch::route::PolicyOf, headers},
+    payload::response::{
+        Content,
+        dispatch::{Emit, route::PolicyOf},
+        headers,
+    },
 };
 
 use crate::wire::head::Connection;
@@ -82,17 +86,22 @@ impl Version {
 
 impl Context {
     /// Appends a declared identity response when its content is allowed and the whole reply fits.
-    pub fn declared<P: PolicyOf, R>(
+    pub fn declared<'req, 'd, P: PolicyOf, D, R: Emit<'req, 'd, D>>(
         self,
-        head: Head<'_, R>,
         date: <P::Stamp as Value>::Bytes<'_>,
-        out: write::raw::Slice<'_, &mut usize>,
+        mut out: write::raw::Slice<'_, &mut usize>,
     ) -> Option<usize> {
-        let (status, prefix, body) = head.parts();
+        let (status, prefix, body) = R::DECLARED?.parts();
         if Content::new(const { P::METHOD }, status.as_u16()) != Content::Allowed {
             return None;
         }
-        sealed::append::<P>(self, prefix, body, date, out)
+        let (version, conn) = self.wire();
+        let line = (version.as_bytes(), prefix);
+        let head = (line, (!conn.is_empty()).then_some(conn));
+        let [policy, stamp, end] = sealed::tail::<P>(date);
+        let tail = ((policy, stamp), (end, body));
+        out.try_init(Plan::try_new((head, tail)).ok()?).ok()?;
+        Some(body.len())
     }
 
     pub const fn new(version: line::Version) -> Self {

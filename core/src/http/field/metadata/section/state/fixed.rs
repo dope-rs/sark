@@ -42,15 +42,21 @@ impl<C: block::Initial, S: rules::RawSelection> Raw<C, S> {
         scratch: &[u8],
     ) -> rules::Retention {
         let keep = self.core.check::<A>(known, value, retained, scratch);
-        if let Some((matched, base)) = S::CONTENT_TYPE
+        if let Some(media) = S::CONTENT_TYPE
             && known == head::Name::Regular
             && keep == rules::Retention::Retain
             && self.core.control.is_request()
-            && self.selection != matched
+            && self.selection != media.first
+            && self.selection != media.later
             && name.is_equal(b"content-type")
-            && value.span().is_media(base)
         {
-            self.selection = matched;
+            self.selection = if !value.span().is_media(media.base) {
+                media.other
+            } else if self.selection == media.other {
+                media.later
+            } else {
+                media.first
+            };
         }
         keep
     }

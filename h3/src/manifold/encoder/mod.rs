@@ -6,11 +6,12 @@ use crate::{
     conn::{
         self,
         io::{
+            Prepared,
             replies::{self, Frame, Pending},
-            sealed,
         },
     },
     manifold::{Output, Staged},
+    qpack::statics,
     stream::Target,
 };
 use core::{convert::Infallible, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow};
@@ -81,24 +82,30 @@ pub struct Writer<'a, 'out, 'd, P: rules::Policy, M: release::Mode> {
 }
 
 impl<'out, 'd, P: rules::Policy, M: release::Mode> Writer<'_, 'out, 'd, P, M> {
-    fn encode_body<const EXACT: bool, V: encoded::Prepared>(
+    fn encode_body<const EXACT: bool, V: encoded::Prepared, S: field::Source>(
         self,
-        fields: impl field::Source,
+        fields: S,
         body: V,
     ) -> Result<Staged<'out, 'd, M>, conn::Error> {
         let (limit, body) = body.into_parts();
         if const { EXACT && matches!(V::EXACT_MAX, Some(max) if max.get() <= inline::CAPACITY - 2) }
             && limit != 0
+            && limit <= inline::CAPACITY - 2
         {
             const { assert!(inline::CAPACITY < 64) }
-            let mut frame = inline::Bytes::from([0, limit as u8]);
-            if let Ok(mut out) = frame.try_reserve(limit) {
-                Encoded::<true>
-                    .write(body, write::raw::Slice::new(out.as_mut()))
-                    .map_err(conn::Error::Build)?;
-                out.commit();
-                return self.stage_body(fields, limit, Some(&frame));
+            if let Some((_, Some(plan))) = const { statics::layout::<S>() } {
+                return self.reply.indexed(
+                    &plan,
+                    fields,
+                    (limit, body),
+                    self.limit,
+                    Initial::new(limit, self.state),
+                    self.output,
+                );
             }
+            let mut frame = inline::Bytes::new();
+            replies::append(&mut frame, limit, body)?;
+            return self.stage_body(fields, limit, Some(&frame));
         }
         let payload = encode::<EXACT, _>(body, limit).map_err(conn::Error::Build)?;
         let bytes = payload.len();
@@ -115,7 +122,7 @@ impl<'out, 'd, P: rules::Policy, M: release::Mode> Writer<'_, 'out, 'd, P, M> {
         let prepared = self
             .reply
             .prepare(self.target, fields, slot::Vacant::new(&mut prepared))?;
-        sealed::defer(
+        Prepared::defer(
             prepared,
             self.output,
             Initial::new(bytes, self.state),
@@ -163,8 +170,7 @@ impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode, const METHOD: u8>
         check(status)?;
         let stamp = <Self as Stage<'d, dispatch::Never>>::stamp(&self);
         let fields = date::Dated::new(Response::new(status, ()), stamp);
-        let (reply, _) = Self::prepare((), self.writer, (), fields, [], None::<dispatch::Never>)?;
-        Ok(reply)
+        self.writer.stage_body(fields, 0, None::<Buffer<'d>>)
     }
 
     pub fn consume<D, V, A>(
@@ -197,25 +203,14 @@ impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode, const METHOD: u8>
         Q: Schema,
         G: guard::Guard<A>,
     {
-        let result = 'guard: {
-            {
-                let head = raw.owner();
-                let check = guard::Head::from_parts(
-                    method,
-                    head.form(),
-                    Some(head.path()),
-                    head.authority(),
-                );
-                if let ControlFlow::Break(reply) = G::check::<Infallible>(check, app) {
-                    break 'guard <_ as dispatch::Emit<'_, 'd, (), Infallible>>::consume(
-                        reply, self,
-                    );
-                }
-            }
-            return ControlFlow::Continue(raw);
-        };
-        drop(raw);
-        ControlFlow::Break(result.map(|output| output.0))
+        let head = raw.owner();
+        let check =
+            guard::Head::from_parts(method, head.form(), Some(head.path()), head.authority());
+        if let ControlFlow::Break(reply) = G::check::<Infallible>(check, app) {
+            let result = <_ as dispatch::Emit<'_, 'd, (), Infallible>>::consume(reply, self);
+            return ControlFlow::Break(result.map(|output| output.0));
+        }
+        ControlFlow::Continue(raw)
     }
 }
 
@@ -304,7 +299,7 @@ where
         };
         let mut initial = Initial::new(bytes, state);
         let body = V::store::<false, (), Initial<M>>(body, &mut initial, ready.id);
-        let output = sealed::defer(prepared, ready.output, initial, body, boundary)?;
+        let output = Prepared::defer(prepared, ready.output, initial, body, boundary)?;
         Ok((output, storage.insert(source)))
     }
 
@@ -318,7 +313,7 @@ where
         let body = body
             .try_prepare()
             .map_err(|error| conn::Error::Size(error.discard().into()))?;
-        let output = ready.encode_body::<EXACT, _>(fields, body)?;
+        let output = ready.encode_body::<EXACT, _, _>(fields, body)?;
         Ok((output, storage.insert(None)))
     }
 
@@ -339,13 +334,16 @@ where
             ready
                 .reply
                 .prepare(ready.target, fields, slot::Vacant::new(&mut prepared))?;
-        let (staged, source) = sealed::resident(prepared, body, ready.limit)?;
-        let initial = if source.is_some() {
-            Initial::new(0, response::State::Streaming)
-        } else {
-            Initial::new(bytes, ready.state)
-        };
-        let reply = staged.defer(ready.output, initial)?;
+        let (reply, source) = Prepared::resident(
+            prepared,
+            ready.output,
+            [
+                Initial::new(bytes, ready.state),
+                Initial::new(0, response::State::Streaming),
+            ],
+            body,
+            ready.limit,
+        )?;
         Ok((reply, storage.insert(source.map(S::from))))
     }
 }

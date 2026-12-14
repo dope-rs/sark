@@ -69,7 +69,7 @@ pub(super) fn parked<'turn, 'env, 'd, 'step, 'a, 'w, const OP: usize, D, ID, W, 
     message: serve::Message<conn::Id<'d, ID>, request::Id<'d>>,
     outcome: Result<Poll<<D::Schema as route::Own<'d>>::Ready>, Rejection<'d>>,
     native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
-) -> session::Step<'step, 'turn, 'd>
+) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
 where
     ID: Identity,
     W: Spec + 'd,

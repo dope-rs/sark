@@ -3,6 +3,7 @@ use crate::wire::{
     response::{StatusLine, Writer, consts, sealed},
 };
 use o3::buffer::{
+    self,
     pool::{self, owners},
     write::{Digits, Sink as _, consume},
 };
@@ -41,7 +42,7 @@ pub(in crate::wire::output) fn grouped<
     out: &mut Header<'_>,
 ) -> Option<usize> {
     let group = const { H::GROUP }?;
-    try_head(headers, status, group.wire(), length, encoding, out).ok()?;
+    try_head(headers, status, group.wire(), length, encoding, b"", out).ok()?;
     Some(group.encodings())
 }
 
@@ -51,6 +52,7 @@ pub(super) fn try_head<P: PolicyOf, const SHORT: bool, const PAD: bool>(
     fields: &[u8],
     length: &Digits<SHORT, PAD>,
     encoding: &[u8],
+    body: impl buffer::raw::Initializer,
     out: &mut Header<'_>,
 ) -> Result<(), consume::Error> {
     let (version, conn) = headers.response.wire();
@@ -60,7 +62,7 @@ pub(super) fn try_head<P: PolicyOf, const SHORT: bool, const PAD: bool>(
     let tail = [consts::CRLF, conn, policy, stamp, end];
     if let Some((digits, reason)) = line.reason {
         let [version, space, code, next, reason, end] = line.parts(digits, reason);
-        length.try_group(
+        length.try_frame(
             out,
             [
                 version,
@@ -74,9 +76,15 @@ pub(super) fn try_head<P: PolicyOf, const SHORT: bool, const PAD: bool>(
                 CONTENT_LENGTH,
             ],
             tail,
+            body,
         )
     } else {
-        length.try_group(out, [line.prefix, fields, encoding, CONTENT_LENGTH], tail)
+        let before = [line.prefix, fields, encoding, CONTENT_LENGTH];
+        if conn.is_empty() {
+            length.try_frame(out, before, [consts::CRLF, policy, stamp, end], body)
+        } else {
+            length.try_frame(out, before, tail, body)
+        }
     }
 }
 
@@ -96,11 +104,12 @@ pub(super) fn compressed<const POLLED: bool>(
 }
 
 pub(super) fn written<'d, N: Grant, I>(
+    end: usize,
     native: N,
     body: Option<impl Into<N::Body>>,
 ) -> Written<'d, I, N> {
     match body {
         Some(body) => native.stage(body),
-        None => Written::Inline(native),
+        None => Written::Inline(native, end),
     }
 }

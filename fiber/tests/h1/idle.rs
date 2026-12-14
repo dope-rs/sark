@@ -10,23 +10,20 @@ use std::{
 
 use crate::common::{
     route::keep::{KeepAliveDispatch, events::Log},
-    server::{DATE_UPDATER_ID, MAX_CONNECTIONS, Plan},
+    server::{MAX_CONNECTIONS, Plan},
 };
 use dope::{
-    core::{driver::route::KeyTag, executor::session::PROPAGATE, io::socket::Listener},
-    manifold::{
-        network::{
-            listener::{Domain, Watch},
-            wire,
-        },
-        timing::interval::Interval,
+    core::{executor::session::PROPAGATE, io::socket::Listener},
+    manifold::network::{
+        listener::{Domain, Watch},
+        wire,
     },
     runtime::random::HashState,
 };
 use dope_fiber::task::PollFn;
 use sark_core::life::mode;
 use sark_fiber::Config;
-use sark_h1::server::{deadline::policies, run};
+use sark_h1::server::deadline::policies;
 
 const HEAD: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(60);
@@ -83,12 +80,9 @@ fn expire(pings: &[Duration], partial: Option<Duration>) {
             let listener = prepared
                 .build(app, &watch, driver, domains)
                 .expect("listener");
-            let date =
-                Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(driver).expect("date interval");
             let start = driver.driver_ref().clock().now().into();
-            let root = run::Root::new(listener, &clock, date);
             PROPAGATE
-                .run(session, root, (start, WALL), |app| {
+                .run(session, listener, (start, WALL), |app| {
                     let mut socket = TcpStream::connect(address).expect("connect");
                     socket.set_read_timeout(Some(WALL)).expect("read deadline");
                     let mut seen = 0;

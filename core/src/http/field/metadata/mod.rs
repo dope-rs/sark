@@ -1,4 +1,4 @@
-use crate::http::field::metadata::map::record;
+use crate::http::field::metadata::{hpack::huffman::decoder, map::record};
 pub mod block;
 pub mod hpack;
 #[doc(hidden)]
@@ -10,6 +10,8 @@ pub mod packed;
 #[doc(hidden)]
 pub mod section;
 pub mod strings;
+
+type Decoded<S, E> = Result<(S, usize), (decoder::DecodeError<E>, decoder::Progress)>;
 
 pub trait Metadata {
     type Iter<'a>: Clone + Iterator<Item = record::Entry<'a>>

@@ -11,7 +11,11 @@ use core::{
 };
 use dope::{
     core::{
-        driver::{self, route::Identity, schedule::app},
+        driver::{
+            self,
+            route::Identity,
+            schedule::{app, clock},
+        },
         io::transfer,
     },
     manifold::network::{
@@ -48,7 +52,7 @@ mod writer;
 
 pub use check::Check;
 pub use dispatch::Dispatch;
-use output::Polling;
+use output::{Next, Polling, Ready, Step};
 pub use request::Request;
 pub use writer::Writer;
 use writer::{MINIMUM, commit_bytes, copied, publish, recorded_bytes, reject, retire};
@@ -109,12 +113,6 @@ impl<N> Admitted<N, 0> {
         Self(output)
     }
 }
-
-type Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L> =
-    output::Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>;
-
-type Step<'step, 'turn, 'd> =
-    ControlFlow<output::Done<'step, 'turn, 'd>, output::Proof<'step, true>>;
 
 type Drive<'a, 'ctx, 'w, 'd, D, ID, W, L> =
     output::Turn<'a, 'd, L, Context<'ctx, 'w, 'd, D, ID, W, L>>;
@@ -180,8 +178,14 @@ impl<D, L> Worker<'_, D, L> {
         }
         let id = ctx.id();
         let now = self.life.begin(driver.driver_ref().clock().now());
-        let progress =
-            self.send::<false, _, _>(session, id, &mut ctx, driver, selected.mode, selected.sent);
+        let progress = self.send::<false, _, _>(
+            session,
+            (id, now),
+            &mut ctx,
+            driver,
+            selected.mode,
+            selected.sent,
+        );
         if let Err(cause) = self
             .life
             .finish(id, now, progress.head, progress.body)
@@ -194,7 +198,7 @@ impl<D, L> Worker<'_, D, L> {
     fn run<'turn, 'w, 'd: 'w, ID, W>(
         &mut self,
         session: &mut Conn<'d, D::Request, D::Activity, L::Session, D::Switch>,
-        id: Id<'d, ID>,
+        (id, now): (Id<'d, ID>, clock::Moment<'d>),
         ctx: &mut Context<'turn, 'w, 'd, D, ID, W, L>,
         mut fresh: &[u8],
         driver: &mut driver::Local<'d>,
@@ -211,7 +215,6 @@ impl<D, L> Worker<'_, D, L> {
         let (flow, progress) = 'run: {
             let app = &mut self.app;
             let life = &mut *self.life;
-            let clock = self.clock;
             let origin = fresh.len();
             if let Some(prefix) = session.prefix.take()
                 && let Err(error) =
@@ -309,7 +312,7 @@ impl<D, L> Worker<'_, D, L> {
                     Cursor::Buffered(&mut session.recv)
                 };
                 let mut turn = serve::Turn {
-                    clock,
+                    stamp: &self.clock.stamp(now.into()),
                     id,
                     receive: &mut session.receive,
                     writer: Writer {
@@ -317,20 +320,18 @@ impl<D, L> Worker<'_, D, L> {
                         connection: Connection::KeepAlive,
                         output: &mut session.response,
                         checkpoint: 0,
-                        remaining: 32,
                     },
                     transitions: &mut session.transitions,
                     tail,
                     origin,
                     progress: Progress::default(),
                 };
-                let result = dispatch::run(
-                    app.as_mut(),
+                let result = app.as_mut().batch(
                     &mut input,
                     &mut session.state,
                     &mut turn,
                     life,
-                    native,
+                    Ready(native),
                 );
                 let serve::Turn {
                     receive,
@@ -440,7 +441,7 @@ impl<D, L> Worker<'_, D, L> {
     fn send<'w, 'd: 'w, const POLL: bool, ID, W>(
         &mut self,
         session: &mut Conn<'d, D::Request, D::Activity, L::Session, D::Switch>,
-        id: Id<'d, ID>,
+        at: (Id<'d, ID>, clock::Moment<'d>),
         ctx: &mut Context<'_, 'w, 'd, D, ID, W, L>,
         driver: &mut driver::Local<'d>,
         mode: switch::Mode,
@@ -475,7 +476,7 @@ impl<D, L> Worker<'_, D, L> {
             Resume::Input => {}
         }
         let mut tail = pump::Tail::Empty;
-        let (result, progress) = self.run(session, id, ctx, &[], driver, &mut tail);
+        let (result, progress) = self.run(session, at, ctx, &[], driver, &mut tail);
         if matches!(result, Run::Continue) {
             let _ = self.poll::<true, _, _>(&mut session.response, ctx, driver, POLL.into());
         }

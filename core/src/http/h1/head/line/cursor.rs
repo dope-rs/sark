@@ -76,24 +76,20 @@ impl Cursor {
 
 const _: () = assert!(core::mem::size_of::<Cursor>() == 4);
 
-pub(super) fn known(bytes: &[u8]) -> Option<(Known, &[u8], NonZero<u8>)> {
-    match bytes.strip_prefix(b"GET ") {
-        Some(tail) => Some((Known::Get, tail, NonZero::<u8>::MIN.saturating_add(3))),
-        None => other_method(bytes),
+pub(super) fn known(input: &[u8]) -> Option<(Known, NonZero<u8>)> {
+    if input.starts_with(b"GET ") {
+        return Some((Known::Get, NonZero::<u8>::MIN.saturating_add(3)));
     }
-}
 
-fn other_method(input: &[u8]) -> Option<(Known, &[u8], NonZero<u8>)> {
     use Known::{Connect, Delete, Head, Options, Patch, Post, Put};
 
-    fn token<'a, const N: usize>(
-        input: &'a [u8],
+    fn token<const N: usize>(
+        input: &[u8],
         literal: &[u8; N],
         method: Known,
-    ) -> Option<(Known, &'a [u8], NonZero<u8>)> {
-        let tail = input.strip_prefix(literal)?;
+    ) -> Option<(Known, NonZero<u8>)> {
         let first = NonZero::<u8>::MIN.saturating_add(1 + N as u8);
-        Some((method, tail, first))
+        input.starts_with(literal).then_some((method, first))
     }
 
     let (first, rest) = input.split_first_chunk::<2>()?;

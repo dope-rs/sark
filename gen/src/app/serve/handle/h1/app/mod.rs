@@ -3,7 +3,7 @@ use quote::quote;
 
 use crate::{
     app::serve::{
-        duplex, flat,
+        flat,
         handle::{self, dispatch::Dispatch, head::Names},
     },
     macros::tokens::local,
@@ -33,7 +33,8 @@ pub(super) fn build(
     let state_ty = spec.state.ty();
     let name = &context.name;
     let raw_name = &context.core_ident;
-    let [identity, mode, wire, policy] = names.idents(["__ID", "__M", "__W", "__Native"]);
+    let [identity, mode, wire, policy, store_ty, queue_ty] =
+        names.idents(["__ID", "__M", "__W", "__Native", "__P", "__Queued"]);
     let [env, brand, clock_lt, wire_lt] = names.lives(["env", "brand", "clock", "__wire"]);
     let lives = &names.lifetimes;
     let defs = &names.parameters;
@@ -69,27 +70,26 @@ pub(super) fn build(
     let id_type = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
     let session = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::Session);
     let tag = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::TransportTag);
-    let bound = &plan.egress_bound;
-    let output = plan.output(paths);
-    let frame = plan.frame(paths);
-    let exec = quote!(
-        #fiber::dope::manifold::network::conn::egress::exec::Guaranteed<#bound>
-    );
-    let enabled = matches!(plan.source.duplex.state(), duplex::State::Enabled);
+    let exec = &plan.egress.mode;
+    let output = &plan.egress.output;
+    let frame = &plan.egress.frame;
+    let family = context
+        .sessions
+        .direct
+        .as_ref()
+        .unwrap_or(&context.sessions.mux);
+    let enabled = family.ty.is_some();
     let source = plan.source.duplex.state().input_type(paths);
-    let switch = if enabled {
-        let duplex = plan.source.duplex.ty(paths, false);
+    let switch = if let Some(duplex) = &family.ty {
         quote!(#h1::switch::Enabled<#core::manifold::duplex::machine::Machine<'d, #duplex>>)
     } else {
         quote!(#h1::switch::Disabled)
     };
-    let activity = if !plan.has_tasks(context.exec) {
+    let activity = if !dispatch.shape.core.queued {
         quote!(())
     } else {
         let key = quote!(#fiber::dope_fiber::task::storage::fixed::Id<#brand, 'd, #identity>);
-        if plan.streaming {
-            let pending =
-                quote!(#fiber::dope::manifold::network::conn::egress::NonEmpty<#output, #bound>);
+        if let Some(pending) = &plan.egress.pending {
             quote!(#h1::session::output::Active<#key, (#pending, #tag)>)
         } else {
             quote!(#h1::session::output::Active<#key>)
@@ -150,12 +150,12 @@ pub(super) fn build(
     } else {
         quote!(&*#date)
     };
-    let scratch = if plan.upgrade {
+    let scratch = if plan.source.duplex.upgrade {
         quote!([&mut #date.2])
     } else {
         quote!([])
     };
-    let slots = usize::from(plan.upgrade);
+    let slots = usize::from(plan.source.duplex.upgrade);
     let bind = quote! {
         let #this = #app.project();
         let #date = #this.#f_stamp;
@@ -163,31 +163,27 @@ pub(super) fn build(
     let worker = quote! {
         #h1::session::Worker { app: #this.#f_core, life: #this.#f_life, clock: #clockref }
     };
-    let project = plan.upgrade.then(|| {
+    let project = plan.source.duplex.upgrade.then(|| {
         quote! {
             let #this = self.as_mut().project();
             let #date = #this.#f_stamp;
         }
     });
-    let pending = names.ident("pending");
     let blocked =
         enabled.then(|| quote!(<_ as #h1::switch::Engine<'d>>::is_blocked(&#state.transitions) ||));
     let methods = &dispatch.methods.method_mask;
-    let [exact, whole, resume] = chunk::build(paths, context, plan, selected, direct, methods);
+    let [whole, resume] = chunk::build(paths, context, plan, selected, direct, methods);
     let cancel = &plan.state.cancel;
-    let request = names.ident("request");
-    let req = names.ident("__request_state");
+    let [pending, request, req, selected] =
+        names.idents(["pending", "request", "__request_state", "__selected_input"]);
     let [out_lt, ctx_lt, ctx_wire] = names.lives(["__output", "__native", "__native_wire"]);
     let [turn, life, native_v, input] = names.idents(["turn", "lifecycle", "native", "input"]);
     let turn_ty = quote!(#h1::session::serve::Turn<'_, 'd, #activity, #session, #switch,
         <#mode as #core::life::sequence::Mode<#id_type>>::Response, #id_type>);
-    let egress = quote!(#h1::session::output);
-    let loan = quote!(#egress::Loan<
+    let ready = quote!(#h1::session::output::Ready<
         #out_lt, #work_lt, #ctx_lt, #ctx_wire, 'd, Self, #identity, #wire, #mode,
     >);
-    let result = quote!(::core::ops::ControlFlow<
-        #egress::Done<#out_lt, #work_lt, 'd>, #egress::Proof<#out_lt, true>,
-    >);
+    let result = quote!(#h1::session::output::Step<#work_lt, 'd, #ready>);
     let bindings = chunk::bindings(
         context,
         plan,
@@ -195,74 +191,68 @@ pub(super) fn build(
         &raw_defs,
         &raw_ty,
         &bounds,
-        [&turn_ty, &loan, &result],
+        [&turn_ty, &ready, &result],
     );
-    let selected = names.ident("__selected_input");
-    let (select, resume) = if resume.is_empty() {
-        (quote!(let #req = ();), quote!(match #selected {}))
+    let select = if resume.is_empty() {
+        quote!(let #req = ();)
     } else {
-        let select = quote! {
+        quote! {
             let #req = match #req.0.edit() {
-                ::core::result::Result::Ok(#selected) =>
-                    return self.resume(#input, #selected, #turn, #life, #native_v),
+                ::core::result::Result::Ok(#selected) => break '__sark_step { #resume },
                 ::core::result::Result::Err(empty) => empty,
             };
-        };
-        (select, resume)
-    };
-    let args = quote! {
-        #turn: &mut #turn_ty,
-        #life: &mut #mode,
-        #native_v: #loan,
+        }
     };
     let cursor = quote!(#core::o3::buffer::bytes::window::Cursor<'_, '_, { #h1::wire::recv::BODY_CAPACITY }>);
+    let [left, step] = names.idents(["__remaining", "__step"]);
     let routes = quote! {
-        fn step<#out_lt, #work_lt, #ctx_lt, #ctx_wire>(
-            self: ::core::pin::Pin<&mut Self>,
-            #input: &mut #cursor,
-            #req: &mut Self::Request,
-            #args
-        ) -> #result
-        where 'd: #ctx_lt + #ctx_wire
-        {
-            #select
-            #exact
-            self.full(#input, #req, #turn, #life, #native_v)
-        }
-
-        fn full<#out_lt, #work_lt, #ctx_lt, #ctx_wire>(
-            self: ::core::pin::Pin<&mut Self>,
-            #input: &mut #cursor,
-            #req: <Self::Request as #h1::session::Request>::Empty<'_>,
-            #args
-        ) -> #result
-        where 'd: #ctx_lt + #ctx_wire
-        { #whole }
-
-        fn resume<#out_lt, #work_lt, #ctx_lt, #ctx_wire>(
+        fn batch<#out_lt, #work_lt, #ctx_lt, #ctx_wire>(
             mut self: ::core::pin::Pin<&mut Self>,
             #input: &mut #cursor,
-            #selected: <Self::Request as #h1::session::Request>::Selected<'_>,
-            #args
-        ) -> #result
+            #req: &mut Self::Request,
+            #turn: &mut #turn_ty,
+            #life: &mut #mode,
+            mut #native_v: #ready,
+        ) -> ::core::result::Result<
+            ::core::result::Result<#h1::session::Flow<#work_lt, 'd>,
+                #fiber::dope::manifold::network::conn::egress::Failure>,
+            #h1::pump::Reject,
+        >
         where 'd: #ctx_lt + #ctx_wire
-        { #resume }
+        {
+            let mut #left = #h1::session::output::Batch::FIRST;
+            loop {
+                #turn.progress.head = #h1::server::deadline::Head::Ready;
+                let #step = '__sark_step: {
+                    #select
+                    #whole
+                };
+                let #step = match #step {
+                    #h1::session::output::Step::Continue(next) => next,
+                    #h1::session::output::Step::Break(done) => return done,
+                };
+                #native_v = match #step.advance(&mut #left, #input, #req, #turn) {
+                    ::core::ops::ControlFlow::Continue(ready) => ready,
+                    ::core::ops::ControlFlow::Break((end, pending)) =>
+                        return end.finish(pending, #input, #turn, #life),
+                };
+            }
+        }
     };
-    let task_api = task::methods(paths, context, plan, direct, &task_ctx, &work_lt);
+    let task_api = task::methods(paths, context, direct, &task_ctx, &work_lt);
     let (recv_api, recv_def) =
         input::receive(context, plan, &app_defs, &app_ty, &bounds, &native, &tag);
     let new_defs = &dispatch.shape.core_generic_def;
     let new_req = &context.plan.schema.requests;
     let futures = &context.exec.slab_bounds;
-    let store_ty = names.ident("__P");
-    let queue_ty = names.ident("__Queued");
     let new_args = dispatch.shape.core.with(&store_ty, &queue_ty);
     let ctors = plan.source.duplex.constructors(
         paths,
+        &context.plan.env,
         new_defs,
         &quote!(#raw_name #new_args),
         &quote!(#new_req #(#futures)*),
-        false,
+        family,
     );
     let audit = input::audit(paths, context, plan);
     let impl_for = quote!(

@@ -106,7 +106,7 @@ impl<'a> Encoded<'a> {
             };
             return Ok((len, retained));
         }
-        let decoded = huffman(source::Encoded::new(self.payload), out, limit.0)?;
+        let decoded = huffman(self.payload, out, limit.0)?;
         let retained = match decoded.retention {
             Retention::Retained => Some(T::from(&*out)),
             Retention::Counted => None,
@@ -120,7 +120,7 @@ impl<'a> Encoded<'a> {
         cap: usize,
     ) -> Result<Decoded, decode::Error> {
         if matches!(self.encoding, strings::Encoding::Huffman) {
-            return huffman(source::Encoded::new(self.payload), out, cap);
+            return huffman(self.payload, out, cap);
         }
         out.clear();
         let mut writer = out.writer(cap);
@@ -160,16 +160,14 @@ impl<'a> Encoded<'a> {
 }
 
 fn huffman<S: buffer::Scanner>(
-    input: source::Encoded<'_>,
+    input: &[u8],
     out: &mut buffer::Buffer<S>,
     cap: usize,
 ) -> Result<Decoded, decode::Error> {
-    out.clear();
-    let (writer, len) = input.write_to(out.writer(cap)).map_err(|failure| {
-        failure.sink.rollback();
-        decode::Error::retention(failure.cause, failure.progress)
-    })?;
-    Ok(Decoded::new(len, writer.is_retained()))
+    let (retained, len) = out
+        .huffman(input, cap)
+        .map_err(|(cause, progress)| decode::Error::retention(cause, progress))?;
+    Ok(Decoded::new(len, retained))
 }
 
 const _: () = {

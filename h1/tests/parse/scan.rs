@@ -69,24 +69,11 @@ fn rereads_signed_query() {
 
 #[test]
 fn exact_suffixes() {
-    for (path, plain, query, capture) in [
-        (
-            "/pipeline",
-            b"GET /pipeline HTTP/1.1\r\nHost: a\r\n\r\n".as_slice(),
-            b"GET /pipeline?n=-42 HTTP/1.0\r\n\r\n".as_slice(),
-            Some(-42),
-        ),
-        (
-            "/a/b",
-            b"GET /a/b HTTP/1.1\r\n\r\n",
-            b"GET /a/b?x=1 HTTP/1.1\r\n\r\n",
-            None,
-        ),
-    ] {
+    fn check<const N: usize>(path: &[u8; N], plain: &[u8], query: &[u8], capture: Option<i64>) {
         let route = Literal::new(path).expect("literal");
-        let prefix = Prefix::new(plain).expect("method");
+        let prefix = Prefix::parse(plain).expect("valid").expect("method");
         let prefix = if capture.is_none() {
-            let other = Literal::new("/b/a").expect("other literal");
+            let other = Literal::new(b"/b/a").expect("other literal");
             prefix.delimiter(other).err().expect("literal mismatch")
         } else {
             prefix
@@ -94,29 +81,35 @@ fn exact_suffixes() {
         let Ok(Delimiter::Space(proof)) = prefix.delimiter(route) else {
             panic!("expected space");
         };
-        let line = proof.matched().expect("complete line");
+        let line = proof.matched().expect("valid").expect("complete line");
         let whole = Request::parse(plain).expect("line").expect("complete");
-        assert_eq!(line.target(), path.as_bytes());
+        assert_eq!(line.target(), path);
         assert_eq!(line.target(), whole.target());
         assert_eq!(line.end(), whole.end());
-        assert_eq!(line.path(), Some(path.as_bytes()));
+        assert_eq!(line.path(), Some(path.as_slice()));
         assert!(line.query().is_none());
         assert_eq!(line.version(), Version::Eleven);
         assert_eq!(line.matched(), Some(Known::Get));
 
-        let prefix = Prefix::new(query).expect("method");
+        let prefix = Prefix::parse(query).expect("valid").expect("method");
         let Ok(Delimiter::Query(proof)) = prefix.delimiter(route) else {
             panic!("expected query");
         };
         let line = if let Some(expected) = capture {
             assert_eq!(&plain[line.end()..], b"Host: a\r\n\r\n");
             let mut signed = head::Signed::<1>::default();
-            let line = proof.queried(Some(&mut signed)).expect("complete query");
+            let line = proof
+                .queried(Some(&mut signed))
+                .expect("valid")
+                .expect("complete query");
             assert_eq!(signed.0, Some(expected));
             assert_eq!(line.query().expect("query").as_bytes(), b"n=-42");
             line
         } else {
-            proof.queried::<Infallible>(None).expect("complete query")
+            proof
+                .queried::<Infallible>(None)
+                .expect("valid")
+                .expect("complete query")
         };
         let whole = Request::parse(query).expect("line").expect("complete");
         assert_eq!(line.target(), whole.target());
@@ -124,11 +117,23 @@ fn exact_suffixes() {
         assert_eq!(line.version(), whole.version());
         assert_eq!(line.end(), whole.end());
     }
+    check(
+        b"/pipeline",
+        b"GET /pipeline HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /pipeline?n=-42 HTTP/1.0\r\n\r\n",
+        Some(-42),
+    );
+    check(
+        b"/a/b",
+        b"GET /a/b HTTP/1.1\r\n\r\n",
+        b"GET /a/b?x=1 HTTP/1.1\r\n\r\n",
+        None,
+    );
 }
 
 #[test]
 fn rejects_bad_suffixes() {
-    let route = Literal::new("/pipeline").expect("literal");
+    let route = Literal::new(b"/pipeline").expect("literal");
     let mut signed = head::Signed::<1>::default();
     for wire in [
         b"GET /pipelineX HTTP/1.1\r\n".as_slice(),
@@ -139,15 +144,24 @@ fn rejects_bad_suffixes() {
         b"GET /pipe",
         b"GET /pipelin\xff HTTP/1.1\r\n",
     ] {
-        let line = match Prefix::new(wire).expect("method").delimiter(route) {
+        let prefix = Prefix::parse(wire).expect("valid").expect("method");
+        let line = match prefix.delimiter(route) {
             Ok(Delimiter::Space(proof)) => proof.matched(),
             Ok(Delimiter::Query(proof)) => proof.queried(Some(&mut signed)),
-            Err(_) => None,
+            Err(prefix) => prefix.try_route(Known::ALL, Some(&mut signed)),
         };
-        assert!(line.is_none());
+        assert_eq!(
+            line.map(|line| line.map(|line| line.target_span())),
+            Request::parse(wire).map(|line| line.map(|line| line.target_span()))
+        );
     }
-    assert!(Prefix::new(b"G\xffT /pipeline HTTP/1.1\r\n").is_none());
-    for path in ["", "plain", "/a b", "/a?b", "/a\r\nb"] {
+    assert_eq!(
+        Prefix::parse(b"G\xffT /pipeline HTTP/1.1\r\n").err(),
+        Some(error::Request::Syntax)
+    );
+    assert!(Literal::new(b"").is_none());
+    assert!(Literal::new(b"plain").is_none());
+    for path in [b"/a b", b"/a?b", b"/a\r\n"] {
         assert!(Literal::new(path).is_none());
     }
 }

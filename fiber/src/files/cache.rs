@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
+    hash::Hasher,
     mem::MaybeUninit,
     os::fd::AsFd as _,
 };
@@ -38,7 +38,7 @@ const CELLS: usize = 256;
 type Watch = <Backend as Dir>::Watch;
 type Data<'d> = storage::Shared<resident::State<'d>>;
 type Output<'d> = storage::Owned<resident::Budget<'d>>;
-type Fill<'d> = read::Read<read::Release<Output<'d>>>;
+type Fill<'d> = fs::ReadRequest<fs::Release<Output<'d>>>;
 type Entries<'d> = inline::Table<Entry<'d>, [Option<Entry<'d>>; CELLS]>;
 
 pub(super) struct Cache<'d> {
@@ -109,7 +109,7 @@ pub(super) enum Lookup<'a, 'd> {
 
 fn hash(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
+    hasher.write(bytes);
     hasher.finish()
 }
 
@@ -238,8 +238,8 @@ impl<'d> Cache<'d> {
         let Ok(output) = storage::Owned::try_allocate(self.budget, capacity) else {
             return Err(file);
         };
-        let output = Lease::open(read::Release::default(), output);
-        match read::Read::try_new(file, output, fs::Offset::fixed::<0>()) {
+        let output = Lease::open(fs::Release::default(), output);
+        match fs::ReadRequest::try_new(file, output, fs::Offset::fixed::<0>()) {
             Ok(request) => {
                 self.filling.set(true);
                 Ok((request, Filling(self)))

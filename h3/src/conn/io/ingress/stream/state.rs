@@ -75,29 +75,44 @@ impl State {
     }
 }
 
-pub(in crate::conn::io::ingress) fn ingest<
+pub(super) enum Delivery<'a, P: rules::Policy, H: block::Initial> {
+    Push(u64),
+    Request(Option<&'a mut Option<Head<P, H>>>),
+}
+
+impl<P: rules::Policy, H: block::Initial> From<u64> for Delivery<'_, P, H> {
+    fn from(id: u64) -> Self {
+        Self::Push(id)
+    }
+}
+
+pub(super) fn ingest<
+    'out,
     'd,
     const PUSH: bool,
-    P: rules::Policy,
+    P: rules::Policy + 'out,
     A: rules::Push,
-    H: block::Initial,
+    H: block::Initial + 'out,
 >(
     parts: &mut Parts<'_, 'd, P, A, H>,
     stream: Id,
     recv: &mut Recv<'d>,
     state: &mut State,
-    push_id: u64,
+    target: impl Into<Delivery<'out, P, H>>,
     boundary: Boundary,
     released: &mut usize,
 ) -> Result<(Status, Option<Id>), conn::Error> {
     let role = event::Role::for_head::<H>();
-    if state.data_barrier == Barrier::Discarding {
-        if parts.ingress.events.is_full()
-            || recv.has_credit() && parts.ingress.receive_credits.is_full()
-        {
-            parts.park(stream, recv)?;
-            return Ok((Status::Suspended, None));
-        }
+    let discard = state.data_barrier == Barrier::Discarding;
+    let buffered = !recv.buf.is_empty() || recv.decoder.is_fragment();
+    if (discard || buffered)
+        && (parts.ingress.events.is_full()
+            || recv.has_credit() && parts.ingress.receive_credits.is_full())
+    {
+        parts.park(stream, recv)?;
+        return Ok((Status::Suspended, None));
+    }
+    if discard {
         *released = conn::try_add_credit(*released, recv.clear(&mut parts.ingress.budget)?)?;
         if matches!(boundary, Boundary::End) {
             ingress::try_event(&mut parts.ingress.events)?.push_back(event::Event::Finished {
@@ -108,13 +123,7 @@ pub(in crate::conn::io::ingress) fn ingest<
     }
     let mut emitted = Boundary::More;
     let mut wake = None;
-    if !recv.buf.is_empty() || recv.decoder.is_fragment() {
-        if parts.ingress.events.is_full()
-            || recv.has_credit() && parts.ingress.receive_credits.is_full()
-        {
-            parts.park(stream, recv)?;
-            return Ok((Status::Suspended, None));
-        }
+    if buffered {
         let token = recv.token;
         let total = crate::Source::len(&recv.buf);
         let frame::Read {
@@ -130,6 +139,10 @@ pub(in crate::conn::io::ingress) fn ingest<
         };
         let edge = if n == total { boundary } else { Boundary::More };
         let message = event::Message::new(token, edge);
+        let (push_id, head_out) = match target.into() {
+            Delivery::Push(id) => (id, None),
+            Delivery::Request(out) => (0, out),
+        };
         let progress = match frame {
             frame::Decoded::Headers { block, head } => {
                 let kind = match state.phase {
@@ -150,12 +163,18 @@ pub(in crate::conn::io::ingress) fn ingest<
                         stream,
                         &block,
                         kind,
-                        (message, push_id),
+                        ((message, push_id), None),
                         edge,
                     )?
                 } else {
                     headers::<false, P, A, H, H, _, _>(
-                        parts, state, stream, &block, kind, message, edge,
+                        parts,
+                        state,
+                        stream,
+                        &block,
+                        kind,
+                        (message, head_out),
+                        edge,
                     )?
                 };
                 progress
@@ -278,7 +297,7 @@ fn headers<'d, const PUSH: bool, P, A, H, C, K, S>(
     stream: Id,
     source: &S,
     kind: block::Kind,
-    key: K,
+    (key, output): (K, Option<&mut Option<Head<P, C>>>),
     boundary: Boundary,
 ) -> Result<ControlFlow<decoder::Wait>, conn::Error>
 where
@@ -327,7 +346,6 @@ where
                     stream_id: stream.get(),
                     error,
                 })?;
-            let vacancy = ingress::try_event(&mut parts.ingress.events)?;
             state.phase = if interim {
                 event::Phase::Idle
             } else {
@@ -338,7 +356,14 @@ where
                 state.remaining = left;
             }
             state.method = Some(method);
-            vacancy.push_back(event::Event::from((key, head)));
+            if let Some(out) = output
+                && boundary == Boundary::End
+            {
+                *out = Some(head);
+            } else {
+                ingress::try_event(&mut parts.ingress.events)?
+                    .push_back(event::Event::from((key, head)));
+            }
         }
         Final::Other(head, _) => {
             let role = event::Role::for_head::<H>();

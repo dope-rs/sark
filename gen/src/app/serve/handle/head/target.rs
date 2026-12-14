@@ -42,9 +42,8 @@ pub(super) fn plan<M>(
             Missing, #(#variants)*
         }
     };
-    let bind = entries.iter().zip(params).map(|(item, param)| {
+    let bind = entries.iter().zip(params).enumerate().map(|(index, (item, param))| {
         let name = &item.prepared;
-        let query = item.entry.request.query;
         let input = if is_scalar(item.entry) {
             let head = quote!(<<#param as #core::route::Schema>::Head as #core::request::binding::Compressed<#param>>);
             quote! {
@@ -52,7 +51,7 @@ pub(super) fn plan<M>(
                     && (_target.is_some() || _query.is_some())
                     && (START_CHECKED || _target.as_ref().is_some_and(|range| #core::request::Target::check_start(range.start).is_ok()))
                 {
-                    if let ::core::option::Option::Some(input) = #head::query::<#query, WIRE, P>(_query) {
+                    if let ::core::option::Option::Some(input) = #head::query::<#index, Self, WIRE, P>(_query) {
                         self.selected.target = #path::#name(::core::ops::ControlFlow::Break(input));
                         return #modes::Discard;
                     }

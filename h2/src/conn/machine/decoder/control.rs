@@ -8,10 +8,9 @@ use crate::{
     block::Initial,
     conn::{
         self,
-        ingress::{headers, input, input::Refill},
+        ingress::{headers, input},
         machine::{decoder::settings, ops::state},
         outputs,
-        registry::{history, states},
     },
     frame::{self, controls::Priority, layout, numbers, payload},
 };
@@ -30,11 +29,8 @@ where
         return Ok(Poll::Pending);
     }
     loop {
-        let Some(header) = input.next_frame(state.local.max_frame_size)? else {
-            match input.refill(source)? {
-                Refill::Added => continue,
-                Refill::Exhausted => return Ok(Poll::Ready(())),
-            }
+        let Some(header) = input.next_frame(state.local.max_frame_size, source)? else {
+            return Ok(Poll::Ready(()));
         };
         match header.kind {
             numbers::Type::Settings => {
@@ -133,15 +129,9 @@ where
         }
         return Ok(());
     };
-    match state
+    state
         .active_streams
-        .add_send(&state.stream_history, stream, update.increment)?
-    {
-        states::Update::Applied | states::Update::Past(history::Past::Closed) => Ok(()),
-        states::Update::Past(history::Past::Idle) => {
-            Err(conn::Error::Protocol(conn::Protocol::Idle(stream.get())))
-        }
-    }
+        .add_send(&state.stream_history, stream, update.increment)
 }
 
 pub(super) fn priority<'d, C>(

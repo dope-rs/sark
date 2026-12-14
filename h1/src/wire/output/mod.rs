@@ -26,7 +26,7 @@ pub use sealed::encoder::Encoder;
 type Header<'a> = write::raw::Slice<'a, &'a mut usize>;
 
 pub enum Written<'d, I, N: Grant> {
-    Inline(N),
+    Inline(N, usize),
     Fixed(N, fixed::Body<'d>),
     External(N::Staged),
     Stream(N, I),

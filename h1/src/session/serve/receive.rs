@@ -121,7 +121,7 @@ impl Receive {
         Q: route::Schema<Head: super::Read<Q>> + 'root,
         P: serve::Buffering<'d, Q> + 'root,
         E: credit::Evidence,
-        O: serve::ReadHead<'input, 'cursor, 'fresh, Q, Q::Head, D::Line>,
+        O: serve::ReadHead<'input, 'cursor, 'fresh, D::Binding, Q::Head>,
         O::Head: Borrow<super::QueryInput<Q, O::Wire>>,
         F: serve::Paths<
                 S,
@@ -142,7 +142,7 @@ impl Receive {
         };
         credit::Mutation::Head.record(&mut proof);
         head.fields
-            .admit::<Q, O::Wire>(head.origin.head().borrow())
+            .admit::<OP, D::Queries, Q, O::Wire>(head.origin.head().borrow())
             .map_err(Rejection::Close)?;
         let mut scan = Default::default();
         let start = head.end.wire_len().get() as usize;
@@ -168,9 +168,7 @@ impl Receive {
                 };
                 match bytes.get(start..total) {
                     Some(bytes) => {
-                        <serve::BodyBuffer<'d, P::Codec> as flow::Buffer<'d>>::scan(
-                            &mut scan, bytes,
-                        );
+                        scan = <serve::BodyBuffer<'d, P::Codec> as flow::Buffer<'d>>::whole(bytes);
                         (total, Payload::Inline(I::admit(bound, Some(bytes))))
                     }
                     None => {
@@ -186,7 +184,7 @@ impl Receive {
                                 bytes, declared, left, &mut scan, pages, ranges,
                             )
                             .map_err(wire::Failure::Fixed)?;
-                            let fields = head.retained::<Q, D::Line>()?;
+                            let fields = head.retained::<Q, D::Binding>()?;
                             let track = admit::Track::new(bound, intake.retention());
                             let (request, account, work) = P::initialize::<BUILD, _, _>(
                                 request,
@@ -233,7 +231,7 @@ impl Receive {
                             reserve,
                         )));
                     }
-                    let fields = head.retained::<Q, D::Line>()?;
+                    let fields = head.retained::<Q, D::Binding>()?;
                     let maximum = limits.body_bytes();
                     let track =
                         admit::Plan::new(intake.retention(), maximum, admit::Length::Unknown)

@@ -1,5 +1,3 @@
-use std::iter;
-
 use syn::{ext::IdentExt, visit::Visit};
 
 use crate::{
@@ -10,7 +8,7 @@ use crate::{
 
 mod entry;
 use entry::build_route_entry;
-pub(in crate::app) use entry::{Entry, Inline, Kind, Mode};
+pub(in crate::app) use entry::{Entry, Inline, Mode};
 
 pub(super) enum State {
     Bound(syn::Type),
@@ -105,13 +103,12 @@ impl Spec {
 
     pub(in crate::app) fn scope<'a>(
         &self,
-        entries: impl Iterator<Item = &'a Entry>,
+        entries: impl Iterator<Item = &'a Entry> + Clone,
     ) -> types::Generics {
-        let entries = entries.collect::<Vec<_>>();
-        let free = entries.iter().all(|entry| entry.inline.is_some())
+        let free = entries.clone().all(|entry| entry.inline.is_some())
             && !self.state_generics.is_used_by(
                 entries
-                    .iter()
+                    .clone()
                     .filter_map(|entry| entry.inline.as_ref().map(|inline| &inline.request)),
             );
         let mut scope = if free {
@@ -122,10 +119,11 @@ impl Spec {
         let driver = !free && matches!(self.driver, Driver::Present);
         let mut env = false;
         for entry in entries {
+            let mut names = types::Lifetimes::collect_into(&mut scope.lifetimes);
             if let Some(inline) = &entry.inline {
-                scope.include(types::Lifetimes::new(&inline.request).named());
+                names.visit_type(&inline.request);
             } else {
-                scope.include(types::Lifetimes::new(&syn::Type::Path(entry.route.clone())).named());
+                names.visit_type_path(&entry.route);
             }
             env |= matches!(entry.mode, Mode::Duplex { .. });
         }
@@ -140,48 +138,11 @@ impl Spec {
 
     pub(in crate::app) fn driver_scope<'a>(
         &self,
-        entries: impl Iterator<Item = &'a Entry>,
+        entries: impl Iterator<Item = &'a Entry> + Clone,
     ) -> types::Generics {
         let mut scope = self.scope(entries);
         scope.include([syn::Lifetime::new("'d", proc_macro2::Span::call_site())]);
         scope
-    }
-
-    pub(in crate::app) fn requests<'a>(
-        &self,
-        paths: &Paths,
-        entries: impl Iterator<Item = &'a Entry>,
-    ) -> proc_macro2::TokenStream {
-        self.scope_bounds(paths, &self.state_generics, entries)
-    }
-
-    pub(in crate::app) fn scope_bounds<'a>(
-        &self,
-        paths: &Paths,
-        scope: &types::Generics,
-        entries: impl Iterator<Item = &'a Entry>,
-    ) -> proc_macro2::TokenStream {
-        use quote::quote;
-        let core = &paths.core;
-        let state = self.state.ty();
-        let env = self.state_generics.lifetime("env");
-        let clauses = &scope.predicates;
-        let routes = entries.map(|entry| {
-            if let Some(inline) = &entry.inline {
-                let request = &inline.request;
-                return quote!(#request: #core::route::Schema,);
-            }
-            let route = &entry.route;
-            match &entry.mode {
-                Mode::Sync | Mode::Stream { .. } | Mode::Fiber { .. } => {
-                    quote!(#route: #core::manifold::Route<#state>,)
-                }
-                Mode::Duplex { .. } => {
-                    quote!(#route: #core::manifold::duplex::Route<#env, #state>,)
-                }
-            }
-        });
-        quote!(#( #clauses, )* #( #routes )*)
     }
 
     pub(super) fn new(paths: &Paths, input: inputs::Input, scope: StateScope) -> syn::Result<Self> {
@@ -239,7 +200,7 @@ impl Spec {
         }
         let state_ty = state.ty();
         let mut family = types::Generics::new(generics);
-        family.include(types::Lifetimes::new(state_ty).named());
+        types::Lifetimes::collect_into(&mut family.lifetimes).visit_type(state_ty);
         family
             .lifetimes
             .retain(|lifetime| lifetime.ident.unraw() != "d");
@@ -256,12 +217,13 @@ impl Spec {
             ));
         }
         let mut inline = false;
+        let mut names = types::Names::default();
+        let mut limits = types::Names::default();
         for (service, guards) in &routes {
-            let mut names = family.reserve();
             match &service.route.target {
                 inputs::Target::Named(path) => names.visit_type_path(path),
                 inputs::Target::Inline(closure) => {
-                    names.visit_expr_closure(closure);
+                    family.reserve().visit_expr_closure(closure);
                     inline = true;
                 }
             }
@@ -276,40 +238,24 @@ impl Spec {
                 | inputs::Kind::Stream {
                     capacity: Some(capacity),
                 } => {
-                    names.visit_expr(capacity);
+                    limits.visit_expr(capacity);
                 }
                 inputs::Kind::Sync
                 | inputs::Kind::Async { capacity: None, .. }
                 | inputs::Kind::Stream { capacity: None } => {}
             }
         }
+        family.reserve().extend(&names);
+        family.reserve().extend(&limits);
         let setup = (!matches!(scope, StateScope::Value) && inline)
             .then(|| (state.ty().clone(), family.clone()));
         if matches!(scope, StateScope::Driver) && setup.is_none() {
             let old_ty = state.ty().clone();
-            let mut original = family.clone();
-            let inferred = family.ident("__State");
-            let app = family.ident(&format!("__{}Application", name.unraw()));
-            let mut types = Vec::new();
-            let mut limits = Vec::new();
-            for (service, guards) in &routes {
-                if let inputs::Target::Named(path) = &service.route.target {
-                    types.push(syn::Type::Path(path.clone()));
-                    types.extend(guards.iter().cloned().map(syn::Type::Path));
-                }
-                if let inputs::Kind::Async {
-                    capacity: Some(cap),
-                    ..
-                }
-                | inputs::Kind::Stream {
-                    capacity: Some(cap),
-                } = &service.route.kind
-                {
-                    limits.push(cap);
-                }
-            }
-            let mut ctors = family.used_by(&types, limits, true);
-            family = family.used_by(types.iter(), iter::empty(), false);
+            let mut original = family;
+            let [inferred, app] =
+                original.idents(["__State", &format!("__{}Application", name.unraw())]);
+            let mut ctors;
+            (family, ctors) = original.project(names, limits);
             for params in [&mut family, &mut ctors] {
                 params.parameters.push(syn::parse_quote!(#inferred));
             }

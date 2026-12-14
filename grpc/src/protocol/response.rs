@@ -56,7 +56,7 @@ impl Head {
     pub(crate) fn from_owner(
         fields: Retained,
     ) -> Result<(Self, status::Code, bool), crate::Status> {
-        let (fields, header) = Valid::admit::<block::Response>(fields, block::Kind::Initial)?;
+        let (fields, header) = Valid::admit::<block::Response>(fields, block::Kind::Initial, ())?;
         if header.has_status() {
             return Err(crate::Status::new(
                 crate::Code::Internal,

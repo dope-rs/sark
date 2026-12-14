@@ -164,7 +164,6 @@ fn retains_provider_state() {
                                             let h2_brand = seed.token();
                                             let (prepared, deadline) = match plan.prepare_in(
                                                 Identity,
-                                                clock,
                                                 session.driver(),
                                                 h1_key.rank::<0>(),
                                             ) {

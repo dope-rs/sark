@@ -219,6 +219,11 @@ pub(super) fn build(
         let syntax = symbols.ident("__QuerySyntax");
         let cursor = quote!(#ns_core::request::query);
         let qsource = symbols.ident("__Source");
+        let [op, binding] = symbols.idents(["__OP", "__Binding"]);
+        let plan = quote! {
+            const #op: ::core::primitive::usize,
+            #binding: #ns_core::route::field::query::Plan<#op, Request = #name<'static>>
+        };
         let names = qplan.entries().iter().map(|field| {
             let slot = field.slot;
             let name = syn::LitByteStr::new(&field.bytes, field.span);
@@ -241,20 +246,20 @@ pub(super) fn build(
                 impl #ns_core::route::field::query::Fields<#name<'static>> for #raw_head {
                     type Input<L, V> = L;
 
-                    fn parse_input<#qsource: #ns_core::o3::buffer::raw::Source>(
+                    fn parse_input<#plan, #qsource: #ns_core::o3::buffer::raw::Source>(
                         #v_heads: &mut Self,
                         input: &#ns_core::http::h1::head::line::Request<#qsource>,
                     ) -> ::core::result::Result<(), #error> {
-                        <Self as #ns_core::route::field::query::Fields<#name<'static>>>::parse_line(
+                        <Self as #ns_core::route::field::query::Fields<#name<'static>>>::parse_line::<#op, #binding, _, _>(
                             #v_heads,
                             &input.request(),
                         )
                     }
-                    fn parse<const #qwire: ::core::primitive::bool, #syntax: #cursor::Syntax>(
+                    fn read<#plan, const #qwire: ::core::primitive::bool, #syntax: #cursor::Syntax>(
                         #v_heads: &mut Self,
                         #entries: &mut #cursor::Entries<'_, #qwire, #syntax>,
                     ) -> ::core::result::Result<(), #error> {
-                        while #entries.remaining().is_some() {
+                        while #binding::QUERY && #entries.remaining().is_some() {
                             #parse
                         }
                         ::core::result::Result::Ok(())

@@ -71,4 +71,11 @@ fn lead_counts() {
             available: 1
         })
     ));
+    assert_eq!(
+        fields.decode(&[0, 0, 0x40, 1]).err(),
+        Some(decoder::Error::LiteralLength {
+            encoded: 1,
+            available: 0,
+        })
+    );
 }

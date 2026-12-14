@@ -12,7 +12,7 @@ use common::{
 fn declared_room() {
     use common::route::{baseline::Full, skip::Lean};
     use o3::buffer::write::{Sink as _, raw::Slice};
-    use sark_core::http::{h1::head::line::Version, payload::response::declared::Spec as _};
+    use sark_core::http::{h1::head::line::Version, payload::response::declared::Reply};
     use sark_h1::wire::response::Context;
 
     const DATE: &[u8; 29] = b"Mon, 07 Dec 2026 00:00:00 GMT";
@@ -22,7 +22,7 @@ fn declared_room() {
         let mut bytes = [0xa5; WIRE.len() + 1];
         let mut out = Slice::new(&mut bytes[..1 + room]);
         out.write_slice(b"!").expect("preceding response");
-        let added = response.declared::<Full, _>(Lean::HEAD, DATE, out.reborrow());
+        let added = response.declared::<Full, (), Reply<Lean>>(DATE, out.reborrow());
         if room == WIRE.len() {
             assert_eq!(added, Some(2));
             assert_eq!(out.into_mut().split_at(1), (b"!".as_slice(), WIRE));

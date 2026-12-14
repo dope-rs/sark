@@ -12,7 +12,10 @@ use crate::{
     conn::Install,
     server::{response, task::run},
 };
-use o3::depot::{map::keyed::exact::phase, queue::indexed::lanes::entry};
+use o3::{
+    depot::{map::keyed::exact::phase, queue::indexed::lanes::entry},
+    mem::slot,
+};
 use sark_core::manifold::task::response::State;
 use std::{convert::Infallible, mem};
 
@@ -26,7 +29,7 @@ fn render<'d, I: run::Incoming<'d>, const HEAD: bool>(head: response::Head<'d>) 
     }
 }
 
-pub trait Source<'d, I: run::Incoming<'d>, const TAGGED: bool>: Finish {
+pub trait Source<'p, 'd, I: run::Incoming<'d>, const TAGGED: bool>: Finish {
     type Local;
 
     fn head<'a, const N: usize>(
@@ -45,32 +48,32 @@ pub trait Source<'d, I: run::Incoming<'d>, const TAGGED: bool>: Finish {
     ) -> Row<'r, I, N, phase::Occupied>;
 }
 
-impl<'d, I: run::Incoming<'d>, Stage: Finish> Source<'d, I, false> for Stage {
-    type Local = response::Head<'d>;
+impl<'p, 'd: 'p, I: run::Incoming<'d>, Stage: Finish> Source<'p, 'd, I, false> for Stage {
+    type Local = slot::Occupied<'p, response::Head<'d>>;
 
     fn head<'a, const N: usize>(
         _: &'a mut Row<'_, I, N, Self>,
         head: &'a mut Self::Local,
     ) -> &'a mut response::Head<'d> {
-        head
+        head.get_mut()
     }
 
     fn pending<'a, const N: usize, const FROM_HEAD: bool>(
         _: &'a mut Row<'_, I, N, Self>,
         head: &'a mut Self::Local,
     ) -> &'a mut response::Pending<'d> {
-        &mut head.pending
+        &mut head.get_mut().pending
     }
 
     fn retain<'r, const N: usize, const HEAD: bool, const FROM_HEAD: bool>(
         row: Row<'r, I, N, Self>,
         head: Self::Local,
     ) -> Row<'r, I, N, phase::Occupied> {
-        Self::store::<_, N, HEAD>(row, head)
+        Self::store::<_, N, HEAD>(row, head.into_inner())
     }
 }
 
-impl<'d, I: run::Incoming<'d>> Source<'d, I, true> for phase::Occupied {
+impl<'d, I: run::Incoming<'d>> Source<'_, 'd, I, true> for phase::Occupied {
     type Local = ();
 
     fn head<'a, const N: usize>(

@@ -1,26 +1,23 @@
-use crate::block::Plan;
 use crate::{
-    conn::{event, machine::streams},
-    frame::numbers::{self, ErrorCode},
+    frame::numbers::ErrorCode,
     server::{
         RequestHead, Vacant, lane,
         response::encode,
         task::{
-            Connection, Ready, Value, WORK_LANES, identify,
+            Connection, Ready, Value, identify,
             input::{reject, write},
-            registry, response, run,
+            response, run,
         },
     },
 };
-use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use o3::mem::slot;
 use sark_core::{
     body::flow,
-    http::{field::metadata::section::storage, owner::cause, payload::response::dispatch::Emit},
+    http::{field::metadata::section::storage, payload::response::dispatch::Emit},
     life,
     manifold::{self, schedule::ControlTurn, task::StreamSlot},
 };
-use std::{borrow::BorrowMut, convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
+use std::{borrow::BorrowMut, convert::Infallible, mem::MaybeUninit};
 
 pub(in crate::server::task) fn complete_buffered<
     'row,
@@ -69,8 +66,9 @@ where
             return ControlTurn::idle();
         }
     };
-    let mut output = response::Output::empty(row, life::Outcome::Completed);
-    let encoder = encode::Encoder::<_, X::Mode, _, X::Conn, Route, true, METHOD>::new(
+    let mut place = MaybeUninit::uninit();
+    let mut output = response::Output::empty(&mut place, row, life::Outcome::Completed);
+    let encoder = encode::Encoder::<X, _, Route, true, METHOD>::new(
         (carrier.egress(), key),
         output.head(),
         None,
@@ -91,27 +89,13 @@ where
         drop(error);
         drop(value);
         drop(output);
-        reject::close::<_, _, TASK>(
-            carrier.egress(),
-            call,
-            numbers::ErrorCode::InternalError,
-            mode,
-        );
+        reject::close::<_, _, TASK>(carrier.egress(), call, ErrorCode::InternalError, mode);
         return ControlTurn::idle();
     };
     drop(head);
     drop(value);
-    let (prepared, stored) = match done {
-        Ok(Ok(parts)) => parts,
-        Ok(Err((writer, error))) => {
-            return write::head::<_, X::Evidence, _, _, _, Infallible, N, _, false, TASK>(
-                output,
-                writer,
-                Err(error),
-                turn.exchange(call),
-                ControlFlow::Break(life::Outcome::Completed),
-            );
-        }
+    let prepared = match done {
+        Ok(prepared) => prepared,
         Err(error) => {
             drop(output);
             let code = error.code();
@@ -121,57 +105,5 @@ where
             return ControlTurn::idle();
         }
     };
-    write::commit::<_, X::Evidence, _, _, _, _, N, TASK>(
-        output,
-        prepared,
-        stored,
-        turn.exchange(call),
-    )
-}
-
-pub(in crate::server::task) fn complete<
-    'reg,
-    'row,
-    'd,
-    ID,
-    I,
-    T,
-    X,
-    const N: usize,
-    Stage: response::Finish,
->(
-    output: response::Output<'row, 'd, I, WORK_LANES, Stage, true, false>,
-    ready: streams::Writer<'_, 'd, Plan, true>,
-    binding: registry::Entry<'reg, T>,
-    quota: [&mut u32; N],
-    turn: &mut run::Turn<'_, '_, 'd, X>,
-) -> ControlTurn<crate::conn::DataBlock>
-where
-    ID: Identity + 'd,
-    X: lane::Plan<'d, Conn = conn::Id<'d, ID>>,
-    I: run::Incoming<'d>,
-{
-    let call = identify(turn.owner, output.key());
-    let (writer, progress) = ready.commit();
-    let progress = match progress {
-        Ok(progress) => progress,
-        Err(ref error) => {
-            drop(output);
-            let code = run::failure(turn, call, error);
-            run::release(binding, quota);
-            if let Some(retired) = writer.reset::<event::Retirement>(code) {
-                retired.release(turn.mode, turn.owner, cause::Staging::Reset);
-            }
-            call.retire(turn.mode, life::Outcome::Rejected);
-            return ControlTurn::idle();
-        }
-    };
-    run::release(binding, quota);
-    write::head::<_, event::Retirement, _, _, _, Infallible, WORK_LANES, Stage, false, true>(
-        output,
-        writer,
-        Ok(progress),
-        turn.exchange(call),
-        ControlFlow::Break(life::Outcome::Completed),
-    )
+    write::commit::<_, X::Evidence, _, _, _, _, N, TASK>(output, prepared, turn.exchange(call))
 }

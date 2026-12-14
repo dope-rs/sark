@@ -1,4 +1,4 @@
-use core::slice;
+use core::{iter, slice};
 use o3::buffer::write::{self, Sink as _, consume};
 use sark_core::manifold::stream::Boundary;
 
@@ -8,48 +8,35 @@ use crate::{
     stream,
 };
 
-pub(in crate::conn) struct Frames {
-    max: numbers::Limit,
-    first: [u8; frame::HEADER_LEN],
-}
-
 pub(crate) struct Wire<'a> {
     bytes: write::raw::Spare<'a>,
-    max: usize,
-    next: [u8; frame::HEADER_LEN],
+    max: numbers::Limit,
+    stream: stream::Id,
     used: usize,
 }
 
-impl Frames {
-    pub(in crate::conn) fn new(max: numbers::Limit, id: stream::Id, boundary: Boundary) -> Self {
+impl<'a> Wire<'a> {
+    pub(super) fn new(
+        mut bytes: write::raw::Spare<'a>,
+        max: numbers::Limit,
+        stream: stream::Id,
+        boundary: Boundary,
+    ) -> Result<Self, consume::Error> {
         let first = layout::Header {
             length: max.length(),
             kind: numbers::Type::Headers,
             flags: numbers::Flags(u8::from(boundary == Boundary::End) * numbers::Flags::END_STREAM),
-            stream_id: id,
-        }
-        .wire_bytes();
-        Self { max, first }
-    }
-
-    pub(super) fn wire<'a>(
-        &self,
-        mut bytes: write::raw::Spare<'a>,
-    ) -> Result<Wire<'a>, consume::Error> {
-        bytes.write_slice(&self.first)?;
-        let mut next = self.first;
-        next[3] = numbers::Type::Continuation as u8;
-        next[4] = 0;
-        Ok(Wire {
+            stream_id: stream,
+        };
+        bytes.write_slice(&first.wire_bytes())?;
+        Ok(Self {
             bytes,
-            max: self.max.into_usize(),
-            next,
+            max,
+            stream,
             used: 0,
         })
     }
-}
 
-impl<'a> Wire<'a> {
     pub(super) fn finish(mut self) -> write::raw::Spare<'a> {
         let end = self.bytes.len() - self.used;
         let last = &mut self.bytes.as_mut_slice()[end - frame::HEADER_LEN..end];
@@ -63,38 +50,61 @@ impl<'a> Wire<'a> {
         prefix: &[u8],
         value: &[u8],
     ) -> Result<(), consume::Error> {
-        if self
-            .bytes
-            .try_write([prefix, value], self.max - self.used)
-            .is_ok()
-        {
-            self.used += prefix.len() + value.len();
+        let max = self.max.into_usize();
+        if self.try_inline([prefix, value]).is_ok() {
             return Ok(());
         }
-
-        prefix
-            .iter()
-            .chain(value)
-            .try_for_each(|&byte| self.write_byte(byte))
+        for mut rest in [prefix, value] {
+            while let Some((&first, tail)) = rest.split_first() {
+                let take = rest.len().min(max - self.used);
+                let copied = self.bytes.write(&rest[..take]);
+                if copied == 0 {
+                    self.write_byte(first)?;
+                    rest = tail;
+                } else {
+                    self.used += copied;
+                    rest = &rest[copied..];
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn append(
-        output: &mut write::raw::Spare<'_>,
-        used: &mut usize,
-        max: usize,
-        next: &[u8; frame::HEADER_LEN],
-        mut rest: &[u8],
+    fn try_inline<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), consume::Error> {
+        let start = self.bytes.len();
+        self.bytes
+            .try_write(slices, self.max.into_usize() - self.used)?;
+        self.used += self.bytes.len() - start;
+        Ok(())
+    }
+
+    fn append<'b>(
+        &mut self,
+        slices: impl IntoIterator<Item = &'b [u8]>,
     ) -> Result<(), consume::Error> {
-        while !rest.is_empty() {
-            if *used == max {
-                output.write_slice(next)?;
-                *used = 0;
+        let max = self.max.into_usize();
+        let mut used = self.used;
+        let mut output = write::SpareExt::spare(&mut self.bytes);
+        for mut bytes in slices {
+            while !bytes.is_empty() {
+                if used == max {
+                    let next = layout::Header {
+                        length: self.max.length(),
+                        kind: numbers::Type::Continuation,
+                        flags: numbers::Flags(0),
+                        stream_id: self.stream,
+                    };
+                    output.write_slice(&next.wire_bytes())?;
+                    used = 0;
+                }
+                let take = bytes.len().min(max - used);
+                output.write_slice(&bytes[..take])?;
+                used += take;
+                bytes = &bytes[take..];
             }
-            let take = rest.len().min(max - *used);
-            output.write_slice(&rest[..take])?;
-            *used += take;
-            rest = &rest[take..];
         }
+        write::Commit::commit(output);
+        self.used = used;
         Ok(())
     }
 }
@@ -103,7 +113,7 @@ impl write::Sink for Wire<'_> {
     type Error = consume::Error;
 
     fn write_byte(&mut self, byte: u8) -> Result<(), Self::Error> {
-        if self.used == self.max {
+        if self.used == self.max.into_usize() {
             return self.write_slice(slice::from_ref(&byte));
         }
         self.bytes.write_byte(byte)?;
@@ -112,23 +122,18 @@ impl write::Sink for Wire<'_> {
     }
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        let mut used = self.used;
-        let mut output = write::SpareExt::spare(&mut self.bytes);
-        Self::append(&mut output, &mut used, self.max, &self.next, bytes)?;
-        write::Commit::commit(output);
-        self.used = used;
+        if bytes.len() > self.max.into_usize() - self.used {
+            return self.append(iter::once(bytes));
+        }
+        self.bytes.write_slice(bytes)?;
+        self.used += bytes.len();
         Ok(())
     }
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        let max = self.max;
-        let mut used = self.used;
-        let mut output = write::SpareExt::spare(&mut self.bytes);
-        for bytes in slices {
-            Self::append(&mut output, &mut used, max, &self.next, bytes)?;
+        if self.try_inline(slices).is_ok() {
+            return Ok(());
         }
-        write::Commit::commit(output);
-        self.used = used;
-        Ok(())
+        self.append(slices)
     }
 }

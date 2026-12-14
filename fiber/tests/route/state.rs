@@ -8,15 +8,12 @@ use crate::common::{
 };
 use dope::manifold::network::wire;
 use dope::{
-    core::{driver::route::KeyTag, executor::session::OBSERVE},
-    manifold::{network::listener, timing::interval::Interval},
-    runtime::random::HashState,
+    core::executor::session::OBSERVE, manifold::network::listener, runtime::random::HashState,
 };
 use dope_test::harness::server::Pair;
 use o3::base::cell::region::Seed;
 use sark_core::life::mode::Disabled;
 use sark_fiber::Config;
-use sark_h1::server::run::Root;
 
 #[test]
 fn retains_scoped_body() {
@@ -73,11 +70,8 @@ fn retains_scoped_body() {
                             let listener = prepared
                                 .build(app, watcher, session.driver(), domains)
                                 .expect("listener build");
-                            let date = Interval::<KeyTag<1>>::every_second(session.driver())
-                                .expect("Date interval");
-                            let root = Root::new(listener, &clock, date);
                             let done =
-                                OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
+                                OBSERVE.run(session, listener, (), |app| app.drive_until((), wait));
                             let (drive, shutdown) = watch.finish(done).expect("session");
                             assert!(shutdown.is_none(), "{shutdown:?}");
                             let _ = drive.expect("drive");

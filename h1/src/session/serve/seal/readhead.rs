@@ -10,14 +10,15 @@ use o3::buffer::{
 };
 use sark_core::{
     body::ingress,
-    request::{Projection, Values, Wire, binding, frame::proof},
-    route,
+    request::{Projection, Values, Wire, frame::proof},
+    route::{self, field::query},
 };
 use sark_core::{http::h1::head::line, request::Layout};
 
-impl<'input, 'cursor, 'fresh, Q, Line> serve::ReadHead<'input, 'cursor, 'fresh, Q, Wire, Line>
+impl<'input, 'cursor, 'fresh, Q, B> serve::ReadHead<'input, 'cursor, 'fresh, B, Wire>
     for line::Request<&'input mut Cursor<'cursor, 'fresh>>
 where
+    B: query::Plan<0, Request = Q>,
     Q: route::Schema,
 {
     fn borrowed(
@@ -35,7 +36,7 @@ where
                 bytes.len(),
             ))));
         };
-        binding::Parsed::try_bind(prefix, layout, params, fields)
+        Wire::try_bind::<B, _>(prefix, layout, params, fields)
             .map_err(|rejected| wire::Failure::Bind(rejected.discard()))
     }
 
@@ -59,14 +60,15 @@ where
             }
             input => input.try_retain().map_err(wire::Failure::Input)?,
         };
-        binding::Parsed::try_bind(owner, layout, params, fields)
+        Wire::try_bind::<B, _>(owner, layout, params, fields)
             .map_err(|rejected| wire::Failure::Bind(rejected.discard()))
     }
 }
 
-impl<'input, 'cursor, 'fresh, Q, T, Line, O>
-    serve::ReadHead<'input, 'cursor, 'fresh, Q, Values<T>, Line> for O
+impl<'input, 'cursor, 'fresh, Q, T, B, O> serve::ReadHead<'input, 'cursor, 'fresh, B, Values<T>>
+    for O
 where
+    B: query::Plan<0, Request = Q>,
     Q: route::Schema<Frame = proof::Plan, RawParams = ()>,
     T: From<Q::RawHeaders> + Copy,
     O: serve::Seal<'input, 'cursor, 'fresh>,

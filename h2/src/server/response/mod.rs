@@ -1,3 +1,4 @@
+use crate::conn::machine::streams::encode::write_body;
 use crate::{
     block::Plan,
     conn::{event, machine::streams},
@@ -22,7 +23,7 @@ use sark_core::{
             self, cause,
             evidence::{self, Sink as _},
         },
-        payload::response::{dispatch::chunk, status::Code},
+        payload::response::{dispatch::chunk, encoded::Prepared, status::Code},
     },
     life::{self, exchange, owners, response::Sink, session::report::Report},
     manifold::{
@@ -114,7 +115,7 @@ impl<'d> Head<'d> {
     }
 }
 
-const CAPACITY: usize =
+pub(crate) const CAPACITY: usize =
     size_of::<Shared<resident::State<'_>>>() - size_of::<usize>() - 2 * size_of::<u8>();
 
 type Inline = Prefix<CAPACITY, 1>;
@@ -200,10 +201,21 @@ impl<'d> Pending<'d> {
     }
 
     pub fn try_inline(&mut self, limit: usize) -> Option<InlineSlot<'_, 'd>> {
+        self.inline(Len::try_from(limit).ok()?)
+    }
+
+    fn inline(&mut self, limit: Len<CAPACITY>) -> Option<InlineSlot<'_, 'd>> {
         Some(InlineSlot {
-            limit: Len::try_from(limit).ok()?,
+            limit,
             empty: self.0.edit().err()?,
         })
+    }
+
+    pub(crate) fn spill(&mut self, limit: Len<CAPACITY>) -> InlineSlot<'_, 'd> {
+        let Some(slot) = self.inline(limit) else {
+            unreachable!("pending")
+        };
+        slot
     }
 
     pub fn settle<C: Copy, M, const LOCAL: bool, const CLOSED: bool>(
@@ -250,11 +262,11 @@ impl InlineSlot<'_, '_> {
         self.stage(|bytes, limit| bytes.try_spare(limit, write))
     }
 
-    fn body<T, E>(
+    pub(crate) fn body<const EXACT: bool>(
         self,
-        write: impl FnOnce(write::raw::Slice<'_, &mut usize>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        self.stage(|bytes, limit| bytes.try_write(limit, write))
+        value: impl Prepared,
+    ) -> Result<usize, crate::conn::Error> {
+        self.stage(|bytes, limit| bytes.try_write(limit, |row| write_body::<EXACT>(value, row)))
     }
 
     fn stage<T, E>(

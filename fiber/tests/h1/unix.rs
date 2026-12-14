@@ -48,7 +48,7 @@ fn unix_generated_request() {
                 let plan = listener::Config::<KeyTag<0>, Throughput, native::Fixed, Unix>::new(
                     listener, GUARD,
                 )
-                .plan::<KeyTag<1>>()
+                .plan()
                 .with_bound(bind.listen().expect("Unix listener"));
                 let mut reports = Plan::try_reports(&plan).expect("reclaim reports");
                 let mut place = Place::default();

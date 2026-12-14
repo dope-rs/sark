@@ -72,6 +72,15 @@ fn continuation_failures() {
         ),
         (b"", plain.as_slice(), &[3], fail),
         (
+            b"\x04\x81\x63",
+            b"\x01\x82\x1f\xff",
+            &[4],
+            decode::Error::Encoding {
+                consumed: 2,
+                decoded: 1,
+            },
+        ),
+        (
             b"\x20",
             INDEXED_AUTHORITY,
             &[INDEXED_AUTHORITY.len(), 1],

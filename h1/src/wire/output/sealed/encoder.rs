@@ -50,17 +50,14 @@ where
         &mut self,
         code: status::Code,
         fields: &impl field::Source<Application>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<usize>, Error> {
         let Some(frame) = Empty::omission(self.date.content(code)?) else {
-            return Ok(false);
+            return Ok(None);
         };
-        self.date.framed::<_, _, ()>(
-            &mut Writer::exact(self.native.0.header()),
-            code,
-            fields,
-            frame,
-        )?;
-        Ok(true)
+        let mut out = Writer::exact(self.native.0.header());
+        self.date
+            .framed::<_, _, ()>(&mut out, code, fields, frame)?;
+        Ok(Some(out.reborrow().len()))
     }
 
     pub(in crate::wire::output) fn resident<B, S, Key, Member, F>(
@@ -118,7 +115,8 @@ where
                     stage.commit();
                     if inline {
                         copied::<POLLED>(self.capture, len, len, evidence::Cause::Inline);
-                        return Written::Inline(self.native.0);
+                        let end = out.len();
+                        return Written::Inline(self.native.0, end);
                     }
                     let body = match body.try_prepare() {
                         Ok(body) => body,
@@ -159,7 +157,7 @@ where
                                     }
                                     let body =
                                         compressed::<POLLED>(&mut out, self.capture, zipped, read);
-                                    return written(self.native.0, body);
+                                    return written(out.reborrow().len(), self.native.0, body);
                                 }
                                 Ok(None) => {
                                     let prepared = match body.try_inline(&mut tail.body()) {
@@ -175,7 +173,8 @@ where
                                                 written,
                                                 evidence::Cause::Inline,
                                             );
-                                            Written::Inline(self.native.0)
+                                            let end = out.reborrow().len();
+                                            Written::Inline(self.native.0, end)
                                         }
                                         ControlFlow::Continue(body) => B::store::<false, S, Self>(
                                             body,
@@ -254,8 +253,11 @@ where
         H: field::Source<Application>,
         B: encoded::Source<EXACT>,
     {
+        use o3::buffer::raw::Initializer as _;
+
         let error = 'write: {
-            let mut out = Writer::exact(self.native.0.header());
+            let mut out = self.native.0.header();
+            let start = out.len();
             let stored = 'stored: {
                 let accepted = 'head: {
                     if let Some(group) = const { if POLLED { None } else { H::GROUP } }
@@ -264,25 +266,46 @@ where
                             || self.gzip.is_none()
                             || (const { !R::POLICY.is_required() } && len < C::OPTIONAL_MIN))
                     {
-                        match head::try_head(
-                            &self.date,
-                            status,
-                            group.wire(),
-                            &length.0,
-                            &[],
-                            &mut out.reborrow(),
-                        ) {
-                            Ok(()) => break 'head true,
-                            Err(error) if const { SHORT && head::can_fit_short::<R, H>(ROOM) } => {
-                                let (required, actual) = error.into_parts();
-                                break 'write Error::Wire(response::Error::WriteCapacity {
-                                    required: required.get(),
-                                    actual,
-                                });
+                        let fits = const { SHORT && head::can_fit_short::<R, H>(ROOM) };
+                        let error = if fits
+                            && let Some(init) = body.initializer()
+                            && init.len() == len
+                        {
+                            match head::try_head(
+                                &self.date,
+                                status,
+                                group.wire(),
+                                &length.0,
+                                &[],
+                                init,
+                                &mut out,
+                            ) {
+                                Ok(()) => break 'stored None,
+                                Err(error) => error,
                             }
-                            Err(_) => {}
+                        } else {
+                            match head::try_head(
+                                &self.date,
+                                status,
+                                group.wire(),
+                                &length.0,
+                                &[],
+                                b"",
+                                &mut out,
+                            ) {
+                                Ok(()) => break 'head true,
+                                Err(error) => error,
+                            }
+                        };
+                        if fits {
+                            let (required, actual) = error.into_parts();
+                            break 'write Error::Wire(response::Error::WriteCapacity {
+                                required: required.get(),
+                                actual,
+                            });
                         }
                     } else if let Some(gzip) = self.gzip {
+                        let mut out = Writer::exact(out.reborrow());
                         let count = match self.date.fields::<usize, _>(&mut out, status, fields) {
                             Ok(count) => count,
                             Err(error) => break 'write Error::Wire(error),
@@ -335,24 +358,25 @@ where
                                 break 'write error;
                             }
                             let body = compressed::<POLLED>(&mut out, self.capture, zipped, len);
-                            return written(self.native.0, body);
+                            return written(out.reborrow().len(), self.native.0, body);
                         }
                         tail.commit();
                         break 'head true;
                     }
-                    match self.date.framed(&mut out, status, fields, length) {
+                    let mut writer = Writer::exact(out.reborrow());
+                    match self.date.framed(&mut writer, status, fields, length) {
                         Ok(encoded) => encoded,
                         Err(error) => break 'write Error::Wire(error),
                     }
                 };
-                let stored = if let Ok(mut payload) = out.reborrow().try_stage(len) {
+                let stored = if let Ok(mut payload) = out.try_stage(len) {
                     if let Err(error) = Encoded::<true>.write(body, payload.body()) {
                         break 'write Error::Build(error);
                     }
                     payload.commit();
                     None
                 } else {
-                    match external(out.written(), len, body) {
+                    match external(out.len() - start, len, body) {
                         Ok(body) => Some(body),
                         Err(error) => break 'write error,
                     }
@@ -365,7 +389,7 @@ where
             if stored.is_none() {
                 copied::<POLLED>(self.capture, len, len, evidence::Cause::Inline);
             }
-            return written(self.native.0, stored);
+            return written(out.len(), self.native.0, stored);
         };
         Written::Rejected(self.native.0, error.into())
     }

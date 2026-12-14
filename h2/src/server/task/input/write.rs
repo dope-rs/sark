@@ -15,8 +15,11 @@ use sark_core::{
         stream::Boundary,
     },
 };
-use std::ops::ControlFlow;
+use std::{convert::Infallible, ops::ControlFlow};
+
 type Staged = Option<ControlFlow<conn::DataBlock, conn::Sent>>;
+type Prepared<'a, 'd, S> =
+    Result<(streams::Writer<'a, 'd, Plan, true>, S), (streams::Writer<'a, 'd, Plan>, conn::Error)>;
 
 pub(in crate::server) fn head<
     'row,
@@ -28,7 +31,7 @@ pub(in crate::server) fn head<
     P,
     T,
     const N: usize,
-    Stage: response::Source<'d, I, TAGGED>,
+    Stage: response::Source<'row, 'd, I, TAGGED>,
     const TAGGED: bool,
     const TASK: bool,
 >(
@@ -121,7 +124,7 @@ pub(in crate::server) fn send<
     P,
     T,
     const N: usize,
-    Stage: response::Source<'d, I, TAGGED>,
+    Stage: response::Source<'row, 'd, I, TAGGED>,
     const TAGGED: bool,
     const TASK: bool,
     const FROM_HEAD: bool,
@@ -206,7 +209,7 @@ where
 
 pub(in crate::server::task) fn commit<
     'row,
-    'd,
+    'd: 'row,
     I,
     E,
     C: Copy,
@@ -217,8 +220,7 @@ pub(in crate::server::task) fn commit<
     const TASK: bool,
 >(
     output: response::Output<'row, 'd, I, N, Vacant, true, false>,
-    prepared: streams::Writer<'_, 'd, Plan, true>,
-    stored: A,
+    prepared: Prepared<'_, 'd, A>,
     exchange: run::Exchange<'_, C, M, P>,
 ) -> ControlTurn<conn::DataBlock>
 where
@@ -228,6 +230,18 @@ where
     P: run::Diagnostics<C, M, E, TASK>,
     A: response::Stored<'d, C>,
 {
+    let (prepared, stored) = match prepared {
+        Ok(parts) => parts,
+        Err((writer, error)) => {
+            return head::<_, E, _, _, _, Infallible, N, _, false, TASK>(
+                output,
+                writer,
+                Err(error),
+                exchange,
+                ControlFlow::Break(life::Outcome::Completed),
+            );
+        }
+    };
     let end = match stored.into_stream() {
         Ok(Some(stream)) => {
             exchange

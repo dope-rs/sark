@@ -1,12 +1,6 @@
 use dope::manifold::network::conn::{Stated, egress};
 use sark_core::manifold::client::io;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Progress {
-    Blocked,
-    Committed,
-}
-
 pub(crate) enum End {
     Close(Stated),
     Closing,

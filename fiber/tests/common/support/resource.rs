@@ -35,13 +35,12 @@ use sark_h1::server::{
 
 use crate::common::{
     Reported,
-    server::{self, DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS},
+    server::{self, HTTP_LISTENER_ID, MAX_CONNECTIONS},
     support::Routes,
 };
 
 type ID = KeyTag<2>;
 type Listener = KeyTag<HTTP_LISTENER_ID>;
-type Date = KeyTag<DATE_UPDATER_ID>;
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
@@ -86,7 +85,7 @@ impl<'d> Tick<'d> {
 
     pub fn try_serve<'w, 's, W, P>(
         self,
-        plan: run::Plan<Listener, Date, Throughput>,
+        plan: run::Plan<Listener, Throughput>,
         wire: P,
         state: &server::State<'s>,
         clock: &date::Clock,
@@ -118,12 +117,9 @@ impl<'d> Tick<'d> {
         )
         .map_err(BuildError::Factory)?;
         let watch = listener::Watch::new();
-        let listener = prepared
+        let app = prepared
             .build(app, &watch, core.driver(), grant.0)
             .map_err(BuildError::Create)?;
-        let date =
-            interval::Interval::<Date>::every_second(core.driver()).map_err(BuildError::Create)?;
-        let app = run::Root::new(listener, clock, date);
         let target = self.target;
         let (result, matched) = PROPAGATE.lend(core, self, |core, head| {
             let matched = *head.root_client() == target;

@@ -19,7 +19,7 @@ use dope::{
 use o3::{buffer::resident::bound::Bound, depot::arena::slab, mem};
 use sark_core::{
     http::{
-        field::date::{Clock, Value as _},
+        field::date::{Stamp, Value as _},
         payload::response::dispatch::{
             self,
             route::{Mounted, PolicyOf},
@@ -47,11 +47,8 @@ use crate::{
     },
 };
 
-type Writer<'o, 't, 'a, 'w, 'd, D, ID, W, L> = (
-    Native<'o, 't, 'a, 'w, 'd, D, ID, W, L>,
-    &'a mut L,
-    &'a Clock,
-);
+type Writer<'o, 't, 'a, 'w, 'd, D, ID, W, L> =
+    (Native<'o, 't, 'a, 'w, 'd, D, ID, W, L>, &'a mut L, Stamp);
 type Denied = ControlFlow<ControlFlow<()>, error::Admission>;
 type Outcome = Result<Option<Stated>, Failure>;
 type Metadata<'d> = (request::Id<'d>, Context);
@@ -276,9 +273,10 @@ impl<'d, A, S> Response<'d, A, S> {
                 return Err(Denied::Break(ControlFlow::Break(())));
             }
         }
+        let now = turn.driver.driver_ref().clock().now();
         let native = write::Turn::try_admit::<true>(turn.ctx, turn.driver, slot)
             .map_err(Denied::Continue)?;
-        Ok((native, turn.life, turn.clock))
+        Ok((native, turn.life, turn.clock.stamp(now.into())))
     }
 
     pub fn denied<'turn, 'w, const FRESH: bool, const Q: usize, ID, W, L, D, H, const N: usize>(
@@ -345,7 +343,7 @@ impl<'d, A, S> Response<'d, A, S> {
         (reply, id, response): (Reply, request::Id<'d>, Context),
         (stream, quota): (Marker, [&mut u32; Q]),
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        (native, life, clock): Writer<'_, 'turn, '_, 'w, 'd, D, ID, W, L>,
+        (native, life, stamp): Writer<'_, 'turn, '_, 'w, 'd, D, ID, W, L>,
     ) -> Outcome
     where
         'd: 'w,
@@ -362,14 +360,13 @@ impl<'d, A, S> Response<'d, A, S> {
         const {
             assert!(Q <= 1);
         }
-        let stamp = R::Stamp::load(clock);
         let response = response.persist(self.connection);
         let mut capture = L::Response::default();
         let result = <Reply as dispatch::Emit<'d, 'd, R>>::consume(
             reply,
             output::Encoder::<_, _, _, _, _, false> {
                 native: crate::session::Admitted::new(native),
-                date: Headers::<Mounted<R, METHOD>>::new(stamp.value(), response),
+                date: Headers::<Mounted<R, METHOD>>::new(R::Stamp::project(&stamp), response),
                 gzip: output::select_gzip::<R, true, _>(response.coding(), &mut ()),
                 id: Some(id),
                 capture: &mut capture,

@@ -137,11 +137,12 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
     {
         let outcome = match native.send(owner.get_mut(), id) {
             Ok(ControlFlow::Break(())) => {
-                self.entry = if closing {
-                    Entry::Closing(owner.into_inner())
+                let pending = owner.into_inner();
+                if closing {
+                    self.entry = Entry::Closing(pending);
                 } else {
-                    Entry::Response(owner.into_inner())
-                };
+                    self.entry = Entry::Response(pending);
+                }
                 self.queue::<true, false>();
                 return native.flow();
             }
@@ -203,12 +204,13 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
     where
         X: Plan<'d, ID, App = A, Retention = M>,
     {
-        let cancel = ingress::cancelled(native, id);
-        if !matches!(cancel, Ok(false)) {
-            head::discard(native, id, reply);
-            return self.finish(native, id, closing, Ok(Outcome::Cancelled), cancel.err());
+        match ingress::cancelled(native, id) {
+            Ok(false) => self.send_reply(id, reply, closing, native),
+            cancel => {
+                head::discard(native, id, reply);
+                self.finish(native, id, closing, Ok(Outcome::Cancelled), cancel.err())
+            }
         }
-        self.send_reply(id, reply, closing, native)
     }
 
     pub fn status<'scope, X>(self, code: Code, native: &mut head::Head<'_, 'scope, 'd, X, ID>)
@@ -338,7 +340,7 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
             {
                 manifold::close_connection_scoped(native.conn, discard.code::<false>());
             }
-            manifold::close_connection_scoped(native.conn, code);
+            native.close(code);
             return ControlFlow::Break(());
         }
         native.flow()

@@ -1,13 +1,21 @@
 use dope_quic::wire::stream::Id;
 use o3::mem::slot;
-use sark_core::http::field::metadata::{block, section::rules};
+use sark_core::http::field::metadata::{
+    block,
+    section::{rules, state::decode::Head},
+};
 use sark_core::manifold::stream::Boundary;
+use std::num::NonZero;
 
 use crate::{
     conn,
     conn::{
         event,
-        io::{Resume, Step, ingress::schedule, write::budget},
+        io::{
+            Resume, Step,
+            ingress::{self, schedule},
+            write::{Credit, budget},
+        },
         output,
     },
     frame::Prefix,
@@ -49,19 +57,36 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Events<'a, 'd,
         let Some(front) = conn.ingress.events.front_entry() else {
             return Ok(Step::More);
         };
-        if matches!(conn.ingress.data_credit, conn::CreditMode::Open) {
-            let bytes = match front.get() {
-                event::Event::Data { data, .. } | event::Event::PushData { data, .. } => {
-                    data.as_ref().map_or(0, |data| data.len().get())
-                }
-                _ => 0,
-            };
-            conn.ingress.budget.release(bytes)?;
-        }
-        if matches!(front.get(), event::Event::QpackCancelled { .. }) {
-            conn.ingress.cancellations -= 1;
+        match front.get() {
+            event::Event::Data {
+                data: Some(data), ..
+            }
+            | event::Event::PushData {
+                data: Some(data), ..
+            } if conn.ingress.data_credit == conn::CreditMode::Open => {
+                conn.ingress.budget.release(data.len().get())?;
+            }
+            event::Event::QpackCancelled { .. } => conn.ingress.cancellations -= 1,
+            _ => {}
         }
         Ok(Step::Item(front.detach()))
+    }
+
+    pub(crate) fn restore(
+        self,
+        id: Id,
+        token: event::Token,
+        head: Head<P, H>,
+        bytes: Option<NonZero<usize>>,
+    ) -> Result<(), conn::Error> {
+        let state = &mut self.conn.ingress;
+        let message = event::Message::new(token, Boundary::End);
+        ingress::try_event(&mut state.events)?.push_back(event::Event::Headers { message, head });
+        if let Some(bytes) = bytes {
+            ingress::try_credit(&mut state.receive_credits)?
+                .push_back((Credit::new(id, Resume::Idle), bytes.get()));
+        }
+        Ok(())
     }
 
     pub(crate) fn claim_cancel(self, stream: Id) -> Option<event::Cancellation> {

@@ -48,6 +48,12 @@ impl PolicyOf for () {
 #[doc(hidden)]
 pub struct Mounted<R, const METHOD: u8>(PhantomData<fn() -> R>);
 
+impl<R, const METHOD: u8> Default for Mounted<R, METHOD> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
 impl<R: PolicyOf, const METHOD: u8> PolicyOf for Mounted<R, METHOD> {
     type Stamp = R::Stamp;
     const POLICY: Policy = R::POLICY;

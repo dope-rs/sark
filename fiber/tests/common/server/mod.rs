@@ -21,7 +21,6 @@ use dope::{
     manifold::{
         self,
         network::listener::{Domain, Watch, config},
-        timing::interval::Interval,
     },
     net::tcp,
     runtime::{process, random::HashState},
@@ -38,7 +37,7 @@ use sark_fiber::{
     Config, Throughput,
     server::{Build, Place, Serve},
 };
-use sark_h1::server::{listener, run, run::prepare};
+use sark_h1::server::{listener, run::prepare};
 
 use crate::common::{
     Topology,
@@ -55,9 +54,6 @@ pub const MAX_CONNECTIONS: usize = 16;
 
 /// Listener identifier used by the HTTP test topology.
 pub const HTTP_LISTENER_ID: u8 = 0;
-
-/// Date-updater identifier used by the HTTP test topology.
-pub const DATE_UPDATER_ID: u8 = 1;
 
 /// Canonical deterministic Sark server topology.
 pub struct Plan {
@@ -153,12 +149,7 @@ impl Plan {
                     .map_err(manifold::BuildError::Create)
                     .map_err(Build::Listener)
                     .map_err(lending::Error::Build)?;
-                let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
-                    .map_err(manifold::BuildError::Create)
-                    .map_err(Build::Listener)
-                    .map_err(lending::Error::Build)?;
-                let root = run::Root::new(listener, &clock, date);
-                let outcome = OBSERVE.run(session, root, time::Duration::from_secs(2), |app| {
+                let outcome = OBSERVE.run(session, listener, time::Duration::from_secs(2), |app| {
                     app.run(()).map(ControlFlow::Continue)
                 });
                 watch.finish(outcome).map_err(lending::Error::Run)
@@ -268,7 +259,7 @@ impl Plan {
                     Ok(wire) => wire,
                     Err(never) => match never {},
                 };
-                A::run::<_, _, _, _, _, _, _, _, Infallible>(
+                A::run::<_, _, _, _, _, _, _, Infallible>(
                     &state,
                     config,
                     plan,

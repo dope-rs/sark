@@ -1,17 +1,12 @@
-use core::marker;
-
 use sark_core::http::{
-    field::{
-        Indexing,
-        metadata::{block, section::rules},
-    },
-    payload::compress::dynamic::{Field, mode},
+    field::{Indexing, metadata::block},
+    payload::compress::dynamic::Field,
 };
 
 use crate::qpack::{
-    self, Literal,
-    decoder::{Error, fields, inputs},
-    dynamics, statics,
+    Literal,
+    decoder::{Error, inputs},
+    statics,
 };
 
 fn indexing(first: u8, mask: u8) -> Indexing {
@@ -22,144 +17,87 @@ fn indexing(first: u8, mask: u8) -> Indexing {
     }
 }
 
-pub(super) trait Access<'a>: Copy {
-    fn pre(self, base: u64, byte: u8, index: u64) -> Result<Field<'a>, Error>;
-
-    fn post(self, base: u64, byte: u8, index: u64) -> Result<Field<'a>, Error>;
+pub(crate) trait Access<'a> {
+    fn table(&self) -> &statics::Table<'a>;
+    fn resolve<const POST: bool>(&self, byte: u8, index: u64) -> Result<Field<'a>, Error>;
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Static;
-
-impl<'a> Access<'a> for Static {
-    fn pre(self, _: u64, byte: u8, index: u64) -> Result<Field<'a>, Error> {
-        Err(Error::DynamicDisabled { byte, index })
+impl<'a> Access<'a> for statics::Table<'a> {
+    fn table(&self) -> &Self {
+        self
     }
 
-    fn post(self, _: u64, byte: u8, index: u64) -> Result<Field<'a>, Error> {
+    fn resolve<const POST: bool>(&self, byte: u8, index: u64) -> Result<Field<'a>, Error> {
         Err(Error::DynamicDisabled { byte, index })
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Dynamic<'a> {
-    table: &'a dynamics::View<'a, mode::Staged>,
-    required: qpack::Reference,
-}
+impl<'a> Access<'a> for inputs::Dynamic<'a> {
+    fn table(&self) -> &statics::Table<'a> {
+        &statics::TABLE
+    }
 
-impl<'a> Dynamic<'a> {
-    pub(super) const fn new(
-        table: &'a dynamics::View<'a, mode::Staged>,
-        required: qpack::Reference,
-    ) -> Self {
-        Self { table, required }
+    fn resolve<const POST: bool>(&self, _: u8, index: u64) -> Result<Field<'a>, Error> {
+        if POST {
+            self.table.post_base(self.required, self.base, index)
+        } else {
+            self.table.pre_base(self.required, self.base, index)
+        }
+        .map_err(Error::DynamicReference)
     }
 }
 
-impl<'a> Access<'a> for Dynamic<'a> {
-    fn pre(self, base: u64, _: u8, index: u64) -> Result<Field<'a>, Error> {
-        self.table
-            .pre_base(self.required, base, index)
-            .map_err(Error::DynamicReference)
-    }
-
-    fn post(self, base: u64, _: u8, index: u64) -> Result<Field<'a>, Error> {
-        self.table
-            .post_base(self.required, base, index)
-            .map_err(Error::DynamicReference)
-    }
+pub(super) enum Name<'a, B> {
+    Known(block::Named<'a>),
+    Literal(Literal<B>),
 }
 
-pub(super) struct Fields<'work, 'output, P: rules::Policy, A, C: block::Initial> {
-    pub(super) output: &'work mut fields::FieldOutput<'output, P, C>,
-    pub(super) scratch: &'work mut fields::Scratch,
-    pub(super) push: marker::PhantomData<A>,
+pub(super) enum Line<'a, B> {
+    Indexed(block::Named<'a>, block::Valued<'a>),
+    Literal(Name<'a, B>, Literal<B>, Indexing),
 }
 
-pub(super) trait Sink {
-    fn indexed(&mut self, name: block::Named<'_>, value: block::Valued<'_>) -> Result<(), Error>;
-
-    fn literal<S: crate::Source + ?Sized>(
-        &mut self,
-        name: fields::Name<'_, S>,
-        value: Literal<'_, S>,
-        indexing: Indexing,
-    ) -> Result<(), Error>;
-}
-
-impl<P: rules::Policy, A: rules::Push, C: block::Initial> Sink for Fields<'_, '_, P, A, C> {
-    fn indexed(&mut self, name: block::Named<'_>, value: block::Valued<'_>) -> Result<(), Error> {
-        self.output.push_proven::<A>(name, value)
-    }
-
-    fn literal<S: crate::Source + ?Sized>(
-        &mut self,
-        name: fields::Name<'_, S>,
-        value: Literal<'_, S>,
-        indexing: Indexing,
-    ) -> Result<(), Error> {
-        self.output
-            .push::<A, S>(self.scratch, name, value, indexing)
-    }
-}
-
-pub(super) fn decode<'source, 'table>(
-    mut input: impl inputs::Input<'source>,
-    base: u64,
-    mut output: impl Sink,
-    access: impl Access<'table>,
-) -> Result<(), Error> {
-    while input.remaining() != 0 {
-        let first = input.first_byte()?;
-        if first & 0x80 != 0 {
-            let index = input.prefixed::<6>(first)?.get();
-            if first & 0x40 != 0 {
-                let entry = statics::STATIC.resolve(index)?;
-                output.indexed(entry.name(), entry.valued())?;
+pub(super) fn read<'a, I: inputs::Input>(
+    input: &mut I,
+    first: (u8, usize),
+    access: &impl Access<'a>,
+) -> Result<Line<'a, I::Bytes>, Error> {
+    let byte = first.0;
+    Ok(match byte {
+        0x80.. => {
+            let index = input.prefixed::<6>(first)?;
+            if byte & 0x40 != 0 {
+                let entry = access.table().resolve(index)?;
+                Line::Indexed(entry.name(), entry.valued())
             } else {
-                let field = access.pre(base, first, index)?;
-                output.indexed(field.name(), field.valued())?;
+                let field = access.resolve::<false>(byte, index)?;
+                Line::Indexed(field.name(), field.valued())
             }
-            continue;
         }
-        if first & 0xc0 == 0x40 {
-            let index = input.prefixed::<4>(first)?.get();
+        0x40..=0x7f => {
+            let index = input.prefixed::<4>(first)?;
             let value = input.value()?;
-            let name = if first & 0x10 != 0 {
-                let entry = statics::STATIC.resolve(index)?;
-                entry.name()
+            let name = if byte & 0x10 != 0 {
+                access.table().resolve(index)?.name()
             } else {
-                let field = access.pre(base, first, index)?;
-                field.name()
+                access.resolve::<false>(byte, index)?.name()
             };
-            output.literal(fields::Name::Known(name), value, indexing(first, 0x20))?;
-            continue;
+            Line::Literal(Name::Known(name), value, indexing(byte, 0x20))
         }
-        if first & 0xf0 == 0x10 {
-            let index = input.prefixed::<4>(first)?.get();
-            let field = access.post(base, first, index)?;
-            output.indexed(field.name(), field.valued())?;
-            continue;
+        0x20..=0x3f => {
+            let name = input.literal::<3>(first)?;
+            Line::Literal(Name::Literal(name), input.value()?, indexing(byte, 0x10))
         }
-        if first & 0xf0 == 0x00 {
-            let index = input.prefixed::<3>(first)?.get();
+        0x10..=0x1f => {
+            let index = input.prefixed::<4>(first)?;
+            let field = access.resolve::<true>(byte, index)?;
+            Line::Indexed(field.name(), field.valued())
+        }
+        0x00..=0x0f => {
+            let index = input.prefixed::<3>(first)?;
             let value = input.value()?;
-            let field = access.post(base, first, index)?;
-            output.literal(
-                fields::Name::Known(field.name()),
-                value,
-                indexing(first, 0x08),
-            )?;
-            continue;
+            let name = access.resolve::<true>(byte, index)?.name();
+            Line::Literal(Name::Known(name), value, indexing(byte, 0x08))
         }
-        let name = input.literal::<3>(first)?;
-        let value = input.value()?;
-        output.literal(fields::Name::Literal(name), value, indexing(first, 0x10))?;
-    }
-    Ok(())
+    })
 }
-
-const _: () = {
-    assert!(core::mem::size_of::<Static>() == 0);
-    assert!(core::mem::size_of::<Dynamic<'_>>() == 2 * core::mem::size_of::<usize>());
-};

@@ -135,46 +135,43 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
         Ok(used + incoming)
     }
 
+    fn lease(pool: &pool::Growing, slots: usize) -> Result<pool::Span, conn::Error> {
+        let Some(lease) = pool.try_acquire()? else {
+            return Err(conn::Error::HeaderDecodeFull(Full::slots(slots)));
+        };
+        Ok(lease)
+    }
+
     pub(crate) fn begin<C: session::Storage, A: rules::Push>(
         &mut self,
         kind: Option<block::Kind>,
         head: Pending,
         input: header::Input<'_, '_, C>,
     ) -> Result<(), conn::Error> {
-        self.start_mode(kind, head)?;
+        let idle = self.decoder.idle().map_err(idle)?;
+        let chain = Chain {
+            pending: head,
+            wire_len: 0,
+        };
+        if let Some(kind) = kind {
+            let lease = match Self::lease(&self.header_pool, self.header_slots) {
+                Ok(lease) => lease,
+                Err(cause) => {
+                    idle.restore();
+                    return Err(cause);
+                }
+            };
+            idle.begin(chain, lease, kind, self.connect)
+                .map_err(conn::Error::Header)?;
+        } else {
+            idle.skip(chain);
+        }
         let bytes = input.get()?;
         let len = bytes.len();
         if len != 0 {
             self.feed_parts::<A>(len, bytes.fragments(), None)?;
         }
         input.consume()
-    }
-
-    fn start_mode(&mut self, kind: Option<block::Kind>, head: Pending) -> Result<(), conn::Error> {
-        let idle = self.decoder.idle().map_err(idle)?;
-        let chain = Chain {
-            pending: head,
-            wire_len: 0,
-        };
-        let Some(kind) = kind else {
-            idle.skip(chain);
-            return Ok(());
-        };
-        let lease = match self.header_pool.try_acquire() {
-            Ok(Some(lease)) => lease,
-            Ok(None) => {
-                idle.restore();
-                return Err(conn::Error::HeaderDecodeFull(Full::slots(
-                    self.header_slots,
-                )));
-            }
-            Err(cause) => {
-                idle.restore();
-                return Err(cause.into());
-            }
-        };
-        idle.begin(chain, lease, kind, self.connect)
-            .map_err(conn::Error::Header)
     }
 
     pub(crate) fn discard<C: session::Storage>(
@@ -198,11 +195,7 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
     ) -> Result<(Final<P, K>, decode::Admission), conn::Error> {
         Self::admit(0, input.len(), self.header_cap)?;
         let bytes = input.get()?;
-        let Some(lease) = self.header_pool.try_acquire()? else {
-            return Err(conn::Error::HeaderDecodeFull(Full::slots(
-                self.header_slots,
-            )));
-        };
+        let lease = Self::lease(&self.header_pool, self.header_slots)?;
         self.decoder
             .idle()
             .map_err(idle)?

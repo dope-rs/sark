@@ -231,29 +231,43 @@ impl<
         retired
     }
 
-    pub(in crate::manifold) fn flush_h3<
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
-            + report::Report<id::Handle<id::Driver<'d>, ID>, Id, conn::Error>,
-        R,
-    >(
+    pub(in crate::manifold) fn flush_h3<C: Copy>(
         &mut self,
-        life: &mut O,
-        quic: &mut scope::Access<'_, 'd, ID, R>,
-        handle: id::Handle<id::Driver<'d>, ID>,
-    ) where
-        R: stream::Retain<'d>,
-    {
+        life: &mut (impl life::Mode<C, Id, Retention = M> + report::Report<C, Id, conn::Error>),
+        quic: &mut scope::Access<'_, 'd, ID, impl stream::Retain<'d>>,
+        handle: C,
+    ) {
+        match self.h3.bind_scope(quic) {
+            Ok(bound) => self.flush_bound(life, quic, handle, bound.owner()),
+            Err(error) => Self::failed(life, quic, handle, error),
+        }
+    }
+
+    pub(super) fn flush_bound<'scope, C: Copy>(
+        &mut self,
+        life: &mut (impl life::Mode<C, Id, Retention = M> + report::Report<C, Id, conn::Error>),
+        quic: &mut scope::Access<'scope, 'd, ID, impl stream::Retain<'d>>,
+        handle: C,
+        owner: Owner<'scope>,
+    ) {
         match self
             .h3
             .egress()
-            .flush_with::<false, _, _, _>(quic, life, handle)
+            .flush_with::<false, _, _, _>(quic, owner, life, handle)
         {
             Ok(report) => self.account(report),
-            Err(error) => {
-                life.external(report::Scope::Connection(handle), &error);
-                manifold::close_connection_scoped(quic, error.code());
-            }
+            Err(error) => Self::failed(life, quic, handle, error),
         }
+    }
+
+    fn failed<C>(
+        life: &mut impl report::Report<C, Id, conn::Error>,
+        quic: &mut scope::Access<'_, 'd, ID, impl stream::Recv>,
+        handle: C,
+        error: manifold::Error,
+    ) {
+        life.external(report::Scope::Connection(handle), &error);
+        manifold::close_connection_scoped(quic, error.code());
     }
 
     /// Retires this session's roots; the runtime-wide task budget is not observable here.

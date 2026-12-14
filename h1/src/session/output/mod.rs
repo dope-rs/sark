@@ -8,7 +8,7 @@ pub use response::Response;
 pub(in crate::session::output) use sealed::Sealed;
 pub use turn::Turn;
 
-use core::convert::Infallible;
+use core::{convert::Infallible, ops::ControlFlow};
 use dope::{
     core::{
         driver::{
@@ -17,12 +17,16 @@ use dope::{
         },
         io::transfer,
     },
-    manifold::network::{conn::egress, listener::conn, wire::Spec},
+    manifold::network::{
+        conn::egress,
+        listener::conn::{self, write},
+        wire::Spec,
+    },
 };
 use o3::{
-    buffer::{resident::bound::Bound, segments::scatter, storage::inline, write},
+    buffer::{resident::bound::Bound, segments::scatter, storage::inline},
     depot::arena::slab,
-    mem::{self, slot},
+    mem,
 };
 use sark_core::http::payload::response::dispatch::chunk::Chunk;
 use sark_core::life::{self, audit::Snapshot, exchange, sequence};
@@ -31,11 +35,8 @@ use sark_core::manifold::task::Quota;
 use crate::{
     Content,
     server::deadline::Head,
-    session::{self, Completion, Dispatch, Output, Step, request, serve::Started},
-    wire::{
-        head::Connection,
-        output::{Grant, Written},
-    },
+    session::{self, Completion, Dispatch, MINIMUM, Native, Request as _, request, serve::Started},
+    wire::head::Connection,
 };
 
 const CRLF: [u8; 2] = *b"\r\n";
@@ -209,17 +210,66 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, Pending<'d, B, Tag>> {
     }
 }
 
-pub struct Proof<'step, const LIVE: bool>(pub(in crate::session) slot::Resume<'step, LIVE>);
+const LIMIT: u32 = 32;
 
-pub struct Progress<'a, Key, Session, V> {
-    action: turn::Action<V>,
-    key: &'a mut Option<Key>,
-    connect: &'a mut Connection,
-    session: &'a mut Session,
+pub struct Batch(u32);
+
+impl Batch {
+    pub const FIRST: Self = Self(LIMIT - 1);
 }
 
-pub struct Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>(
-    pub(in crate::session) slot::Step<'step, Output<'turn, 'a, 'w, 'd, D, ID, W, L>>,
+pub struct Next<N>(pub(super) N, pub(super) usize);
+
+type Advance<'s, R, N> = ControlFlow<(Next<N>, Option<&'s R>), N>;
+
+pub enum Step<'turn, 'd, N> {
+    Continue(Next<N>),
+    Break(Completion<'turn, 'd>),
+}
+
+impl<'step, 'turn, 'a, 'w, 'd: 'a + 'w, ID, W, L, D>
+    Next<Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
+where
+    ID: Identity,
+    W: Spec + 'd,
+    L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
+    D: Dispatch<'d, ID, W, L>,
+{
+    pub fn advance<'s>(
+        self,
+        left: &mut Batch,
+        input: &crate::Cursor<'_, '_>,
+        state: &'s D::Request,
+        turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
+    ) -> Advance<'s, D::Request, Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>> {
+        if input.as_ref().is_empty() && !state.has_work() {
+            return ControlFlow::Break((self, None));
+        }
+        if left.0 == 0
+            || turn.writer.connection == Connection::Close
+            || self.1 > write::HEADER_CAPACITY - MINIMUM
+        {
+            return ControlFlow::Break((self, Some(state)));
+        }
+        left.0 -= 1;
+        turn.writer.checkpoint = self.1;
+        ControlFlow::Continue(self.0)
+    }
+
+    pub fn finish(
+        self,
+        pending: Option<&D::Request>,
+        input: &mut crate::Cursor<'_, '_>,
+        turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
+        life: &mut L,
+    ) -> Completion<'turn, 'd> {
+        let Next(Ready(native), _) = self;
+        turn.idle(pending, input, native, life, None)
+    }
+}
+
+pub struct Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>(
+    pub(super) Native<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
 )
 where
     ID: Identity,
@@ -227,60 +277,29 @@ where
     L: sequence::Mode<conn::Id<'d, ID>>,
     D: Dispatch<'d, ID, W, L> + ?Sized;
 
-pub struct Done<'step, 'turn, 'd>(Completion<'turn, 'd>, Proof<'step, false>);
-
-impl<'step, 'turn, 'a, 'w, 'd, D, ID, W, L> Grant for Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>
+impl<'step, 'turn, 'a, 'w, 'd, D, ID, W, L> Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>
 where
     ID: Identity,
     W: Spec + 'd,
     L: sequence::Mode<conn::Id<'d, ID>>,
     D: Dispatch<'d, ID, W, L> + ?Sized,
 {
-    type Body = Content<'d, D::Frame>;
-    type Staged = (
-        session::BodySlot<'step, 'turn, 'a, 'w, 'd, session::Lane<'d, D, ID, W, L>>,
-        Proof<'step, false>,
-    );
-
-    fn header(&mut self) -> write::raw::Slice<'_, &mut usize> {
-        self.get_mut().header()
+    pub fn admit(self) -> session::Admitted<Native<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>> {
+        session::Admitted(self.0)
     }
 
-    fn stage<'r, I>(self, body: impl Into<Self::Body>) -> Written<'r, I, Self> {
-        use dope::manifold::network::listener::conn::write::Turn;
-        let (native, done) = self.take();
-        Written::External((Turn::stage(native, body), done))
-    }
-}
-
-impl<'step, 'turn, 'a, 'w, 'd, D, ID, W, L> Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>
-where
-    ID: Identity,
-    W: Spec + 'd,
-    L: sequence::Mode<conn::Id<'d, ID>>,
-    D: Dispatch<'d, ID, W, L> + ?Sized,
-{
-    pub fn get_mut(&mut self) -> &mut Output<'turn, 'a, 'w, 'd, D, ID, W, L> {
-        self.0.get_mut()
-    }
-
-    pub fn again(self) -> Step<'step, 'turn, 'd> {
-        Step::Continue(Proof(self.0.resume()))
-    }
-
-    pub(in crate::session) fn idle(
+    pub(super) fn idle(
         self,
         turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
         state: impl request::Pending<D::Request>,
         input: &mut crate::Cursor<'_, '_>,
         life: &mut L,
         started: Option<Started>,
-    ) -> Step<'step, 'turn, 'd>
+    ) -> Step<'turn, 'd, Self>
     where
         L::TransportTag: 'd,
     {
-        let (native, done) = self.take();
-        done.finish(turn.idle::<_, _, _, D::Request>(state, input, native, life, started))
+        Step::Break(turn.idle::<_, _, _, D::Request>(state, input, self.0, life, started))
     }
 
     pub fn retain(
@@ -288,7 +307,7 @@ where
         turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
         input: &mut crate::Cursor<'_, '_>,
         life: &mut L,
-    ) -> Step<'step, 'turn, 'd>
+    ) -> Step<'turn, 'd, Self>
     where
         L::TransportTag: 'd,
     {
@@ -296,28 +315,13 @@ where
         turn.progress.head = Head::Pending;
         self.idle(turn, false, input, life, None)
     }
-
-    pub fn take(
-        self,
-    ) -> (
-        session::Native<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
-        Proof<'step, false>,
-    ) {
-        let (owner, terminal) = self.0.take();
-        (owner, Proof(terminal))
-    }
 }
 
-impl<'step> Proof<'step, false> {
-    pub fn finish<'turn, 'd>(self, result: Completion<'turn, 'd>) -> Step<'step, 'turn, 'd> {
-        Step::Break(Done(result, self))
-    }
-}
-
-impl<'turn, 'd> Done<'_, 'turn, 'd> {
-    pub(in crate::session) fn into_inner(self) -> Completion<'turn, 'd> {
-        self.0
-    }
+pub struct Progress<'a, Key, Session, V> {
+    action: turn::Action<V>,
+    key: &'a mut Option<Key>,
+    connect: &'a mut Connection,
+    session: &'a mut Session,
 }
 
 fn release<Flat, Domain, Activity: Default, const N: usize, const Q: usize>(

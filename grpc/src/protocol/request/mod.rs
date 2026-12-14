@@ -3,7 +3,7 @@ use std::{mem, time::Duration};
 use sark_core::{
     http::field::{
         self,
-        metadata::{Metadata, block},
+        metadata::{Metadata, block, section::rules::RawSelection},
     },
     literal,
 };
@@ -99,17 +99,20 @@ pub struct Head {
 impl Head {
     pub fn from_fields<S: Metadata + ?Sized>(fields: &S) -> Result<Self, crate::Status> {
         let fields = section::build::<block::Plan, _>(fields, block::Kind::Initial)?;
-        Ok(Self::from_owner(fields)?)
+        Ok(Self::from_owner(fields, ())?)
     }
 
-    pub(crate) fn from_owner(fields: Retained) -> Result<Self, seal::Error> {
+    pub(crate) fn from_owner(
+        fields: Retained,
+        pick: impl RawSelection,
+    ) -> Result<Self, seal::Error> {
         Ok(Self {
-            fields: Valid::admit::<block::Plan>(fields, block::Kind::Initial)?.0,
+            fields: Valid::admit::<block::Plan>(fields, block::Kind::Initial, pick)?.0,
         })
     }
 
     pub(crate) fn trailers(fields: Retained) -> Result<metadata::Decoded, seal::Error> {
-        let (fields, _) = Valid::admit::<block::Plan>(fields, block::Kind::Trailers)?;
+        let (fields, _) = Valid::admit::<block::Plan>(fields, block::Kind::Trailers, ())?;
         Ok(metadata::Decoded::from(fields))
     }
 

@@ -6,7 +6,7 @@ use crate::{
             handle::{
                 self,
                 task::{
-                    h2::{Input, select, streams},
+                    h2::{Input, streams},
                     handler,
                 },
             },
@@ -70,7 +70,6 @@ pub(super) fn task_begin(
         "__start",
     ]);
     let state = spec.state.ty();
-    let phase = &def.phase;
     let lanes = super::lanes(h2);
     let [head, length, boundary, key, code, this] = names.idents([
         "__head",
@@ -90,17 +89,8 @@ pub(super) fn task_begin(
         let item = plan.item;
         let route = &item.entry.route;
         let schema = &item.schema;
-        let mut cases = TokenStream::new();
-        let guard = plan.guard.as_ref().map(|guard| {
-            let method = item.entry.method.http_token(paths);
-            let waiting = &guard.open;
-            let end = guard.done.iter();
-            cases.extend(quote!(&#method, #phase::#waiting, #(#phase::#end,)*));
-            &guard.ty
-        });
-        let open = &plan.open;
-        let done = plan.done.iter();
-        cases.extend(quote!(#phase::#open, #(#phase::#done,)*));
+        let index = plan.row.case;
+        let guard = plan.guard.as_ref();
         let execute = match &item.mode {
             serve::Mode::Sync | serve::Mode::Stream { .. } => {
                 let src_slot =
@@ -109,13 +99,16 @@ pub(super) fn task_begin(
                 let codec = &plan.codec;
                 let method = item.entry.method.response(paths);
                 let dispatch = if let Some(guard) = guard {
-                    quote!(#opening.buffered::<#route, #guard, #state, _, { #method as ::core::primitive::u8 }>(
-                        #head, #start, (#cases), #direct, #app_v, #storage,
+                    let wait = guard.row.case;
+                    let check = &guard.ty;
+                    let verb = item.entry.method.http_token(paths);
+                    quote!(#opening.buffered::<#route, #check, #state, _, { #method as ::core::primitive::u8 }, #index, #wait>(
+                        #head, #start, &#verb, #direct, #app_v, #storage,
                     ))
                 } else {
                     quote!(<Self as #h2::server::task::run::Select<'d, #identity, #lanes>>::start::<
-                        #route, #state, _, _, _, { #method as ::core::primitive::u8 },
-                    >(#opening, #head, #start, (#cases), #direct, #app_v, #storage))
+                        #route, #state, _, _, _, { #method as ::core::primitive::u8 }, #index,
+                    >(#opening, #head, #start, #direct, #app_v, #storage))
                 };
                 quote! {
                     let #direct = #opening.dispatch(#router, #permit);
@@ -147,9 +140,23 @@ pub(super) fn task_begin(
                     None,
                 );
                 let codec = &plan.buffer;
-                let (call, guard_t) = match guard {
-                    Some(guard) => (quote!(guarded), quote!(#guard,)),
-                    None => (quote!(start), TokenStream::new()),
+                let (call, guard_t, wait, method) = if let Some(guard) = guard {
+                    let wait = guard.row.case;
+                    let check = &guard.ty;
+                    let verb = item.entry.method.http_token(paths);
+                    (
+                        quote!(guarded),
+                        quote!(#check,),
+                        quote!(,#wait),
+                        quote!(&#verb,),
+                    )
+                } else {
+                    (
+                        quote!(start),
+                        TokenStream::new(),
+                        TokenStream::new(),
+                        TokenStream::new(),
+                    )
                 };
                 quote! {
                     let #start = match #opening.body::<#codec,true>(#length, <#route>::MAX_BODY) {
@@ -157,22 +164,26 @@ pub(super) fn task_begin(
                         Err(code) => return Ok(::core::ops::ControlFlow::Break(code)),
                     };
                     #streams
-                    #opening.#call::<#schema, #guard_t _, #case, _, #state, _, #total, #quota>(
-                        #head, #start, #this.#f_ids, (#cases), #storage, #handler,
+                    #opening.#call::<#schema, #guard_t _, #case, _, #state, _, #total, #quota, #index #wait>(
+                        #head, #start, #this.#f_ids, #method #storage, #handler,
                     )
                 }
             }
-            serve::Mode::Duplex { .. } => match guard {
-                Some(guard) => quote! {
-                    let #this = *#router.core.as_ref().project_ref().#f_state;
-                    #opening.guard_duplex::<#schema,#guard,#state>(
-                        #head, #length, #cases #this,
-                    )
-                },
-                None => quote! {
-                    #opening.duplex(#head, #length, #cases)
-                },
-            },
+            serve::Mode::Duplex { .. } => {
+                if let Some(guard) = guard {
+                    let check = &guard.ty;
+                    let waiting = guard.row.case;
+                    let method = item.entry.method.http_token(paths);
+                    quote! {
+                        let #this = *#router.core.as_ref().project_ref().#f_state;
+                        #opening.guard_duplex::<#schema,#check,#state,#index,#waiting>(
+                            #head, #length, &#method, #this,
+                        )
+                    }
+                } else {
+                    quote!(#opening.duplex::<_, #index>(#head, #length))
+                }
+            }
         };
         leaves.push(execute);
     }
@@ -217,11 +228,11 @@ pub(super) fn task_poll(
         let (case, quota) = serve::Task::new(item, task).future(spec);
         let handler = handler(paths, &this, producer.slot);
         let schema = &item.schema;
-        let open = &plan.open;
-        let Some(finished) = &plan.done else {
+        let open = &plan.row.open;
+        let Some(finished) = &plan.row.done else {
             unreachable!("build")
         };
-        let view = select(phase, open, &value);
+        let index = plan.row.case;
         let key = quote!(#input.key());
         let streams = streams(
             paths,
@@ -235,8 +246,8 @@ pub(super) fn task_poll(
         arms.extend(quote! {
             #phase::#open(_) => {
                 #streams
-                <Self as #h2::server::task::run::Worker<'d,#identity>>::open::<_,#schema,_,_,_,#case>(
-                    #input, #view, #ledger, #conn, #storage, #turn.mode,
+                <Self as #h2::server::task::run::Worker<'d,#identity>>::open::<_,#schema,_,_,_,#case,#index>(
+                    #input, #ledger, #conn, #storage, #turn.mode,
                 );
                 #core::manifold::schedule::ControlTurn::idle()
             }
@@ -245,8 +256,8 @@ pub(super) fn task_poll(
                 let (#phase::#finished(#value), #row) = #input.take() else {
                     ::core::unreachable!("build")
                 };
-                #storage.finished::<_,#schema,_,_,_,_,_,_,#quota>(
-                    #row, #value, #phase::#finished, #ledger, (#conn, #turn.mode), #handler,
+                #storage.finished::<_,#schema,_,_,_,_,_,_,#quota,#index>(
+                    #row, #value, #ledger, (#conn, #turn.mode), #handler,
                 )
             }
         });
@@ -295,31 +306,31 @@ pub(super) fn task_guard(
         let schema = &item.schema;
         let method = item.entry.method.http_token(paths);
         let guard_t = &guard.ty;
-        let open = &guard.open;
-        let next = &plan.open;
+        let open = &guard.row.open;
+        let index = plan.row.case;
         let check = quote!(#h2::server::response::guard::Selection { row: #row, input: #value });
         let app = quote!(*#router.core.as_ref().project_ref().#f_state);
         let start = match &item.mode {
             serve::Mode::Fiber { .. } => quote! {
                 let #this = #router.core.as_ref().project_ref();
-                (#worker::guard_open::<#schema,#guard_t,#state,_,_>(
+                (#worker::guard_open::<#schema,#guard_t,#state,_,_,#index>(
                     #check, &#method, *#this.#f_state, #this.#f_ids,
-                    #phase::#next, (#ledger, #conn, #turn),
+                    (#ledger, #conn, #turn),
                 ), #idle)
             },
             serve::Mode::Sync | serve::Mode::Stream { .. } => quote! {
-                (#check.open::<#guard_t,#state,_>(
-                    &#method, #app, #phase::#next, #ledger, #conn, #turn,
+                (#check.open::<#guard_t,#state,_,#index>(
+                    &#method, #app, #ledger, #conn, #turn,
                 ), #idle)
             },
             serve::Mode::Duplex { .. } => quote! {
-                (#check.duplex::<#guard_t,#state,_>(
-                    &#method, #app, #phase::#next, #conn, #turn,
+                (#check.duplex::<#guard_t,#state,_,#index>(
+                    &#method, #app, #conn, #turn,
                 ), #idle)
             },
         };
         arms.extend(quote!( (#phase::#open(#value), #row) => { #start } ));
-        let Some((end, done)) = guard.done.as_ref().zip(plan.done.as_ref()) else {
+        let Some(end) = &guard.row.done else {
             continue;
         };
         let terminal = if let serve::Mode::Fiber { task, fiber } = &item.mode {
@@ -336,15 +347,15 @@ pub(super) fn task_guard(
             );
             quote! {
                 #streams
-                #worker::guard_end::<#schema,#guard_t,_,_,#case,_,#state,_,_,#total,#quota>(
-                    #check, &#method, #this.#f_ids, #phase::#done, #storage,
+                #worker::guard_end::<#schema,#guard_t,_,_,#case,_,#state,_,_,#total,#quota,#index>(
+                    #check, &#method, #this.#f_ids, #storage,
                     #handler, (#ledger, #conn, #turn),
                 )
             }
         } else {
             quote! {
-                <Self::Incoming<#origin> as #h2::server::task::run::Incoming<'d>>::guard_end::<#schema,#guard_t,#state,_,_>(
-                    #check, &#method, #phase::#done, #app, (#ledger, #conn, #turn),
+                <Self::Incoming<#origin> as #h2::server::task::run::Incoming<'d>>::guard_end::<#schema,#guard_t,#state,_,_,#index>(
+                    #check, &#method, #app, (#ledger, #conn, #turn),
                 )
             }
         };

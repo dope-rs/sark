@@ -7,7 +7,7 @@ use o3::buffer::pool::{
 use sark_core::http::{
     field::{
         Indexing, base64,
-        metadata::{block, map::record::Entry},
+        metadata::{block, map::record::Entry, section::rules::RawSelection},
     },
     payload::response::status,
 };
@@ -58,8 +58,9 @@ impl From<fold::Error> for Failure {
 fn admit<C: block::Initial>(
     owner: Retained,
     kind: block::Kind,
+    pick: impl RawSelection,
 ) -> Result<(fold::Cursor<PREFIX>, Header), seal::Error> {
-    let mut seal = Seal::new(kind);
+    let mut seal = Seal::new(kind, pick);
     let mut cursor = fold::Cursor::new(owner.into());
     while let Some(field) = cursor
         .field()
@@ -75,8 +76,9 @@ impl Valid {
     pub(in crate::protocol) fn admit<C: block::Initial>(
         owner: Retained,
         kind: block::Kind,
+        pick: impl RawSelection,
     ) -> Result<(Self, Header), seal::Error> {
-        let (cursor, header) = admit::<C>(owner, kind)?;
+        let (cursor, header) = admit::<C>(owner, kind, pick)?;
         Ok((Self(cursor.finish()), header))
     }
 
@@ -138,7 +140,7 @@ impl Terminal {
             Section::Initial => block::Kind::Initial,
             Section::Trailing => block::Kind::Trailers,
         };
-        let (cursor, header) = admit::<block::Response>(owner, kind)?;
+        let (cursor, header) = admit::<block::Response>(owner, kind, ())?;
         let Some(code) = header.code else {
             return match section {
                 Section::Initial => Ok(Self::Http(header.http)),

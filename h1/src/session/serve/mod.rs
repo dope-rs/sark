@@ -6,7 +6,7 @@ use crate::wire::{
     parsing::{Reason, Rejection},
     response::Context,
 };
-use core::{borrow::Borrow, convert::Infallible, num::NonZero};
+use core::{convert::Infallible, num::NonZero};
 use o3::{
     base::cell::region,
     buffer::{self, storage},
@@ -14,16 +14,13 @@ use o3::{
 };
 use sark_core::{
     body::{admit, credit, flow},
-    http::{
-        h1::{
-            field,
-            head::{Admission, Error, line, request::Admitted},
-        },
-        payload::response::Method,
-    },
+    http::{h1::head::line, method::Known},
     life::exchange,
     manifold::task::exec::Install,
-    request::{self, Projection, Read, Values, Wire, binding, frame::proof},
+    request::{
+        self, Projection, Read, binding,
+        query::{Entries, Uri},
+    },
     route::{self, field::query},
 };
 
@@ -81,12 +78,12 @@ type Received<'ranges, 'slot, 'd, C, I = admit::Bound<NonZero<usize>>> =
     (usize, Payload<'ranges, 'slot, 'd, C, I>);
 type QueryInput<Q, S> =
     <<Q as route::Schema>::Query as query::Fields<Q>>::Input<line::Request<S>, line::Parts>;
-type RequestHead<'fields, O, R> = Parsed<
+type RequestHead<'fields, O, R, H = <R as route::Schema>::Head> = Parsed<
     'fields,
     O,
     <R as request::Fields>::RawHeaders,
     <R as route::Schema>::RawParams,
-    <<R as route::Schema>::Head as Read<R>>::Layout,
+    <H as Read<R>>::Layout,
 >;
 type HeadData<Q, O> = <<Q as route::Schema>::Head as Projection<Q>>::Data<O>;
 
@@ -152,68 +149,26 @@ pub use task::{Task, finish::Finish};
 mod seal;
 pub use seal::Seal;
 
-pub trait ReadHead<'input, 'cursor, 'fresh, Q, H, Line>:
-    Seal<'input, 'cursor, 'fresh> + Sized
+pub trait ReadHead<'input, 'cursor, 'fresh, B, H>: Seal<'input, 'cursor, 'fresh> + Sized
 where
-    Q: route::Schema,
-    H: Read<Q>,
+    B: query::Plan<0>,
+    H: Read<B::Request>,
 {
     fn borrowed(
         &self,
         end: NonZero<u32>,
         layout: H::Layout,
-        params: Q::RawParams,
-        fields: Q::RawHeaders,
+        params: <B::Request as route::Schema>::RawParams,
+        fields: <B::Request as request::Fields>::RawHeaders,
     ) -> Result<H::Data<&[u8]>, wire::Failure>;
 
     fn retained(
         &self,
         end: NonZero<u32>,
         layout: H::Layout,
-        params: Q::RawParams,
-        fields: Q::RawHeaders,
+        params: <B::Request as route::Schema>::RawParams,
+        fields: <B::Request as request::Fields>::RawHeaders,
     ) -> Result<H::Data<storage::Shared>, wire::Failure>;
-}
-
-pub trait Origin<Q, H, O>: Borrow<H::Data<O>> + Sized
-where
-    Q: route::Schema,
-    H: Projection<Q>,
-    O: request::Source,
-{
-    type Kept;
-
-    fn release(source: slot::Occupied<'_, Self>) -> Self::Kept;
-}
-
-impl<'loan, Q: route::Schema, H: Projection<Q>> Origin<Q, H, &'loan [u8]> for H::Data<&'loan [u8]> {
-    type Kept = ();
-
-    fn release(source: slot::Occupied<'_, Self>) {
-        drop(source);
-    }
-}
-
-impl<Q: route::Schema> Origin<Q, Wire, storage::Shared>
-    for <Wire as Projection<Q>>::Data<storage::Shared>
-{
-    type Kept = storage::Shared;
-
-    fn release(source: slot::Occupied<'_, Self>) -> Self::Kept {
-        source.into_inner().release()
-    }
-}
-
-impl<Q, T> Origin<Q, Values<T>, storage::Shared> for T
-where
-    Q: route::Schema<Frame = proof::Plan, RawParams = ()>,
-    T: From<Q::RawHeaders> + Copy,
-{
-    type Kept = ();
-
-    fn release(source: slot::Occupied<'_, Self>) {
-        drop(source);
-    }
 }
 
 mod head;
@@ -223,30 +178,47 @@ mod parsed;
 pub use parsed::Parsed;
 use parsed::reject_decode;
 
-type Scanning<M, E, A> = Result<Option<(field::End, Admitted<M>)>, Error<E, A>>;
+type Fresh<'i, 'c, 'f> = line::Request<&'i mut crate::Cursor<'c, 'f>>;
 
-pub struct Scanned<'fields, Q: route::Schema, A, S: Read<Q>, O> {
-    pub parsed: Parsed<'fields, O, Q::RawHeaders, Q::RawParams, S::Layout>,
-    pub permit: A,
-    pub head: Admitted<()>,
+pub struct QueryFields<const OP: usize, B: query::Plan<OP>>(
+    pub Query<<B::Request as request::Fields>::RawHeaders>,
+);
+
+impl<const OP: usize, B: query::Plan<OP>> query::Plan<0> for QueryFields<OP, B> {
+    type Request = B::Request;
+    const QUERY: bool = B::QUERY;
 }
 
-impl<'i, 'c, 'f, Q: route::Schema, A: Admission, S: Read<Q>>
-    Scanned<'_, Q, A, S, line::Request<&'i mut crate::Cursor<'c, 'f>>>
+impl<const OP: usize, B: query::Plan<OP, Request = R>, R: route::Schema> QueryFields<OP, B>
+where
+    R::Head: binding::Compressed<R>,
 {
-    pub fn scan<const NEGOTIATE: bool>(
-        origin: &line::Request<&'i mut crate::Cursor<'c, 'f>>,
-        fields: &mut Query<Q::RawHeaders>,
-        permit: &mut A,
-        method: Method,
-    ) -> Scanning<S::Layout, Q::Error, A::Error> {
-        field::Cursor::request::<Q, A, S::Layout, NEGOTIATE>(
-            origin,
-            128,
-            method,
-            &mut fields.raw,
-            permit,
-        )
+    const READ: bool = {
+        let () = <R::Head as binding::Compressed<R>>::VALID_QUERY;
+        R::SCALAR_QUERY && <R::Query as query::Fields<R>>::READ
+    };
+}
+
+impl<const OP: usize, B: query::Plan<OP, Request = R>, R: route::Schema> line::Capture
+    for QueryFields<OP, B>
+where
+    R::Head: binding::Compressed<R>,
+{
+    fn query<const LINE: bool>(
+        &mut self,
+        _: Known,
+        _: &[u8],
+        entries: &mut Entries<'_, false, Uri<LINE>>,
+    ) {
+        if Self::READ {
+            let valid =
+                <R::Query as query::Fields<R>>::read::<OP, B, _, _>(&mut self.0.raw, entries)
+                    .is_ok();
+            if !valid {
+                self.0.raw = R::RawHeaders::default();
+            }
+            self.0.parsed = Some(valid);
+        }
     }
 }
 
@@ -282,14 +254,20 @@ impl<H: Default> Query<H> {
         }
     }
 
-    fn admit<'d, R: route::Schema<RawHeaders = H>, S: buffer::raw::Source>(
+    fn admit<
+        'd,
+        const OP: usize,
+        B: query::Plan<OP, Request = R>,
+        R: route::Schema<RawHeaders = H>,
+        S: buffer::raw::Source,
+    >(
         &mut self,
         input: &QueryInput<R, S>,
     ) -> Result<(), Reason<'d>> {
         match self.parsed {
             Some(true) => Ok(()),
             Some(false) => Err(Reason::protocol(canned::BAD_REQUEST)),
-            None => <R::Query as query::Fields<R>>::parse_input::<S>(&mut self.raw, input)
+            None => <R::Query as query::Fields<R>>::parse_input::<OP, B, S>(&mut self.raw, input)
                 .map_err(|_cause| Reason::protocol(canned::BAD_REQUEST)),
         }
     }
@@ -301,14 +279,11 @@ impl<H: Default> Query<H> {
         match self.parsed {
             Some(true) => Ok(()),
             Some(false) => Err(Reason::protocol(canned::BAD_REQUEST)),
-            None => <R::Query as query::Fields<R>>::parse_line(&mut self.raw, input)
+            None => <R::Query as query::Fields<R>>::parse_line::<0, R, _, _>(&mut self.raw, input)
                 .map_err(|_cause| Reason::protocol(canned::BAD_REQUEST)),
         }
     }
 }
-
-mod eager;
-pub use eager::Eager;
 
 pub struct RequestScope<'a, T, L> {
     pub(super) turn: &'a mut T,

@@ -12,11 +12,12 @@ use crate::{
         io::{ingress::wait, sealed},
     },
     frame,
+    link::Status,
 };
 
 mod inputs;
 pub use inputs::Receive;
-use inputs::Segment;
+pub(super) use inputs::Segment;
 
 pub(in crate::conn) struct Recv<'d> {
     pub(in crate::conn) buf: sealed::Buf<'d>,
@@ -48,12 +49,6 @@ impl<'d> Recv<'d> {
         })
     }
 
-    pub(in crate::conn) fn merge(&mut self, boundary: Boundary) {
-        if matches!(boundary, Boundary::End) {
-            self.boundary = Boundary::End;
-        }
-    }
-
     pub(in crate::conn) fn verify(
         &self,
         supplied: Option<event::Token>,
@@ -71,8 +66,15 @@ impl<'d> Recv<'d> {
         matches!(self.credit, conn::CreditMode::Held)
     }
 
-    pub(in crate::conn) const fn credit(&self) -> conn::CreditMode {
-        self.credit
+    pub(in crate::conn) fn closed(&self, id: Id) -> Result<Status, conn::Error> {
+        if !self.buf.is_empty() || self.has_credit() {
+            return Err(conn::Error::StreamResidual {
+                stream_id: id.get(),
+                buffered: self.buf.len(),
+                held: self.credit,
+            });
+        }
+        Ok(Status::Open)
     }
 
     pub(in crate::conn) fn decode_frame(
@@ -108,14 +110,11 @@ impl<'d> Recv<'d> {
         }
     }
 
-    pub(super) fn append(
-        &mut self,
-        source: impl Segment<'d>,
-        len: usize,
-        boundary: Boundary,
-        credit: conn::CreditMode,
-    ) -> Result<(), conn::Error> {
-        if len != 0 {
+    pub(super) fn append(&mut self, extent: Extent<impl Segment<'d>>) -> Result<(), conn::Error> {
+        if extent.len != 0
+            && let Some(source) = extent.source
+        {
+            let credit = extent.credit;
             if self.credit != credit && (credit == conn::CreditMode::Open || !self.buf.is_empty()) {
                 return Err(conn::Error::ReceiveState {
                     buffered: self.buf.len(),
@@ -123,11 +122,11 @@ impl<'d> Recv<'d> {
                 });
             }
             self.buf.push(source.retain()?)?;
-            if credit == conn::CreditMode::Held {
-                self.credit = credit;
-            }
+            self.credit = credit;
         }
-        self.merge(boundary);
+        if extent.boundary == Boundary::End {
+            self.boundary = Boundary::End;
+        }
         Ok(())
     }
 
@@ -137,9 +136,15 @@ impl<'d> Recv<'d> {
         released: &mut usize,
         budget: &mut conn::ByteBudget,
     ) -> Result<(), conn::Error> {
-        let credit = self.try_advance(amount)?;
+        self.buf.try_advance(amount).map_err(conn::Error::Consume)?;
+        let held = self.has_credit();
+        if self.buf.is_empty() {
+            self.credit = conn::CreditMode::Open;
+        }
         budget.release(amount)?;
-        *released = conn::try_add_credit(*released, credit)?;
+        if held {
+            *released = conn::try_add_credit(*released, amount)?;
+        }
         Ok(())
     }
 
@@ -171,24 +176,16 @@ impl<'d> Recv<'d> {
     ) -> Result<usize, conn::Error> {
         let len = self.buf.len();
         budget.release(len)?;
-        let release = match self.credit {
-            conn::CreditMode::Open => 0,
-            conn::CreditMode::Held => len,
-        };
+        let release = if self.has_credit() { len } else { 0 };
         self.buf.clear();
         self.credit = conn::CreditMode::Open;
         Ok(release)
     }
+}
 
-    fn try_advance(&mut self, amount: usize) -> Result<usize, conn::Error> {
-        self.buf.try_advance(amount).map_err(conn::Error::Consume)?;
-        let release = match self.credit {
-            conn::CreditMode::Open => 0,
-            conn::CreditMode::Held => amount,
-        };
-        if self.buf.is_empty() {
-            self.credit = conn::CreditMode::Open;
-        }
-        Ok(release)
-    }
+pub(super) struct Extent<S> {
+    source: Option<S>,
+    len: usize,
+    boundary: Boundary,
+    credit: conn::CreditMode,
 }

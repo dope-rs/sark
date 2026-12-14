@@ -216,15 +216,24 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
         &mut self,
         source: &mut impl Iterator<Item = C>,
     ) -> Result<Refill, conn::Error> {
-        let bytes = match source.next() {
-            Some(bytes) => bytes,
-            None => return Ok(Refill::Exhausted),
+        let Some(bytes) = source.next() else {
+            return Ok(Refill::Exhausted);
         };
-        match self.push(bytes) {
-            Ok(()) => {}
-            Err(full) => return Err(full.reject()),
-        }
+        self.push(bytes).map_err(Full::reject)?;
         Ok(Refill::Added)
+    }
+
+    fn fill(
+        &mut self,
+        len: usize,
+        source: &mut impl Iterator<Item = C>,
+    ) -> Result<bool, conn::Error> {
+        while self.bytes.len() < len {
+            if self.refill(source)? == Refill::Exhausted {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The next wire prefix after the decoder stopped needing more input.
@@ -244,7 +253,7 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
             match (bytes.next(), bytes.next(), bytes.next()) {
                 (Some(high), Some(middle), Some(low)) => {
                     let length = numbers::Length::from_wire(high, middle, low);
-                    if length.into_u32() > max.into_u32() {
+                    if length > max.length() {
                         frame::HEADER_LEN
                     } else {
                         frame::HEADER_LEN + length.into_usize()
@@ -261,16 +270,21 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
         })
     }
 
-    pub(crate) fn poll_preface(&mut self, max: numbers::Limit) -> Result<Preface, conn::Error> {
+    pub(in crate::conn) fn poll_preface(
+        &mut self,
+        max: numbers::Limit,
+        source: &mut impl Iterator<Item = C>,
+    ) -> Result<Preface, conn::Error> {
         match self.preface {
             ingress::PrefacePhase::Established => Ok(Preface::Established),
             ingress::PrefacePhase::Magic => {
-                let Ok(source) = queue::Drain::try_new(&mut self.bytes, preface::CLIENT.len())
-                else {
+                if !self.fill(preface::CLIENT.len(), source)? {
                     return Ok(Preface::Missing);
-                };
+                }
+                let prefix = queue::Drain::try_new(&mut self.bytes, preface::CLIENT.len())
+                    .map_err(conn::Error::Consume)?;
                 preface::Prefix::default()
-                    .read(source.fragments())
+                    .read(prefix.fragments())
                     .map_err(|cause| {
                         let (_, offset, expected, actual) = cause.into_parts();
                         conn::Error::BadPreface {
@@ -279,20 +293,13 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
                             actual,
                         }
                     })?;
-                source.commit();
+                prefix.commit();
                 self.preface = ingress::PrefacePhase::InitialSettings;
                 Ok(Preface::Progress)
             }
-            ingress::PrefacePhase::InitialSettings => {
-                let Some(header) = self.header()? else {
-                    return Ok(Preface::Missing);
-                };
-                let total = frame_len(header.kind as u8, header.length, max)?;
-                if self.bytes.len() < total {
-                    return Ok(Preface::Missing);
-                }
-                Ok(Preface::Settings(header))
-            }
+            ingress::PrefacePhase::InitialSettings => Ok(self
+                .next_frame(max, source)?
+                .map_or(Preface::Missing, Preface::Settings)),
         }
     }
 
@@ -300,61 +307,49 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
         self.preface = ingress::PrefacePhase::Established;
     }
 
-    pub(crate) fn next_frame(
+    pub(in crate::conn) fn next_frame(
         &mut self,
         max: numbers::Limit,
+        source: &mut impl Iterator<Item = C>,
     ) -> Result<Option<layout::Header>, conn::Error> {
-        loop {
-            let Some(source) = self.read()? else {
-                return Ok(None);
-            };
-            let header = match layout::Header::assemble(source) {
-                Ok(header) => header,
-                Err(layout::Unknown { length, actual }) => {
-                    let total = frame_len(actual, length, max)?;
-                    let Ok(prefix) = queue::Drain::try_new(&mut self.bytes, total) else {
-                        return Ok(None);
-                    };
-                    prefix.commit();
-                    continue;
-                }
-            };
-            let total = frame_len(header.kind as u8, header.length, max)?;
-            return Ok((self.bytes.len() >= total).then_some(header));
+        while self.fill(frame::HEADER_LEN, source)? {
+            let wire =
+                queue::Array::try_new(&self.bytes.cursor(), 0).map_err(conn::Error::Input)?;
+            let (header, actual, length) =
+                match layout::Header::read(wire.read(&mut MaybeUninit::uninit())) {
+                    Ok(header) => (Some(header), header.kind as u8, header.length),
+                    Err(layout::Unknown { length, actual }) if self.is_ready() => {
+                        (None, actual, length)
+                    }
+                    Err(error) => {
+                        return Err(conn::Error::ParseError(numbers::ParseError::BadType(
+                            error.actual,
+                        )));
+                    }
+                };
+            let total = frame_len(actual, length, max)?;
+            if !self.fill(total, source)? {
+                break;
+            }
+            if header.is_some() {
+                return Ok(header);
+            }
+            self.consume(total)?;
         }
-    }
-
-    fn read<const N: usize>(&self) -> Result<Option<queue::Array<'_, C, N>>, conn::Error> {
-        match queue::Array::try_new(&self.bytes.cursor(), 0) {
-            Ok(source) => Ok(Some(source)),
-            Err(bounds) if bounds.ceiling < bounds.amount => Ok(None),
-            Err(bounds) => Err(conn::Error::Input(bounds)),
-        }
-    }
-
-    fn header(&self) -> Result<Option<layout::Header>, conn::Error> {
-        let Some(source) = self.read()? else {
-            return Ok(None);
-        };
-        layout::Header::assemble(source)
-            .map(Some)
-            .map_err(|error| conn::Error::ParseError(numbers::ParseError::BadType(error.actual)))
+        Ok(None)
     }
 }
 
 impl<'d> FrameInput<'d, storage::Shared<resident::State<'d>>> {
     pub(crate) fn borrowed<'a, R: hold::raw::Retain<'d>>(
         &'a self,
-        source: &'a buffer::View<'a, R>,
+        source: buffer::View<'a, R>,
         budget: &'a resident::Budget<'d, R::Payer>,
-        bytes: &'a [u8],
         consumed: &'a mut usize,
     ) -> payloads::Borrowed<'a, 'd, R> {
         payloads::Borrowed {
             source,
             budget,
-            bytes,
-            offset: *consumed,
             consumed,
             payloads: &self.payloads,
         }

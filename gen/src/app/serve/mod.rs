@@ -1,3 +1,4 @@
+use self::{bounds::Schema, handle::decode};
 use crate::{
     app::{inputs, route::Method, spec},
     runtime::{H1, paths::Paths},
@@ -30,26 +31,25 @@ pub(in crate::app::serve) struct TaskSpec {
 
 pub(in crate::app::serve) struct RouteSpec<'a, M> {
     pub(in crate::app::serve) entry: &'a spec::Entry,
-    pub(in crate::app::serve) kind: spec::Kind,
     pub(in crate::app::serve) mode: M,
     prepared: syn::Ident,
     schema: proc_macro2::TokenStream,
+    bound: proc_macro2::TokenStream,
 }
 
 impl<'a, M> RouteSpec<'a, M> {
     fn new(
         index: usize,
         entry: &'a spec::Entry,
-        kind: spec::Kind,
         mode: M,
-        schema: proc_macro2::TokenStream,
+        (schema, bound): (proc_macro2::TokenStream, proc_macro2::TokenStream),
     ) -> Self {
         Self {
             entry,
-            kind,
             mode,
             prepared: quote::format_ident!("R{index:04}"),
             schema,
+            bound,
         }
     }
 }
@@ -84,7 +84,9 @@ pub(in crate::app::serve) struct Fiber<'a> {
 }
 
 pub(in crate::app::serve) struct Execution<'a, 'spec> {
-    tasks: Vec<Task<'a, 'spec>>,
+    queued: Vec<Task<'a, 'spec>>,
+    storage: proc_macro2::TokenStream,
+    ctors: proc_macro2::TokenStream,
     fibers: Vec<(Task<'a, 'spec>, &'a Fiber<'spec>)>,
     slab_bounds: Vec<proc_macro2::TokenStream>,
 }
@@ -92,13 +94,21 @@ pub(in crate::app::serve) struct Execution<'a, 'spec> {
 impl<'a, 'spec> Execution<'a, 'spec> {
     fn new(paths: &Paths, plan: &'a ProtocolPlan<'spec>) -> Self {
         let spec = plan.spec;
-        let l_env = spec.state_generics.lifetime("env");
+        let l_env = &plan.env;
         let ns_fiber = &paths.fiber;
-        let mut tasks = Vec::new();
+        let mut queued = Vec::new();
+        let clauses = &spec.state_generics.predicates;
+        let mut storage = quote::quote!(#(#clauses,)*);
+        let mut ctors = storage.clone();
         let mut fibers = Vec::new();
         let mut slabs = Vec::new();
         for route in &plan.entries {
             let task = match &route.mode {
+                Mode::Sync => continue,
+                Mode::Duplex { .. } => {
+                    ctors.extend([route.bound.clone()]);
+                    continue;
+                }
                 Mode::Fiber { task: spec, fiber } => {
                     let task = Task::new(route, spec);
                     let future = &fiber.future;
@@ -115,27 +125,24 @@ impl<'a, 'spec> Execution<'a, 'spec> {
                     task
                 }
                 Mode::Stream { task: spec } => Task::new(route, spec),
-                Mode::Sync | Mode::Duplex { .. } => continue,
             };
-            tasks.push(task);
+            ctors.extend([route.bound.clone()]);
+            storage.extend([route.bound.clone()]);
+            if matches!(route.mode, Mode::Fiber { .. }) || route.entry.method != Method::Head {
+                queued.push(task);
+            }
         }
         Self {
-            tasks,
+            queued,
+            storage,
+            ctors,
             fibers,
             slab_bounds: slabs,
         }
     }
 
-    pub(in crate::app::serve) fn tasks(&self) -> &[Task<'a, 'spec>] {
-        &self.tasks
-    }
-
     pub(in crate::app::serve) fn fibers(&self) -> &[(Task<'a, 'spec>, &'a Fiber<'spec>)] {
         &self.fibers
-    }
-
-    pub(in crate::app::serve) fn queued(&self) -> impl Iterator<Item = Task<'a, 'spec>> + Clone {
-        self.tasks.iter().copied().filter(|task| task.is_queued())
     }
 
     pub(in crate::app::serve) fn outputs(
@@ -165,10 +172,18 @@ pub(in crate::app) mod handle;
 
 pub(in crate::app::serve) struct ProtocolPlan<'spec> {
     pub(in crate::app::serve) spec: &'spec spec::Spec,
-    schema: bounds::Schema,
+    schema: Schema,
+    env: syn::Lifetime,
     pub(in crate::app::serve) entries: Vec<RouteSpec<'spec, Mode<'spec>>>,
     pub(in crate::app::serve) duplex: duplex::Plan<'spec>,
     quotas: Vec<&'spec syn::Expr>,
+    tasks: Tasks,
+    egress: proc_macro2::TokenStream,
+}
+
+struct Tasks {
+    bodies: bool,
+    streams: bool,
 }
 
 impl<'spec> ProtocolPlan<'spec> {
@@ -176,6 +191,8 @@ impl<'spec> ProtocolPlan<'spec> {
         let mut duplex = duplex::Plan::new(spec);
         let mut quotas = Vec::new();
         let mut task = 0;
+        let mut bodies = false;
+        let mut streams = false;
         let mut producer = 0;
         let mut register = |capacity: Option<&'spec syn::Expr>| {
             let slot = task;
@@ -193,48 +210,46 @@ impl<'spec> ProtocolPlan<'spec> {
             .iter()
             .enumerate()
             .map(|(index, entry)| {
-                let (kind, mode) = match &entry.mode {
-                    spec::Mode::Sync => (spec::Kind::Sync, Mode::Sync),
+                let mode = match &entry.mode {
+                    spec::Mode::Sync => Mode::Sync,
                     spec::Mode::Fiber {
                         capacity,
                         body,
                         stream,
                     } => {
+                        streams |= *stream;
+                        bodies |= *stream && entry.method != Method::Head;
                         let pslot = producer;
                         producer += 1;
-                        (
-                            spec::Kind::Fiber,
-                            Mode::Fiber {
-                                task: register(capacity.as_ref()),
-                                fiber: Fiber {
-                                    stream: *stream,
-                                    body,
-                                    slot: pslot,
-                                    future: spec.state_generics.ident(&format!("__F{pslot:04}")),
-                                    maker: spec.state_generics.ident(&format!("__MK{pslot:04}")),
-                                },
+                        let [future, maker] = spec
+                            .state_generics
+                            .idents([&format!("__F{pslot:04}"), &format!("__MK{pslot:04}")]);
+                        Mode::Fiber {
+                            task: register(capacity.as_ref()),
+                            fiber: Fiber {
+                                stream: *stream,
+                                body,
+                                slot: pslot,
+                                future,
+                                maker,
                             },
-                        )
+                        }
                     }
-                    spec::Mode::Stream { capacity } => (
-                        spec::Kind::Stream,
-                        Mode::Stream {
-                            task: register(if entry.method == Method::Head {
-                                None
-                            } else {
-                                capacity.as_ref()
-                            }),
-                        },
-                    ),
-                    spec::Mode::Duplex { .. } => {
-                        let family = duplex.register(entry);
-                        (spec::Kind::Duplex, Mode::Duplex { family })
-                    }
+                    spec::Mode::Stream { capacity } => Mode::Stream {
+                        task: register(if entry.method == Method::Head {
+                            None
+                        } else {
+                            bodies = true;
+                            capacity.as_ref()
+                        }),
+                    },
+                    spec::Mode::Duplex { .. } => Mode::Duplex {
+                        family: duplex.register(entry),
+                    },
                 };
                 RouteSpec::new(
                     index,
                     entry,
-                    kind,
                     mode,
                     entry.schema(paths, spec.state.ty(), &env),
                 )
@@ -242,7 +257,10 @@ impl<'spec> ProtocolPlan<'spec> {
             .collect::<Vec<_>>();
         Self {
             spec,
-            schema: bounds::Schema::new(paths, spec, &entries),
+            tasks: Tasks { bodies, streams },
+            egress: decode::egress(paths, spec, &entries),
+            schema: Schema::new(paths, spec, &entries),
+            env,
             entries,
             duplex,
             quotas,

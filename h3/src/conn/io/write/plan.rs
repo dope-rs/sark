@@ -7,7 +7,6 @@ use sark_core::manifold::stream::Boundary;
 
 use crate::{
     conn::{io::write, output},
-    frame::Prefix,
     stream,
 };
 
@@ -41,10 +40,7 @@ impl<'d, T: output::Payload<'d>> Plan<T> {
             const { assert!(inline::CAPACITY < 64) }
             let mut frame = inline::Bytes::from([0, body.len() as u8]);
             if frame.write_slice(body.as_ref()).is_ok() {
-                return output::Content::Wire {
-                    prefix: Prefix::Inline(frame),
-                    payload: None,
-                };
+                return (&frame).into();
             }
         }
         output::Content::Data {

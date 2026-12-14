@@ -1,10 +1,11 @@
+use crate::server::response::opening::Opening;
 use crate::{
     conn::{Error, event},
     frame::numbers::ErrorCode,
     server::{
         ParsedHead, RequestHead, Vacant,
         lane::Plan,
-        task::{Buffered, Connection, input::reject, run, works::ADMISSION_LANE},
+        task::{Buffered, Connection, Phase, input::reject, run, works::ADMISSION_LANE},
     },
 };
 use o3::depot::{array::Index, map::keyed::exact::Refusal};
@@ -17,7 +18,7 @@ use sark_core::{
         guard::{Guard, Head},
     },
 };
-use std::{convert::Infallible, ops::ControlFlow};
+use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 
 type Checked<T> = Result<T, ControlFlow<ErrorCode>>;
 type Decision<T, Q> =
@@ -58,7 +59,8 @@ where
             ControlFlow::Continue(()) => break 'checked,
             ControlFlow::Break(reply) => reply,
         };
-        let response = reject::emit::<_, _, X>(reply, row, carrier, turn);
+        let mut place = MaybeUninit::uninit();
+        let response = reject::emit::<_, _, X>(reply, row, carrier, turn, &mut place);
         drop(head);
         return Err(reject::denied(response, body, turn));
     }
@@ -88,7 +90,7 @@ where
     Ok((row, head))
 }
 
-pub(in crate::server::task) fn select<'row, 'd, I, Q, C, G, S, O, X>(
+pub(in crate::server::task) fn select<'row, 'd, I, Q, C, G, S, O, X, const CASE: usize>(
     row: Result<Vacant<'row, I>, Refusal<crate::Key>>,
     (native, turn): (
         &mut Connection<'d, X::Fields>,
@@ -96,11 +98,7 @@ pub(in crate::server::task) fn select<'row, 'd, I, Q, C, G, S, O, X>(
     ),
     head: ParsedHead<Q>,
     start: admit::Start,
-    (method, open, end): (
-        &Method,
-        impl FnOnce(credit::Loan<Buffered<'d, ParsedHead<Q>, C>, O>) -> I,
-        impl FnOnce(credit::Loan<Buffered<'d, ParsedHead<Q>, C, admit::Buffered>, O>) -> I,
-    ),
+    method: &Method,
     ledger: &credit::Ledger<'_, O>,
     app: &S,
 ) -> Decision<Vacant<'row, I>, Q>
@@ -109,6 +107,8 @@ where
     Q: Schema,
     Q::Head: request::Read<Q>,
     C: flow::Buffer<'d>,
+    I: Opening<CASE, credit::Loan<Buffered<'d, ParsedHead<Q>, C>, O>>
+        + Phase<CASE, credit::Loan<Buffered<'d, ParsedHead<Q>, C, admit::Buffered>, O>>,
     G: Guard<S>,
     O: credit::Origin,
     X: Plan<'d, Evidence = event::Retirement>,
@@ -124,8 +124,10 @@ where
         Err(failure) => return ControlFlow::Break(Err(Error::Incoming(failure))),
     };
     let value = match start {
-        admit::Start::Open(track) => open(ledger.start::<C, _, _>(track).product((), head)),
-        admit::Start::Finished(empty) => end(ledger.empty::<C, _, _>(empty).product((), head)),
+        admit::Start::Open(track) => I::from_open(ledger.start::<C, _, _>(track).product((), head)),
+        admit::Start::Finished(empty) => {
+            I::from_end(ledger.empty::<C, _, _>(empty).product((), head))
+        }
     };
     row.insert(value)
         .move_to_back(Index::at::<ADMISSION_LANE>());

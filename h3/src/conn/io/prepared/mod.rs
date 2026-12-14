@@ -1,11 +1,12 @@
 mod section;
 
-use dope_quic::stream::release;
+use dope_quic::stream::{Charge, release, send};
 use o3::{
     buffer::hold::evidence,
     depot::{capacity, queue::ring},
+    mem::slot,
 };
-use sark_core::{manifold::stream::Boundary, route::fault};
+use sark_core::{http::payload::response::dispatch::chunk::Chunk, manifold::stream::Boundary};
 
 pub(in crate::conn) use section::Section;
 
@@ -13,10 +14,12 @@ use crate::{
     conn::{
         self, Refusal,
         io::{
-            replies,
-            write::{self, Batch, Entry, Stage as _, budget},
+            Heads,
+            replies::{self, Pending},
+            sealed,
+            write::{self, Entry, Stage as _, budget, plan::Plan},
         },
-        output::{Overflow, WriteCharge},
+        output::{Content, Overflow, WriteCharge},
     },
     frame,
     qpack::encoder,
@@ -24,11 +27,11 @@ use crate::{
 };
 
 pub struct Prepared<'a, 'd> {
-    pub(in crate::conn::io) fields: Section<'a, 'd>,
+    fields: Section<'a, 'd>,
     queues: &'a mut write::Queues<'d>,
     qpack: Option<stream::Target>,
-    pub(super) pending: &'a mut Option<ring::Fifo<(frame::Prefix, u64)>>,
-    pub(super) capacity: capacity::Count,
+    pending: &'a mut Option<ring::Fifo<(frame::Prefix, u64)>>,
+    capacity: capacity::Count,
 }
 
 impl<'a, 'd> Prepared<'a, 'd> {
@@ -56,7 +59,7 @@ impl<'a, 'd> Prepared<'a, 'd> {
         let qpack = match self.encode_qpack() {
             Ok(qpack) => qpack,
             Err(error) => {
-                self.discard();
+                self.fields.discard();
                 return Err(Refusal::Fatal(error));
             }
         };
@@ -65,7 +68,7 @@ impl<'a, 'd> Prepared<'a, 'd> {
             Some(body) => head.try_add(body.plan.charge()),
             None => Ok(head),
         };
-        let trailing = body.map(|body| Entry::new(body.plan.into_content(), boundary));
+        let trailing = body.map(|body| Entry::new(body.into(), boundary));
         if let Some(entry) = trailing.as_ref()
             && regular.is_err()
             && let Err(error) = self
@@ -74,7 +77,7 @@ impl<'a, 'd> Prepared<'a, 'd> {
                 .retained()
                 .try_add(entry.content.retained())
         {
-            self.discard();
+            self.fields.discard();
             return Err(Refusal::Fatal(conn::Error::Retention(error)));
         }
         let qpack = qpack.map(|(target, prefix)| (target, Entry::single(prefix, Boundary::More)));
@@ -84,24 +87,22 @@ impl<'a, 'd> Prepared<'a, 'd> {
             content,
             qpack: commit,
         } = fields;
-        let fields = Entry::new(
-            content,
-            if trailing.is_some() {
-                Boundary::More
-            } else {
-                boundary
-            },
-        );
+        let fields = Entry::head(content, trailing.as_ref(), boundary);
         let first = (target, fields);
         let written = match (qpack, trailing) {
-            (None, None) => Batch::regular([first], regular).publish::<M>(queues),
-            (Some(qpack), None) => Batch::critical([qpack, first], regular).publish::<M>(queues),
+            (None, None) => Self::publish::<M, 1, 0, false>(queues, [first], [[]], regular),
             (None, Some(body)) => {
-                Batch::regular([first, (target, body)], regular).publish::<M>(queues)
+                Self::publish::<M, 1, 1, false>(queues, [first], [[body]], regular)
             }
-            (Some(qpack), Some(body)) => {
-                Batch::critical([qpack, first, (target, body)], regular).publish::<M>(queues)
+            (Some(qpack), None) => {
+                Self::publish::<M, 2, 0, true>(queues, [qpack, first], [[], []], regular)
             }
+            (Some(qpack), Some(body)) => Self::publish::<M, 3, 0, true>(
+                queues,
+                [qpack, first, (target, body)],
+                [[], [], []],
+                regular,
+            ),
         };
         match written {
             Ok(retained) => {
@@ -115,8 +116,22 @@ impl<'a, 'd> Prepared<'a, 'd> {
         }
     }
 
-    pub(crate) fn discard(self) {
-        self.fields.discard();
+    fn publish<M: release::Mode, const K: usize, const R: usize, const CRITICAL: bool>(
+        queues: &mut write::Queues<'d>,
+        heads: Heads<Entry<'d>, K>,
+        tails: [[Entry<'d>; R]; K],
+        regular: Result<WriteCharge, Overflow>,
+    ) -> Result<M::Projection, Refusal> {
+        let critical = if CRITICAL {
+            heads[0].1.charge()
+        } else {
+            WriteCharge::default()
+        };
+        sealed::append::<M, _, _, K, R, CRITICAL>(queues, heads, tails, regular, critical, ())
+            .map_err(|rejected| {
+                let Ok(error) = rejected.discard();
+                error
+            })
     }
 
     fn encode_qpack(&self) -> Result<Option<(stream::Target, frame::Prefix)>, conn::Error> {
@@ -129,7 +144,7 @@ impl<'a, 'd> Prepared<'a, 'd> {
         Ok(Some((target, prefix)))
     }
 
-    pub(in crate::conn::io) fn stage<const FALLBACK: bool>(
+    fn stage<const FALLBACK: bool>(
         &self,
         body: Option<WriteCharge>,
     ) -> Result<(WriteCharge, bool), conn::Error> {
@@ -138,46 +153,33 @@ impl<'a, 'd> Prepared<'a, 'd> {
             Some(body) => match head
                 .try_add(body)
                 .map_err(Overflow::regular)
-                .and_then(|charge| self.regular(charge, 2))
+                .and_then(|charge| self.queues.regular(charge, 2))
             {
                 Ok(charge) => Ok((charge, true)),
-                Err(_) if FALLBACK => Ok((self.regular(head, 1)?, false)),
+                Err(_) if FALLBACK => Ok((self.queues.regular(head, 1)?, false)),
                 Err(error) => Err(error),
             },
-            None => Ok((self.regular(head, 1)?, false)),
+            None => Ok((self.queues.regular(head, 1)?, false)),
         }
     }
 
-    fn regular(&self, charge: WriteCharge, count: usize) -> Result<WriteCharge, conn::Error> {
-        if count > self.queues.regular_write_limit {
-            return Err(conn::Error::QueueRegular(fault::Full {
-                used: 0,
-                added: count,
-                limit: self.queues.regular_write_limit,
-            }));
-        }
-        self.queues
-            .write_budget
-            .check(charge, budget::WriteClass::Regular)?;
-        Ok(charge)
-    }
-
-    pub(in crate::conn::io) fn stage_qpack(&mut self) -> Result<(), conn::Error> {
+    fn stage_qpack(&mut self) -> Result<(), conn::Error> {
         let Some((target, prefix)) = self.encode_qpack()? else {
             return Ok(());
         };
         let (prefix, critical) = if self.pending.as_ref().is_none_or(ring::Fifo::is_empty) {
-            let batch = Batch::control(target, prefix);
-            let critical = batch.debit();
-            let rejected = match self.queues.try_write::<evidence::Off, _, 1, true>(batch) {
+            let rejected = match self
+                .queues
+                .try_write::<evidence::Off, _, true>(target, prefix)
+            {
                 Ok([]) => return Ok(()),
                 Err(rejected) => rejected,
             };
-            let ([(_, owner)], error) = rejected.into_parts();
+            let (owner, error) = rejected.into_parts();
             if let Refusal::Fatal(error) = error {
                 return Err(error);
             }
-            (owner, critical)
+            owner
         } else {
             let critical = prefix.charge();
             (prefix, critical)
@@ -197,5 +199,84 @@ impl<'a, 'd> Prepared<'a, 'd> {
             .map_err(conn::Error::QueueEncoder)?
             .push_back((prefix, self.fields.qpack.base()));
         Ok(())
+    }
+
+    pub(crate) fn defer<'s, I>(
+        draft: slot::Occupied<'_, Self>,
+        output: slot::Vacant<'s, Pending<'d, I>>,
+        initial: I,
+        body: Option<impl replies::Frame<'d>>,
+        boundary: Boundary,
+    ) -> Result<slot::Occupied<'s, Pending<'d, I>>, conn::Error> {
+        let (charge, body) = match body.map(replies::Frame::admit).transpose() {
+            Ok(body) => body.unzip(),
+            Err(error) => {
+                draft.into_inner().fields.discard();
+                return Err(conn::Error::Reply(error));
+            }
+        };
+        let (draft, charge, _) = Self::admit::<false>(draft, charge)?;
+        Ok(Self::store(draft, output, initial, charge, body, boundary))
+    }
+
+    pub(crate) fn resident<'s, I>(
+        draft: slot::Occupied<'_, Self>,
+        output: slot::Vacant<'s, Pending<'d, I>>,
+        [full, stream]: [I; 2],
+        plan: Plan<Chunk<'d>>,
+        limit: &send::Limit,
+    ) -> Result<(slot::Occupied<'s, Pending<'d, I>>, Option<Chunk<'d>>), conn::Error> {
+        let charge = plan.charge();
+        let fits = limit.fits(Charge {
+            wire_bytes: charge.wire_bytes,
+            resident_bytes: charge.resident_bytes,
+            segments: 2,
+        });
+        let (draft, charge, trailing) = Self::admit::<true>(draft, fits.then_some(charge))?;
+        let (initial, body, boundary, source) = if trailing {
+            (full, Some(plan.into_content()), Boundary::End, None)
+        } else {
+            (stream, None, Boundary::More, Some(plan.into_payload()))
+        };
+        Ok((
+            Self::store(draft, output, initial, charge, body, boundary),
+            source,
+        ))
+    }
+
+    fn admit<'p, const FALLBACK: bool>(
+        mut draft: slot::Occupied<'p, Self>,
+        body: Option<WriteCharge>,
+    ) -> Result<(slot::Occupied<'p, Self>, WriteCharge, bool), conn::Error> {
+        match draft.stage::<FALLBACK>(body).and_then(|pair| {
+            draft.get_mut().stage_qpack()?;
+            Ok(pair)
+        }) {
+            Ok((charge, tail)) => Ok((draft, charge, tail)),
+            Err(error) => {
+                draft.into_inner().fields.discard();
+                Err(error)
+            }
+        }
+    }
+
+    fn store<'s, I>(
+        draft: slot::Occupied<'_, Self>,
+        output: slot::Vacant<'s, Pending<'d, I>>,
+        initial: I,
+        charge: WriteCharge,
+        body: Option<impl Into<Content<'d>>>,
+        boundary: Boundary,
+    ) -> slot::Occupied<'s, Pending<'d, I>> {
+        let fields = draft.into_inner().fields;
+        let trailing = body.map(|body| Entry::new(body.into(), boundary));
+        output.insert(Pending::new(
+            initial,
+            fields.content,
+            trailing,
+            boundary,
+            charge,
+            fields.qpack.apply::<false>().1,
+        ))
     }
 }

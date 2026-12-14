@@ -49,7 +49,7 @@ struct Counts {
     server: usize,
 }
 
-type Rows = pool::Sided<Queued<Row, record::Mark>, Counts>;
+type Rows = Queued<Row, record::Mark, Counts>;
 
 type Seat = Option<spool::Tie<stream::Nonzero>>;
 
@@ -105,7 +105,7 @@ impl<R: Initial> Store<R> {
         };
         Ok(Self {
             table: spool::Spool::new(
-                pool::Sided::try_new(plan, side)?,
+                Rows::try_new(plan, side)?,
                 Cells::try_fixed()?,
                 inline::Table::try_new(plan)?,
             ),
@@ -188,7 +188,7 @@ impl Store<Response> {
         let id = proof.get();
         let full = conn::Admission::Full {
             stream: id,
-            used: self.table.pool().pool.len(),
+            used: self.table.pool().len(),
             limit: self.table.pool().limit(),
         };
         let free = match self.table.entry(proof) {

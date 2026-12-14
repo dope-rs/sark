@@ -1,16 +1,11 @@
 use std::{borrow::Borrow, convert::Infallible, num::NonZero, ops::Deref};
 
 use crate::http::{
-    field::scan::{self, Bytes, Match},
-    h1::{
-        head::line::{
-            Capture, Columns, Cursor, Data, Parts, Progress, Summary, Version, cursor::known,
-            error, scan_target,
-        },
-        target,
+    h1::head::line::{
+        self, Capture, Columns, Cursor, Data, Parsed, Parts, Progress, Summary, error,
     },
+    h1::target,
     method::Known,
-    uri::path,
 };
 use crate::request::{query::Entries, span};
 use o3::buffer::{self, bytes::window::Snapshot, storage, write::Sink};
@@ -38,93 +33,24 @@ impl<S: buffer::raw::Source> Request<S> {
         methods: u8,
         capture: Option<&mut C>,
     ) -> Result<Option<Self>, error::Request> {
-        let bytes = source.as_ref();
-        let (method, target, first) = match known(bytes) {
-            Some((method, target, first)) => (Some(method), target, span::Start::from(first)),
-            None => {
-                let Some(start) = method_end(bytes)? else {
-                    return Ok(None);
-                };
-                let target = bytes.get(start..).ok_or(error::Request::Syntax)?;
-                let first = span::Start::checked(start)
-                    .map_err(target::Error::Layout)
-                    .map_err(error::Request::Target)?;
-                (None, target, first)
-            }
+        let Some(prefix) = line::Prefix::parse(source)? else {
+            return Ok(None);
         };
-        let matched = method.filter(|method| methods & method.bit() != 0);
-        let start = first.offset() as usize;
-        let (end, mark, route, rest) = match target.strip_prefix(b"/") {
-            Some(path) if method != Some(Known::Connect) => {
-                let rest = scan::after::<{ scan::PATH }>(path);
-                if let [b' ', ..] = rest {
-                    let scanned = path.len() - rest.len();
-                    let Ok(end) = u32::try_from(start + 1 + scanned) else {
-                        let bounds = span::Error::Bounds {
-                            start,
-                            len: scanned + 1,
-                        };
-                        let cause = target::Error::Span(target::Operation::Path, bounds);
-                        return Err(error::Request::Target(cause));
-                    };
-                    (end, None, None, rest)
-                } else {
-                    let (scan, rest) =
-                        scan_target::<true, _>(target, rest, start, matched.zip(capture))
-                            .map_err(path_error)?;
-                    if rest.is_empty() {
-                        return Ok(None);
-                    }
-                    let (end, mark) =
-                        target::Target::origin(scan, start).map_err(error::Request::Target)?;
-                    (end, mark, None, rest)
-                }
-            }
-            _ => {
-                let Some(end) = Match::find2(b' ', b'\r', target) else {
-                    return Ok(None);
-                };
-                if end.byte() == b'\r' {
-                    return Err(error::Request::Target(target::Error::InvalidTarget));
-                }
-                let len = end.start();
-                let plan = target::Target::at(method, end.prefix(), start, matched.zip(capture))
-                    .map_err(error::Request::Target)?;
-                let whole = span::Span::checked(start, len).map_err(error::Request::Span)?;
-                let mark = match plan.query_span() {
-                    Some(query) => {
-                        Some(NonZero::new(query.start() as u32).ok_or(error::Request::Syntax)?)
-                    }
-                    None => None,
-                };
-                (whole.end() as u32, mark, Some(plan.route()), end.tail())
-            }
-        };
-        let Some(suffix) = rest.first_chunk() else {
-            return match rest {
-                [_, text @ .., _] if text.contains(&b'\r') => Err(error::Request::Syntax),
-                _ => Ok(None),
-            };
-        };
-        let version = version(suffix).ok_or(error::Request::Syntax)?;
-        let parts = Parts {
-            route,
-            version,
-            matched,
-        };
-        bind(source, first, end, mark, parts).map(Some)
+        prefix.try_route(methods, capture)
     }
 }
 
 pub(super) fn bind<S: buffer::raw::Source>(
     source: S,
     first: span::Start,
-    end: u32,
-    mark: Option<NonZero<u32>>,
-    parts: Parts,
-) -> Result<Request<S>, error::Request> {
+    line: Option<Parsed>,
+) -> Result<Option<Request<S>>, error::Request> {
+    let Some((end, mark, parts)) = line else {
+        return Ok(None);
+    };
     storage::Line::try_new(source, first.0, end, mark, parts)
         .map(Request)
+        .map(Some)
         .map_err(|rejected| {
             let range = rejected.discard();
             let (start, end) = (range.start(), range.end());
@@ -133,28 +59,6 @@ pub(super) fn bind<S: buffer::raw::Source>(
                 None => span::Error::Order { start, end },
             })
         })
-}
-
-fn method_end(bytes: &[u8]) -> Result<Option<usize>, error::Request> {
-    let (name, tail) = Bytes::new(bytes).token();
-    match tail {
-        [b' ', ..] if !name.is_empty() => Ok(Some(name.len() + 1)),
-        [] => Ok(None),
-        _ => Err(error::Request::Syntax),
-    }
-}
-
-fn path_error(cause: path::Error) -> error::Request {
-    error::Request::Target(target::Error::Path(cause))
-}
-
-pub(super) fn version(suffix: &[u8; 11]) -> Option<Version> {
-    let [_, version @ .., cr, lf] = suffix;
-    if u16::from_ne_bytes([*cr, *lf]) == u16::from_ne_bytes(*b"\r\n") {
-        Version::parse(version)
-    } else {
-        None
-    }
 }
 
 impl<'a> Request<&'a [u8]> {

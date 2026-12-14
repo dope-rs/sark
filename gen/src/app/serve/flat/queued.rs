@@ -51,7 +51,7 @@ pub(in crate::app::serve) fn build(
     let mut params = Vec::new();
     let mut args = Vec::new();
     let mut cases = Vec::new();
-    for task in exec.queued() {
+    for &task in &exec.queued {
         if let serve::Mode::Fiber { fiber, .. } = &task.route.mode {
             let actual = &fiber.future;
             params.push(task.phase("F"));

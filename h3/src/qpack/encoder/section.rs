@@ -4,6 +4,7 @@ use o3::{alloc, depot::heap::packed};
 use sark_core::http::{
     field::{
         self, Origin,
+        date::Stamp,
         metadata::{
             block::{Connect, encode::Lines},
             map::record::{Entry, Span},
@@ -118,6 +119,32 @@ impl<C> Peer<C> {
 
     pub(crate) fn into_parts(self) -> (C, Option<Method>) {
         (self.capture, self.method)
+    }
+}
+
+impl Peer<()> {
+    pub(crate) fn indexed<S: field::Source>(
+        mut self,
+        plan: &statics::Indexed,
+        date: bool,
+    ) -> Result<(), encoder::Error> {
+        let bytes = plan.size + usize::from(date) * (ENTRY_OVERHEAD + b"date".len() + Stamp::LEN);
+        if self.has_room(bytes) {
+            return Ok(());
+        }
+        let Some((status, fields)) = S::RESPONSE else {
+            unreachable!("response")
+        };
+        let status = status.as_record();
+        self.check::<false, false>(status.name, status.value.len())?;
+        for entry in fields.entries() {
+            let field = entry.as_record();
+            self.check::<false, false>(field.name, field.value.len())?;
+        }
+        if date {
+            self.check::<false, false>(b"date", Stamp::LEN)?;
+        }
+        Ok(())
     }
 }
 

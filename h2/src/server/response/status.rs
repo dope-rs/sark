@@ -9,8 +9,8 @@ use crate::{
 };
 use sark_core::{
     http::{
-        field::{self, date},
-        payload::response::status::Code,
+        field::date::{self, Value as _},
+        payload::response::status::{Code, Source as _},
     },
     life::{self, exchange},
     manifold::{
@@ -19,7 +19,7 @@ use sark_core::{
         stream::Boundary,
     },
 };
-use std::{convert::Infallible, ops::ControlFlow, time::Instant};
+use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, time::Instant};
 
 pub(in crate::server) fn install<'d, I, C: Copy, M, const N: usize, const TASK: bool>(
     root: Vacant<'_, I, N>,
@@ -86,10 +86,7 @@ where
             return ControlTurn::idle();
         }
     };
-    let fields = date::Dated::new(
-        field::Response::new(code, ()),
-        <date::Stamp as date::Value>::at(clock.0, clock.1),
-    );
+    let (_, fields) = Code::fields(code, (), date::Stamp::at(clock.0, clock.1));
     let prepared = match writer.prepare::<true, _>(fields, Boundary::End) {
         Ok(prepared) => prepared,
         Err((writer, error)) => {
@@ -108,7 +105,8 @@ where
             return ControlTurn::idle();
         }
     };
-    let output = Output::empty(row, life::Outcome::Rejected);
+    let mut place = MaybeUninit::uninit();
+    let output = Output::empty(&mut place, row, life::Outcome::Rejected);
     let (writer, progress) = prepared.commit();
     write::head::<_, E, _, _, _, Infallible, N, _, false, TASK>(
         output,

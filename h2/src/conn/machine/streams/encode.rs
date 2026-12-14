@@ -2,8 +2,9 @@ use core::{borrow::BorrowMut, num::NonZero, ops::ControlFlow};
 use o3::buffer::{
     bytes::window::reserve,
     storage::BuildError,
-    write::{self, Sink as _},
+    write::{self, Commit, Sink as _},
 };
+use o3::depot::array::Len;
 use sark_core::http::{
     field,
     payload::response::{Encoded, encoded::Prepared},
@@ -14,18 +15,18 @@ use crate::{
     block::Initial,
     conn::{
         self,
-        machine::streams::{Admission, Inline, Writer},
-        outputs::{headers, wire},
+        machine::streams::{Admission, Inline, Writer, writer},
+        outputs::headers,
     },
     flow,
     frame::{self, layout, numbers},
+    server::response::{CAPACITY, Pending},
     stream,
 };
 
-type ResultOf<'a, 'd, R> = Admission<Writer<'a, 'd, R>, Writer<'a, 'd, R, true>>;
 type Direct<'a, 'd, R, V> =
     Admission<Writer<'a, 'd, R>, Result<Writer<'a, 'd, R, true>, (Writer<'a, 'd, R>, V)>>;
-pub(crate) fn write<const EXACT: bool>(
+pub(crate) fn write_body<const EXACT: bool>(
     value: impl Prepared,
     mut row: write::raw::Slice<'_, impl BorrowMut<usize>>,
 ) -> Result<usize, conn::Error> {
@@ -55,88 +56,71 @@ fn staged(
     Ok(Inline { amount, boundary })
 }
 
-pub(crate) fn inline<'a, 'd, R: Initial, S: field::Source>(
-    mut writer: Writer<'a, 'd, R>,
-    fields: S,
+pub(super) fn inline(
+    writer: &mut Writer<'_, '_, impl Initial>,
+    fields: &impl field::Source,
     value: impl Prepared,
-    row: write::raw::Slice<'_, &mut usize>,
-) -> ResultOf<'a, 'd, R> {
-    match prepare(&mut writer, fields, value, row) {
-        Ok(()) => Ok(writer.phase()),
-        Err(error) => Err((writer, error)),
-    }
-}
-
-fn prepare<R: Initial, S: field::Source>(
-    writer: &mut Writer<'_, '_, R>,
-    fields: S,
-    value: impl Prepared,
-    mut row: write::raw::Slice<'_, &mut usize>,
+    (pending, limit): (&mut Pending<'_>, Len<CAPACITY>),
+    length: NonZero<u16>,
 ) -> Result<(), conn::Error> {
     let (key, record) = writer.record.parts();
     let peer = writer.peer;
     let egress = &mut *writer.egress;
     let headers = &mut egress.headers;
     let effect = stream::Sending::new(record.state, Boundary::More);
-    let mut early = if effect.is_ok()
-        && headers.can_encode()
-        && let Some(mut tail) = headers::tail::<S>(headers, Some(&mut egress.outbound), peer, 0)
-    {
-        let frames = wire::Frames::new(peer.max_frame_size, key.id(), Boundary::More);
-        Some(headers::inline(headers, &mut tail, &fields, peer, &frames, 0).map(|()| tail))
+    let extent = limit.get();
+    let mut early = if effect.is_ok() {
+        headers::inline(headers, &mut egress.outbound, fields, peer, key, extent)
     } else {
         None
     };
-    let extent = row.remaining();
+    let mut grant = None;
     let mut selected = None;
-    if let (Some(Ok(tail)), Some(length)) = (
-        &mut early,
-        u16::try_from(extent).ok().and_then(NonZero::new),
-    ) && let Some(data) = tail.try_prefixed::<{ frame::HEADER_LEN }>(extent)
+    if let Some(Ok(tail)) = &mut early
+        && let Some(data) = tail.try_prefixed::<{ frame::HEADER_LEN }>(extent)
     {
         let pair = flow::Pair {
             conn: &mut writer.flow.send_window,
             stream: &mut record.send_window,
         };
-        selected = Some(pair.inline(length).map_continue(|credit| (credit, data)));
-    }
-    let dest = match &mut selected {
-        Some(ControlFlow::Continue((_, data))) => data.body(),
-        _ => row.reborrow(),
-    };
-    let written = match write::<true>(value, dest) {
-        Ok(written) => written,
-        Err(error) => {
-            if matches!(early, Some(Ok(_))) {
-                headers.abandon();
-            }
-            return Err(error);
+        match pair.inline(length) {
+            ControlFlow::Continue(amount) => selected = Some((amount, data)),
+            ControlFlow::Break(block) => grant = Some(ControlFlow::Break(block)),
         }
-    };
-    let effect = effect.map_err(|error| conn::Error::Transition(key.id(), error))?;
-    let grant = match selected {
-        Some(ControlFlow::Continue((amount, data))) => {
-            let sent = usize::from(amount.get());
+    }
+    if let Some((amount, mut data)) = selected {
+        let sent = usize::from(amount.get());
+        let result = write_body::<true>(value, data.body()).and_then(|written| {
             let boundary = if written == sent {
                 Boundary::End
             } else {
-                if let Err(error) = row.write_slice(&data.as_ref()[sent..]) {
-                    headers.abandon();
-                    return Err(conn::Error::Build(BuildError::Build(error)));
-                }
+                pending
+                    .spill(limit)
+                    .frame(|mut out| {
+                        out.write_slice(&data.as_ref()[sent..])?;
+                        Commit::commit(out);
+                        Ok(())
+                    })
+                    .map_err(BuildError::Build)
+                    .map_err(conn::Error::Build)?;
                 Boundary::More
             };
-            match staged(data, key, amount, boundary) {
-                Ok(body) => Some(ControlFlow::Continue(body)),
-                Err(error) => {
-                    headers.abandon();
-                    return Err(error);
-                }
+            staged(data, key, amount, boundary)
+        });
+        match result {
+            Ok(body) => grant = Some(ControlFlow::Continue(body)),
+            Err(error) => {
+                headers.abandon();
+                return Err(error);
             }
         }
-        Some(ControlFlow::Break(block)) => Some(ControlFlow::Break(block)),
-        None => None,
-    };
+    } else if let Err(error) = pending.spill(limit).body::<true>(value) {
+        if matches!(early, Some(Ok(_))) {
+            headers.abandon();
+        }
+        return Err(error);
+    }
+    let effect = effect.map_err(|error| conn::Error::Transition(key.id(), error))?;
     let Some(early) = early else {
         return headers::prepare(headers, None, fields, peer, key, effect);
     };
@@ -159,7 +143,7 @@ pub(crate) fn direct<
     value: V,
 ) -> Direct<'a, 'd, R, V> {
     match admit::<EXACT, _, _, _>(&mut writer, fields, limit, value) {
-        Ok(None) => Ok(Ok(writer.phase())),
+        Ok(None) => Ok(Ok(writer::phase(writer))),
         Ok(Some(value)) => Ok(Err((writer, value))),
         Err(error) => Err((writer, error)),
     }
@@ -186,20 +170,19 @@ fn admit<const EXACT: bool, R: Initial, S: field::Source + Copy, V: Prepared>(
     let Ok(effect) = stream::Sending::new(record.state, Boundary::More) else {
         return Ok(Some(value));
     };
-    if credit != limit || !headers.can_encode() || extent > peer.max_frame_size.into_usize() {
+    if credit != limit || extent > peer.max_frame_size.into_usize() {
         return Ok(Some(value));
     }
-    let Some(mut tail) = headers::tail::<S>(headers, Some(&mut egress.outbound), peer, extent)
+    let Some(grant) = headers::inline(headers, &mut egress.outbound, fields, peer, key, extent)
     else {
         return Ok(Some(value));
     };
-    let frames = wire::Frames::new(peer.max_frame_size, key.id(), Boundary::More);
-    headers::inline(headers, &mut tail, fields, peer, &frames, extent)?;
+    let mut tail = grant?;
     let Some(mut data) = tail.try_prefixed::<{ frame::HEADER_LEN }>(extent) else {
         headers.abandon();
         return Err(conn::Error::InactiveStream(key));
     };
-    let written = match write::<EXACT>(value, data.body()) {
+    let written = match write_body::<EXACT>(value, data.body()) {
         Ok(written) => written,
         Err(error) => {
             headers.abandon();

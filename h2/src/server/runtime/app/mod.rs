@@ -6,21 +6,18 @@ use std::{fmt, marker, pin};
 use crate::block::Plan;
 use crate::{
     Key,
-    conn::{Error, config, ingress::PrefacePhase, machine::ops},
+    conn::{Error, config, ingress::PrefacePhase},
     server::{
         self,
         app::{
             self,
             link::{self, Wire as _},
         },
-        runtime::{self, input},
+        runtime,
         task::{Transport, timers},
     },
 };
-use dope::core::{
-    driver,
-    driver::{Seed, route::Identity, schedule::clock},
-};
+use dope::core::driver::{self, Seed, route::Identity};
 use dope::manifold::app::receive::{self, limits::Budget};
 use dope::manifold::network::{
     conn::{
@@ -303,7 +300,7 @@ where
         pending: egress::Pending,
     ) -> bool {
         state.carrier.is_blocked()
-            && (state.carrier.protocol().queued() != 0
+            && (state.carrier.protocol().has_output()
                 || matches!(pending, egress::Pending::Present))
     }
 
@@ -312,15 +309,11 @@ where
         state: &Self::Conn,
         conn: Ref<'_, 'w, 'd, ID, W>,
     ) -> CloseGate {
-        if state.carrier.protocol().queued() == 0 || conn.is_terminal() {
+        if !state.carrier.protocol().has_output() || conn.is_terminal() {
             CloseGate::Immediate
         } else {
             CloseGate::Deferred
         }
-    }
-
-    fn deadline(self: pin::Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn timeout<'e>(
@@ -345,26 +338,8 @@ where
         mut conn: Link<'e, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
     ) -> handler::Drain {
-        let drain = state.begin();
-        let complete =
-            matches!(drain, ops::Drain::Complete) || state.carrier.state().lifecycle().is_closing();
         let this = self.project();
-        if state.carrier.protocol().queued() != 0 || complete {
-            flow::flush::<ID, A, W, P, M, D, _>(
-                &state.app,
-                &mut state.carrier,
-                &mut conn,
-                driver,
-                None,
-                this.mode,
-                this.fault,
-            );
-        }
-        if complete {
-            handler::Drain::Complete
-        } else {
-            handler::Drain::Pending
-        }
+        flow::drain(this.mode, this.fault, state, &mut conn, driver)
     }
 
     fn receive<'s, 'e, I: bytes::TryRetain>(
@@ -377,16 +352,7 @@ where
     where
         'w: 's,
     {
-        let mut source = input::Source::new(chunk);
-        flow::turn::<false, _, _, _, _, _, _, _>(
-            self,
-            state,
-            &mut conn,
-            driver,
-            Some(&mut source),
-            schedule::Egress::Unchanged,
-        );
-        source.settle()
+        flow::ingress(self, state, &mut conn, chunk, 0, driver)
     }
 
     fn released(

@@ -29,7 +29,7 @@ pub mod transfer;
 pub(crate) mod wire;
 use crate::{
     Endpoint, flow,
-    frame::{self, controls, layout, numbers, payload},
+    frame::{self, controls, numbers, payload},
     stream,
 };
 
@@ -238,16 +238,10 @@ impl Outbound<'_> {
         settings: inline::Bytes<42>,
         target: flow::Target,
     ) -> Result<(), consume::Error> {
-        use layout::Header;
-        use numbers::{Flags, Type};
-
-        let header = Header {
-            length: numbers::Length::from_wire(0, 0, settings.len() as u8),
-            kind: Type::Settings,
-            flags: Flags(0),
-            stream_id: stream::Id::CONNECTION,
-        }
-        .wire_bytes();
+        let header = controls::Settings::header(
+            frame::Ack::Required,
+            numbers::Length::from_wire(0, 0, settings.len() as u8),
+        );
         let window = target.increment().map(|step| {
             payload::WindowUpdate {
                 stream_id: stream::Id::CONNECTION,

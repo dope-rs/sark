@@ -9,7 +9,6 @@ use crate::{
         output::{Encoder, Headers, Written, copied, select_gzip},
     },
 };
-use core::borrow::{Borrow, BorrowMut};
 use dope::{
     core::driver::route::Identity,
     manifold::network::{
@@ -17,7 +16,6 @@ use dope::{
         wire::Spec,
     },
 };
-use o3::mem::slot;
 use sark_core::{
     http::{
         field::date::Value as _,
@@ -34,7 +32,7 @@ use sark_core::{
         task::StreamSlot,
     },
     request,
-    route::{self, Project},
+    route::Project,
 };
 
 pub trait Execute<
@@ -53,7 +51,7 @@ pub trait Execute<
     D,
     Zip,
     A,
->: Sized where
+> where
     D: super::Head<'env, 'd, ID, W, L, OP>,
     ID: Identity,
     W: Spec + 'd,
@@ -61,26 +59,24 @@ pub trait Execute<
 {
     type Reply;
 
-    fn execute<const HEAD: bool, O, Source, Value: BorrowMut<Self>>(
+    fn execute<const HEAD: bool, O: request::Source>(
+        &mut self,
         native: Native,
-        source: slot::Occupied<'_, Source>,
-        value: Value,
+        head: &serve::HeadData<D::Schema, O>,
         turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
         life: &mut L,
         message: serve::Message<conn::Id<'d, ID>, ()>,
         inputs: serve::Resources<'env, '_, D::State, Zip, A, 0>,
-    ) -> (Self::Reply, Source::Kept)
-    where
-        O: request::Source,
-        Source: serve::Origin<D::Schema, D::Storage, O>;
+    ) -> Self::Reply;
 
     fn finish<const HEAD: bool, Kept>(
-        reply: (Self::Reply, Kept),
+        reply: Self::Reply,
+        kept: Kept,
         position: session::Prefix<'_, '_, '_>,
         discard: usize,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         message: serve::Message<conn::Id<'d, ID>, ()>,
-    ) -> session::Step<'step, 'turn, 'd>;
+    ) -> session::Step<'turn, 'd, Native>;
 }
 
 impl<
@@ -127,7 +123,6 @@ where
     D: super::Head<'env, 'd, ID, W, L, OP>,
     D::Activity: Activity<Key>,
     D::Route: manifold::Route<D::State, Request = D::Schema>,
-    D::Schema: route::Schema<Head = D::Storage>,
     Zip: compress::Compression,
     A: StreamSlot<
             crate::Counted<
@@ -139,22 +134,18 @@ where
     L::Response: Capture<dispatch::Sync>,
     for<'value> D::Route: Invoke<'d, D::State, &'value mut V>,
 {
-    type Reply = Written<'d, (Key, Member), Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>;
+    type Reply = Written<'d, (Key, Member), session::Native<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>;
 
-    fn execute<const HEAD: bool, O, Source, Value: BorrowMut<V>>(
+    fn execute<const HEAD: bool, O: request::Source>(
+        &mut self,
         native: Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
-        source: slot::Occupied<'_, Source>,
-        mut value: Value,
+        head: &serve::HeadData<D::Schema, O>,
         turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
         life: &mut L,
         message: serve::Message<conn::Id<'d, ID>, ()>,
         inputs: serve::Resources<'env, '_, D::State, &'zip mut Zip, A, 0>,
-    ) -> (Self::Reply, Source::Kept)
-    where
-        O: request::Source,
-        Source: serve::Origin<D::Schema, D::Storage, O>,
-    {
-        let mut native = native;
+    ) -> Self::Reply {
+        let mut native = native.0;
         let exchange = message.exchange;
         let response = message.response;
         let serve::Resources {
@@ -164,50 +155,53 @@ where
             quota: [],
         } = inputs;
         let writer = &mut turn.writer;
-        let outcome =
-            'reply: {
-                let head = Borrow::<serve::HeadData<D::Schema, O>>::borrow(&*source);
-                let body = BorrowMut::<V>::borrow_mut(&mut value);
-                let reply = match <D::Route as Invoke<'d, D::State, &mut V>>::try_invoke::<O>(
-                    head, body, app,
-                ) {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        drop(target);
-                        let cause = <D::Schema as Project<'d, &mut V>>::reject(error);
-                        break 'reply Written::Rejected(native, wire::Failure::Route(cause));
-                    }
-                };
-                let stamp = <D::Output as PolicyOf>::Stamp::load(turn.clock);
-                let date = stamp.value();
-                let coding = response.coding();
-                let gzip = select_gzip::<D::Output, POLLED, _>(coding, gzip);
-                if !POLLED
+        let outcome = 'reply: {
+            let reply = match <D::Route as Invoke<'d, D::State, &mut V>>::try_invoke::<O>(
+                head, self, app,
+            ) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    drop(target);
+                    let cause = <D::Schema as Project<'d, &mut V>>::reject(error);
+                    break 'reply Written::Rejected(native, wire::Failure::Route(cause));
+                }
+            };
+            let date = <D::Output as PolicyOf>::Stamp::project(turn.stamp);
+            let coding = response.coding();
+            let gzip = select_gzip::<D::Output, POLLED, _>(coding, gzip);
+            if !POLLED
                 && coding.allows_plain()
                 && gzip.is_none()
-                && let Some(head) = <<D::Route as Invoke<'d, D::State, &mut V>>::Response<
+                && <<D::Route as Invoke<'d, D::State, &mut V>>::Response<'_> as dispatch::Emit<
                     '_,
-                > as dispatch::Emit<'_, 'd, D::Route>>::DECLARED
-                && let Some(len) =
-                    response.declared::<D::Output, _>(head, date, native.get_mut().header())
+                    'd,
+                    D::Route,
+                >>::DECLARED
+                    .is_some()
             {
-                copied::<false>(&mut writer.capture, len, len, Cause::Inline);
-                drop(reply);
-                drop(target);
-                break 'reply Written::Inline(native);
+                let mut out = native.get_mut().header();
+                if let Some(len) = response.declared::<
+                        D::Output, D::Route, <D::Route as Invoke<'d, D::State, &mut V>>::Response<'_>,
+                    >(date, out.reborrow()) {
+                        copied::<false>(&mut writer.capture, len, len, Cause::Inline);
+                        drop(reply);
+                        drop(target);
+                        let end = out.len();
+                        break 'reply Written::Inline(native, end);
+                    }
             }
-                dispatch::Emit::<'_, 'd, D::Route>::consume(
-                    reply,
-                    Encoder::<_, _, _, _, _, POLLED> {
-                        native: session::Admitted::<_, { session::MINIMUM }>(native),
-                        date: Headers::<D::Output>::new(date, response),
-                        gzip,
-                        id: None,
-                        capture: &mut writer.capture,
-                        stream: target,
-                    },
-                )
-            };
+            dispatch::Emit::<'_, 'd, D::Route>::consume(
+                reply,
+                Encoder::<_, _, _, _, _, POLLED> {
+                    native: session::Admitted::<_, { session::MINIMUM }>(native),
+                    date: Headers::<D::Output>::new(date, response),
+                    gzip,
+                    id: None,
+                    capture: &mut writer.capture,
+                    stream: target,
+                },
+            )
+        };
         if !HEAD
             && !POLLED
             && let Written::Rejected(_, cause) = &outcome
@@ -216,25 +210,24 @@ where
             life.diagnostic(cause);
             writer.output.reason = Some(cause.reason());
         }
-        drop(value);
-        let kept = <Source as serve::Origin<D::Schema, D::Storage, O>>::release(source);
-        (outcome, kept)
+        outcome
     }
 
     fn finish<const HEAD: bool, Kept>(
-        (outcome, kept): (Self::Reply, Kept),
+        outcome: Self::Reply,
+        kept: Kept,
         position: session::Prefix<'_, '_, '_>,
         discard: usize,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         message: serve::Message<conn::Id<'d, ID>, ()>,
-    ) -> session::Step<'step, 'turn, 'd> {
+    ) -> session::Step<'turn, 'd, Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>> {
         let turn = &mut *scope.turn;
         let life = &mut *scope.life;
         let exchange = message.exchange;
         let writer = &mut turn.writer;
-        let ((mut native, done), input, cause) = 'failed: {
+        let (mut native, input, cause) = 'failed: {
             let (slot, rejected) = match (outcome, position) {
-                (Written::Inline(native), Ok(input)) => {
+                (Written::Inline(native, end), Ok(input)) => {
                     let advance = serve::Consumption { input, discard };
                     if POLLED {
                         drop(kept);
@@ -246,10 +239,11 @@ where
                             message.response.connection(),
                         );
                         turn.writer.capture = Default::default();
-                        return native.again();
+                        return session::Step::Continue(session::Next(Ready(native), end));
                     }
                     return response::immediate::<HEAD, 0, ID, W, L, D, _>(
                         native,
+                        end,
                         [],
                         kept,
                         scope,
@@ -260,6 +254,7 @@ where
                 (Written::Fixed(native, body), Ok(input)) => {
                     return response::immediate::<HEAD, 1, ID, W, L, D, _>(
                         native,
+                        writer.checkpoint,
                         [body],
                         kept,
                         scope,
@@ -267,8 +262,8 @@ where
                         serve::Consumption { input, discard },
                     );
                 }
-                (Written::External((native, done)), Ok(input)) => {
-                    return done.finish(response::external::<HEAD, ID, W, L, D, _>(
+                (Written::External(native), Ok(input)) => {
+                    return session::Step::Break(response::external::<HEAD, ID, W, L, D, _>(
                         native,
                         kept,
                         scope,
@@ -281,8 +276,7 @@ where
                     match position {
                         Ok(input) => {
                             drop(kept);
-                            let (native, done) = native.take();
-                            return done.finish(response::stream::<HEAD, ID, W, L, D, _>(
+                            return session::Step::Break(response::stream::<HEAD, ID, W, L, D, _>(
                                 native,
                                 member,
                                 scope,
@@ -292,7 +286,7 @@ where
                         }
                         Err(rejected) => {
                             drop(member);
-                            (native.take(), rejected)
+                            (native, rejected)
                         }
                     }
                 }
@@ -301,13 +295,13 @@ where
                         Ok(input) => input.into_parts().0,
                         Err(rejected) => rejected.into_parts().0,
                     };
-                    break 'failed (native.take(), input, cause);
+                    break 'failed (native, input, cause);
                 }
-                (Written::Inline(native) | Written::Fixed(native, _), Err(rejected)) => {
-                    (native.take(), rejected)
+                (Written::Inline(native, _) | Written::Fixed(native, _), Err(rejected)) => {
+                    (native, rejected)
                 }
-                (Written::External((staged, done)), Err(rejected)) => {
-                    ((write::Staged::clear(staged), done), rejected)
+                (Written::External(staged), Err(rejected)) => {
+                    (write::Staged::clear(staged), rejected)
                 }
             };
             let (input, error) = rejected.into_parts();
@@ -321,7 +315,7 @@ where
             kept,
         );
         writer.rewind(native.get_mut());
-        done.finish(turn.idle(None::<&D::Request>, input, native, life, None))
+        session::Step::Break(turn.idle(None::<&D::Request>, input, native, life, None))
     }
 }
 
@@ -352,7 +346,6 @@ where
         + duplex::Construct<<D::Route as duplex::Route<'env, D::State>>::Session, FAMILY>,
     D::Route: duplex::Route<'env, D::State, Request = D::Schema>,
     <D::Route as duplex::Route<'env, D::State>>::Session: duplex::Session<'d>,
-    D::Schema: route::Schema<Head = D::Storage>,
     for<'value> D::Schema: Project<'d, &'value mut V>,
     <D as duplex::Construct<<D::Route as duplex::Route<'env, D::State>>::Session, FAMILY>>::Output:
         duplex::Session<'d>,
@@ -372,37 +365,30 @@ where
         Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
     );
 
-    fn execute<const HEAD: bool, O, Source, Value: BorrowMut<V>>(
+    fn execute<const HEAD: bool, O: request::Source>(
+        &mut self,
         native: Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
-        source: slot::Occupied<'_, Source>,
-        mut value: Value,
+        head: &serve::HeadData<D::Schema, O>,
         _: &mut session::Turn<'_, 'd, D, ID, W, L>,
         _: &mut L,
         _: serve::Message<conn::Id<'d, ID>, ()>,
         inputs: serve::Resources<'env, '_, D::State, (), (), 0>,
-    ) -> (Self::Reply, Source::Kept)
-    where
-        O: request::Source,
-        Source: serve::Origin<D::Schema, D::Storage, O>,
-    {
+    ) -> Self::Reply {
         let result = <D::Route as duplex::Route<'env, D::State>>::try_open::<O, _, ()>(
-            Borrow::<serve::HeadData<D::Schema, O>>::borrow(&*source),
-            BorrowMut::<V>::borrow_mut(&mut value),
-            inputs.app,
+            head, self, inputs.app,
         )
         .map_err(wire::Failure::Route);
-        drop(value);
-        let source = <Source as serve::Origin<D::Schema, D::Storage, O>>::release(source);
-        ((result, native), source)
+        (result, native)
     }
 
     fn finish<const HEAD: bool, Kept>(
-        ((result, native), source): (Self::Reply, Kept),
+        (result, native): Self::Reply,
+        source: Kept,
         position: session::Prefix<'_, '_, '_>,
         _: usize,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         message: serve::Message<conn::Id<'d, ID>, ()>,
-    ) -> session::Step<'step, 'turn, 'd> {
+    ) -> session::Step<'turn, 'd, Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>> {
         entry::connect::<HEAD, FAMILY, OP, ID, W, L, D, _>(
             result, scope, message, position, source, native,
         )

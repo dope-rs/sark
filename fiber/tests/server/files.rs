@@ -113,7 +113,7 @@ fn serve(outer: &Path, inner: &Path, readers: NonZero<u32>, peer: impl FnOnce(So
                         };
                         let clock = date::Clock::new().expect("date");
                         let (prepared, deadline) = plan
-                            .prepare_in(wire::Identity, &clock, driver, http)
+                            .prepare_in(wire::Identity, driver, http)
                             .expect("listener storage");
                         Seed::scope(&mut (), |seed, ()| {
                             let brand = seed.token();

@@ -102,8 +102,8 @@ where
     {
         let code = Status::code(status);
         match self.omit(code, &fields) {
-            Ok(false) => self.resident::<_, Counted<S, Kind>, _, _, _>(code, &fields, body),
-            Ok(true) => Written::Inline(self.native.0),
+            Ok(None) => self.resident::<_, Counted<S, Kind>, _, _, _>(code, &fields, body),
+            Ok(Some(end)) => Written::Inline(self.native.0, end),
             Err(error) => Written::Rejected(self.native.0, error.into()),
         }
     }
@@ -119,8 +119,8 @@ where
     {
         let code = Status::code(status);
         match self.omit(code, &fields) {
-            Ok(false) => {}
-            Ok(true) => return Written::Inline(self.native.0),
+            Ok(None) => {}
+            Ok(Some(end)) => return Written::Inline(self.native.0, end),
             Err(error) => return Written::Rejected(self.native.0, error.into()),
         }
         if self.gzip.is_some() && self.date.is_required() {
@@ -144,8 +144,8 @@ where
         let error = 'write: {
             let code = Status::code(status);
             match self.omit(code, &fields) {
-                Ok(false) => {}
-                Ok(true) => return Written::Inline(self.native.0),
+                Ok(None) => {}
+                Ok(Some(end)) => return Written::Inline(self.native.0, end),
                 Err(error) => break 'write error,
             }
             if EXACT {
@@ -200,7 +200,7 @@ where
                             break 'write error;
                         }
                         let body = compressed::<POLLED>(&mut out, self.capture, zipped, len);
-                        return written(self.native.0, body);
+                        return written(out.reborrow().len(), self.native.0, body);
                     }
                 }
             }
@@ -235,7 +235,8 @@ where
                 break 'write error;
             }
             copied::<POLLED>(self.capture, len, len, evidence::Cause::Inline);
-            return Written::Inline(self.native.0);
+            let end = out.len();
+            return Written::Inline(self.native.0, end);
         };
         Written::Rejected(self.native.0, error.into())
     }
@@ -290,7 +291,10 @@ where
         });
         match self.stream.insert(source) {
             Some(member) => Written::Stream(self.native.0, member),
-            None => Written::Inline(self.native.0),
+            None => {
+                let end = out.reborrow().len();
+                Written::Inline(self.native.0, end)
+            }
         }
     }
 }
@@ -308,8 +312,9 @@ where
     type Place = (N, &'e mut E);
     type Stored = Written<'d, (Key, Member), N>;
 
-    fn empty((native, _): Self::Place) -> Self::Stored {
-        Written::Inline(native)
+    fn empty((mut native, _): Self::Place) -> Self::Stored {
+        let end = native.header().len();
+        Written::Inline(native, end)
     }
 
     fn owned((native, _): Self::Place, body: storage::NonEmpty<Vec<u8>>) -> Self::Stored {

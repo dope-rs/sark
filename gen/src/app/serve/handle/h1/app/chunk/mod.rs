@@ -37,9 +37,8 @@ pub(super) fn bindings(
     let core = &paths.core;
     let h1 = &paths.h1;
     let serve = quote!(#h1::session::serve);
-    let env = names.lifetime("env");
+    let env = &context.plan.env;
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
-    let [origin, in_wire] = names.idents(["__H1_ORIGIN", "__H1_INPUT"]);
     let [work, l_input, l_cursor, l_fresh, out, owner, l_wire] = names.lives([
         "__work",
         "__head_input",
@@ -50,20 +49,16 @@ pub(super) fn bindings(
         "__native_wire",
     ]);
     let app = context.plan.spec.state.ty();
+    let policy = head::policy_ty(context.plan.spec, &plan.source.entries);
     let this = names.ident("this");
     let impls = plan.heads().map(|(index, item, row)| {
         let route = &item.entry.route;
         let schema = &item.schema;
         let upgrade = item.entry.mode.is_upgrade();
-        let line = route::line_type(paths, schema, item.entry);
+        let (line, binding) = route::input(paths, schema, item.entry, &policy, index);
         let head = route::projection(paths, schema, upgrade);
         let guard = handle::guard_type(&item.entry.guards).unwrap_or_else(|| quote!(()));
         let no_guard = item.entry.guards.is_empty();
-        let method = if no_guard {
-            quote!(())
-        } else {
-            quote!(&'static #core::http::method::Method)
-        };
         let empty = item.is_bodyless();
         let [chunk, fixed] = &row.input;
         let [w_chunk, w_fixed] = &row.work;
@@ -73,24 +68,9 @@ pub(super) fn bindings(
             quote!((#fixed, #w_fixed))
         };
         let phases = quote!(#fixed, (#chunk, #w_chunk));
-        let query = if upgrade {
-            quote!(#core::http::h1::head::line::Request<#in_wire>)
-        } else {
-            quote!(<<#schema as #core::route::Schema>::Query as
-                #core::route::field::query::Fields<#schema>>::Input<
-                    #core::http::h1::head::line::Request<#in_wire>,
-                    #core::http::h1::head::line::Parts>)
-        };
         let route_ty = quote!(#serve::Head<#env, 'd, #identity, #wire, #mode, #index>);
         let selected = quote!(<Self as #route_ty>);
-        let origin_b = quote! {
-            #origin: #serve::ReadHead<
-                #l_input, #l_cursor, #l_fresh,
-                Self::Schema, Self::Storage, Self::Line>,
-            #origin::Head: #h1::session::Check<'d, Self::State, Self::Guard, Self::Method>
-                + ::core::borrow::Borrow<Self::Input<#origin::Wire>>,
-        };
-        let mut accept = quote!(());
+        let mut accept = quote!(Self::Output);
         let response = item.entry.method.response(paths);
         let mut output = quote!(#core::http::payload::response::dispatch::route::Mounted<(), { #response as u8 }>);
         let mut task_def = TokenStream::new();
@@ -155,7 +135,7 @@ pub(super) fn bindings(
                 let family = family.index();
                 accept = quote!(#h1::sark_ws::upgrade::request::Admission);
                 quote! {
-                    scope.upgrade::<#family, Self, #route, _, #wire, _>(
+                    scope.upgrade::<#family, Self::Binding, Self, #route, _, #wire, _>(
                         parsed, message, protocol, application, native,
                     )
                 }
@@ -180,7 +160,8 @@ pub(super) fn bindings(
         } else {
             (quote!(_), quote!(state))
         };
-        let complete = admission(paths, item, &selected, &origin);
+        let admitted = quote!(#core::http::h1::head::request::Admitted);
+        let complete = admission(paths, item, &selected, &guard);
         quote! {
             #task_def
             impl<#params> #route_ty for #core_ty
@@ -189,34 +170,32 @@ pub(super) fn bindings(
             {
                 type Route = #route;
                 type Schema = #schema;
+                type Queries = #policy;
+                type Binding = #binding;
                 type Line = #line;
                 type Storage = #head;
                 type Admission = #accept;
                 type State = #app;
-                type Guard = #guard;
-                type Method = #method;
                 type Output = #output;
-                type Input<#in_wire: #core::o3::buffer::raw::Source> = #query;
                 const LIMIT: #h1::wire::body::Limit =
                     #h1::wire::body::Limit::new(<#route>::MAX_BODY, #empty);
 
-                fn finish_head<#work, #l_input, #l_cursor: #l_input,
-                    #l_fresh: #l_input, #out, #owner, #l_wire, #origin>(
+                fn serve<#work, #l_input, #l_cursor: #l_input,
+                    #l_fresh: #l_input, #out, #owner, #l_wire>(
                     self: ::core::pin::Pin<&mut Self>,
-                    scanned: #serve::Scanned<'_, Self::Schema, Self::Admission, Self::Storage, #origin>,
+                    parsed: #serve::Parsed<'_,
+                        #core::http::h1::head::line::Request<&#l_input mut
+                            #core::o3::buffer::bytes::window::Cursor<#l_cursor, #l_fresh, { #h1::wire::recv::BODY_CAPACITY }>>,
+                        <#schema as #core::request::Fields>::RawHeaders, <#schema as #core::route::Schema>::RawParams,
+                        <Self::Storage as #core::request::Read<#schema>>::Layout>,
+                    #admitted { framing, connection, coding, .. }: #admitted<()>,
+                    #permit: Self::Admission,
                     #vacancy: <Self::Request as #h1::session::Request>::Empty<'_>,
-                    turn: &mut #turn_ty,
-                    lifecycle: &mut #mode,
+                    (turn, lifecycle): (&mut #turn_ty, &mut #mode),
                     native: #native,
                 ) -> #result
                 where 'd: #owner + #l_wire,
-                    #origin_b
                 {
-                    let #serve::Scanned {
-                        parsed,
-                        permit: #permit,
-                        head: #core::http::h1::head::request::Admitted { framing, connection, coding, .. },
-                    } = scanned;
                     #bind_app #complete #execute
                 }
             }
@@ -232,11 +211,10 @@ pub(super) fn build(
     select: &head::Names,
     direct: &Flat,
     methods: &TokenStream,
-) -> [TokenStream; 3] {
+) -> [TokenStream; 2] {
     let [fresh, fast, receive] = receive::arms(paths, context, plan, direct);
     [
-        fast,
-        select_head(paths, context, select, fresh, methods),
+        select_head(paths, context, select, [fresh, fast], methods),
         receive,
     ]
 }

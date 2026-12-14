@@ -110,7 +110,7 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: control::Policy<'d, Key, ti
             || (egress == schedule::Egress::Released
                 && (carrier.has_event()
                     || carrier.is_blocked()
-                    || carrier.protocol().queued() != 0
+                    || carrier.protocol().has_output()
                     || carrier.state().lifecycle().is_draining()))
         {
             return schedule::Quiescence::Busy;
@@ -129,14 +129,19 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: control::Policy<'d, Key, ti
         Drain::begin(self.carrier.egress(), activity)
     }
 
-    pub(super) fn settle(app: &A::State, carrier: &mut Carrier<'d, ID, A>) -> End {
+    pub(super) fn settle(app: &A::State, carrier: &mut Carrier<'d, ID, A>) -> Option<End> {
         let phase = carrier.state().lifecycle();
-        if phase.is_closing() {
-            return End::Closing;
+        if !phase.is_goaway() {
+            return (A::ARM_AFTER_FLUSH || carrier.protocol().has_output()).then_some(End::Keep);
         }
-        if !phase.is_draining() {
-            return End::Keep;
-        }
+        Some(if phase.is_closing() {
+            End::Closing
+        } else {
+            Self::finish(app, carrier)
+        })
+    }
+
+    pub(super) fn finish(app: &A::State, carrier: &mut Carrier<'d, ID, A>) -> End {
         let activity = Self::activity(app, carrier, schedule::Egress::Unchanged);
         match Drain::finish(carrier.egress(), activity) {
             Drain::Complete => End::Close(Stated::Drain),

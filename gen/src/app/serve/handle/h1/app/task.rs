@@ -5,7 +5,7 @@ use crate::{
     app::serve::{
         Fiber, Mode, Task,
         flat::{self, Flat},
-        handle::{Context, H1Plan},
+        handle::Context,
     },
     macros::tokens::local,
     runtime::paths::Paths,
@@ -107,7 +107,7 @@ fn selected(paths: &Paths, context: &Context<'_, '_, '_>, flat: &Flat) -> [Token
     let mut poll = Vec::new();
     let mut cancel = Vec::new();
     let mut ends = (false, false);
-    for task in context.exec.queued() {
+    for &task in &context.exec.queued {
         let (_, quota) = flat::quota(task.quota(), quote!(#quotas));
         let mut push = |staged: bool, body: TokenStream| {
             poll.push(body);
@@ -158,7 +158,6 @@ fn selected(paths: &Paths, context: &Context<'_, '_, '_>, flat: &Flat) -> [Token
 pub(super) fn methods(
     paths: &Paths,
     context: &Context<'_, '_, '_>,
-    plan: &H1Plan<'_, '_>,
     flat: &Flat,
     native: &TokenStream,
     work: &syn::Lifetime,
@@ -199,7 +198,7 @@ pub(super) fn methods(
     } else {
         (quote!([u32; #count]), quote!(#this.#f_quotas))
     };
-    let (slot, poll, close, [selected, canceled]) = if plan.has_tasks(context.exec) {
+    let (slot, poll, close, [selected, canceled]) = if !context.exec.queued.is_empty() {
         let pool = quote! {
             let mut #this = self.project();
             let mut #tasks = #fiber::task::Slot(#this.#f_tasks.as_mut().reborrow());

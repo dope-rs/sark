@@ -231,7 +231,7 @@ where
             this.observer,
             &mut conn,
             handle,
-            manifold::Notification::resident(event),
+            event,
             now,
         )
     }

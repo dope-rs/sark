@@ -23,7 +23,34 @@ use crate::{
 
 use crate::conn::machine::decoder::complete;
 
-pub(super) fn open<R: block::Initial>(
+pub(super) fn open<'d, R: block::Initial, F: rules::Policy, E: event::Evidence>(
+    vacant: registry::Vacant<'_, R>,
+    decoded: (Final<F, R>, Admission),
+    settings: (&config::Settings, &config::Settings<Count>),
+    boundary: Boundary,
+    slot: super::Slot<'_, 'd, R, F, E>,
+) -> Result<(), numbers::ErrorCode> {
+    match decoded {
+        (Final::Initial(head, framing), Admission::Admitted) => {
+            slot.insert(event::Event::Head {
+                stream_id: start(vacant, framing, settings, boundary)?,
+                head,
+                boundary,
+            });
+        }
+        (Final::Other(head, framing), Admission::Admitted) => {
+            slot.insert(event::Event::Trailers {
+                stream_id: start(vacant, framing, settings, boundary)?,
+                head,
+                boundary,
+            });
+        }
+        _ => return Err(numbers::ErrorCode::ProtocolError),
+    }
+    Ok(())
+}
+
+fn start<R: block::Initial>(
     vacant: registry::Vacant<'_, R>,
     framing: block::Framing,
     (peer, local): (&config::Settings, &config::Settings<Count>),

@@ -41,7 +41,7 @@ pub(in crate::session) fn connect<
     position: session::Prefix<'_, '_, '_>,
     source: Source,
     native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
-) -> session::Step<'step, 'turn, 'd>
+) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
 where
     'd: 'a + 'w,
     ID: Identity,
@@ -81,10 +81,9 @@ where
             );
         }
     };
-    let (native, done) = native.take();
     drop(source);
-    done.finish(stage::<HEAD, false, D, ID, W, L>(
-        scope, message, position, raw, native,
+    session::Step::Break(stage::<HEAD, false, D, ID, W, L>(
+        scope, message, position, raw, native.0,
     ))
 }
 

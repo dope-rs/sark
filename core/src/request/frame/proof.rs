@@ -7,8 +7,8 @@ use o3::{
 
 use crate::{
     http::field::metadata::section::storage::Bytes,
-    request::{Error, Form, Layout, binding::Head, frame, span::Span},
-    route,
+    request::{self, Error, Form, Layout, binding::Head, frame, span::Span},
+    route::{self, Schema, field::query},
 };
 
 type Slot = (NonZero<u32>, u32);
@@ -157,11 +157,14 @@ type Binding<S, T, V> = Result<(T, V), Rejected<S, Error>>;
 
 pub trait Bind<P, R>: Shape {
     type Values;
-    fn bind<S: buffer::raw::Source>(
+    fn bind<
+        B: query::Plan<0, Request: Schema<RawParams = P, RawHeaders = R>>,
+        S: buffer::raw::Source,
+    >(
         source: S,
         layout: Layout,
-        params: P,
-        headers: R,
+        params: <B::Request as Schema>::RawParams,
+        headers: <B::Request as request::Fields>::RawHeaders,
     ) -> Binding<S, Self::Set<S>, Self::Values>;
 }
 
@@ -170,11 +173,14 @@ impl<const N: usize, const M: usize, const C: usize, H: Headers<R>, A: Authority
 {
     type Values = H::Values;
 
-    fn bind<S: buffer::raw::Source>(
+    fn bind<
+        B: query::Plan<0, Request: Schema<RawParams = P, RawHeaders = R>>,
+        S: buffer::raw::Source,
+    >(
         source: S,
         layout: Layout,
-        params: P,
-        headers: R,
+        params: <B::Request as Schema>::RawParams,
+        headers: <B::Request as request::Fields>::RawHeaders,
     ) -> Binding<S, Self::Set<S>, H::Values> {
         const {
             assert!(N == H::LEN + 2 - A::REQUIRED as usize);

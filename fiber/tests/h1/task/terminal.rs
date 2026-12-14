@@ -147,13 +147,11 @@ fn observes_both_listeners() {
     use dope::manifold::network::listener::config::Prepared;
     use dope::manifold::network::listener::{AcceptError, Domain, Watch};
     use dope::manifold::network::wire;
-    use dope::manifold::timing::interval::Interval;
     use dope::runtime::random::HashState;
     use dope_test::harness::{GUARD, scenario::process::Deadline};
     use o3::base::cell::region::Seed;
     use sark_core::http::field::date;
     use sark_core::life::mode::Disabled;
-    use sark_h1::server::run::Root;
     use sark_h2::server::runtime;
 
     if consts::OS != "linux" {
@@ -214,12 +212,9 @@ fn observes_both_listeners() {
                             )
                             .expect("H1 application");
                             let (h1_sink, mut h1_wait) = h1_watch.split();
-                            let native = prepared
+                            let first = prepared
                                 .build(h1_app, h1_sink, driver, h1)
                                 .expect("H1 listener");
-                            let date =
-                                Interval::<KeyTag<1>>::every_second(driver).expect("Date interval");
-                            let first = Root::new(native, &clock, date);
                             let hash = HashState::new(driver, Domain::for_listener(2));
                             let (pending, prepared) = second
                                 .tasks(1)

@@ -165,15 +165,15 @@ pub(super) fn counts(
 ) -> TokenStream {
     let ns = &paths.fiber;
     let spec = plan.spec;
-    let [tasks, quotas, total] = spec.state_generics.idents(["tasks", "quotas", "__total"]);
     let caps = &plan.quotas;
     if caps.is_empty() {
         return TokenStream::new();
     }
+    let [tasks, quotas, total] = spec.state_generics.idents(["tasks", "quotas", "__total"]);
     let values: Vec<_> = (0..caps.len())
         .map(|index| spec.state_generics.ident(&format!("__quota{index:04}")))
         .collect();
-    let bounded = exec.queued().count() == caps.len();
+    let bounded = exec.queued.len() == caps.len();
     let limit = bounded.then(|| {
         quote! {
             let #tasks = #tasks.min(#ns::o3::depot::capacity::Count::new(#total));
@@ -207,7 +207,7 @@ pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>
     let mut cases = Vec::new();
     let mut impls = Vec::new();
     let state = spec.state.ty();
-    for task in exec.queued() {
+    for &task in &exec.queued {
         let case = case(&flat, &task.phase("Task"));
         cases.push(quote! {
             #[derive(Clone, Copy)]

@@ -206,8 +206,7 @@ fn reset<V: event::Evidence, R: Initial>(
 }
 
 fn by_id<'a, 'd, R: Initial>(out: Egress<'a, 'd, R>, id: stream::Id) -> Option<Writer<'a, 'd, R>> {
-    let id = id.nonzero()?;
-    writer::select(out.conn, |store| states::Transition::named(store, id))
+    writer::select(out.conn, id.nonzero()?)
 }
 
 fn by_header<'a, 'd, R: Initial>(

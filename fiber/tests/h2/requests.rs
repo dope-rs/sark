@@ -22,8 +22,14 @@ use sark_h2::{conn::event::Event, frame::numbers::Increment};
 #[test]
 fn folds_scalar_until_fin() {
     Server::check(CONFIG, 8, |peer| {
-        let numeric = Request::new(b"/decimal?a=1&b=2")
-            .try_start(peer.client, Boundary::More)
+        let mut fields = Request::new(b"/decimal?a=1&b=2")
+            .try_headers()
+            .expect("numeric fields");
+        fields.swap(0, 2);
+        let numeric = peer
+            .client
+            .egress()
+            .request(fields, Boundary::More)
             .expect("numeric request");
         peer.try_send(numeric, b"12", Boundary::More)
             .expect("numeric prefix");

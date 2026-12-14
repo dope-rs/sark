@@ -20,6 +20,21 @@ pub(crate) trait Stage<'d>: Sized {
 }
 
 impl<'d> Entry<'d> {
+    pub(in crate::conn::io) fn head(
+        content: output::Content<'d>,
+        trailing: Option<&Self>,
+        end: Boundary,
+    ) -> Self {
+        Self::new(
+            content,
+            if trailing.is_some() {
+                Boundary::More
+            } else {
+                end
+            },
+        )
+    }
+
     pub(in crate::conn) fn single(prefix: frame::Prefix, boundary: Boundary) -> Self {
         Self::new(
             output::Content::Wire {

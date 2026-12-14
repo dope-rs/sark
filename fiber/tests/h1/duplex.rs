@@ -24,16 +24,10 @@ use crate::common::{
     support,
 };
 use dope::{
+    core::executor::session::{OBSERVE, PROPAGATE},
     core::io::socket::Listener,
-    core::{
-        driver::route::KeyTag,
-        executor::session::{OBSERVE, PROPAGATE},
-    },
     manifold::app::receive::limits::Budget,
-    manifold::{
-        network::{listener, wire},
-        timing::interval::Interval,
-    },
+    manifold::network::{listener, wire},
     runtime::random::HashState,
 };
 use dope_test::{
@@ -46,7 +40,6 @@ use dope_test::{
 use o3::{base::cell::region::Seed, buffer::hold::limits::Bound};
 use sark_core::life::{audit, mode};
 use sark_fiber::Config;
-use sark_h1::server::run;
 
 const CONFIG: Config<Budget> =
     Config::new(server::MAX_CONNECTIONS).with_budget(Budget::new(Bound::new(4096), 0));
@@ -102,11 +95,8 @@ fn serve(
                 let listener = prepared
                     .build(router, &watch, session.driver(), domains)
                     .expect("listener build");
-                let date =
-                    Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
-                let root = run::Root::new(listener, &clock, date);
                 PROPAGATE
-                    .run(session, root, Duration::from_secs(5), |app| {
+                    .run(session, listener, Duration::from_secs(5), |app| {
                         Peer::at(address)
                             .with(client, |peer| {
                                 turn::TEST
@@ -489,12 +479,9 @@ fn runs_scoped_duplex() {
                                     let listener = prepared
                                         .build(app, watcher, session.driver(), domains)
                                         .expect("listener build");
-                                    let date =
-                                        Interval::<KeyTag<1>>::every_second(session.driver())
-                                            .expect("Date interval");
-                                    let root = run::Root::new(listener, &clock, date);
-                                    let done = OBSERVE
-                                        .run(session, root, (), |app| app.drive_until((), wait));
+                                    let done = OBSERVE.run(session, listener, (), |app| {
+                                        app.drive_until((), wait)
+                                    });
                                     let (drive, shutdown) = watch.finish(done).expect("session");
                                     assert!(shutdown.is_none(), "{shutdown:?}");
                                     let _ = drive.expect("drive");

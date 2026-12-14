@@ -4,7 +4,7 @@ use o3::buffer::pool::packed::fold::{self, Capture};
 use sark_core::http::field::{
     self,
     base64::{self, Decoder, Encoded},
-    metadata::{block, map::record},
+    metadata::{block, section::rules::RawSelection},
     scan::Match,
     text::percent,
 };
@@ -19,11 +19,11 @@ use crate::{
 
 pub(super) fn field<C: block::Initial>(
     mut field: fold::Field<'_, PREFIX>,
-    seal: &mut Seal,
+    seal: &mut Seal<impl RawSelection>,
 ) -> Result<(), Failure> {
     let (extra, name, value) = field.parts::<9>();
     let kind = seal
-        .field::<C>(extra, record::Span::from_slice(name), value)
+        .field::<C>(extra, name, value)
         .map_err(Failure::Timeout)?;
     let capture = match kind {
         Field::Ignore | Field::GrpcStatus | Field::Encoding => return Ok(()),

@@ -267,7 +267,7 @@ impl<'a> App<'a> {
                 stream: (),
             };
             if input == b"P" {
-                let output::Written::Inline(native) =
+                let output::Written::Inline(native, _) =
                     dispatch::Transaction::<dispatch::Never>::encoded::<false, Code>(
                         encoder,
                         Code::OK,

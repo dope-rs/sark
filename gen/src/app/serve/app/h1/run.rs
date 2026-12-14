@@ -28,8 +28,8 @@ pub(super) fn build(
     let ns_fiber = &paths.fiber;
     let ns_h1 = &paths.h1;
     let api = &spec.name;
-    let [g_id, g_date, g_wire, g_d, g_report, profile] =
-        symbols.idents(["__ID", "__DATE", "__W", "__D", "__REPORT", "__PROFILE"]);
+    let [g_id, g_wire, g_d, g_report, profile] =
+        symbols.idents(["__ID", "__W", "__D", "__REPORT", "__PROFILE"]);
     let [v_config, v_state, v_brand, n_until, n_clock] =
         symbols.idents(["config", "state", "brand", "__deadline", "__clock"]);
     let [
@@ -66,7 +66,7 @@ pub(super) fn build(
     let peer = quote!((): #ns_list::handler::For<#net::Prepared>);
     let family = quote!(#native, #net);
     let deadline = quote!(#ns_h1::server::deadline::policies::Input);
-    let topology = quote!(#ns_h1::server::run::Plan<#g_id, #g_date, #profile,
+    let topology = quote!(#ns_h1::server::run::Plan<#g_id, #profile,
         #ns_fiber::dope::manifold::app::receive::Delivery<#ns_fiber::dope::manifold::app::receive::Borrowed, false, true>, #deadline, #family>);
     let ns_lend = quote!(#ns_fiber::dope::core::topology::lending);
     let ns_build = quote!(#ns_fiber::server::Build);
@@ -76,7 +76,7 @@ pub(super) fn build(
     >);
     let select = matches!(plan.source.duplex.state(), duplex::State::Enabled)
         .then(|| quote!(.gated_scoped()));
-    let (claim, token) = if plan.has_tasks(exec) {
+    let (claim, token) = if !exec.queued.is_empty() {
         (quote!(#v_brand.token(),), quote!(#v_brand))
     } else {
         (TokenStream::new(), quote!(_))
@@ -138,8 +138,7 @@ pub(super) fn build(
     };
     if !inferred {
         let server = symbols.ident("server");
-        let [v_inst, v_hash, v_date, v_wire] =
-            symbols.idents(["__install", "__hash", "__date", "__wire"]);
+        let [v_inst, v_hash, v_wire] = symbols.idents(["__install", "__hash", "__wire"]);
         let [l_wire, l_env, g_clock, l_core] = symbols.lives(["__w", "env", "clock", "__core"]);
         let [g_prep, g_start, g_error] = symbols.idents(["__PREPARE", "__STARTUP", "__E"]);
         let (state_ty, declared) = match &spec.state {
@@ -161,18 +160,18 @@ pub(super) fn build(
                 {
                     type Config = #config;
                     type Input = #input;
-                    fn plan<#g_id: #ns_fiber::Identity, #g_date: #ns_fiber::Identity,
+                    fn plan<#g_id: #ns_fiber::Identity,
                         #profile: #ns_fiber::dope::core::driver::settings::Profile
                             + #ns_fiber::dope::manifold::timing::Policy>(
                         #server: #topology,
-                    ) -> #ns_h1::server::run::Plan<#g_id, #g_date, #profile, Self::Input, #deadline, #family> {
+                    ) -> #ns_h1::server::run::Plan<#g_id, #profile, Self::Input, #deadline, #family> {
                         #server #select
                     }
                     fn run<#l_env, #l_wire, #g_clock, #l_core: 'd,
-                        'd: #l_wire + #l_env + #g_clock, #g_wire, #g_id, #g_date,
+                        'd: #l_wire + #l_env + #g_clock, #g_wire, #g_id,
                         #profile, #g_prep, #g_d, #g_start, #g_report, #g_error>(
                         #v_state: &#l_env #state_ty, #v_config: Self::Config,
-                        #v_plan: #ns_h1::server::run::Plan<#g_id, #g_date, #profile, Self::Input, #g_d, #family>,
+                        #v_plan: #ns_h1::server::run::Plan<#g_id, #profile, Self::Input, #g_d, #family>,
                         #v_wire: #g_prep, #n_clock: &#g_clock #ns_core::http::field::date::Clock,
                         #v_core: &mut #ns_drive::life::Core<#l_core, 'd, #g_start, #g_report>,
                         (#domains, #seed): (
@@ -184,7 +183,7 @@ pub(super) fn build(
                         #ns_lend::Error<#cause, ::core::convert::Infallible, #startup>,
                     >
                     where #g_wire: #ns_fiber::dope::manifold::network::wire::Spec + 'd,
-                        #g_id: #ns_fiber::Identity + 'd, #g_date: #ns_fiber::Identity,
+                        #g_id: #ns_fiber::Identity + 'd,
                         #profile: #ns_drive::settings::Profile + #ns_fiber::dope::manifold::timing::Policy,
                         #g_prep: #ns_fiber::dope::manifold::network::conn::pool::change::Prepare<
                             #l_wire, 'd, #g_id, #g_wire>,
@@ -205,9 +204,6 @@ pub(super) fn build(
                             let #v_prep = #v_inst.prepare(#v_hash, &mut #v_driver, #seed)
                                 .map_err(#build_e::Create)?;
                             #build
-                            let #v_date = #ns_fiber::dope::manifold::timing::interval::Interval::<#g_date>
-                                ::every_second(&mut #v_driver).map_err(#build_e::Create)?;
-                            let #v_native = #ns_h1::server::run::Root::new(#v_native, #n_clock, #v_date);
                             ::core::result::Result::Ok(
                                 #ns_exec::session::OBSERVE.run(#v_core, #v_native, (), |#v_app| #v_app.drive_until((), #v_wait)),
                             )
@@ -268,7 +264,7 @@ pub(super) fn build(
             let #v_value = #v_head.root_client();
             let #v_output = #ns_fiber::o3::base::cell::region::Seed::scope(&mut (), |#token, ()| {
                 let (#v_prep, #n_until) = match #v_plan.prepare_in(
-                    #ns_fiber::dope::manifold::network::wire::Identity, #n_clock, &mut #v_core.driver(), #listen,
+                    #ns_fiber::dope::manifold::network::wire::Identity, &mut #v_core.driver(), #listen,
                 ) {
                     ::core::result::Result::Ok(#v_prep) => #v_prep,
                     ::core::result::Result::Err(#v_error) => {
@@ -320,9 +316,9 @@ pub(super) fn build(
     let method = quote! {
         impl #api {
             #vis fn serve<
-                #(#lives,)* #env: 'd, 'd, #(#params,)* #g_id, #g_date, #profile, #bound, #start, #g_report,
+                #(#lives,)* #env: 'd, 'd, #(#params,)* #g_id, #profile, #bound, #start, #g_report,
             >(
-                #v_plan: #ns_h1::server::run::Plan<#g_id, #g_date, #profile, #input, #deadline, #family>,
+                #v_plan: #ns_h1::server::run::Plan<#g_id, #profile, #input, #deadline, #family>,
                 #v_prov: #provider,
                 #v_config: #config,
                 #n_clock: &#ns_core::http::field::date::Clock,
@@ -341,7 +337,6 @@ pub(super) fn build(
             where #peer, #(#preds,)*
                 #provider: #ns_prov::Setup + 'd,
                 #g_id: #ns_fiber::Identity + 'd,
-                #g_date: #ns_fiber::Identity,
                 #profile: #ns_drive::settings::Profile + #ns_fiber::dope::manifold::timing::Policy,
                 #start: #ns_exec::Startup,
                 #g_report: #report_b,

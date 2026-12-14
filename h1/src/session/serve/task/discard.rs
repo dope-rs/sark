@@ -41,7 +41,7 @@ pub(super) fn finish<
     input: &mut crate::Cursor<'_, '_>,
     complete: Complete,
     native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
-) -> session::Step<'step, 'turn, 'd>
+) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
 where
     ID: Identity,
     W: Spec + 'd,

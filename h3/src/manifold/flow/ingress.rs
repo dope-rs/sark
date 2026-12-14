@@ -90,16 +90,12 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
     where
         B: stream::Retain<'d>,
     {
-        let event = event.bind(self.session, quic)?;
-        let owner = event.owner;
-        event.drive::<true, _, _, _, _, _, _, _>(
-            self.session,
-            quic,
-            &mut mode::Disabled(()),
-            (),
-        )?;
-        let mut net = super::Transport::new(quic, &mut self.session.receive_credits, owner, None);
-        let _ = net.pump::<true, _, _, _, _>(&mut self.session.h3, &mut mode::Disabled(()), ())?;
+        let (owner, bound) = manifold::select(self.session, quic, event.event, event.key)?;
+        let mut net = super::Transport::new(quic, &mut self.session.receive_credits, owner, bound);
+        let h3 = &mut self.session.h3;
+        let mut life = mode::Disabled(());
+        manifold::ingest::<true, P, H, _, _, _>(&mut net, h3, event.event, &mut life, (), None)?;
+        let _ = net.pump::<true, _, _, _, _>(h3, &mut life, ())?;
         Ok(())
     }
 
@@ -287,15 +283,13 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
     }
 
     pub(in crate::manifold) fn poll<'scope, const ID: u8, B, const TRACKED: usize>(
-        self,
+        mut self,
         quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
     ) -> Result<io::Step<Held<'session, 'd, P, H>>, manifold::Error>
     where
         B: stream::Retain<'d>,
     {
-        let owner = self.session.bind_scope(quic)?.owner();
-        let mut net = super::Transport::new(quic, &mut self.session.receive_credits, owner, None);
-        crate::link::Pump::new(&mut net, &mut self.session.h3).credit()?;
+        self.credits(quic)?;
         self.session.h3.events().poll_held().map_err(Into::into)
     }
 
@@ -395,6 +389,13 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         id: Id,
     ) -> Result<(), manifold::Error> {
         Credit::new(&mut self.session.h3).resume(id)?;
+        self.credits(quic)
+    }
+
+    fn credits<const ID: u8, B: stream::Retain<'d>, const TRACKED: usize>(
+        &mut self,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
+    ) -> Result<(), manifold::Error> {
         let owner = self.session.bind_scope(quic)?.owner();
         let mut net = super::Transport::new(quic, &mut self.session.receive_credits, owner, None);
         crate::link::Pump::new(&mut net, &mut self.session.h3).credit()

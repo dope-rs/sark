@@ -1,6 +1,9 @@
-use core::{mem::MaybeUninit, ops::ControlFlow};
+use core::{iter, mem::MaybeUninit, ops::ControlFlow, task::Poll};
 
-use o3::buffer::{resident, storage};
+use o3::{
+    buffer::{self, hold, resident, storage},
+    mem::slot,
+};
 use sark_core::http::field::metadata::{block, section::rules};
 use sark_core::life::session;
 
@@ -10,7 +13,7 @@ use crate::{
         config, event,
         ingress::{
             events, header, headers, input,
-            input::{Refill, Source as _},
+            input::{Preface, Source as _},
         },
         machine::ops::state,
         outputs,
@@ -20,7 +23,110 @@ use crate::{
     stream,
 };
 
-use crate::conn::machine::decoder::{admit, chain, control, fresh, settings};
+use crate::conn::machine::decoder::{Complete, Slot, admit, chain, control, fresh, settings};
+
+pub(super) fn scope<'a, 'd, R, F, A, E, S>(
+    input: &mut input::FrameInput<'d, storage::Shared<resident::State<'d>>>,
+    headers: &mut headers::Blocks<F, R>,
+    state: &mut state::State<R>,
+    egress: &mut outputs::Egress<'d>,
+    mut event: Slot<'a, 'd, R, F, E>,
+    (source, budget): (&S, &resident::Budget<'d, S::Payer>),
+    consumed: &mut usize,
+) -> Result<Poll<()>, conn::Error>
+where
+    R: block::Initial,
+    F: rules::Policy,
+    A: rules::Push,
+    E: event::Evidence,
+    S: hold::raw::Retain<'d>,
+{
+    let view = buffer::View::new(source);
+    let max = state.local.max_frame_size;
+    'frames: loop {
+        let rest = view
+            .try_get(*consumed..view.len())
+            .map_err(hold::Error::from)?;
+        let bytes = rest.as_slice();
+        let direct = input.is_ready() && input.bytes.is_empty() && headers.pending().is_none();
+        if !direct {
+            event = match step::<R, F, _, A, E>(
+                input,
+                headers,
+                state,
+                egress,
+                event,
+                &mut iter::empty(),
+            )? {
+                ControlFlow::Continue(()) => return Ok(Poll::Ready(())),
+                ControlFlow::Break(event) => event,
+            };
+        }
+        if bytes.is_empty() {
+            return Ok(Poll::Pending);
+        }
+        let count = 'retain: {
+            if !direct {
+                break 'retain input.wire_prefix(bytes, max)?.get();
+            }
+            let Some((wire, payload)) = bytes.split_first_chunk() else {
+                break 'retain bytes.len();
+            };
+            let prefix = layout::Prefix::read(wire);
+            if prefix.length > max.length() {
+                break 'retain frame::HEADER_LEN;
+            }
+            let Some(payload) = payload.get(..prefix.length.into_usize()) else {
+                break 'retain bytes.len();
+            };
+            let total = frame::HEADER_LEN + payload.len();
+            let Some(header) = prefix.header() else {
+                break 'retain total;
+            };
+            if header.is_plain() {
+                let stream = header.try_stream().map_err(conn::Error::ParseError)?;
+                event = match admit::handle::<R, F, storage::Shared<resident::State<'d>>, A, E>(
+                    header::Input::Borrowed(payload, consumed),
+                    headers,
+                    state,
+                    egress,
+                    event,
+                    stream,
+                    (header.boundary(), Complete),
+                )? {
+                    ControlFlow::Continue(()) => return Ok(Poll::Ready(())),
+                    ControlFlow::Break(event) => event,
+                };
+                continue 'frames;
+            }
+            if header.kind == numbers::Type::Data {
+                let mut source = input.borrowed(rest, budget, consumed);
+                return state
+                    .receive(header, &mut source, event, egress)
+                    .map(|()| Poll::Ready(()));
+            }
+            if header.kind == numbers::Type::Settings
+                && header.flags.contains(numbers::Flags::ACK)
+                && payload.is_empty()
+                && header.stream_id.is_zero()
+            {
+                settings::acknowledge(headers, state, header)?;
+                event.insert(event::Event::SettingsAck);
+                *consumed += total;
+                return Ok(Poll::Ready(()));
+            }
+            total
+        };
+        let prefix = rest.try_get(0..count).map_err(hold::Error::from)?;
+        let mut storage = MaybeUninit::uninit();
+        let place = slot::Vacant::new(&mut storage);
+        let owner = prefix.try_hold(*budget, crate::INGRESS_RETENTION, place)?;
+        input
+            .push(owner.into_inner())
+            .map_err(input::Full::reject)?;
+        *consumed += count;
+    }
+}
 
 pub(super) fn step<'a, 'd, R, F, C, A, E>(
     input: &mut input::FrameInput<'d, C>,
@@ -37,43 +143,37 @@ where
     A: rules::Push,
     E: event::Evidence,
 {
-    loop {
-        use conn::ingress::input::Preface;
-        let max = state.local.max_frame_size;
-        let preface = input.poll_preface(max)?;
-        let header = match preface {
-            Preface::Established => break,
-            Preface::Progress => {
-                event.insert(event::Event::PrefaceComplete);
-                return Ok(ControlFlow::Continue(()));
+    let max = state.local.max_frame_size;
+    match input.poll_preface(max, source)? {
+        Preface::Established => {}
+        Preface::Progress => {
+            event.insert(event::Event::PrefaceComplete);
+            return Ok(ControlFlow::Continue(()));
+        }
+        Preface::Missing => return Ok(ControlFlow::Break(event)),
+        Preface::Settings(header) => {
+            let ack = frame::Ack::from(header.flags);
+            if header.kind != numbers::Type::Settings
+                || ack == frame::Ack::Complete
+                || !header.stream_id.is_zero()
+            {
+                return Err(conn::Error::InitialSettings {
+                    kind: header.kind as u8,
+                    ack,
+                    stream: header.stream_id,
+                });
             }
-            Preface::Missing => match input.refill(source)? {
-                Refill::Added => continue,
-                Refill::Exhausted => return Ok(ControlFlow::Break(event)),
-            },
-            Preface::Settings(header) => header,
-        };
-        let ack = frame::Ack::from(header.flags);
-        if header.kind != numbers::Type::Settings
-            || ack == frame::Ack::Complete
-            || !header.stream_id.is_zero()
-        {
-            return Err(conn::Error::InitialSettings {
-                kind: header.kind as u8,
-                ack,
-                stream: header.stream_id,
-            });
+            if !header.length.into_u32().is_multiple_of(6) {
+                return Err(conn::Error::ParseError(numbers::ParseError::SettingsSize {
+                    actual: header.length.into_usize(),
+                    ack: frame::Ack::Required,
+                }));
+            }
+            settings::apply(input, state, egress, header)?;
+            event.insert(event::Event::SettingsApplied);
+            input.establish();
+            return Ok(ControlFlow::Continue(()));
         }
-        if !header.length.into_u32().is_multiple_of(6) {
-            return Err(conn::Error::ParseError(numbers::ParseError::SettingsSize {
-                actual: header.length.into_usize(),
-                ack: frame::Ack::Required,
-            }));
-        }
-        settings::apply(input, state, egress, header)?;
-        event.insert(event::Event::SettingsApplied);
-        input.establish();
-        return Ok(ControlFlow::Continue(()));
     }
 
     loop {
@@ -81,13 +181,8 @@ where
         if let Some(head) = headers.pending() {
             return chain::run::<R, F, C, A, E>(input, headers, state, egress, event, head, source);
         }
-        let max = state.local.max_frame_size;
-        let header = match input.next_frame(max)? {
-            Some(header) => header,
-            None => match input.refill(source)? {
-                Refill::Added => continue,
-                Refill::Exhausted => return Ok(ControlFlow::Break(event)),
-            },
+        let Some(header) = input.next_frame(max, source)? else {
+            return Ok(ControlFlow::Break(event));
         };
         let total = frame::HEADER_LEN + header.length.into_usize();
         match header.kind {

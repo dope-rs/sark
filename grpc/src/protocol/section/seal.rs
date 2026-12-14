@@ -1,13 +1,12 @@
+use core::marker::PhantomData;
 use sark_core::http::{
-    field::{
-        head,
-        metadata::{block, map::record},
-    },
+    field::metadata::{block, map::record, section::rules::RawSelection},
     payload::response::status,
 };
 
 use crate::{
     details::Fault,
+    metadata::{self, Encoding, Metadata},
     protocol::{
         request::{self, timeout},
         section::{Failure, GRPC_MEDIA_TYPE, PREFIX},
@@ -65,18 +64,23 @@ impl Error {
     }
 }
 
-pub(super) struct Seal {
+pub(super) struct Seal<S> {
     header: Header,
     kind: block::Kind,
     fault: Fault,
+    selection: PhantomData<S>,
 }
 
-impl Seal {
-    pub(super) fn new(kind: block::Kind) -> Self {
+impl<S: RawSelection> Seal<S> {
+    pub(super) fn new(kind: block::Kind, pick: S) -> Self {
         Self {
-            header: Header::default(),
+            header: Header {
+                grpc: S::CONTENT_TYPE.is_some_and(|media| pick == media.first),
+                ..Header::default()
+            },
             kind,
             fault: Fault::None,
+            selection: PhantomData,
         }
     }
 
@@ -117,11 +121,11 @@ pub(super) enum Field {
     Details,
 }
 
-impl Seal {
+impl<S: RawSelection> Seal<S> {
     pub(super) fn field<C: block::Initial>(
         &mut self,
         extra: &mut [u8; 9],
-        name: record::Span<'_>,
+        name: &[u8],
         value: &[u8],
     ) -> Result<Field, timeout::Error> {
         if self.fault != Fault::None
@@ -129,70 +133,41 @@ impl Seal {
         {
             return Ok(Field::Ignore);
         }
-        if C::REQUEST && self.kind == block::Kind::Initial && name.is_equal(b"grpc-timeout") {
-            if self.observe(Flag::Timeout) == Observation::Duplicate {
-                return Err(timeout::Error::Duplicate);
-            }
-            timeout::parse(value, extra)?;
-            return Ok(Field::Copy);
-        }
-        let field = self.classify::<C>(name, block::Name::from_span(name).head());
-        Ok(self.validate::<C>(field, value))
-    }
-
-    fn classify<C: block::Initial>(&mut self, name: record::Span<'_>, known: head::Name) -> Field {
-        let (field, flag) = match known {
-            head::Name::Method => (Field::Method, Some(Flag::Method)),
-            head::Name::Scheme => (Field::Scheme, None),
-            head::Name::Path => (Field::Path, Some(Flag::Path)),
-            head::Name::Authority => (Field::Authority, Some(Flag::Authority)),
-            head::Name::Status => (Field::HttpStatus, Some(Flag::HttpStatus)),
-            head::Name::Te => (Field::Te, Some(Flag::Te)),
-            head::Name::Regular if name.is_equal(b"content-type") => {
-                (Field::ContentType, Some(Flag::ContentType))
-            }
-            head::Name::Regular if name.is_equal(b"grpc-encoding") => {
-                (Field::Encoding, Some(Flag::Encoding))
-            }
-            head::Name::Regular if name.is_equal(b"grpc-status") => {
-                (Field::GrpcStatus, Some(Flag::GrpcStatus))
-            }
-            head::Name::Regular if name.is_equal(b"grpc-message") => {
-                (Field::Message, Some(Flag::Message))
-            }
-            head::Name::Regular if name.is_equal(b"grpc-status-details-bin") => {
-                (Field::Details, Some(Flag::Details))
-            }
-            head::Name::Regular => match crate::metadata::Metadata::check_span(name) {
-                Ok(crate::metadata::Encoding::Ascii) => (Field::Text, None),
-                Ok(crate::metadata::Encoding::Binary) => (Field::Binary, None),
-                Err(crate::metadata::Error::ReservedName) => (
-                    if name.starts_with(b"grpc-") {
-                        Field::Ignore
-                    } else {
-                        Field::Text
-                    },
-                    None,
-                ),
-                Err(
-                    crate::metadata::Error::EmptyName
-                    | crate::metadata::Error::InvalidName { .. }
-                    | crate::metadata::Error::EmptyValue
-                    | crate::metadata::Error::InvalidValue { .. }
-                    | crate::metadata::Error::Pack(_),
-                ) => {
-                    self.fault(Fault::Metadata);
-                    (Field::Ignore, None)
+        let (field, flag) = match name {
+            b":method" => (Field::Method, Some(Flag::Method)),
+            b":scheme" => (Field::Scheme, None),
+            b":path" => (Field::Path, Some(Flag::Path)),
+            b":authority" => (Field::Authority, Some(Flag::Authority)),
+            b":status" => (Field::HttpStatus, Some(Flag::HttpStatus)),
+            [b':', ..] => return Ok(Field::Copy),
+            b"host" | b"content-length" => return Ok(Field::Text),
+            b"te" => (Field::Te, Some(Flag::Te)),
+            b"content-type" => (Field::ContentType, Some(Flag::ContentType)),
+            b"grpc-encoding" => (Field::Encoding, Some(Flag::Encoding)),
+            b"grpc-status" => (Field::GrpcStatus, Some(Flag::GrpcStatus)),
+            b"grpc-message" => (Field::Message, Some(Flag::Message)),
+            b"grpc-status-details-bin" => (Field::Details, Some(Flag::Details)),
+            b"grpc-timeout" if C::REQUEST && self.kind == block::Kind::Initial => {
+                if self.observe(Flag::Timeout) == Observation::Duplicate {
+                    return Err(timeout::Error::Duplicate);
                 }
-            },
-            _ => (
-                if name.starts_with(b":") {
-                    Field::Copy
-                } else {
-                    Field::Text
-                },
-                None,
-            ),
+                timeout::parse(value, extra)?;
+                return Ok(Field::Copy);
+            }
+            _ => {
+                return Ok(match Metadata::encoding(name) {
+                    Ok(Encoding::Ascii) => Field::Text,
+                    Ok(Encoding::Binary) => Field::Binary,
+                    Err(metadata::Error::ReservedName) if name.starts_with(b"grpc-") => {
+                        Field::Ignore
+                    }
+                    Err(metadata::Error::ReservedName) => Field::Text,
+                    Err(_) => {
+                        self.fault(Fault::Metadata);
+                        Field::Ignore
+                    }
+                });
+            }
         };
         let allowed = match field {
             Field::Method | Field::Scheme | Field::Path | Field::Authority | Field::Te => {
@@ -207,16 +182,16 @@ impl Seal {
         };
         if !allowed {
             self.fault(Fault::Metadata);
-            return Field::Ignore;
+            return Ok(Field::Ignore);
         }
         if flag.is_some_and(|flag| self.observe(flag) == Observation::Duplicate) {
             self.fault(match field {
                 Field::GrpcStatus => Fault::DuplicateStatus,
                 _ => Fault::Duplicate,
             });
-            Field::Ignore
+            Ok(Field::Ignore)
         } else {
-            field
+            Ok(self.validate::<C>(field, value))
         }
     }
 
@@ -233,7 +208,9 @@ impl Seal {
                 None => Fault::HttpStatus,
             },
             Field::ContentType => {
-                self.header.grpc = record::Span::from_slice(value).is_media(GRPC_MEDIA_TYPE);
+                if S::CONTENT_TYPE.is_none() {
+                    self.header.grpc = record::Span::from_slice(value).is_media(GRPC_MEDIA_TYPE);
+                }
                 if self.header.grpc || (!C::REQUEST && self.header.http != status::Code::OK) {
                     return field;
                 }
@@ -314,5 +291,5 @@ impl Seal {
 const _: () = {
     assert!(PREFIX == 25);
     assert!(core::mem::size_of::<Option<crate::Code>>() == 1);
-    assert!(core::mem::size_of::<Seal>() == size_of::<usize>());
+    assert!(core::mem::size_of::<Seal<()>>() == size_of::<usize>());
 };

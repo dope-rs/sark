@@ -1,6 +1,6 @@
 use crate::Key;
 use crate::{
-    Code, FieldPlan, Retained,
+    Code, FieldPlan,
     details::Fault,
     protocol::{
         request,
@@ -45,7 +45,7 @@ use sark_h2::{
     server::{
         app, lane,
         task::{
-            self, run,
+            run,
             works::{
                 self,
                 events::{self, Stream as _},
@@ -107,13 +107,14 @@ where
     G: call::Application<'d>,
     S: Storage<'a, 'bank, 'd, G>,
 {
-    fn begin<E: event::Evidence>(
+    fn begin<E: event::Evidence, F: RawSelection>(
         self,
-        native: &mut Connection<'d, E, impl RawSelection>,
+        native: &mut Connection<'d, E, F>,
         key: Key,
         boundary: Boundary,
-        head: Retained,
+        head: Head<FieldPlan<F>>,
     ) -> Result<S::Open, Failure> {
+        let (head, pick, _) = head.into_parts();
         let mut loan = self.storage.open().map_err(Failure::Build)?;
         let store = loan.borrow_mut();
         let limits = store.limits;
@@ -135,7 +136,7 @@ where
                     break 'admit;
                 }
             };
-            let head = request::Head::from_owner(head);
+            let head = request::Head::from_owner(head, pick);
             let vacant = match selected {
                 Entry::Occupied((row, full)) => {
                     let code = match head {
@@ -225,7 +226,7 @@ where
         end: Boundary,
         _: Permit<'_, 'd>,
     ) -> Result<Self::Open, Self::Error> {
-        self.begin(native, key, end, head.into_parts().0)
+        self.begin(native, key, end, head)
             .map_err(app::Error::Application)
     }
 
@@ -294,9 +295,9 @@ where
         router: &mut works::Router<'_, C, C::Registry, C::Index>,
     ) -> Result<Self::Open, Self::Error> {
         let key = opening.key();
-        if matches!(head.selection(), Destination::Grpc) {
+        if matches!(head.selection(), Destination::Grpc { .. }) {
             let boundary = opening.boundary();
-            self.begin(opening.native, key, boundary, head.into_parts().0)
+            self.begin(opening.native, key, boundary, head)
                 .map_err(app::Error::Application)
         } else {
             opening
@@ -387,18 +388,8 @@ where
     }
 }
 
-pub(super) struct Mixed<'a, 'r, 'm, 'w, 'd, ID, C, X>
-where
-    ID: Identity + 'd,
-    C: run::Worker<'d, ID>,
-    X: lane::Plan<'d, Conn = Id<'d, ID>>,
-{
-    pub(super) router: &'a mut works::Router<'r, C, C::Registry, C::Index>,
-    pub(super) book: &'a mut run::Requests<'d, C, { task::WORK_LANES }>,
-    pub(super) turn: &'a mut run::Turn<'m, 'w, 'd, X>,
-}
-
-impl<'d, ID, G, C, X> Peer<'d, ID, G, X, Destination> for Mixed<'_, '_, '_, '_, 'd, ID, C, X>
+impl<'d, ID, G, C, O: credit::Origin, X> Peer<'d, ID, G, X, Destination>
+    for &mut events::Session<'_, '_, '_, '_, '_, 'd, ID, C, O, X>
 where
     ID: Identity + 'd,
     G: call::Application<'d> + run::Fallback,
@@ -436,8 +427,6 @@ where
         G: 'a,
         S: Storage<'a, 'bank, 'd, G>,
     {
-        use sark_h2::server::task::works::events::Routes as _;
-
-        route.receive(ready, events, self.book, self.router, self.turn)
+        events::Dispatch::receive((&mut **self, route), ready, events)
     }
 }

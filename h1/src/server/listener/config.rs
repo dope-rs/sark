@@ -60,17 +60,10 @@ where
     }
 
     /// Uses the configured window for the complete request input, without renewal on progress.
-    pub fn plan<DateId: Identity>(
+    pub fn plan(
         self,
-    ) -> Plan<
-        ListenerId,
-        DateId,
-        P,
-        receive::Delivery<receive::Borrowed, false, true>,
-        policies::Input,
-        N,
-        T,
-    > {
+    ) -> Plan<ListenerId, P, receive::Delivery<receive::Borrowed, false, true>, policies::Input, N, T>
+    {
         Plan::new(self, policies::Input)
     }
 }

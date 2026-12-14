@@ -115,10 +115,6 @@ impl Encoder {
         ControlFlow::Continue(())
     }
 
-    pub(in crate::conn) fn can_encode(&self) -> bool {
-        self.blocks.available() != 0
-    }
-
     fn span(&self) -> Result<pool::Span, conn::Error> {
         let Some(span) = self.blocks.acquire() else {
             return Err(conn::Error::HeaderEncodeFull(Full::slots(
@@ -132,32 +128,31 @@ impl Encoder {
         &mut self,
         source: S,
         peer: &config::Settings,
-        frames: &wire::Frames,
+        stream: crate::Key,
+        boundary: Boundary,
         bytes: write::raw::Spare<'a>,
         method: Option<&mut response::Method>,
     ) -> Result<write::raw::Spare<'a>, conn::Error> {
-        let mut wire = frames.wire(bytes).map_err(conn::Error::HeaderWire)?;
+        let mut wire = wire::Wire::new(bytes, peer.max_frame_size, stream.id(), boundary)
+            .map_err(conn::Error::HeaderWire)?;
         let capacity = self.capacity.list();
         let limit = peer
             .max_header_list_size
             .map_or(capacity, |limit| capacity.min(limit as usize));
-        match self.encoder.prepare(
+        if let Err(error) = self.encoder.prepare(
             source,
             &mut wire,
             limit,
             peer.enable_connect_protocol,
             method,
         ) {
-            Ok(()) => Ok(wire.finish()),
-            Err(fields::Error::Write(error)) => {
-                self.encoder.discard();
-                Err(conn::Error::HeaderWire(error))
-            }
-            Err(error) => {
-                self.encoder.discard();
-                Err(conn::Error::HeaderEncode(error))
-            }
+            self.encoder.discard();
+            return Err(match error {
+                fields::Error::Write(cause) => conn::Error::HeaderWire(cause),
+                cause => conn::Error::HeaderEncode(cause),
+            });
         }
+        Ok(wire.finish())
     }
 }
 
@@ -174,7 +169,7 @@ impl Idle<'_> {
 
 const _: () = assert!(usize::BITS >= u32::BITS);
 
-pub(in crate::conn) fn tail<'a, S: field::Source>(
+fn tail<'a, S: field::Source>(
     headers: &Encoder,
     outbound: Option<&'a mut outputs::Outbound<'_>>,
     peer: &config::Settings,
@@ -187,7 +182,7 @@ pub(in crate::conn) fn tail<'a, S: field::Source>(
         return None;
     }
     let block = 2 * (upper + frame::HEADER_LEN);
-    if capacity <= block {
+    if capacity <= block || headers.blocks.available() == 0 {
         return None;
     }
     let extent = if body == 0 { capacity } else { block + body };
@@ -202,13 +197,10 @@ pub(in crate::conn) fn prepare<S: field::Source>(
     target: crate::Key,
     effect: stream::Sending,
 ) -> Result<(), conn::Error> {
-    let frames = wire::Frames::new(peer.max_frame_size, target.id(), effect.boundary());
-
-    let held = if let Some(mut bytes) = tail::<S>(headers, outbound, peer, 0)
-        && headers.can_encode()
-    {
+    let boundary = effect.boundary();
+    let held = if let Some(mut bytes) = tail::<S>(headers, outbound, peer, 0) {
         let cutoff = bytes.capacity().div_ceil(2);
-        let wire = headers.block(source, peer, &frames, bytes.spare(0), None)?;
+        let wire = headers.block(source, peer, target, boundary, bytes.spare(0), None)?;
         if wire.len() < cutoff {
             write::Commit::commit(wire);
             bytes.defer();
@@ -221,7 +213,7 @@ pub(in crate::conn) fn prepare<S: field::Source>(
         positive(span)
     } else {
         let span = headers.span()?;
-        held(headers, span, source, peer, &frames, None)?
+        held(headers, span, source, peer, target, boundary, None)?
     };
     headers.prepared = Prepared::new::<slot::Right<()>>(Encoded {
         held,
@@ -231,17 +223,27 @@ pub(in crate::conn) fn prepare<S: field::Source>(
     Ok(())
 }
 
-pub(in crate::conn) fn inline<S: field::Source>(
+pub(in crate::conn) fn inline<'a, S: field::Source>(
     headers: &mut Encoder,
-    bytes: &mut reserve::Tail<'_>,
+    outbound: &'a mut outputs::Outbound<'_>,
     source: S,
     peer: &config::Settings,
-    frames: &wire::Frames,
+    stream: crate::Key,
     body: usize,
-) -> Result<(), conn::Error> {
-    let wire = headers.block(source, peer, frames, bytes.spare(body), None)?;
-    write::Commit::commit(wire);
-    Ok(())
+) -> Option<Result<reserve::Tail<'a>, conn::Error>> {
+    let mut bytes = tail::<S>(headers, Some(outbound), peer, body)?;
+    match headers.block(
+        source,
+        peer,
+        stream,
+        Boundary::More,
+        bytes.spare(body),
+        None,
+    ) {
+        Ok(wire) => write::Commit::commit(wire),
+        Err(error) => return Some(Err(error)),
+    }
+    Some(Ok(bytes))
 }
 
 fn positive(span: pool::Span) -> storage::NonEmpty<pool::Span> {
@@ -256,10 +258,11 @@ fn held<S: field::Source>(
     mut span: pool::Span,
     source: S,
     peer: &config::Settings,
-    frames: &wire::Frames,
+    stream: crate::Key,
+    boundary: Boundary,
     method: Option<&mut response::Method>,
 ) -> Result<storage::NonEmpty<pool::Span>, conn::Error> {
-    let wire = headers.block(source, peer, frames, span.spare(), method)?;
+    let wire = headers.block(source, peer, stream, boundary, span.spare(), method)?;
     write::Commit::commit(wire);
     Ok(positive(span))
 }
@@ -356,9 +359,16 @@ pub(in crate::conn) fn encode<S: field::Source>(
     if !headers.is_idle() {
         return Err(conn::Error::HeaderBusy);
     }
-    let frames = wire::Frames::new(peer.max_frame_size, stream.id(), boundary);
     let mut method = response::Method::Other;
-    let held = held(headers, span, source, peer, &frames, Some(&mut method))?;
+    let held = held(
+        headers,
+        span,
+        source,
+        peer,
+        stream,
+        boundary,
+        Some(&mut method),
+    )?;
     let cause = match admit(&headers.blocks, outbound, &held) {
         Ok(ControlFlow::Continue(grant)) => {
             publish(&mut headers.encoder, stream, held, grant);

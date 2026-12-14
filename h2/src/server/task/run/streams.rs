@@ -1,3 +1,5 @@
+use crate::server::response::opening::Opening;
+use crate::server::task::Phase;
 use crate::{
     conn::{DataBlock, Install, event},
     frame::numbers::{self, ErrorCode},
@@ -106,17 +108,30 @@ where
     ID: Identity + 'd,
     P: entry::Scope<'d, Target = Target<'d, ID>, Value: Storage<Quotas = [u32; TOTAL]>>,
 {
-    pub fn finished<'row, 'env, I, Q, O, Future, S, K, F, M, const QUOTA: usize>(
+    pub fn finished<
+        'row,
+        'env,
+        I,
+        Q,
+        O,
+        Future,
+        S,
+        K,
+        F,
+        M,
+        const QUOTA: usize,
+        const CASE: usize,
+    >(
         self,
         row: Vacant<'row, I>,
         mut value: credit::Loan<Product<'d, Q, admit::Finished>, O>,
-        finished: impl FnOnce(credit::Loan<Product<'d, Q, admit::Finished>, O>) -> I,
         ledger: &mut credit::Ledger<'_, O>,
         (carrier, mode): (&mut Connection<'d, F>, &mut M),
         handler: Handler<'_, 'env, 'd, K, S>,
     ) -> ControlTurn<DataBlock>
     where
         'd: 'env,
+        I: Phase<CASE, credit::Loan<Product<'d, Q, admit::Finished>, O>>,
         O: credit::Origin,
         Q: route::Own<'d, Infallible, Infallible>,
         P::Value: From<entry::Future<Case, Future, Id<'d>>>,
@@ -136,7 +151,7 @@ where
         ) {
             Poll::Pending => {
                 drop(evidence);
-                row.insert(finished(value))
+                row.insert(I::from_end(value))
                     .move_to_back(Index::at::<BUILD_LANE>());
                 return ControlTurn::idle();
             }
@@ -198,21 +213,31 @@ where
         ControlTurn::idle()
     }
 
-    pub fn consume<'row, 'env, I, Q, O, Future, S, K, X, const QUOTA: usize, const DATA: usize>(
+    pub fn consume<
+        'row,
+        'env,
+        I,
+        Q,
+        O,
+        Future,
+        S,
+        K,
+        X,
+        const QUOTA: usize,
+        const DATA: usize,
+        const CASE: usize,
+    >(
         self,
         current: RoutedInput<'_, '_, 'row, '_, '_, 'd, I, O, X, WORK_LANES>,
-        (borrow, take): (
-            impl FnOnce(&mut I) -> &mut credit::Loan<Product<'d, Q, admit::Open>, O>,
-            impl FnOnce(I) -> credit::Loan<Product<'d, Q, admit::Open>, O>,
-        ),
-        finished: impl FnOnce(credit::Loan<Product<'d, Q, admit::Finished>, O>) -> I,
         data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
         handler: Handler<'_, 'env, 'd, K, S>,
     ) -> ControlTurn<DataBlock>
     where
         [(); DATA]: event::AtMostOne,
-        I: super::Reset<'d, O>,
+        I: super::Reset<'d, O>
+            + Opening<CASE, credit::Loan<Product<'d, Q, admit::Open>, O>>
+            + Phase<CASE, credit::Loan<Product<'d, Q, admit::Finished>, O>>,
         'd: 'env,
         O: credit::Origin,
         Q: route::Own<'d, Infallible, Infallible>,
@@ -234,7 +259,7 @@ where
         let (release, code) = 'receive: {
             if DATA != 0 {
                 super::progress(call, boundary, mode);
-                let mut receiver = borrow(row.get_mut()).body();
+                let mut receiver = row.get_mut().open_mut().body();
                 let mut evidence = mode.body(call);
                 for data in data {
                     let (source, permit) = data.into_parts();
@@ -285,17 +310,17 @@ where
                 }
             }
             let (value, row) = row.take();
-            let (id, fields, value) = take(value).into_parts();
+            let (id, fields, value) = value.into_open().into_parts();
             match value.try_close() {
                 Ok(value) => {
-                    return self.finished::<I, Q, O, Future, S, K, X::Fields, X::Mode, QUOTA>(
-                        row,
-                        value.product(id, fields),
-                        finished,
-                        ledger,
-                        (carrier, mode),
-                        handler,
-                    );
+                    return self
+                        .finished::<I, Q, O, Future, S, K, X::Fields, X::Mode, QUOTA, CASE>(
+                            row,
+                            value.product(id, fields),
+                            ledger,
+                            (carrier, mode),
+                            handler,
+                        );
                 }
                 Err(rejected) => {
                     let (value, error) = rejected.into_parts();

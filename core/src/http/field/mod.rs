@@ -8,7 +8,12 @@ mod sealed;
 pub mod storage;
 pub mod text;
 
-use std::{iter::Copied, marker::PhantomData, ops::ControlFlow, slice};
+use std::{
+    iter::{self, Copied},
+    marker::PhantomData,
+    ops::ControlFlow,
+    slice,
+};
 
 use o3::buffer::write;
 
@@ -164,8 +169,8 @@ pub trait Source<Scope: Copy = ()> {
     const SECTION_SIZE: Option<usize> = None;
     const EXACT_SECTION: Option<ListSize<Self, Scope>> = None;
 
-    fn dates(&self) -> usize {
-        0
+    fn dates(&self) -> impl Iterator<Item = &[u8; date::Stamp::LEN]> {
+        iter::empty()
     }
 
     fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error>;
@@ -264,7 +269,7 @@ impl<Scope: Copy, S: Source<Scope> + ?Sized> Source<Scope> for &S {
         None => None,
     };
 
-    fn dates(&self) -> usize {
+    fn dates(&self) -> impl Iterator<Item = &[u8; date::Stamp::LEN]> {
         (**self).dates()
     }
 

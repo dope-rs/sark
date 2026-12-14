@@ -352,12 +352,10 @@ fn projected_heads() {
         let line = line.request();
         let (end, wire) =
             Cursor::request::<(), (), Layout, false>(&line, 4, Method::Other, &mut (), &mut ())
-                .expect("wire scan")
-                .expect("complete");
+                .expect("wire scan");
         let (stop, values) =
             Cursor::request::<(), (), (), false>(&line, 4, Method::Other, &mut (), &mut ())
-                .expect("values scan")
-                .expect("complete");
+                .expect("values scan");
         assert_eq!(wire.layout.target().get(bytes), Some(line.target()));
         assert_eq!(end.wire_len(), stop.wire_len());
         assert!(wire.framing == values.framing);
@@ -386,7 +384,7 @@ fn host_byte_classes() {
             let plain = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-');
             let outside = byte <= b' ' || byte >= 0x7f || b"/?#@:[]\\\"<>^`{|}".contains(&byte);
             match scanned {
-                Ok(Some((_, head))) => {
+                Ok((_, head)) => {
                     let blank = at == 0 && matches!(byte, b' ' | b'\t');
                     assert!(!outside || blank, "{at} {byte}");
                     assert_eq!(
@@ -414,7 +412,6 @@ fn host_wire_span() {
             &mut (),
             &mut (),
         )
-        .expect("admitted")
         .expect("complete fields");
         assert_eq!(end.wire_len().get() as usize, wire.len());
         assert_eq!(

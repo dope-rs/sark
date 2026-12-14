@@ -198,6 +198,10 @@ impl<R: Initial> Protocol<'_, R> {
         self.egress.outbound.payloads.staged()
     }
 
+    pub(crate) fn has_output(&self) -> bool {
+        self.egress.outbound.len() != 0 || self.state.active_streams.reset_len() != 0
+    }
+
     pub fn queued(&self) -> usize {
         let resets = self.state.active_streams.reset_len() as u128;
         let pending = resets * (frame::HEADER_LEN + 4) as u128;

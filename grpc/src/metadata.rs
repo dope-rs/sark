@@ -1,7 +1,4 @@
-use field::metadata::{
-    map,
-    map::record::{Entry, Span},
-};
+use field::metadata::{map, map::record::Entry};
 use o3::buffer::pool::packed::fold::Records;
 use sark_core::http::field;
 
@@ -92,10 +89,7 @@ impl Metadata {
     }
 
     pub fn push_entry(&mut self, field: Entry<'_>) -> Result<(), Error> {
-        let name = Self::try_name(field.name, 0)?;
-        if Self::is_reserved(Span::from_slice(field.name)) {
-            return Err(Error::ReservedName);
-        }
+        let name = Self::try_name(field.name)?;
         self.fields
             .push(name, field.value, field.indexing)
             .map_err(Error::push)
@@ -105,51 +99,39 @@ impl Metadata {
         field::Source::emit(&self.fields, sink)
     }
 
-    fn try_name(bytes: &[u8], base: usize) -> Result<field::Lower<&[u8]>, Error> {
+    fn try_name(bytes: &[u8]) -> Result<field::Lower<&[u8]>, Error> {
         match field::Lower::try_dotted(bytes) {
+            Ok(_) if Self::is_reserved(bytes) => Err(Error::ReservedName),
             Ok(name) => Ok(name),
             Err(field::Error::Empty) => Err(Error::EmptyName),
-            Err(field::Error::InvalidByte { index, byte }) => Err(Error::InvalidName {
-                index: base + index,
-                byte,
-            }),
+            Err(field::Error::InvalidByte { index, byte }) => {
+                Err(Error::InvalidName { index, byte })
+            }
         }
     }
 
-    pub(crate) fn check_span(name: Span<'_>) -> Result<Encoding, Error> {
-        match name.parts() {
-            (part, []) | ([], part) => {
-                Self::try_name(part, 0)?;
-            }
-            (first, last) => {
-                Self::try_name(first, 0)?;
-                Self::try_name(last, first.len())?;
-            }
-        }
-        if Self::is_reserved(name) {
-            return Err(Error::ReservedName);
-        }
-        if name.ends_with(b"-bin") {
-            if name.len() == 4 {
-                return Err(Error::BARE);
-            }
-            Ok(Encoding::Binary)
-        } else {
-            Ok(Encoding::Ascii)
+    pub(crate) fn encoding(name: &[u8]) -> Result<Encoding, Error> {
+        match Self::try_name(name)?.get().strip_suffix(b"-bin") {
+            Some([]) => Err(Error::BARE),
+            Some(_) => Ok(Encoding::Binary),
+            None => Ok(Encoding::Ascii),
         }
     }
 
-    pub(crate) fn is_reserved(name: Span<'_>) -> bool {
+    fn is_reserved(name: &[u8]) -> bool {
         name.starts_with(b"grpc-")
-            || name.is_equal(b"connection")
-            || name.is_equal(b"content-length")
-            || name.is_equal(b"content-type")
-            || name.is_equal(b"keep-alive")
-            || name.is_equal(b"proxy-connection")
-            || name.is_equal(b"te")
-            || name.is_equal(b"transfer-encoding")
-            || name.is_equal(b"upgrade")
-            || name.is_equal(b"user-agent")
+            || matches!(
+                name,
+                b"connection"
+                    | b"content-length"
+                    | b"content-type"
+                    | b"keep-alive"
+                    | b"proxy-connection"
+                    | b"te"
+                    | b"transfer-encoding"
+                    | b"upgrade"
+                    | b"user-agent"
+            )
     }
 }
 
@@ -189,9 +171,8 @@ impl<'a> View<'a> {
     }
 
     pub fn entries(self) -> impl Iterator<Item = Entry<'a>> + 'a {
-        Valid::entries(self.fields).filter(|field| {
-            !field.name.starts_with(b":") && !Metadata::is_reserved(Span::from_slice(field.name))
-        })
+        Valid::entries(self.fields)
+            .filter(|field| !field.name.starts_with(b":") && !Metadata::is_reserved(field.name))
     }
 
     pub fn values(self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {

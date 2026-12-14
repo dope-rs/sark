@@ -34,10 +34,6 @@ impl<'a, 'spec> Task<'a, 'spec> {
         quote::format_ident!("{phase}{}", self.spec.slot)
     }
 
-    pub(in crate::app::serve) fn is_queued(self) -> bool {
-        matches!(self.route.mode, serve::Mode::Fiber { .. }) || self.route.is_streaming()
-    }
-
     pub(in crate::app::serve) fn is_stream(self) -> bool {
         matches!(&self.route.mode, serve::Mode::Fiber { fiber, .. } if fiber.stream)
     }

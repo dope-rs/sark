@@ -1,3 +1,4 @@
+use crate::server::response::opening::Opening;
 use crate::{
     block::Plan,
     conn::{
@@ -10,7 +11,7 @@ use crate::{
         Buffered, RoutedInput, Selected, lane, response,
         response::guard::Selection,
         task::{
-            Admitted, Completion, Connection, Guarded, Resources, identify,
+            Admitted, BufferedEnd, Connection, Guarded, Phase, Resources, identify,
             input::{guard::check, reject::close},
         },
     },
@@ -58,11 +59,18 @@ pub trait Incoming<'d>: Sized {
             streams::unhold(out, claim);
         }
     }
-    fn receive<O, X, C, H, const N: usize, const TASK: bool, const DATA: usize, const ADMIT: bool>(
+    fn receive<
+        O,
+        X,
+        C,
+        H,
+        End,
+        const N: usize,
+        const TASK: bool,
+        const DATA: usize,
+        const CASE: usize,
+    >(
         current: RoutedInput<'_, '_, '_, '_, '_, 'd, Self, O, X, N>,
-        borrow: impl FnOnce(&mut Self) -> &mut credit::Loan<Buffered<'d, H, C>, O>,
-        take: impl FnOnce(Self) -> credit::Loan<Buffered<'d, H, C>, O>,
-        done: impl Completion<'d, Self, H, C, O, ADMIT>,
         mut data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
     ) where
@@ -70,6 +78,8 @@ pub trait Incoming<'d>: Sized {
         Self: super::Reset<'d, O>,
         O: credit::Origin,
         C: flow::Buffer<'d>,
+        Self: Opening<CASE, credit::Loan<Buffered<'d, H, C>, O>> + Phase<CASE, End>,
+        End: BufferedEnd<'d, H, C, O>,
         X: lane::Plan<'d>,
     {
         let super::Input {
@@ -88,7 +98,7 @@ pub trait Incoming<'d>: Sized {
         let (release, code) = 'receive: {
             let mut evidence = mode.body(call);
             if DATA != 0 {
-                let mut receiver = borrow(selected.get_mut()).body();
+                let mut receiver = selected.get_mut().open_mut().body();
                 for data in &mut data {
                     let max = receiver.bound();
                     let joined = flow::Receiver::join(
@@ -124,7 +134,7 @@ pub trait Incoming<'d>: Sized {
                 }
             }
             let current = mem::replace(selected.get_mut(), Self::status(Code::BAD_REQUEST));
-            let ((), head, body) = take(current).into_parts();
+            let ((), head, body) = current.into_open().into_parts();
             let body = match body.try_buffered() {
                 Ok(body) => body,
                 Err(rejected) => {
@@ -138,16 +148,18 @@ pub trait Incoming<'d>: Sized {
                     break 'receive (body.release(), ErrorCode::CODES.body(&error));
                 }
             };
-            *selected.get_mut() = done.complete(head, body, ledger, &mut evidence);
+            *selected.get_mut() = Self::from_end(End::finish(head, body, ledger, &mut evidence));
             drop(evidence);
             drop(data);
-            if ADMIT || !TASK {
+            if End::ADMIT || !TASK {
                 selected.move_to_back(
                     WorkClass::Control
                         .egress_lane(carrier.protocol().queued() >= limits.max_outbound_bytes),
                 );
             }
-            if ADMIT && let Some(observer) = mode.observer() {
+            if End::ADMIT
+                && let Some(observer) = mode.observer()
+            {
                 Transitions::transition(observer, call.stream(), Transition::ResponseReady);
             }
             return;
@@ -207,14 +219,14 @@ pub trait Incoming<'d>: Sized {
         }
     }
 
-    fn guard_end<'row, Q, G, S, O, X>(
+    fn guard_end<'row, Q, G, S, O, X, const CASE: usize>(
         Selection { row, input }: Guarded<'row, 'd, Self, Q, O, admit::Buffered, Q::Body>,
         method: &Method,
-        ready: impl FnOnce(Admitted<'d, Q>) -> Self,
         app: &S,
         (ledger, carrier, turn): Resources<'_, '_, '_, 'd, &mut credit::Ledger<'_, O>, X>,
     ) -> (ControlFlow<ErrorCode>, ControlTurn<crate::conn::DataBlock>)
     where
+        Self: Phase<CASE, Admitted<'d, Q>>,
         Q: route::Schema,
         Q::Head: request::Read<Q>,
         G: guard::Guard<S>,
@@ -236,7 +248,7 @@ pub trait Incoming<'d>: Sized {
         };
         let call = identify(turn.owner, row.key());
         let body = body.admit(ledger, &mut turn.mode.body(call));
-        row.insert(ready(slot::Product {
+        row.insert(Self::from_end(slot::Product {
             tag: (),
             prefix: (),
             head,

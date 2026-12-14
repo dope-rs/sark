@@ -2,9 +2,6 @@ pub trait Request {
     type Empty<'s>
     where
         Self: 's;
-    type Selected<'s>
-    where
-        Self: 's;
 
     fn has_input(&self) -> bool;
     fn has_work(&self) -> bool;

@@ -1,13 +1,15 @@
 use crate::block::Initial;
-use core::{marker::PhantomData, ops::ControlFlow};
+use crate::conn::machine::streams::encode;
+use core::{marker::PhantomData, num::NonZero, ops::ControlFlow};
 use o3::{
     base::Either,
     buffer::{self, hold::Charge, storage::Shared},
+    depot::array::Len,
 };
 use sark_core::http::{
     field,
     owner::{self, cause, evidence},
-    payload::response::Method,
+    payload::response::{Method, encoded::Prepared},
 };
 use sark_core::{
     life::{self, owners},
@@ -19,11 +21,11 @@ use crate::{
         self, config, event, machine,
         machine::{ops::state::Flow, streams},
         outputs::{self, Full, headers},
-        registry::{self, states},
+        registry::states,
     },
     flow,
     frame::numbers,
-    server::response::Pending,
+    server::response::{CAPACITY, Pending},
     stream,
 };
 
@@ -41,25 +43,25 @@ where
     role: PhantomData<R>,
 }
 
-impl<'a, 'd, R: Initial, const PREPARED: bool> Writer<'a, 'd, R, PREPARED> {
-    pub(super) fn phase<const NEXT: bool>(self) -> Writer<'a, 'd, R, NEXT> {
-        Writer {
-            egress: self.egress,
-            peer: self.peer,
-            flow: self.flow,
-            record: self.record,
-            resets: self.resets,
-            role: self.role,
-        }
+pub(super) fn phase<'a, 'd, R: Initial, const PREPARED: bool, const NEXT: bool>(
+    writer: Writer<'a, 'd, R, PREPARED>,
+) -> Writer<'a, 'd, R, NEXT> {
+    Writer {
+        egress: writer.egress,
+        peer: writer.peer,
+        flow: writer.flow,
+        record: writer.record,
+        resets: writer.resets,
+        role: writer.role,
     }
 }
 
 pub(super) fn select<'a, 'd, R: Initial, const PREPARED: bool>(
     conn: &'a mut machine::Protocol<'d, R>,
-    lookup: impl FnOnce(&'a mut registry::Store<R>) -> Option<states::Transition<'a>>,
+    key: impl states::Locate,
 ) -> Option<Writer<'a, 'd, R, PREPARED>> {
     let streams = &mut conn.state.active_streams;
-    let Some(record) = lookup(&mut streams.store) else {
+    let Some(record) = key.locate(&mut streams.store) else {
         if PREPARED {
             conn.egress.headers.abandon();
         }
@@ -79,8 +81,7 @@ fn held<'a, 'd, R: Initial, const PREPARED: bool>(
     conn: &'a mut machine::Protocol<'d, R>,
     key: crate::Key,
 ) -> Result<Writer<'a, 'd, R, PREPARED>, conn::Error> {
-    select(conn, |store| states::Transition::checked(store, key))
-        .ok_or(conn::Error::InactiveStream(key))
+    select(conn, key).ok_or(conn::Error::InactiveStream(key))
 }
 
 impl<'a, 'd, R> Writer<'a, 'd, R>
@@ -100,25 +101,19 @@ where
         source: S,
         boundary: Boundary,
     ) -> streams::Admission<Self, Writer<'a, 'd, R, true>> {
-        let (key, record) = self.record.parts();
-        let send = match stream::Sending::new(record.state, boundary) {
-            Ok(send) => send,
-            Err(error) => {
-                let error = conn::Error::Transition(key.id(), error);
-                return Err((self, error));
-            }
-        };
-        match headers::prepare(
-            &mut self.egress.headers,
-            TAIL.then_some(&mut self.egress.outbound),
-            source,
-            self.peer,
-            key,
-            send,
-        ) {
-            Ok(()) => Ok(self.phase()),
-            Err(error) => Err((self, error)),
-        }
+        let result = head::<TAIL>(&mut self, source, boundary);
+        prepared(self, result)
+    }
+
+    pub(crate) fn inline(
+        mut self,
+        slot: (&mut Pending<'d>, Len<CAPACITY>),
+        fields: &impl field::Source,
+        body: impl Prepared,
+        length: NonZero<u16>,
+    ) -> streams::Admission<Self, Writer<'a, 'd, R, true>> {
+        let result = encode::inline(&mut self, fields, body, slot, length);
+        prepared(self, result)
     }
 
     pub fn send_parts(
@@ -289,24 +284,8 @@ where
     }
 
     pub(crate) fn commit(mut self) -> streams::Publication<Writer<'a, 'd, R>> {
-        let progress = headers::commit(&mut self).map(|step| {
-            step.map_continue(|(send, body)| {
-                let record = self.record.active();
-                record.state = send.apply(record.state);
-                body.map(|grant| {
-                    grant.map_continue(|credit| {
-                        record.state = stream::Sending::advance(credit.boundary, record.state);
-                        let more = credit.boundary == Boundary::More;
-                        flow::Pair {
-                            conn: &mut self.flow.send_window,
-                            stream: &mut record.send_window,
-                        }
-                        .commit(credit, more)
-                    })
-                })
-            })
-        });
-        (self.phase(), progress)
+        let progress = publish(&mut self);
+        (phase(self), progress)
     }
 
     pub(super) fn complete<const ABANDON: bool>(
@@ -331,6 +310,55 @@ where
 
     pub(crate) fn discard(self) -> Writer<'a, 'd, R> {
         self.egress.headers.abandon();
-        self.phase()
+        phase(self)
     }
+}
+
+fn prepared<'a, 'd, R: Initial>(
+    writer: Writer<'a, 'd, R>,
+    result: Result<(), conn::Error>,
+) -> streams::Admission<Writer<'a, 'd, R>, Writer<'a, 'd, R, true>> {
+    match result {
+        Ok(()) => Ok(phase(writer)),
+        Err(error) => Err((writer, error)),
+    }
+}
+
+pub(super) fn head<const TAIL: bool>(
+    writer: &mut Writer<'_, '_, impl Initial>,
+    source: impl field::Source,
+    boundary: Boundary,
+) -> Result<(), conn::Error> {
+    let (key, record) = writer.record.parts();
+    let send = stream::Sending::new(record.state, boundary)
+        .map_err(|error| conn::Error::Transition(key.id(), error))?;
+    headers::prepare(
+        &mut writer.egress.headers,
+        TAIL.then_some(&mut writer.egress.outbound),
+        source,
+        writer.peer,
+        key,
+        send,
+    )
+}
+
+fn publish(writer: &mut Writer<'_, '_, impl Initial, true>) -> streams::Published {
+    let (send, body) = match headers::commit(writer)? {
+        ControlFlow::Continue(grant) => grant,
+        ControlFlow::Break(full) => return Ok(ControlFlow::Break(full)),
+    };
+    let record = writer.record.active();
+    record.state = send.apply(record.state);
+    let staged = body.map(|grant| {
+        grant.map_continue(|credit| {
+            record.state = stream::Sending::advance(credit.boundary, record.state);
+            let more = credit.boundary == Boundary::More;
+            flow::Pair {
+                conn: &mut writer.flow.send_window,
+                stream: &mut record.send_window,
+            }
+            .commit(credit, more)
+        })
+    });
+    Ok(ControlFlow::Continue(staged))
 }

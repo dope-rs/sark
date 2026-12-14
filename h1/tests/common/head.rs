@@ -25,7 +25,7 @@ use sark_core::{
     route::{self, field::query},
 };
 use sark_h1::{
-    session::serve::{ReadHead, Scanned},
+    session::serve::ReadHead,
     wire::{Failure, recv::BODY_CAPACITY},
 };
 
@@ -197,14 +197,14 @@ impl Request {
     pub fn wire(
         origin: &line::Request<&mut window::Cursor<'_, '_, BODY_CAPACITY>>,
     ) -> Result<(End, Admitted), Setup> {
-        Scanned::<Self, Admission, Wire, _>::scan::<false>(
+        Cursor::request::<Self, Admission, request::Layout, false>(
             origin,
-            &mut Default::default(),
-            &mut Admission::default(),
+            128,
             Method::Other,
+            &mut (),
+            &mut Admission::default(),
         )
-        .map_err(Setup::Head)?
-        .ok_or(Setup::Incomplete)
+        .map_err(|cause| cause.map_or(Setup::Incomplete, Setup::Head))
     }
 
     pub fn retain(
@@ -215,14 +215,9 @@ impl Request {
         let origin = Self::line(&mut cursor)?;
         let (end, wire) = Self::wire(&origin)?;
         let sample = Tracker::begin();
-        let retained = ReadHead::<Self, Wire, line::Parts>::retained(
-            &origin,
-            end.wire_len(),
-            wire.layout,
-            (),
-            (),
-        )
-        .map_err(Setup::Retain)?;
+        let retained =
+            ReadHead::<Self, Wire>::retained(&origin, end.wire_len(), wire.layout, (), ())
+                .map_err(Setup::Retain)?;
         assert_eq!(sample.finish().allocations, allocs);
         assert_eq!(retained.owner().as_ref().as_ptr() == pointer, allocs == 0);
         Ok(retained)

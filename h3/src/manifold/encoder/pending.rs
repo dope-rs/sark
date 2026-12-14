@@ -15,6 +15,8 @@ use sark_core::{
 };
 use std::convert::Infallible;
 
+type Shared<'d> = storage::NonEmpty<storage::Shared<resident::State<'d>>>;
+
 pub struct Initial<M: release::Mode> {
     body_bytes: usize,
     linked: M::Projection,
@@ -85,11 +87,7 @@ where
         if COPIED {
             output.copied = true;
         }
-        Some(Buffer::from(
-            segments::raw::Data::<'d, (), Infallible>::from(storage::NonEmpty::<
-                storage::Shared<resident::State<'d>>,
-            >::from(body)),
-        ))
+        Some(Buffer::Retained(Shared::from(body).into()))
     }
 
     fn retained<const INPUT: bool>(
@@ -99,17 +97,13 @@ where
         if INPUT && M::ENABLED {
             output.linked = (*body.write_charge(&mut MaybeUninit::uninit())).into();
         }
-        Some(Buffer::from(body))
+        Some(Buffer::Retained(body))
     }
 
     fn fixed<const DEFERRED: bool>(
         _: Self::Place,
         body: storage::NonEmpty<&'d [u8]>,
     ) -> Self::Stored {
-        Some(Buffer::from(
-            segments::raw::Data::<'d, (), Infallible>::from(storage::NonEmpty::<
-                storage::Shared<resident::State<'d>>,
-            >::from(body)),
-        ))
+        Some(Buffer::Retained(Shared::from(body).into()))
     }
 }

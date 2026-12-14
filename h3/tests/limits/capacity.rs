@@ -19,7 +19,7 @@ use crate::common::{
 use std::num::NonZero;
 
 use dope_quic::wire::stream::Id;
-use o3::{depot::queue::group, mem::credit};
+use o3::{buffer::segments, depot::queue::group, mem::credit};
 use sark_core::http::field::metadata::section::rules::{RejectPush, RetainRaw};
 use sark_core::{manifold::stream::Boundary, route::fault::Full};
 use sark_h3::{
@@ -310,24 +310,45 @@ fn resume_reports_error() {
 
 #[test]
 fn stream_slots_are_reused() {
-    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
-    (Receive::new(&mut conn).append(Id::ZERO, &[], Boundary::More))
-        .expect("capacity fixture satisfies its declared invariants");
-    assert!(
-        Receive::new(&mut conn).append(Id::new(4).expect("stream ID"), &[], Boundary::More)
-            == Err(Error::StreamCapacity {
-                stream_id: 4,
-                active: 1,
-                capacity: 1,
-            })
+    let mut config = Config::single();
+    config.streams.capacity = 4;
+    config.ingress.retained_segments = 1;
+    config.ingress.retained_bytes = 3;
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
+    Receive::new(&mut conn)
+        .append(Id::ZERO, &[], Boundary::More)
+        .expect("empty stream");
+    for raw in [4, 8] {
+        Receive::new(&mut conn)
+            .append(Id::new(raw).expect("stream"), &[0x40], Boundary::More)
+            .expect("partial varint");
+    }
+    assert_eq!(
+        Receive::new(&mut conn).append(Id::new(12).expect("stream"), &[0x40], Boundary::End),
+        Err(Error::SegmentPush(segments::Error::SegmentCap(
+            credit::Error {
+                requested: NonZero::<usize>::MIN,
+                available: 0,
+            }
+        )))
+    );
+    let next = Id::new(16).expect("stream");
+    assert_eq!(
+        Receive::new(&mut conn).append(next, &[0x40], Boundary::More),
+        Err(Error::StreamCapacity {
+            stream_id: next.get(),
+            active: 4,
+            capacity: 4,
+        })
     );
     let result = Receive::new(&mut conn).reset(Id::ZERO, None, Code::from_u16(0));
     assert!(result.is_ok(), "reset must retire the resident stream");
     assert!(
         matches!(next_event(&mut conn).expect("capacity event"), Some(Event::Reset { stream_id, .. }) if stream_id == Id::ZERO.into())
     );
-    (Receive::new(&mut conn).append(Id::new(4).expect("stream ID"), &[], Boundary::More))
-        .expect("capacity fixture satisfies its declared invariants");
+    Receive::new(&mut conn)
+        .append(next, &[], Boundary::More)
+        .expect("reuse after reset");
 }
 
 #[test]

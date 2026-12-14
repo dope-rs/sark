@@ -199,13 +199,20 @@ impl<P: Plan> Policy for P {
     type State<C: block::Initial> = state::Decoder<P, C>;
 }
 
+pub struct Media<'a, S> {
+    pub base: &'a [u8],
+    pub other: S,
+    pub first: S,
+    pub later: S,
+}
+
 /// Selects a protocol by an exact content-type or its '+' suffix.
 pub trait RawSelection: Copy + Default + Eq {
-    const CONTENT_TYPE: Option<(Self, &'static [u8])>;
+    const CONTENT_TYPE: Option<Media<'static, Self>>;
 }
 
 impl RawSelection for () {
-    const CONTENT_TYPE: Option<(Self, &'static [u8])> = None;
+    const CONTENT_TYPE: Option<Media<'static, Self>> = None;
 }
 
 #[derive(Clone, Copy, Default)]

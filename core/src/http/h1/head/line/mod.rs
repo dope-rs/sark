@@ -7,11 +7,11 @@ pub(super) use cursor::Cursor;
 pub use request::Request;
 
 #[derive(Clone, Copy)]
-pub struct Literal<'a>(&'a [u8]);
+pub struct Literal<'a, const N: usize>(&'a [u8; N]);
 
-impl<'a> Literal<'a> {
-    pub const fn new(path: &'a str) -> Option<Self> {
-        let [b'/', suffix @ ..] = path.as_bytes() else {
+impl<'a, const N: usize> Literal<'a, N> {
+    pub const fn new(path: &'a [u8; N]) -> Option<Self> {
+        let [b'/', suffix @ ..] = path.as_slice() else {
             return None;
         };
         let mut rest = suffix;
@@ -21,101 +21,226 @@ impl<'a> Literal<'a> {
             }
             rest = tail;
         }
-        Some(Self(path.as_bytes()))
+        Some(Self(path))
     }
 }
 
 pub struct Prefix<S> {
     source: S,
-    first: NonZero<u8>,
-    method: Known,
+    first: span::Start,
+    method: Option<Known>,
 }
 
 impl<S: buffer::raw::Source> Prefix<S> {
-    pub fn new(source: S) -> Option<Self> {
-        let (method, _, first) = cursor::known(source.as_ref())?;
-        if method == Known::Connect {
-            return None;
-        }
-        Some(Self {
-            source,
-            first,
-            method,
-        })
-    }
-
-    pub const fn method(&self) -> Known {
+    pub const fn method(&self) -> Option<Known> {
         self.method
     }
 
     pub fn target(&self) -> &[u8] {
-        &self.source.as_ref()[self.start()..]
+        &self.source.as_ref()[self.first.offset() as usize..]
     }
 
-    fn start(&self) -> usize {
-        usize::from(self.first.get())
-    }
-
-    fn bind(self, end: u32, mark: Option<NonZero<u32>>, version: Version) -> Option<Request<S>> {
-        let parts = Parts {
-            route: None,
-            version,
-            matched: Some(self.method),
-        };
-        request::bind(self.source, self.first.into(), end, mark, parts).ok()
-    }
-
-    pub fn delimiter(self, path: Literal<'_>) -> Result<Delimiter<S>, Self> {
-        let Some(rest) = self.target().strip_prefix(path.0) else {
-            return Err(self);
-        };
-        match rest {
-            [b' ', ..] => {
-                let at = self.start() + path.0.len();
-                Ok(Delimiter::Space(Spaced(self, at)))
+    pub fn delimiter<const N: usize>(self, path: Literal<'_, N>) -> Result<Delimiter<S, N>, Self> {
+        if self.method != Some(Known::Connect)
+            && let Some((literal, rest)) = self.target().split_first_chunk::<N>()
+            && literal == path.0
+        {
+            match rest {
+                [b' ', ..] => {
+                    let suffix = version(rest);
+                    return Ok(Delimiter::Space(Spaced(self, suffix)));
+                }
+                [b'?', ..] => return Ok(Delimiter::Query(Queried(self))),
+                _ => {}
             }
-            [b'?', ..] => Ok(Delimiter::Query(Queried(self, path.0.len()))),
-            _ => Err(self),
         }
+        Err(self)
+    }
+
+    pub fn parse(source: S) -> Result<Option<Self>, error::Request> {
+        let bytes = source.as_ref();
+        let (method, first) = if let Some((method, first)) = cursor::known(bytes) {
+            (Some(method), first.into())
+        } else {
+            let (name, tail) = Bytes::new(bytes).token();
+            match tail {
+                [b' ', ..] if !name.is_empty() => {
+                    let first = span::Start::checked(name.len() + 1)
+                        .map_err(target::Error::Layout)
+                        .map_err(error::Request::Target)?;
+                    (None, first)
+                }
+                [] => return Ok(None),
+                _ => return Err(error::Request::Syntax),
+            }
+        };
+        Ok(Some(Self {
+            source,
+            first,
+            method,
+        }))
+    }
+
+    pub fn try_route<C: Capture>(
+        self,
+        methods: u8,
+        capture: Option<&mut C>,
+    ) -> Result<Option<Request<S>>, error::Request> {
+        let line = scan(self.method, self.target(), self.first, methods, capture)?;
+        request::bind(self.source, self.first, line)
     }
 }
 
-pub enum Delimiter<S> {
-    Space(Spaced<S>),
-    Query(Queried<S>),
+type Parsed = (u32, Option<NonZero<u32>>, Parts);
+
+fn scan<C: Capture>(
+    method: Option<Known>,
+    target: &[u8],
+    first: span::Start,
+    methods: u8,
+    capture: Option<&mut C>,
+) -> Result<Option<Parsed>, error::Request> {
+    let matched = method.filter(|method| methods & method.bit() != 0);
+    let start = first.offset() as usize;
+    let (end, mark, route, rest) = match target.strip_prefix(b"/") {
+        Some(path) if method != Some(Known::Connect) => {
+            let rest = scan::after::<{ scan::PATH }>(path);
+            if let [b' ', ..] = rest {
+                let scanned = path.len() - rest.len();
+                let end = plain(first, scanned + 1)?;
+                (end, None, None, rest)
+            } else {
+                let (scan, rest) =
+                    scan_target::<true, _>(target, rest, start, matched.zip(capture))
+                        .map_err(path_error)?;
+                if rest.is_empty() {
+                    return Ok(None);
+                }
+                let (end, mark) =
+                    target::Target::origin(scan, start).map_err(error::Request::Target)?;
+                (end, mark, None, rest)
+            }
+        }
+        _ => {
+            let Some(end) = Match::find2(b' ', b'\r', target) else {
+                return Ok(None);
+            };
+            if end.byte() == b'\r' {
+                return Err(error::Request::Target(target::Error::InvalidTarget));
+            }
+            let len = end.start();
+            let plan = target::Target::at(method, end.prefix(), start, matched.zip(capture))
+                .map_err(error::Request::Target)?;
+            let whole = span::Span::checked(start, len).map_err(error::Request::Span)?;
+            let mark = match plan.query_span() {
+                Some(query) => {
+                    Some(NonZero::new(query.start() as u32).ok_or(error::Request::Syntax)?)
+                }
+                None => None,
+            };
+            (whole.end() as u32, mark, Some(plan.route()), end.tail())
+        }
+    };
+    version(rest).finish(end, mark, route, matched)
 }
 
-pub struct Spaced<S>(Prefix<S>, usize);
+pub enum Delimiter<S, const N: usize> {
+    Space(Spaced<S, N>),
+    Query(Queried<S, N>),
+}
 
-pub struct Queried<S>(Prefix<S>, usize);
+pub struct Spaced<S, const N: usize>(Prefix<S>, Suffix);
 
-impl<S: buffer::raw::Source> Spaced<S> {
-    pub fn matched(self) -> Option<Request<S>> {
-        let Self(prefix, end) = self;
-        let end = u32::try_from(end).ok()?;
-        let suffix = prefix.source.as_ref().get(end as usize..)?.first_chunk()?;
-        let version = request::version(suffix)?;
-        prefix.bind(end, None, version)
+impl<S: buffer::raw::Source, const N: usize> Spaced<S, N> {
+    pub fn matched(self) -> Result<Option<Request<S>>, error::Request> {
+        let Self(prefix, suffix) = self;
+        let end = plain(prefix.first, N)?;
+        let line = suffix.finish(end, None, None, prefix.method)?;
+        request::bind(prefix.source, prefix.first, line)
     }
 }
 
-impl<S: buffer::raw::Source> Queried<S> {
-    pub fn queried<C: Capture>(self, capture: Option<&mut C>) -> Option<Request<S>> {
-        let Self(prefix, path) = self;
-        let start = prefix.start();
+pub struct Queried<S, const N: usize>(Prefix<S>);
+
+impl<S: buffer::raw::Source, const N: usize> Queried<S, N> {
+    pub fn queried<C: Capture>(
+        self,
+        capture: Option<&mut C>,
+    ) -> Result<Option<Request<S>>, error::Request> {
+        let Self(prefix) = self;
         let target = prefix.target();
-        let (route, rest) = target.split_at(path);
-        let from = NonZero::<usize>::MIN.saturating_add(path);
-        let mut entries = Uri::<true>::entries(&rest[1..], start + from.get());
-        if let Some(capture) = capture {
-            capture.query(prefix.method, route, &mut entries);
+        let start = prefix.first.offset() as usize;
+        let (head, query) = target.split_at(N + 1);
+        let capture = prefix
+            .method
+            .zip(capture)
+            .map(|(method, sink)| (method, &head[..N], sink));
+        let (scan, rest) =
+            scan_query::<true, _>(target.len(), N, query, start, capture).map_err(path_error)?;
+        if rest.is_empty() {
+            return Ok(None);
         }
-        let rest = entries.finish().ok()?;
-        let scan = path::Plan::new(target.len() - rest.len(), Some(from));
-        let (end, mark) = target::Target::origin(scan, start).ok()?;
-        let version = request::version(rest.first_chunk()?)?;
-        prefix.bind(end, mark, version)
+        let (end, mark) = target::Target::origin(scan, start).map_err(error::Request::Target)?;
+        let line = version(rest).finish(end, mark, None, prefix.method)?;
+        request::bind(prefix.source, prefix.first, line)
     }
+}
+
+fn plain(first: span::Start, len: usize) -> Result<u32, error::Request> {
+    let start = first.offset() as usize;
+    let Ok(end) = u32::try_from(start + len) else {
+        let bounds = span::Error::Bounds { start, len };
+        return Err(error::Request::Target(target::Error::Span(
+            target::Operation::Path,
+            bounds,
+        )));
+    };
+    Ok(end)
+}
+
+fn path_error(cause: path::Error) -> error::Request {
+    error::Request::Target(target::Error::Path(cause))
+}
+
+enum Suffix {
+    Complete(Version),
+    Partial,
+    Invalid,
+}
+
+impl Suffix {
+    fn finish(
+        self,
+        end: u32,
+        mark: Option<NonZero<u32>>,
+        route: Option<target::Route>,
+        matched: Option<Known>,
+    ) -> Result<Option<Parsed>, error::Request> {
+        let version = match self {
+            Self::Complete(version) => version,
+            Self::Partial => return Ok(None),
+            Self::Invalid => return Err(error::Request::Syntax),
+        };
+        let parts = Parts {
+            route,
+            version,
+            matched,
+        };
+        Ok(Some((end, mark, parts)))
+    }
+}
+
+fn version(rest: &[u8]) -> Suffix {
+    let Some([_, version @ .., cr, lf]) = rest.first_chunk::<11>() else {
+        return match rest {
+            [_, text @ .., _] if text.contains(&b'\r') => Suffix::Invalid,
+            _ => Suffix::Partial,
+        };
+    };
+    if u16::from_ne_bytes([*cr, *lf]) != u16::from_ne_bytes(*b"\r\n") {
+        return Suffix::Invalid;
+    }
+    Version::parse(version).map_or(Suffix::Invalid, Suffix::Complete)
 }
 
 pub use version::Version;
@@ -126,7 +251,7 @@ use o3::buffer::{self, storage};
 use crate::http::{
     field::{
         self,
-        scan::{self, Match},
+        scan::{self, Bytes, Match},
     },
     h1::target,
     method::Known,
@@ -175,17 +300,28 @@ pub(in crate::http::h1) fn scan_target<'a, const LINE: bool, C: Capture>(
     let [b'?', query @ ..] = rest else {
         return Ok((path::Plan::new(path, None), rest));
     };
+    let capture = match (capture, target.get(..path)) {
+        (Some((method, sink)), Some([])) => Some((method, b"/".as_slice(), sink)),
+        (Some((method, sink)), Some(raw @ [b'/', ..])) => Some((method, raw, sink)),
+        _ => None,
+    };
+    scan_query::<LINE, _>(target.len(), path, query, base, capture)
+}
+
+fn scan_query<'a, const LINE: bool, C: Capture>(
+    len: usize,
+    path: usize,
+    query: &'a [u8],
+    base: usize,
+    capture: Option<(Known, &[u8], &mut C)>,
+) -> Result<Scanned<'a>, path::Error> {
     let start = NonZero::<usize>::MIN.saturating_add(path);
     let mut entries = Uri::<LINE>::entries(query, base + start.get());
-    if let Some((method, capture)) = capture {
-        match target.get(..path) {
-            Some([]) => capture.query(method, b"/", &mut entries),
-            Some(path @ [b'/', ..]) => capture.query(method, path, &mut entries),
-            _ => {}
-        }
+    if let Some((method, raw, sink)) = capture {
+        sink.query(method, raw, &mut entries);
     }
     let rest = entries.finish().map_err(|cause| cause.relative(base))?;
-    let plan = path::Plan::new(target.len() - rest.len(), Some(start));
+    let plan = path::Plan::new(len - rest.len(), Some(start));
     if LINE && (rest.is_empty() || rest.first() == Some(&b'%')) {
         return Ok((plan, &[]));
     }

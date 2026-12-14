@@ -6,7 +6,7 @@ use dope::core::driver::route::Identity;
 use dope::manifold::app::receive;
 use dope::manifold::network::wire::{self, receive::scoped};
 use o3::buffer::{resident, write::consume::scope};
-use std::task::Poll;
+use std::{ops::ControlFlow, task::Poll};
 
 type Parts<'a, 's, 'w, 'd, F, E, W, P> = (
     &'a mut Connection<'d, F, E>,
@@ -36,49 +36,40 @@ impl<'a, 's, 'w, 'd, ID: Identity + 'd, A: app::Spec<'d, ID>, W: wire::Spec + 'w
     ) -> Option<Incoming<'_, 'd, A::Fields, A::Evidence>> {
         let (conn, source) = &mut self.0;
         let mut native = &mut **conn;
-        *parsed = 'events: loop {
+        *parsed = loop {
             native = match Incoming::new(native) {
                 Ok(ready) => return Some(ready),
                 Err(empty) => empty,
             };
-            let loan = match source.as_deref_mut() {
-                Some(src) => match &mut src.head {
-                    Ok(slot) => slot.take().map(|head| (src, head)),
+            let result = match source.as_deref_mut() {
+                Some(src) => match &src.head {
+                    Ok(Some(head)) => {
+                        let result =
+                            native
+                                .ingress()
+                                .read(head.input(), head.budget(), &mut src.consumed);
+                        if result.is_err() && !native.is_blocked() {
+                            src.discard();
+                            break result;
+                        }
+                        match src.advance() {
+                            ControlFlow::Break(()) => break Ok(Poll::Pending),
+                            ControlFlow::Continue(Poll::Ready(()))
+                                if matches!(result, Ok(Poll::Pending)) =>
+                            {
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        result
+                    }
+                    Ok(None) => native.ingress().resume(),
                     Err(_) => break Ok(Poll::Pending),
                 },
-                None => None,
+                None => native.ingress().resume(),
             };
-            let Some((src, mut head)) = loan else {
-                match native.ingress().resume() {
-                    Ok(Poll::Ready(())) => continue,
-                    stopped => break stopped,
-                }
-            };
-            loop {
-                let mut consumed = 0;
-                let result = native.ingress().borrow_head(&head, &mut consumed);
-                if result.is_err() && !native.is_blocked() {
-                    break 'events result;
-                }
-                if consumed == 0 {
-                    src.head = Ok(Some(head));
-                } else {
-                    match head.consume_max(consumed) {
-                        Ok(Some(next)) if matches!(result, Ok(Poll::Pending)) => {
-                            head = next;
-                            continue;
-                        }
-                        Ok(next) => src.head = Ok(next),
-                        Err(error) => {
-                            src.head = Err(error);
-                            break 'events Ok(Poll::Pending);
-                        }
-                    }
-                }
-                match result {
-                    Ok(Poll::Ready(())) => continue 'events,
-                    stopped => break 'events stopped,
-                }
+            if !matches!(result, Ok(Poll::Ready(()))) {
+                break result;
             }
         };
         None
@@ -87,11 +78,32 @@ impl<'a, 's, 'w, 'd, ID: Identity + 'd, A: app::Spec<'d, ID>, W: wire::Spec + 'w
 
 pub(super) struct Source<'s, 'w, 'd: 'w, W: wire::Spec + 'w, P: resident::Payer> {
     head: Result<Option<scoped::Head<'s, 'w, 'd, W, P>>, scope::Error>,
+    consumed: usize,
 }
 
 impl<'s, 'w, 'd, W: wire::Spec + 'w, P: resident::Payer> Source<'s, 'w, 'd, W, P> {
-    pub(super) fn new(head: Option<scoped::Head<'s, 'w, 'd, W, P>>) -> Self {
-        Self { head: Ok(head) }
+    pub(super) fn new(head: Option<scoped::Head<'s, 'w, 'd, W, P>>, consumed: usize) -> Self {
+        Self {
+            head: Ok(head),
+            consumed,
+        }
+    }
+
+    pub(super) fn advance(&mut self) -> ControlFlow<(), Poll<()>> {
+        if let Ok(slot) = &mut self.head
+            && let Some(current) = slot
+            && self.consumed == current.input().as_ref().len()
+            && let Some(head) = slot.take()
+        {
+            self.head = head.finish();
+            self.consumed = 0;
+            return match self.head {
+                Err(_) => ControlFlow::Break(()),
+                Ok(Some(_)) => ControlFlow::Continue(Poll::Ready(())),
+                Ok(None) => ControlFlow::Continue(Poll::Pending),
+            };
+        }
+        ControlFlow::Continue(Poll::Pending)
     }
 
     pub(super) fn discard(&mut self) {
@@ -105,7 +117,11 @@ impl<'s, 'w, 'd, W: wire::Spec + 'w, P: resident::Payer> Source<'s, 'w, 'd, W, P
     }
 
     pub(super) fn settle(self) -> Result<receive::Outcome, scoped::Pending<'s>> {
-        match self.head {
+        let rest = match self.head {
+            Ok(Some(head)) if self.consumed != 0 => head.consume_max(self.consumed),
+            other => other,
+        };
+        match rest {
             Ok(Some(head)) => Err(head.defer()),
             Ok(None) => Ok(receive::Outcome::Continue),
             Err(error) => Ok(receive::Outcome::Failed(receive::Failure::Input(error))),

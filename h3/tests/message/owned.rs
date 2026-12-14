@@ -135,7 +135,7 @@ fn field_storage() {
         assert_eq!(payload.is_some(), split);
         assert_eq!(
             frame.length.get() as usize,
-            prefix.len() - frame.header_len + payload.as_ref().map_or(0, Vec::len)
+            prefix.len() - frame.header_len + payload.as_deref().map_or(0, <[u8]>::len)
         );
         if kind == TYPE_PUSH_PROMISE {
             let (id, used) = VarInt::decode(&prefix[frame.header_len..]).expect("push id");

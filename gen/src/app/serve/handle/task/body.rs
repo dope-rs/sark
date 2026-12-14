@@ -4,24 +4,11 @@ use quote::{format_ident, quote};
 use crate::{
     app::{
         inputs,
-        serve::{self, handle},
-        spec,
+        serve::{self, bounds::Schema, handle},
     },
     runtime::paths::Paths,
     types,
 };
-
-pub(in crate::app::serve::handle) struct Body {
-    pub(in crate::app::serve::handle) definition: TokenStream,
-    pub(super) h3: TokenStream,
-    pub(super) release: TokenStream,
-}
-
-impl Body {
-    pub(super) fn name(spec: &spec::Spec) -> syn::Ident {
-        spec.state_generics.ident("__H3Row")
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::serve::handle) enum Phase {
@@ -30,14 +17,14 @@ pub(in crate::app::serve::handle) enum Phase {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::app::serve::handle) enum Stage {
+pub(in crate::app::serve::handle) enum Body {
     Buffered(Phase),
     BufferedFinish,
     Ready,
     Receiving(Phase),
 }
 
-impl Stage {
+impl Body {
     pub(super) fn name<M>(self, item: &serve::RouteSpec<'_, M>) -> syn::Ident {
         let suffix = match self {
             Self::Buffered(Phase::Open) => return item.prepared.clone(),
@@ -55,7 +42,8 @@ impl Stage {
         let schema = &item.schema;
         let inline = quote!(());
         let ranges = quote!(::core::convert::Infallible);
-        let (prefix, head) = if matches!(self, Self::Receiving(_)) {
+        let fiber = matches!(self, Self::Receiving(_));
+        let (prefix, head) = if fiber {
             (
                 quote!(#core::request::Id<'d>),
                 quote!(<#schema as #core::route::Own<'d, #inline, #ranges>>::Fields),
@@ -68,14 +56,14 @@ impl Stage {
                         #core::http::field::metadata::section::storage::Bytes>),
             )
         };
-        let codec = codec(paths, schema, &inline, &ranges, item.kind);
+        let codec = codec(paths, schema, &inline, &ranges, fiber);
         let phase = self.phase(paths);
         let body = quote!(#core::body::flow::Receiver<'d, #codec, #inline, #ranges, #phase>);
         quote!(#core::o3::mem::slot::Product<(), #prefix, #head, #body>)
     }
 }
 
-impl Stage {
+impl Body {
     pub(in crate::app::serve::handle) fn h1_product(
         self,
         paths: &Paths,
@@ -167,17 +155,17 @@ pub(super) fn codec(
     schema: &TokenStream,
     inline: &TokenStream,
     ranges: &TokenStream,
-    kind: spec::Kind,
+    fiber: bool,
 ) -> TokenStream {
     let core = &paths.core;
-    if kind == spec::Kind::Fiber {
+    if fiber {
         quote!(<#schema as #core::route::Own<'d, #inline, #ranges>>::Codec)
     } else {
         quote!(<#schema as #core::route::Schema>::Body)
     }
 }
 
-impl Stage {
+impl Body {
     fn phase(self, paths: &Paths) -> TokenStream {
         let core = &paths.core;
         match self {
@@ -192,61 +180,44 @@ impl Stage {
     }
 }
 
-pub(in crate::app::serve::handle) fn build(
-    paths: &Paths,
+pub(super) fn build(
     context: &handle::Context<'_, '_, '_>,
-) -> Body {
+    ident: &syn::Ident,
+    origin: &syn::Ident,
+    sources: &TokenStream,
+) -> (TokenStream, TokenStream, TokenStream) {
+    let paths = context.paths;
     let spec = context.plan.spec;
     let entries = &context.plan.entries;
     let core = &paths.core;
-    let fiber = &paths.fiber;
     let stored = entries
         .iter()
-        .filter(|item| item.kind != spec::Kind::Duplex);
-    if paths.h3().is_none() || stored.clone().next().is_none() {
-        return Body {
-            definition: TokenStream::new(),
-            h3: quote!(::core::convert::Infallible),
-            release: TokenStream::new(),
-        };
+        .filter(|item| !matches!(item.mode, serve::Mode::Duplex { .. }));
+    if stored.clone().next().is_none() {
+        return (
+            TokenStream::new(),
+            quote!(::core::convert::Infallible),
+            TokenStream::new(),
+        );
     }
     let scope = spec.driver_scope(stored.clone().map(|item| item.entry));
     let lives = &scope.lifetimes;
     let params = &scope.parameters;
     let args = scope.arguments();
-    let origin = spec.state_generics.ident("__Origin");
     let decl = quote!(#(#lives,)* #(#params,)* #origin: #core::body::credit::Origin);
-    let bounds = spec.scope_bounds(paths, &scope, stored.map(|item| item.entry));
-    let sources = entries
-        .iter()
-        .filter(|item| item.kind == spec::Kind::Fiber)
-        .map(|item| {
-            if let Some(inline) = &item.entry.inline {
-                let request = &inline.request;
-                quote!(#request: #core::route::Own<'d, (), ::core::convert::Infallible>,)
-            } else {
-                let route = &item.entry.route;
-                let state = spec.state.ty();
-                quote!(#route: #fiber::manifold::runtime::TaskRoute<
-                'd, #state, (), ::core::convert::Infallible,
-            >,)
-            }
-        });
-    let bounds = quote!(#bounds #(#sources)*);
-    let clause = (!bounds.is_empty()).then(|| quote!(where #bounds));
-    let ident = Body::name(spec);
+    let bounds = Schema::requests(&scope, stored);
     let value = spec.state_generics.ident("__value");
     let mut variants = Vec::new();
     let mut release = Vec::new();
     for item in entries {
-        let stages: &[Stage] = match item.kind {
-            spec::Kind::Sync => &[Stage::Buffered(Phase::Open)],
-            spec::Kind::Stream => &[Stage::Buffered(Phase::Open), Stage::Ready],
-            spec::Kind::Fiber => &[
-                Stage::Receiving(Phase::Open),
-                Stage::Receiving(Phase::Finished),
+        let stages: &[Body] = match item.mode {
+            serve::Mode::Sync => &[Body::Buffered(Phase::Open)],
+            serve::Mode::Stream { .. } => &[Body::Buffered(Phase::Open), Body::Ready],
+            serve::Mode::Fiber { .. } => &[
+                Body::Receiving(Phase::Open),
+                Body::Receiving(Phase::Finished),
             ],
-            spec::Kind::Duplex => &[],
+            serve::Mode::Duplex { .. } => &[],
         };
         for &stage in stages {
             let variant = stage.name(item);
@@ -256,9 +227,9 @@ pub(in crate::app::serve::handle) fn build(
         }
     }
     let vis = spec.vis.item([]);
-    Body {
-        definition: quote!(#vis enum #ident<#decl> #clause { #(#variants)* }),
-        h3: quote!(#ident<#(#lives,)* #args #origin>),
-        release: quote!(#(#release)*),
-    }
+    (
+        quote!(#vis enum #ident<#decl> where #bounds #sources { #(#variants)* }),
+        quote!(#ident<#(#lives,)* #args #origin>),
+        quote!(#(#release)*),
+    )
 }

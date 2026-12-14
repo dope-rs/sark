@@ -31,6 +31,9 @@ use sark_core::{
 };
 use std::{ops::ControlFlow, pin::Pin};
 
+type Rows<'d, A, M, const ID: u8, O, E> =
+    Streams<key::Handle<Tag>, Slot<'d, A, M, ID, O>, { super::LANES }, E>;
+
 pub(in crate::manifold) struct Entries<
     'd,
     A: run::Application<'d, ID>,
@@ -39,13 +42,15 @@ pub(in crate::manifold) struct Entries<
     O: credit::Origin,
     E: Clock<'d>,
 > {
-    pub(in crate::manifold) rows:
-        Streams<key::Handle<Tag>, Slot<'d, A, M, ID, O>, { super::LANES }, E>,
+    pub(in crate::manifold) rows: Rows<'d, A, M, ID, O, E>,
     buffers: run::Buffers<'d>,
 }
 
-type Input<'a, 'd, A, M, const ID: u8, O, E> =
-    (run::Occupied<'a, 'd, A, M, ID, O, E>, &'a run::Buffers<'d>);
+type Admission<'a, 'd, A, M, const ID: u8, O, E> = (
+    run::Occupied<'a, 'd, A, M, ID, O, E>,
+    &'a run::Buffers<'d>,
+    bool,
+);
 
 pub(in crate::manifold::server) struct Free<
     'a,
@@ -103,26 +108,31 @@ impl<
         id: Option<requests::Id>,
         rotation: &impl rotation::State<'d>,
         now: Moment<'d>,
-    ) -> Result<ControlFlow<bool, requests::Id>, ErrorCode> {
-        let fresh = match self.pick(id) {
-            ControlFlow::Break(row) => return Ok(ControlFlow::Break(row.finished)),
-            ControlFlow::Continue(fresh) => fresh,
-        };
-        if let Err(rotation::Admission::Draining { .. }) = rotation.accepting() {
-            return Err(ErrorCode::RequestRejected);
+    ) -> Result<Admission<'_, 'd, A, M, ID, O, E>, ErrorCode> {
+        match Self::select(&mut self.rows, id) {
+            ControlFlow::Break(row) => Ok((row, &self.buffers, false)),
+            ControlFlow::Continue(free) => {
+                if let Err(rotation::Admission::Draining { .. }) = rotation.accepting() {
+                    return Err(ErrorCode::RequestRejected);
+                }
+                Ok((free?.insert(Some(now)), &self.buffers, true))
+            }
         }
-        let free = fresh?;
-        let id = free.id;
-        free.insert(Some(now));
-        Ok(ControlFlow::Continue(id))
     }
 
     pub(in crate::manifold::server) fn pick(
         &mut self,
         id: Option<requests::Id>,
     ) -> Pick<'_, 'd, A, M, ID, O, E> {
+        Self::select(&mut self.rows, id)
+    }
+
+    fn select<'a>(
+        rows: &'a mut Rows<'d, A, M, ID, O, E>,
+        id: Option<requests::Id>,
+    ) -> Pick<'a, 'd, A, M, ID, O, E> {
         ControlFlow::Continue(match id {
-            Some(id) => match self.rows.select(id.entry()) {
+            Some(id) => match rows.select(id.entry()) {
                 Ok(map::Entry::Occupied(row)) => {
                     return ControlFlow::Break(run::Occupied::from(row));
                 }
@@ -144,7 +154,7 @@ impl<
         &mut self,
         owner: Option<requests::Identity>,
         finished: bool,
-    ) -> Option<Input<'_, 'd, A, M, ID, O, E>> {
+    ) -> Option<super::Input<'_, 'd, A, M, ID, O, E>> {
         let mut entry = run::Occupied::from(self.rows.occupied(owner?.entry()?)?);
         if finished {
             entry.finished = true;
@@ -248,7 +258,7 @@ type RequestEntry<'d, A, M, const ID: u8, O> = run::Entry<
 pub struct Slot<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, O: credit::Origin>
 {
     pub(in crate::manifold::server::run) identity: requests::Identity,
-    pub(in crate::manifold::server::run) finished: bool,
+    pub(in crate::manifold::server) finished: bool,
     pub(in crate::manifold::server::run) method: Method,
     pub(in crate::manifold) entry: RequestEntry<'d, A, M, ID, O>,
 }

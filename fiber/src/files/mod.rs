@@ -42,7 +42,7 @@ use sark_core::{
 };
 
 use body::{Body, Method, Mode};
-use response::{Mime, content_type, mime};
+use response::{Mime, content_type};
 
 pub const CHUNK: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(16 * 1024 - 1);
 pub const CHUNK_BYTES: usize = CHUNK.get();
@@ -197,6 +197,20 @@ pub struct Request {
     encoding: Option<Qualities>,
 }
 
+pub trait Finish<T> {
+    type Output;
+
+    fn finish(self, result: Result<T, Error>) -> Self::Output;
+}
+
+impl<T> Finish<T> for () {
+    type Output = Result<T, Error>;
+
+    fn finish(self, result: Self::Output) -> Self::Output {
+        result
+    }
+}
+
 impl<'p, 'd, const SIDECARS: bool> Mount<'p, 'd, SIDECARS> {
     pub fn serve<const HEAD: bool>(
         &self,
@@ -205,12 +219,7 @@ impl<'p, 'd, const SIDECARS: bool> Mount<'p, 'd, SIDECARS> {
     where
         Method<HEAD>: Mode<'p, 'd>,
     {
-        crate::fiber! { 'd => async move {
-            match self.try_serve::<HEAD>(request).await {
-                Ok(response) => response,
-                Err(error) => error.response(),
-            }
-        } }
+        self.serve_with(request, Method::<HEAD>)
     }
 
     pub fn try_serve<const HEAD: bool>(
@@ -220,83 +229,91 @@ impl<'p, 'd, const SIDECARS: bool> Mount<'p, 'd, SIDECARS> {
     where
         Method<HEAD>: Mode<'p, 'd>,
     {
+        self.serve_with::<HEAD, _>(request, ())
+    }
+
+    pub fn serve_with<const HEAD: bool, F>(
+        &self,
+        request: Request<'d>,
+        reply: F,
+    ) -> impl Fiber<'d, Output = F::Output>
+    where
+        Method<HEAD>: Mode<'p, 'd>,
+        F: Finish<Response<'p, 'd, HEAD>>,
+    {
         let Request { file, encoding, .. } = request;
         crate::fiber! { 'd => async move {
             let absent = (0, Coding::Identity);
             let raw = file.as_ref();
             let fill = if let Some(cache) = self.cache.as_deref() && raw.len() <= usize::from(u8::MAX) {
                 match cache.find(raw, encoding, Clock::now().await) {
-                    cache::Lookup::Hit(entry) => {
-                        return Ok(Response {
-                            status: Code::OK,
-                            body: Method::<HEAD>::memory(entry.data, entry.length),
-                            mime: entry.mime,
-                            coding: entry.coding,
-                        });
-                    }
+                    cache::Lookup::Hit(entry) => return reply.finish(Ok(Response::memory(entry))),
                     cache::Lookup::Miss(key) => Some((cache, key)),
                     cache::Lookup::Unavailable => None,
                 }
             } else {
                 None
             };
-            let ((mut open, mut coding, mut next, mut last), mime, direct) =
-                match Relative::parse_until::<b'%'>(raw) {
-                    ControlFlow::Break(first) => {
-                        let path = Relative::parse_owned(decode(raw, first)?).map_err(Error::Path)?;
-                        let mime = Mime::Value(content_type(path.leaf()));
-                        (self.select(path, encoding)?, mime, false)
-                    }
-                    ControlFlow::Continue(path) => {
-                        let path = path.map_err(Error::Path)?;
-                        let mime = Mime::Leaf(path.leaf());
-                        let direct = path.leaf().len() == raw.len();
-                        (self.select(path, encoding)?, mime, direct)
-                    }
-                };
-            loop {
-                let result = Opening::new(self.port, open).await?;
-                let result = if SIDECARS {
-                    result.finish_retry()?
-                } else {
-                    ControlFlow::Continue(result.finish()?)
-                };
-                let opened = match result {
-                    ControlFlow::Continue(opened) => opened,
-                    ControlFlow::Break(request) => {
-                        let choice = if let Some(other) = last.take() {
-                            let (first, second) = prefer(next, other);
-                            next = second;
-                            first
-                        } else {
-                            std::mem::replace(&mut next, absent)
-                        };
-                        let (1.., selected) = choice else { return Err(Error::NotAcceptable); };
-                        coding = selected;
-                        open = request;
-                        open.try_suffix(coding.suffix()).map_err(Error::Confine)?;
-                        continue;
-                    }
-                };
-                let (file, length) = regular(opened)?;
-                let mime = mime.resolve();
-                let file = 'stream: {
-                    if !HEAD && direct && let Some((cache, key)) = fill {
-                        let (request, filling) = match cache.prepare(file, length) {
-                            Ok(admitted) => admitted,
-                            Err(file) => break 'stream file,
-                        };
-                        let data = cache::read(self.port, request, length).await?;
-                        let asset = cache::Asset { data, length, mime, coding };
-                        filling.publish(key, &asset);
-                        let body = Method::<HEAD>::memory(asset.data, length);
-                        return Ok(Response { status: Code::OK, body, mime, coding });
-                    }
-                    file
-                };
-                let body = Method::<HEAD>::prepare(file, length, self.port, self.budget)?;
-                return Ok(Response { status: Code::OK, body, mime, coding });
-            }
+            let result = async {
+                let ((mut open, mut coding, mut next, mut last), mime, direct) =
+                    match Relative::parse_until::<b'%'>(raw) {
+                        ControlFlow::Break(first) => {
+                            let path = Relative::parse_owned(decode(raw, first)?).map_err(Error::Path)?;
+                            let mime = Mime::Value(content_type(path.leaf()));
+                            (self.select(path, encoding)?, mime, false)
+                        }
+                        ControlFlow::Continue(path) => {
+                            let path = path.map_err(Error::Path)?;
+                            let mime = Mime::Leaf(path.leaf());
+                            let direct = path.leaf().len() == raw.len();
+                            (self.select(path, encoding)?, mime, direct)
+                        }
+                    };
+                loop {
+                    let result = Opening::new(self.port, open).await?;
+                    let result = if SIDECARS {
+                        result.finish_retry()?
+                    } else {
+                        ControlFlow::Continue(result.finish()?)
+                    };
+                    let opened = match result {
+                        ControlFlow::Continue(opened) => opened,
+                        ControlFlow::Break(request) => {
+                            let choice = if let Some(other) = last.take() {
+                                let (first, second) = prefer(next, other);
+                                next = second;
+                                first
+                            } else {
+                                std::mem::replace(&mut next, absent)
+                            };
+                            let (1.., selected) = choice else { return Err(Error::NotAcceptable); };
+                            coding = selected;
+                            open = request;
+                            open.try_suffix(coding.suffix()).map_err(Error::Confine)?;
+                            continue;
+                        }
+                    };
+                    let (file, length) = regular(opened)?;
+                    let mime = mime.resolve();
+                    let file = 'stream: {
+                        if !HEAD && direct && let Some((cache, key)) = fill {
+                            let (request, filling) = match cache.prepare(file, length) {
+                                Ok(admitted) => admitted,
+                                Err(file) => break 'stream file,
+                            };
+                            let data = cache::read(self.port, request, length).await?;
+                            let asset = cache::Asset { data, length, mime, coding };
+                            filling.publish(key, &asset);
+                            return Ok(Response::memory(asset));
+                        }
+                        file
+                    };
+                    let body = Method::<HEAD>::prepare(file, length, self.port, self.budget)?;
+                    return Ok(Response { status: Code::OK, body, mime, coding });
+                }
+            }.await;
+            drop(file);
+            reply.finish(result)
         } }
     }
 
@@ -463,7 +480,7 @@ impl Error {
     where
         Method<HEAD>: Mode<'p, 'd>,
     {
-        let status = match self {
+        Response::empty(match self {
             Self::Path(_) | Self::Kind(_) | Self::Escape | Self::EscapedSeparator => {
                 Code::NOT_FOUND
             }
@@ -471,17 +488,11 @@ impl Error {
             Self::Open(read::Error::System(
                 Errno::NOT_FOUND | Errno::NOT_DIRECTORY | Errno::SYMLINK_LOOP,
             )) => Code::NOT_FOUND,
-            Self::Admission(Admission::Full) | Self::Buffer(_) | Self::Copy(_) => {
-                Code::SERVICE_UNAVAILABLE
-            }
-            Self::Retain(_) => Code::SERVICE_UNAVAILABLE,
+            Self::Admission(Admission::Full)
+            | Self::Buffer(_)
+            | Self::Copy(_)
+            | Self::Retain(_) => Code::SERVICE_UNAVAILABLE,
             _ => Code::INTERNAL_SERVER_ERROR,
-        };
-        Response {
-            status,
-            body: None,
-            mime: literal!(mime(b"text/plain")),
-            coding: Coding::Identity,
-        }
+        })
     }
 }

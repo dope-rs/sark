@@ -3,9 +3,10 @@ use std::num::NonZero;
 
 use dope_test::alloc::Tracker;
 use o3::buffer::write::{Sink as _, consume::Consume as _};
-use sark_core::http::{h1::head::line, payload::response::Method};
-use sark_core::request::Values;
-use sark_h1::session::serve::Scanned;
+use sark_core::http::{
+    h1::{field, head::line},
+    payload::response::Method,
+};
 
 use crate::common::head::{Admission, Request, Setup};
 const HEAD: &[u8] = b"POST /retain?key=value HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n";
@@ -22,14 +23,14 @@ fn request_layout() {
         wire.layout.authority().expect("host").get(HEAD),
         Some(b"local".as_slice())
     );
-    let (_, values) = Scanned::<Request, Admission, Values<()>, _>::scan::<false>(
+    let (_, values) = field::Cursor::request::<Request, Admission, (), false>(
         &line,
-        &mut Default::default(),
-        &mut Admission::default(),
+        128,
         Method::Other,
+        &mut (),
+        &mut Admission::default(),
     )
-    .expect("values head")
-    .expect("complete");
+    .expect("values head");
     assert_eq!(size_of_val(&values.layout), 0);
     assert_eq!(values.framing.body(), wire.framing.body());
 }

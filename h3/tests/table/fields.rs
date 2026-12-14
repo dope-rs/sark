@@ -94,29 +94,33 @@ fn bounds_references() {
 fn rejects_split_overflow() {
     use decoder::ingress::error::{Error, Overflow};
 
-    let mut encoded = [0x80; 11];
-    encoded[0] = 0x3f;
-    encoded[10] = 0x02;
-    for split in 0..=encoded.len() {
-        let mut decoder = decoder::Decoder::try_dynamic(256, 256).expect("QPACK table");
-        let result = decoder
-            .ingest(&encoded[..split])
-            .and_then(|_| decoder.ingest(&encoded[split..]));
-        let position = if split == encoded.len() {
-            10
-        } else {
-            10 - split
-        };
-        assert_eq!(
-            result,
-            Err(Error::Integer(Overflow {
-                position,
-                value: 31,
-                shift: 63,
-                byte: 0x02,
-            })),
-            "split at {split}",
-        );
+    for (prefix, value) in [(&[0x3f][..], 31), (&[0x3f, 0xe1, 0x01, 0xc0, 0x7f], 127)] {
+        let mut encoded = [0x80; 15];
+        let last = prefix.len() + 9;
+        encoded[..prefix.len()].copy_from_slice(prefix);
+        encoded[last] = 0x02;
+        let encoded = &encoded[..=last];
+        for split in 0..=encoded.len() {
+            let mut decoder = decoder::Decoder::try_dynamic(256, 256).expect("QPACK table");
+            let result = decoder
+                .ingest(&encoded[..split])
+                .and_then(|_| decoder.ingest(&encoded[split..]));
+            let position = if split == encoded.len() {
+                last
+            } else {
+                last - split
+            };
+            assert_eq!(
+                result,
+                Err(Error::Integer(Overflow {
+                    position,
+                    value,
+                    shift: 63,
+                    byte: 0x02,
+                })),
+                "prefix {prefix:?} split at {split}",
+            );
+        }
     }
 }
 

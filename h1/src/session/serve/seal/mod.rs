@@ -66,7 +66,7 @@ pub trait Seal<'input, 'cursor, 'fresh>: Sealed {
         let exchange = life.open(&mut turn.writer.output.session, turn.id);
         life.observe(life::Event::HeadAdmitted(exchange));
         let mut native = match written {
-            output::Written::Inline(native) => {
+            output::Written::Inline(native, _) => {
                 session::commit_bytes(
                     life,
                     &mut turn.writer.output.session,

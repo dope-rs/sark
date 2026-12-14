@@ -53,7 +53,7 @@ impl<O: Source + Into<<O as Source>::Storage>, P: proof::Bind<(), (), Values = (
 
     pub fn try_bound(bound: Bound<O>) -> Result<Self, BindError> {
         let (owner, layout) = bound.into_parts();
-        let (owner, ()) = P::bind(owner.into(), layout, (), ())
+        let (owner, ()) = P::bind::<(), _>(owner.into(), layout, (), ())
             .map_err(|rejected| BindError::Layout(rejected.discard()))?;
         Ok(Self {
             owner,
@@ -138,7 +138,7 @@ pub trait Compressed<R: route::Schema>: Projection<R> {
     type Query;
     const VALID_QUERY: ();
 
-    fn query<const QUERY: bool, const WIRE: bool, P: Syntax>(
+    fn query<const OP: usize, B: query::Plan<OP, Request = R>, const WIRE: bool, P: Syntax>(
         entries: Option<&mut Entries<'_, WIRE, P>>,
     ) -> Option<Self::Query>;
     fn from_query(input: Self::Query) -> Result<Self::Data<Bytes>, R::Error>;
@@ -159,7 +159,7 @@ impl<R: route::Schema> Compressed<R> for Wire {
     type Query = Infallible;
     const VALID_QUERY: () = assert!(!R::SCALAR_QUERY, "wire");
 
-    fn query<const QUERY: bool, const WIRE: bool, P: Syntax>(
+    fn query<const OP: usize, B: query::Plan<OP, Request = R>, const WIRE: bool, P: Syntax>(
         _: Option<&mut Entries<'_, WIRE, P>>,
     ) -> Option<Self::Query> {
         let () = <Self as Compressed<R>>::VALID_QUERY;
@@ -186,8 +186,7 @@ impl<R: route::Schema> Compressed<R> for Wire {
         let bound =
             Bound::try_kept(head, path, path_len, pseudo, host).map_err(BindError::Layout)?;
         let (owner, layout) = bound.into_parts();
-        Parsed::<Head<Bytes, R::Frame>, R>::select(owner, layout, params, headers)
-            .map_err(Rejected::discard)
+        select::<R, _>(owner, layout, params, headers).map_err(Rejected::discard)
     }
 }
 
@@ -197,15 +196,21 @@ impl<R: route::Schema<Frame = proof::Plan, RawParams = ()>, T: From<R::RawHeader
     type Query = Result<R::RawHeaders, R::Error>;
     const VALID_QUERY: () = ();
 
-    fn query<const QUERY: bool, const WIRE: bool, P: Syntax>(
+    fn query<const OP: usize, B: query::Plan<OP, Request = R>, const WIRE: bool, P: Syntax>(
         entries: Option<&mut Entries<'_, WIRE, P>>,
     ) -> Option<Self::Query> {
         let mut headers = R::RawHeaders::default();
-        if QUERY
+        if B::QUERY
             && let Some(entries) = entries
-            && let Err(cause) = <R::Query as query::Fields<R>>::parse(&mut headers, entries)
         {
-            return Some(Err(cause));
+            let result = if WIRE {
+                <R::Query as query::Fields<R>>::parse(&mut headers, entries)
+            } else {
+                <R::Query as query::Fields<R>>::read::<OP, B, _, _>(&mut headers, entries)
+            };
+            if let Err(cause) = result {
+                return Some(Err(cause));
+            }
         }
         Some(Ok(headers))
     }
@@ -243,43 +248,30 @@ pub struct Parsed<H, R: route::Schema> {
     pub(super) headers: <R::Frame as proof::Bind<R::RawParams, R::RawHeaders>>::Values,
 }
 
-impl<O, R: route::Schema> Parsed<Head<O, R::Frame>, R>
+pub(super) fn select<B: query::Plan<0>, O>(
+    owner: O,
+    layout: Layout,
+    params: <B::Request as Schema>::RawParams,
+    headers: <B::Request as request::Fields>::RawHeaders,
+) -> Result<<Wire as Projection<B::Request>>::Data<O>, Rejected<O, BindError>>
 where
     O: Source + Into<<O as Source>::Storage> + From<<O as Source>::Storage>,
 {
-    pub fn try_bind(
-        owner: O,
-        layout: Layout,
-        params: R::RawParams,
-        headers: R::RawHeaders,
-    ) -> Result<Self, Rejected<O, BindError>> {
-        if layout.target_in(owner.as_ref()).is_none() {
-            return Err(Rejected::new(owner, BindError::Layout(Error::InvalidRange)));
-        }
-        Self::select(owner, layout, params, headers)
-    }
-
-    fn select(
-        owner: O,
-        layout: Layout,
-        params: R::RawParams,
-        headers: R::RawHeaders,
-    ) -> Result<Self, Rejected<O, BindError>> {
-        let (owner, headers) = match R::Frame::bind(owner.into(), layout, params, headers) {
+    let (owner, headers) =
+        match <B::Request as Schema>::Frame::bind::<B, _>(owner.into(), layout, params, headers) {
             Ok(bound) => bound,
             Err(rejected) => {
                 let (owner, error) = rejected.into_parts();
                 return Err(Rejected::new(O::from(owner), BindError::Layout(error)));
             }
         };
-        Ok(Self {
-            owner: Head {
-                owner,
-                form: layout.target().form(),
-            },
-            headers,
-        })
-    }
+    Ok(Parsed {
+        owner: Head {
+            owner,
+            form: layout.target().form(),
+        },
+        headers,
+    })
 }
 
 impl<H, R: route::Schema> Parsed<H, R> {

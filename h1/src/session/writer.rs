@@ -3,7 +3,6 @@ use crate::{
     session::{BodySlot, Slot, output},
     wire::{self, head::Connection, parsing},
 };
-use core::ops::ControlFlow;
 use dope::manifold::network::{
     conn::egress,
     listener::conn::{self, write},
@@ -130,25 +129,9 @@ pub struct Writer<'a, 'd, A, S, C> {
     pub capture: C,
     pub connection: Connection,
     pub checkpoint: usize,
-    pub remaining: u32,
 }
 
 impl<'d, A, S, C> Writer<'_, 'd, A, S, C> {
-    pub fn batch_step<X: conn::Spec<'d>, G: bound::Bound>(
-        &mut self,
-        output: &Egress<'_, '_, '_, 'd, X, G>,
-    ) -> ControlFlow<()> {
-        let written = output.written().into_usize();
-        if self.remaining == 0
-            || self.connection == Connection::Close
-            || written > write::HEADER_CAPACITY - MINIMUM
-        {
-            return ControlFlow::Break(());
-        }
-        self.checkpoint = written;
-        ControlFlow::Continue(())
-    }
-
     pub(super) fn rewind<X: conn::Spec<'d>, G: bound::Bound>(
         &mut self,
         native: &mut Egress<'_, '_, '_, 'd, X, G>,

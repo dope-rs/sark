@@ -7,6 +7,7 @@ use crate::{
         spec::Spec,
     },
     runtime::paths::Paths,
+    types::Generics,
 };
 
 pub(super) enum Http {
@@ -18,6 +19,7 @@ pub(super) enum Http {
 pub(super) struct Bounds {
     pub(super) routes: TokenStream,
     pub(super) makers: TokenStream,
+    pub(super) sources: TokenStream,
 }
 
 impl Http {
@@ -41,6 +43,7 @@ impl Http {
         let fresh = matches!(self, Self::One);
         let mut routes = TokenStream::new();
         let mut makers = TokenStream::new();
+        let mut sources = TokenStream::new();
         for item in &plan.entries {
             let request = &item.schema;
             let route = &item.entry.route;
@@ -51,8 +54,12 @@ impl Http {
                 let output = if let Some(inline) = &item.entry.inline {
                     let output = &inline.output;
                     let bound = &inline.bound;
+                    let input = quote!(#request: #owned,);
+                    if !fresh {
+                        sources.extend([input.clone()]);
+                    }
                     makers.extend(quote! {
-                        #request: #owned,
+                        #input
                         #output: #core::http::payload::response::dispatch::Emit<'d, 'd, #route, #ranges,
                             Kind = #core::http::payload::response::dispatch::Sync,
                             Stream = #core::http::payload::response::dispatch::Never, Bound = #bound>,
@@ -61,7 +68,11 @@ impl Http {
                 } else {
                     let actual =
                         quote!(#fiber::manifold::runtime::TaskRoute<'d, #state, #input, #ranges>);
-                    routes.extend(quote!(#route: #actual,));
+                    let bound = quote!(#route: #actual,);
+                    if !fresh {
+                        sources.extend([bound.clone()]);
+                    }
+                    routes.extend([bound]);
                     quote!(<#route as #actual>::Output)
                 };
                 makers.extend(quote! {
@@ -102,7 +113,11 @@ impl Http {
                 );
             }
         }
-        Bounds { routes, makers }
+        Bounds {
+            routes,
+            makers,
+            sources,
+        }
     }
 }
 
@@ -114,6 +129,15 @@ pub(super) struct Schema {
 }
 
 impl Schema {
+    pub(super) fn requests<'a, 'spec: 'a, M: 'a>(
+        scope: &Generics,
+        entries: impl Iterator<Item = &'a RouteSpec<'spec, M>>,
+    ) -> TokenStream {
+        let clauses = &scope.predicates;
+        let bounds = entries.map(|item| &item.bound);
+        quote!(#(#clauses,)* #(#bounds)*)
+    }
+
     pub(super) fn new<M>(paths: &Paths, spec: &Spec, entries: &[RouteSpec<'_, M>]) -> Self {
         let core = &paths.core;
         let [env, stream] = spec.state_generics.lives(["env", "stream"]);
@@ -156,7 +180,7 @@ impl Schema {
         }
         Self {
             routes,
-            requests: spec.requests(paths, spec.route_specs.iter()),
+            requests: Self::requests(&spec.state_generics, entries.iter()),
             heads,
             checks,
         }

@@ -12,8 +12,7 @@ use crate::{
         io::{ingress::Parts, write::feedback::Feedback},
     },
     qpack::{
-        self,
-        decoder::{Error, fields::FieldOutput, inputs},
+        decoder::{Error, inputs},
         identity::Identity,
     },
     sources::Form,
@@ -40,22 +39,22 @@ where
     S: crate::Source + ?Sized,
 {
     match source.form() {
-        Form::Contiguous(input) => decode(parts, stream, input, prefix, kind, identity),
-        Form::Segmented => decode(
+        Form::Contiguous(input) => decode(
             parts,
             stream,
-            inputs::Segmented::new(source),
+            inputs::Slice::tracked(input),
             prefix,
             kind,
             identity,
         ),
+        Form::Segmented => decode(parts, stream, source.cursor(), prefix, kind, identity),
     }
 }
 
-fn decode<'source, P, A, H, C, I>(
+fn decode<P, A, H, C>(
     parts: &mut Parts<'_, '_, P, A, H>,
     stream: Id,
-    input: I,
+    mut input: impl inputs::Input,
     prefix: &mut Option<inputs::Prefix>,
     kind: block::Kind,
     identity: Option<&mut Identity>,
@@ -65,10 +64,10 @@ where
     A: rules::Push,
     H: block::Initial,
     C: block::Initial,
-    I: inputs::Input<'source>,
 {
-    let plan = match parts.qpack.qpack_decoder.prepare(input, prefix) {
-        Ok(plan) => plan,
+    let decoder = &mut parts.qpack.qpack_decoder;
+    let access = match inputs::Prefix::prepare(&mut input, &decoder.encoder_stream, prefix) {
+        Ok(access) => access,
         Err(Error::Blocked { required }) => {
             parts
                 .qpack
@@ -79,36 +78,25 @@ where
         }
         Err(cause) => return Err(conn::Error::Qpack(cause)),
     };
-    let feedback = match plan.requirement() {
-        qpack::Requirement::Static => None,
-        qpack::Requirement::Dynamic(required) => {
-            match Feedback::new(&mut parts.qpack.feedback, &mut parts.queues.write_budget)
-                .try_section(required, stream.get(), parts.session)
-            {
-                Ok(feedback) => Some(feedback),
-                Err(conn::Error::Feedback(_)) => {
-                    return Ok(ControlFlow::Break(Wait::Feedback));
-                }
-                Err(error) => return Err(error),
-            }
-        }
+    let connect = parts.settings.local_settings.connect();
+    let Some(table) = access else {
+        let decoded = decoder
+            .fields
+            .read_static::<P, A, C>(&mut input, kind, connect, identity)
+            .map_err(conn::Error::Qpack)?;
+        return Ok(ControlFlow::Continue(decoded));
     };
-    let decoder = &mut parts.qpack.qpack_decoder;
-    let mut output = FieldOutput::<P, C>::try_new(
-        &mut decoder.field_pool,
-        &mut decoder.head_scratch,
-        kind,
-        parts.settings.local_settings.connect(),
-        decoder.max_field_section_size,
-        identity,
-    )
-    .map_err(conn::Error::Qpack)?;
-    output
-        .decode::<A, I>(plan, &mut decoder.literals, &decoder.encoder_stream)
+    let feedback = match Feedback::new(&mut parts.qpack.feedback, &mut parts.queues.write_budget)
+        .try_section(table.required, stream.get(), parts.session)
+    {
+        Ok(feedback) => feedback,
+        Err(conn::Error::Feedback(_)) => return Ok(ControlFlow::Break(Wait::Feedback)),
+        Err(error) => return Err(error),
+    };
+    let decoded = decoder
+        .fields
+        .read::<P, A, C>(&mut input, &table, kind, connect, identity)
         .map_err(conn::Error::Qpack)?;
-    let decoded = output.finish().map_err(conn::Error::Qpack)?;
-    if let Some(feedback) = feedback {
-        feedback.commit();
-    }
+    feedback.commit();
     Ok(ControlFlow::Continue(decoded))
 }

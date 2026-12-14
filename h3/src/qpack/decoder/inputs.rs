@@ -1,155 +1,159 @@
-use std::{marker, num::NonZero, ops::ControlFlow};
+use std::{num::NonZero, ops::ControlFlow};
 
-use sark_core::http::field::metadata::integer;
+use sark_core::http::{
+    field::metadata::{integer, map::record},
+    payload::compress::dynamic::ENTRY_OVERHEAD,
+};
 
 use crate::{
     qpack::{
         self, Literal,
-        decoder::{Error, ingress, lines},
-        literal,
+        decoder::{Error, ingress},
+        dynamics, literal, statics,
     },
     sources,
 };
 
-pub(crate) trait Input<'a> {
-    type Source: crate::Source + ?Sized + 'a;
+pub(crate) trait Input {
+    type Bytes: literal::Bytes;
 
-    fn remaining(&self) -> usize;
-    fn advance(&mut self, bytes: usize);
-    fn octet(&mut self) -> Option<u8>;
-    fn span(&mut self, len: usize) -> Option<literal::LiteralBytes<'a, Self::Source>>;
+    fn width(&self, start: usize) -> u8;
+    fn resume(&mut self, width: u8) -> Result<(), Error>;
+    fn lead(&mut self) -> Option<(u8, usize)>;
+    fn span(&mut self, len: Option<usize>) -> (Option<Self::Bytes>, usize);
 
-    fn first_byte(&mut self) -> Result<u8, Error> {
-        let len = self.remaining();
-        self.octet().ok_or(Error::Incomplete { available: len })
+    fn bounded(&self, _: usize) -> Option<Slice<'_, false>> {
+        None
     }
 
-    fn prefixed<const BITS: u8>(&mut self, first: u8) -> Result<integer::PrefixedInt<BITS>, Error>
+    fn first_byte(&mut self) -> Result<(u8, usize), Error> {
+        self.lead().ok_or(Error::Incomplete { available: 0 })
+    }
+
+    fn prefixed<const BITS: u8>(&mut self, (first, len): (u8, usize)) -> Result<u64, Error>
     where
         integer::PrefixedInt<BITS>: integer::Width,
     {
         let max = <integer::PrefixedInt<BITS> as integer::Width>::MAX_PREFIX;
         let prefix = u64::from(first & max as u8);
         if prefix < max {
-            return Ok(integer::PrefixedInt::new(prefix));
+            return Ok(prefix);
         }
-
-        let len = self.remaining() + 1;
-        let mut number = integer::Continuation::new(max);
-        while let Some(byte) = self.octet() {
-            let next = number.try_push(byte).map_err(|cause| Error::Integer {
+        let next = self
+            .continuation(&mut integer::Continuation::new(max))
+            .map_err(|cause| Error::Integer {
                 prefix: BITS,
                 available: len,
                 cause,
             })?;
-            if let ControlFlow::Break(value) = next {
-                return Ok(integer::PrefixedInt::new(value));
-            }
+        match next {
+            ControlFlow::Break(value) => Ok(value),
+            ControlFlow::Continue(()) => Err(Error::Incomplete { available: len }),
         }
-        Err(Error::Incomplete { available: len })
     }
 
-    fn literal<const BITS: u8>(&mut self, first: u8) -> Result<Literal<'a, Self::Source>, Error>
+    fn continuation(
+        &mut self,
+        number: &mut integer::Continuation,
+    ) -> Result<ControlFlow<u64>, integer::Overflow>;
+
+    fn literal<const BITS: u8>(&mut self, first: (u8, usize)) -> Result<Literal<Self::Bytes>, Error>
     where
         integer::PrefixedInt<BITS>: literal::Prefix,
     {
-        let encoded = self.prefixed::<BITS>(first)?.get();
-        let left = self.remaining();
-        let bytes = usize::try_from(encoded)
-            .ok()
-            .and_then(|len| self.span(len))
-            .ok_or(Error::LiteralLength {
-                encoded,
-                available: left,
-            })?;
-        Ok(Literal::new::<BITS>(first, bytes))
+        let encoded = self.prefixed::<BITS>(first)?;
+        let (bytes, left) = self.span(usize::try_from(encoded).ok());
+        let bytes = bytes.ok_or(Error::LiteralLength {
+            encoded,
+            available: left,
+        })?;
+        Ok(Literal::new::<BITS>(first.0, bytes))
     }
 
-    fn value(&mut self) -> Result<Literal<'a, Self::Source>, Error> {
+    fn value(&mut self) -> Result<Literal<Self::Bytes>, Error> {
         let first = self.first_byte()?;
         self.literal::<7>(first)
     }
 }
 
 pub(crate) struct Prefix {
-    requirement: qpack::Requirement,
+    required: qpack::Reference,
     value: u64,
     delta: Option<qpack::DeltaSign>,
     width: u8,
 }
 
+pub(crate) struct Dynamic<'a> {
+    pub(super) table: dynamics::View<'a>,
+    pub(crate) required: qpack::Reference,
+    pub(super) base: u64,
+}
+
 impl Prefix {
-    pub(super) fn prepare<'a, I: Input<'a>>(
-        mut input: I,
-        inserts: u64,
-        max: u64,
+    fn start(input: &mut impl Input) -> Result<Option<(u64, usize)>, Error> {
+        let first = input.first_byte()?;
+        let encoded = input.prefixed::<8>(first)?;
+        if encoded != 0 {
+            return Ok(Some((encoded, first.1)));
+        }
+        let (delta, sign) = Self::delta(input)?;
+        Self::base(qpack::Requirement::Static, delta, sign)?;
+        Ok(None)
+    }
+
+    pub(crate) fn prepare<'a>(
+        input: &mut impl Input,
+        encoder: &'a ingress::State,
         retained: &mut Option<Self>,
-    ) -> Result<DecodePlan<I>, Error> {
-        let fresh;
-        let prefix = match retained.as_ref() {
+    ) -> Result<Option<Dynamic<'a>>, Error> {
+        let table;
+        let prefix = match retained {
             Some(prefix) => {
-                input.advance(usize::from(prefix.width));
+                input.resume(prefix.width)?;
+                table = encoder.table();
                 prefix
             }
             None => {
-                fresh = Self::read(&mut input, inserts, max)?;
-                &fresh
+                let Some((encoded, start)) = Self::start(input)? else {
+                    return Ok(None);
+                };
+                table = encoder.table();
+                let required = Self::required(encoded, table.insert_count(), table.max_entries())?;
+                let (value, sign) = Self::delta(input)?;
+                retained.insert(Self {
+                    required,
+                    value,
+                    delta: Some(sign),
+                    width: input.width(start),
+                })
             }
         };
-        let required = prefix.requirement;
-        let mut value = prefix.value;
+        let required = prefix.required;
         if let Some(sign) = prefix.delta {
-            let base = match required {
-                qpack::Requirement::Dynamic(required) if !required.is_received(inserts) => {
-                    Err(Error::Blocked { required })
-                }
-                required => Self::base(required.count(), value, sign),
-            };
-            if let qpack::Requirement::Dynamic(_) = required {
-                let (value, delta) = match base {
-                    Ok(base) => (base, None),
-                    Err(_) => (value, Some(sign)),
-                };
-                *retained = Some(Self {
-                    requirement: required,
-                    value,
-                    delta,
-                    width: prefix.width,
-                });
+            if !required.is_received(table.insert_count()) {
+                return Err(Error::Blocked { required });
             }
-            value = base?;
+            prefix.value = Self::base(qpack::Requirement::Dynamic(required), prefix.value, sign)?;
+            prefix.delta = None;
         }
-        Ok(DecodePlan {
-            input,
-            requirement: required,
-            base: value,
-        })
+        Ok(Some(Dynamic {
+            table,
+            required,
+            base: prefix.value,
+        }))
     }
 
-    fn read<'a>(input: &mut impl Input<'a>, inserts: u64, max: u64) -> Result<Self, Error> {
-        let start = input.remaining();
+    fn delta(input: &mut impl Input) -> Result<(u64, qpack::DeltaSign), Error> {
         let first = input.first_byte()?;
-        let encoded = input.prefixed::<8>(first)?;
-        let required = Self::required(encoded.get(), inserts, max)?;
-        let first = input.first_byte()?;
-        let sign = if first & 0x80 != 0 {
+        let sign = if first.0 & 0x80 != 0 {
             qpack::DeltaSign::Negative
         } else {
             qpack::DeltaSign::Positive
         };
-        let delta = input.prefixed::<7>(first)?;
-        Ok(Self {
-            requirement: required,
-            value: delta.get(),
-            delta: Some(sign),
-            width: (start - input.remaining()) as u8,
-        })
+        Ok((input.prefixed::<7>(first)?, sign))
     }
 
-    fn required(encoded: u64, inserts: u64, max: u64) -> Result<qpack::Requirement, Error> {
-        if encoded == 0 {
-            return Ok(qpack::Requirement::Static);
-        }
+    fn required(encoded: u64, inserts: u64, max: u64) -> Result<qpack::Reference, Error> {
         let error = || Error::Required {
             encoded,
             inserted: inserts,
@@ -172,12 +176,11 @@ impl Prefix {
             required -= range;
         }
         let required = NonZero::new(required).ok_or_else(error)?;
-        Ok(qpack::Requirement::Dynamic(qpack::Reference::from_count(
-            required,
-        )))
+        Ok(qpack::Reference::from_count(required))
     }
 
-    fn base(required: u64, delta: u64, sign: qpack::DeltaSign) -> Result<u64, Error> {
+    fn base(count: qpack::Requirement, delta: u64, sign: qpack::DeltaSign) -> Result<u64, Error> {
+        let required = count.count();
         let error = Error::Base {
             required,
             delta,
@@ -193,93 +196,105 @@ impl Prefix {
     }
 }
 
-pub(crate) struct DecodePlan<I> {
-    input: I,
-    requirement: qpack::Requirement,
-    base: u64,
-}
+impl<'a, I: sources::Chunks<'a>> Input for sources::Cursor<'a, I> {
+    type Bytes = sources::Span<'a, I>;
 
-impl<I> DecodePlan<I> {
-    pub(crate) const fn requirement(&self) -> qpack::Requirement {
-        self.requirement
+    fn width(&self, start: usize) -> u8 {
+        (start - self.remaining()) as u8
     }
 
-    pub(super) fn decode<'a>(
-        self,
-        encoder: &ingress::State,
-        output: impl lines::Sink,
-    ) -> Result<(), Error>
-    where
-        I: Input<'a>,
-    {
-        match self.requirement {
-            qpack::Requirement::Static => {
-                lines::decode(self.input, self.base, output, lines::Static)
+    fn resume(&mut self, width: u8) -> Result<(), Error> {
+        let len = self.remaining();
+        let width = usize::from(width);
+        if self.advance(width) != width {
+            return Err(Error::Incomplete { available: len });
+        }
+        Ok(())
+    }
+
+    fn lead(&mut self) -> Option<(u8, usize)> {
+        let len = self.remaining();
+        Some((self.octet()?, len))
+    }
+
+    fn continuation(
+        &mut self,
+        number: &mut integer::Continuation,
+    ) -> Result<ControlFlow<u64>, integer::Overflow> {
+        while let Some(byte) = self.octet() {
+            let next = number.try_push(byte)?;
+            if next.is_break() {
+                return Ok(next);
             }
-            qpack::Requirement::Dynamic(count) => lines::decode(
-                self.input,
-                self.base,
-                output,
-                lines::Dynamic::new(&encoder.table(), count),
-            ),
         }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn span(&mut self, len: Option<usize>) -> (Option<Self::Bytes>, usize) {
+        let left = self.remaining();
+        (len.and_then(|n| self.take(n)), left)
     }
 }
 
-pub(crate) struct Segmented<'a, S: crate::Source + ?Sized> {
-    cursor: sources::Cursor<'a, S::Chunks<'a>>,
-    source: marker::PhantomData<&'a S>,
-}
+pub(crate) struct Slice<'a, const TRACK: bool>(&'a [u8]);
 
-impl<'a, S: crate::Source + ?Sized> Segmented<'a, S> {
-    pub(crate) fn new(source: &'a S) -> Self {
-        Self {
-            cursor: source.cursor(),
-            source: marker::PhantomData,
-        }
+impl<'a> Slice<'a, true> {
+    pub(crate) fn tracked(bytes: &'a [u8]) -> Self {
+        Self(bytes)
     }
 }
 
-impl<'a, S: crate::Source + ?Sized> Input<'a> for Segmented<'a, S> {
-    type Source = S;
+impl<const TRACK: bool> literal::Bytes for Slice<'_, TRACK> {
+    const TRACK: bool = TRACK;
 
-    fn remaining(&self) -> usize {
-        self.cursor.remaining()
+    fn plain(&self) -> Option<record::Span<'_>> {
+        Some(record::Span::from_slice(self.0))
     }
 
-    fn advance(&mut self, bytes: usize) {
-        self.cursor.advance(bytes);
+    fn direct(&self) -> Option<&[u8]> {
+        Some(self.0)
     }
 
-    fn octet(&mut self) -> Option<u8> {
-        self.cursor.octet()
-    }
-
-    fn span(&mut self, len: usize) -> Option<literal::LiteralBytes<'a, Self::Source>> {
-        self.cursor.take(len).map(literal::LiteralBytes::Cursor)
+    fn parts(&self) -> (usize, impl Iterator<Item = &[u8]>) {
+        (self.0.len(), [self.0].into_iter())
     }
 }
 
-impl<'a> Input<'a> for &'a [u8] {
-    type Source = [u8];
+impl<const TRACK: bool> Input for Slice<'_, TRACK> {
+    type Bytes = Self;
 
-    fn remaining(&self) -> usize {
-        self.len()
+    fn bounded(&self, limit: usize) -> Option<Slice<'_, false>> {
+        const WORST: usize = ENTRY_OVERHEAD + statics::Table::MAX_BYTES;
+        const { assert!(statics::Table::MAX_BYTES >= 2) }
+        (self.0.len() <= limit.min(u32::MAX as usize) / WORST).then_some(Slice(self.0))
     }
 
-    fn advance(&mut self, bytes: usize) {
-        *self = &self[bytes..];
+    fn width(&self, start: usize) -> u8 {
+        (start - self.0.len()) as u8
     }
 
-    fn octet(&mut self) -> Option<u8> {
-        let (&first, tail) = self.split_first()?;
-        *self = tail;
-        Some(first)
+    fn resume(&mut self, width: u8) -> Result<(), Error> {
+        let len = self.0.len();
+        self.0
+            .split_off(..usize::from(width))
+            .ok_or(Error::Incomplete { available: len })?;
+        Ok(())
     }
 
-    fn span(&mut self, len: usize) -> Option<literal::LiteralBytes<'a, Self::Source>> {
-        let (bytes, tail) = self.split_at_checked(len)?;
-        *self = tail;
-        Some(literal::LiteralBytes::Borrowed(bytes))
+    fn lead(&mut self) -> Option<(u8, usize)> {
+        let len = self.0.len();
+        Some((*self.0.split_off_first()?, len))
+    }
+
+    fn continuation(
+        &mut self,
+        number: &mut integer::Continuation,
+    ) -> Result<ControlFlow<u64>, integer::Overflow> {
+        number.try_feed(&mut self.0)
+    }
+
+    fn span(&mut self, len: Option<usize>) -> (Option<Self::Bytes>, usize) {
+        let left = self.0.len();
+        (len.and_then(|n| self.0.split_off(..n)).map(Self), left)
     }
 }

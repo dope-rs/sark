@@ -1,5 +1,3 @@
-use syn::punctuated::Punctuated;
-
 use crate::{
     app::{
         inputs, route,
@@ -10,14 +8,6 @@ use crate::{
     types,
 };
 use std::iter;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::app) enum Kind {
-    Sync,
-    Fiber,
-    Stream,
-    Duplex,
-}
 
 pub(in crate::app) enum Mode {
     Sync,
@@ -82,56 +72,6 @@ impl Inline {
             #metadata
         }
     }
-
-    pub(in crate::app) fn maker(
-        &self,
-        paths: &Paths,
-        spec: &Spec,
-        inline: &proc_macro2::TokenStream,
-        ranges: &proc_macro2::TokenStream,
-        driver: &syn::Lifetime,
-        context: Option<&proc_macro2::TokenStream>,
-    ) -> proc_macro2::TokenStream {
-        use quote::quote;
-        let core = &paths.core;
-        let fiber = &paths.fiber;
-        let symbols = &spec.state_generics;
-        let (state, env) = if spec.is_inferred() {
-            (quote!(_), syn::parse_quote!('_))
-        } else {
-            let state = spec.state.ty();
-            (quote!(#state), symbols.lifetime("env"))
-        };
-        let [admitted, state_v, timer_v] = symbols.idents(["__request", "__state", "__timer"]);
-        let request = &self.request;
-        let input = quote!(<#request as #core::route::Own<#driver, #inline, #ranges>>::Ready);
-        let bindings = self
-            .closure
-            .inputs
-            .iter()
-            .zip([&admitted, &state_v, &timer_v])
-            .map(|(pattern, value)| quote!(let #pattern = #value;));
-        let body = &self.closure.body;
-        let mut closure = self.closure.clone();
-        closure.inputs = Punctuated::from_iter([syn::Pat::Type(syn::PatType {
-            attrs: Vec::new(),
-            pat: Box::new(syn::parse_quote!((#admitted, #state_v, #timer_v))),
-            colon_token: Default::default(),
-            ty: Box::new(syn::parse_quote!((
-                #input, &#env #state,
-                #fiber::dope::core::driver::schedule::clock::timer::Timer<#driver>,
-            ))),
-        })]);
-        *closure.body = syn::parse_quote!({
-            #(#bindings)*
-            #body
-        });
-        let business = match context {
-            Some(context) => quote!((#context, #closure)),
-            None => quote!(#closure),
-        };
-        quote!({ use #fiber::dope; #fiber::fiber!(#driver => #business) })
-    }
 }
 
 impl Entry {
@@ -140,21 +80,21 @@ impl Entry {
         paths: &Paths,
         state: &syn::Type,
         env: &syn::Lifetime,
-    ) -> proc_macro2::TokenStream {
+    ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+        use quote::quote;
+        let core = &paths.core;
         if let Some(inline) = &self.inline {
             let request = &inline.request;
-            return quote::quote!(#request);
+            return (quote!(#request), quote!(#request: #core::route::Schema,));
         }
         let route = &self.route;
-        let core = &paths.core;
-        match self.mode {
+        let bound = match self.mode {
             Mode::Sync | Mode::Stream { .. } | Mode::Fiber { .. } => {
-                quote::quote!(<#route as #core::manifold::Route<#state>>::Request)
+                quote!(#core::manifold::Route<#state>)
             }
-            Mode::Duplex { .. } => {
-                quote::quote!(<#route as #core::manifold::duplex::Route<#env, #state>>::Request)
-            }
-        }
+            Mode::Duplex { .. } => quote!(#core::manifold::duplex::Route<#env, #state>),
+        };
+        (quote!(<#route as #bound>::Request), quote!(#route: #bound,))
     }
 
     pub(in crate::app) fn bounds(
@@ -301,9 +241,11 @@ pub(super) fn build_route_entry(
             };
             let request = types::Lifetimes::new(&request.ty).anonymous("static");
             let attrs = Attrs::take(&mut closure.attrs)?;
-            let marker = symbols.ident(&format!("__Route{index:04}"));
-            let output = symbols.ident(&format!("__Output{index:04}"));
-            let bound = symbols.ident(&format!("__Bound{index:04}"));
+            let [marker, output, bound] = symbols.idents([
+                &format!("__Route{index:04}"),
+                &format!("__Output{index:04}"),
+                &format!("__Bound{index:04}"),
+            ]);
             let route = syn::parse_quote!(#marker<#bound>);
             (
                 route,

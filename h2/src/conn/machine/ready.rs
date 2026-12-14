@@ -154,7 +154,7 @@ where
         Self::resume(self.event.clear(), claim)
     }
 
-    fn consume(self) -> Resumed<'a, 'd, event::Event<'d, R, F, E>, R, F, C, A, E, P> {
+    pub(crate) fn consume(self) -> Resumed<'a, 'd, event::Event<'d, R, F, E>, R, F, C, A, E, P> {
         let claim = self.claim();
         let (event, conn) = self.event.take();
         (event, Self::resume(conn, claim))

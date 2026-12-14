@@ -8,6 +8,7 @@ use crate::{
         task::{Connection, identify, run},
     },
 };
+use o3::mem::slot;
 use sark_core::{
     body::{self, credit},
     http::{owner::cause, payload::response::dispatch},
@@ -18,7 +19,7 @@ use sark_core::{
         task::response::State,
     },
 };
-use std::{convert::Infallible, ops::ControlFlow};
+use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 
 pub(in crate::server) trait Reject: Sized {
     fn release<C: Copy, M: life::Mode<C, crate::Key>>(
@@ -48,7 +49,7 @@ impl<B: body::Release, O: credit::Origin> Reject
 
 pub(super) struct Denial<'row, 'a, 'd, I> {
     row: Vacant<'row, I>,
-    output: Head<'d>,
+    output: slot::Occupied<'row, Head<'d>>,
     prepared: Result<streams::Writer<'a, 'd, Plan, true>, crate::conn::Error>,
 }
 
@@ -57,15 +58,19 @@ pub(super) fn emit<'row, 'a, 'reply, 'd: 'reply, R, I, X>(
     row: Vacant<'row, I>,
     carrier: &'a mut Connection<'d, X::Fields, X::Evidence>,
     turn: &run::Turn<'_, '_, 'd, X>,
+    place: &'row mut MaybeUninit<Head<'d>>,
 ) -> Denial<'row, 'a, 'd, I>
 where
     R: dispatch::Emit<'reply, 'd, (), Infallible, Kind = dispatch::Sync, Stream = dispatch::Never>,
     X: lane::Plan<'d>,
 {
-    let mut output = Head::new(State::Complete(life::Outcome::Rejected), Count::Settled);
-    let encoder = encode::Encoder::<_, X::Mode, (), X::Conn, ()>::new(
+    let mut output = slot::Vacant::new(place).insert(Head::new(
+        State::Complete(life::Outcome::Rejected),
+        Count::Settled,
+    ));
+    let encoder = encode::Encoder::<X, (), ()>::new(
         (carrier.egress(), row.key()),
-        &mut output,
+        output.get_mut(),
         None,
         (),
         turn.clock,
@@ -132,7 +137,7 @@ where
     }
     match progress {
         ControlFlow::Break(_) => {
-            row.insert(I::head(output))
+            row.insert(I::head(output.into_inner()))
                 .move_to_back(WorkClass::Control.blocked_lane(Some(Wait::Egress)));
         }
         ControlFlow::Continue(_) => {
@@ -143,6 +148,7 @@ where
                 call.retire(mode, life::Outcome::Rejected);
             } else {
                 output.observe::<false, _, _>(mode, call);
+                let output = output.into_inner();
                 row.insert(I::body(output.pending, output.state))
                     .move_to_back(WorkClass::Data.ready_lane());
             }

@@ -12,8 +12,8 @@ use crate::{
 
 pub(in crate::conn) struct Section<'q, 'd> {
     pub(super) target: stream::Target,
-    pub(in crate::conn::io) content: output::Content<'d>,
-    pub(in crate::conn::io) qpack: encoder::Commit<'q>,
+    pub(super) content: output::Content<'d>,
+    pub(super) qpack: encoder::Commit<'q>,
 }
 
 impl<'q> Section<'q, '_> {
@@ -45,18 +45,15 @@ impl<'q> Section<'q, '_> {
         prepared: encoder::Prepared<'q, C>,
     ) -> Result<(Self, C), conn::Error> {
         let (section, mut qpack, identity) = prepared.into_parts();
-        let (prefix, packed) = 'wire: {
-            let lines = section.lines();
+        let lines = section.lines();
+        let mut prefix = 'wire: {
             let prefix = section.prefix();
             let width = match prefix {
                 qpack::Prefix::Pair([count, delta]) => {
                     let len = lines.len() + 2;
                     if lead.is_none() && len < 64 {
-                        const { assert!(inline::CAPACITY >= 4) };
                         let head = [frame::TYPE_HEADERS.get() as u8, len as u8, count, delta];
-                        let mut bytes = inline::Bytes::new();
-                        let packed = bytes.write_pair(&head, lines).is_ok();
-                        break 'wire (frame::Prefix::Inline(bytes), packed);
+                        break 'wire frame::Prefix::Inline(inline::Bytes::from(head));
                     }
                     2
                 }
@@ -75,25 +72,22 @@ impl<'q> Section<'q, '_> {
                 }
                 Err(error) => Err(conn::Error::Parse(error)),
             };
-            let mut prefix = match encoded {
+            match encoded {
                 Ok(prefix) => prefix,
                 Err(error) => {
                     qpack.discard_vec(section.into_lines());
                     return Err(error);
                 }
-            };
-            let packed = match &mut prefix {
-                frame::Prefix::Inline(bytes) => bytes.write_slice(lines).is_ok(),
-                frame::Prefix::Owned(_) => false,
-            };
-            (prefix, packed)
+            }
         };
         let lines = section.into_lines();
-        let payload = if packed {
+        let payload = if let frame::Prefix::Inline(bytes) = &mut prefix
+            && bytes.write_slice(&lines).is_ok()
+        {
             qpack.recycle(lines);
             None
         } else {
-            Some(lines)
+            Some(frame::Prefix::Owned(lines))
         };
         Ok((
             Self {

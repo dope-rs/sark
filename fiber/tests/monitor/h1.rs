@@ -19,11 +19,9 @@ use crate::common::{
     },
     server::{self, Plan, peer::Endpoint as _},
 };
-use dope::core::driver::route::KeyTag;
 use dope::core::executor::session::PROPAGATE;
 use dope::core::io::socket::Listener;
 use dope::manifold::network::{listener, wire};
-use dope::manifold::timing::interval::Interval;
 use dope::runtime::random::HashState;
 use dope_test::{
     alloc::Tracker,
@@ -36,10 +34,7 @@ use sark_core::{
     life::{mode, session::Config},
     manifold::deadline::{self, config},
 };
-use sark_h1::{
-    server::run,
-    wire::{Failure, body::Decode},
-};
+use sark_h1::wire::{Failure, body::Decode};
 
 #[test]
 fn retires_body() {
@@ -110,11 +105,8 @@ fn reject_body(tail: &[u8], cause: Failure) {
             let listener = prepared
                 .build(router, &watch, session.driver(), domains)
                 .expect("listener build");
-            let date =
-                Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
-            let root = run::Root::new(listener, &clock, date);
             PROPAGATE
-                .run(session, root, Duration::from_secs(3), |app| {
+                .run(session, listener, Duration::from_secs(3), |app| {
                     let mut socket = TcpStream::connect(address).expect("connect");
                     socket
                         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -302,12 +294,7 @@ fn deadline_after_eof() {
                 let listener = prepared
                     .build(router, &watch, session.driver(), domains)
                     .expect("listener build");
-                let date = Interval::<KeyTag<1>>::every_second(
-                    session.driver(),
-                )
-                .expect("Date interval");
-                let root = run::Root::new(listener, &clock, date);
-                PROPAGATE.run(session, root, Duration::from_secs(3), |app| {
+                PROPAGATE.run(session, listener, Duration::from_secs(3), |app| {
                         let mut socket = TcpStream::connect(address).expect("connect");
                         socket.write_all(b"GET /cancel HTTP/1.1\r\nHost: proof\r\nX-Proof-Challenge: cancellation\r\n\r\n").expect("request");
                         let waiting = turn::TEST.try_wait(app, &Count { events: &events, step: Step::Pending }, 1);

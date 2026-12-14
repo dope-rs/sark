@@ -3,10 +3,22 @@ use quote::quote;
 
 use crate::{app::spec::Entry, runtime::paths::Paths};
 
-pub(super) fn line_type(paths: &Paths, request: &TokenStream, entry: &Entry) -> TokenStream {
+pub(super) fn input(
+    paths: &Paths,
+    request: &TokenStream,
+    entry: &Entry,
+    policy: &TokenStream,
+    index: usize,
+) -> (TokenStream, TokenStream) {
     let core = &paths.core;
     let wire = line_owner(paths);
-    if entry.mode.is_upgrade() || !entry.guards.is_empty() {
+    let binding = if entry.request.query {
+        let h1 = &paths.h1;
+        quote!(#h1::session::serve::QueryFields<#index, #policy>)
+    } else {
+        request.clone()
+    };
+    let line = if entry.mode.is_upgrade() || !entry.guards.is_empty() {
         quote!(#core::http::h1::head::line::Request<#wire>)
     } else if !entry.request.query {
         quote!(#core::http::h1::head::line::Parts)
@@ -18,7 +30,8 @@ pub(super) fn line_type(paths: &Paths, request: &TokenStream, entry: &Entry) -> 
                     #core::http::h1::head::line::Parts
                 >
         )
-    }
+    };
+    (line, binding)
 }
 
 pub(super) fn projection(paths: &Paths, request: &TokenStream, upgrade: bool) -> TokenStream {

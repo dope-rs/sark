@@ -162,7 +162,7 @@ pub trait Protocol: Sized {
 pub struct Http(pub date::Clock);
 
 impl Protocol for Http {
-    type Plan = run::Plan<Id, KeyTag<1>, Throughput>;
+    type Plan = run::Plan<Id, Throughput>;
     type Wire = wire::Identity;
 
     fn admit(

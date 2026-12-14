@@ -21,6 +21,7 @@ use dope::{
 };
 use o3::depot::{array::Index, map::keyed::exact};
 use sark_core::{
+    body::credit,
     http::field::metadata::section::rules,
     life,
     manifold::{
@@ -29,7 +30,7 @@ use sark_core::{
         task::entry::{Detached, Ready, Record as _},
     },
 };
-use std::task::Poll;
+use std::{ops::ControlFlow, task::Poll};
 
 #[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
 #[repr(u8)]
@@ -64,87 +65,53 @@ pub trait Schedule<'d, ID: Identity + 'd, R: run::Worker<'d, ID>>: Copy + Defaul
 
     fn take(&mut self) -> Guarded;
 
-    fn can_admit<F: rules::Policy>(
-        book: &Requests<'d, R>,
-        native: &mut Connection<'d, F>,
-        maximum: usize,
-    ) -> bool {
-        !book.is_vacant(Index::at::<ADMISSION_LANE>()) && guard::can_write(native, maximum)
-    }
-
-    fn batch<X, const MIXED: bool>(
-        book: &mut Requests<'d, R>,
-        router: &mut Router<'_, R, R::Registry, R::Index>,
-        native: &mut Connection<'d, X::Fields>,
-        turn: &mut run::Turn<'_, '_, 'd, X>,
-        driver: &mut Local<'d>,
-    ) -> Progress
-    where
-        X: Plan<'d, Conn = conn::Id<'d, ID>, Evidence = event::Retirement>,
-    {
-        let (progress, emitted) = book.enter(|book| {
-            router.core.as_mut().drive_tasks(
-                turn,
-                native,
-                book,
-                router.registry,
-                router.index,
-                driver,
-            )
-        });
-        if emitted {
-            if !MIXED {
-                book.flow_wakes(native);
-            }
-            router.pump::<_, _, WORK_LANES, true, true>(book, native, turn);
-        }
-        progress
-    }
-
     fn is_ready<F: rules::Policy>(
         book: &Requests<'d, R>,
         native: &mut Connection<'d, F>,
         limit: usize,
     ) -> bool {
-        (Self::GUARDED && Self::can_admit(book, native, limit))
-            || !book.is_vacant(Index::at::<BUILD_LANE>())
-            || native.has_event()
-            || book.has_runnable()
+        book.rows.inspect(|rows| {
+            (Self::GUARDED
+                && !rows.is_vacant(Index::at::<ADMISSION_LANE>())
+                && guard::can_write(native, limit))
+                || !rows.is_vacant(Index::at::<BUILD_LANE>())
+                || native.has_event()
+                || rows.has_runnable()
+        })
     }
 
-    fn admit<X, const MIXED: bool>(
+    fn advance<O: credit::Origin, X, const MIXED: bool>(
         &mut self,
-        router: &mut Router<'_, R, R::Registry, R::Index>,
-        book: &mut Requests<'d, R>,
+        session: &mut events::Session<'_, '_, '_, '_, '_, 'd, ID, R, O, X>,
         native: &mut Connection<'d, X::Fields>,
-        turn: &mut run::Turn<'_, '_, 'd, X>,
         driver: &mut Local<'d>,
         runnable: bool,
-    ) -> (run::Outcome, Progress)
+        progress: &mut Progress,
+    ) -> ControlFlow<()>
     where
         X: Plan<'d, Conn = conn::Id<'d, ID>, Evidence = event::Retirement>,
     {
-        let mut progress = Progress::default();
-
+        let events::Session { book, router, turn } = session;
         if !MIXED {
             book.flow_wakes(native);
         }
         let scope = owner::Scope::Exact(owner::Owner::from(turn.owner));
         let mut scan = *self;
         'work: loop {
-            let build = !book.is_vacant(Index::at::<BUILD_LANE>());
+            let build = !book.requests.is_vacant(Index::at::<BUILD_LANE>());
             let task = router.core.as_ref().has_work(scope);
             let input = runnable || native.has_event() || native.is_blocked();
+            let admit = Self::GUARDED
+                && !book.requests.is_vacant(Index::at::<ADMISSION_LANE>())
+                && guard::can_write(native, turn.limits.max_outbound_bytes);
             for _ in 0..Self::SLOTS {
                 let plane = scan.take();
                 let ready = match plane {
-                    Guarded::Admission => {
-                        Self::can_admit(book, native, turn.limits.max_outbound_bytes)
-                    }
+                    Guarded::Admission => admit,
                     Guarded::Build => build,
                     Guarded::Task => task,
                     Guarded::Ingress => input,
-                    Guarded::Egress => book.has_runnable(),
+                    Guarded::Egress => book.requests.has_runnable(),
                 };
                 if !ready {
                     continue;
@@ -156,25 +123,39 @@ pub trait Schedule<'d, ID: Identity + 'd, R: run::Worker<'d, ID>>: Copy + Defaul
                 };
                 if !budget {
                     progress.exhaust();
-                    return (run::Outcome::Idle, progress);
+                    return ControlFlow::Break(());
                 }
                 let rearm = match plane {
                     Guarded::Admission => {
-                        router.lane::<_, _, WORK_LANES, ADMISSION_LANE, true>(book, native, turn);
+                        router
+                            .lane::<_, _, _, WORK_LANES, ADMISSION_LANE, true>(book, native, turn);
                         progress.record();
                         true
                     }
                     Guarded::Build => {
-                        router.lane::<_, _, WORK_LANES, BUILD_LANE, true>(book, native, turn);
+                        router.lane::<_, _, _, WORK_LANES, BUILD_LANE, true>(book, native, turn);
                         progress.record();
                         true
                     }
                     Guarded::Task => {
-                        let ran = Self::batch::<_, MIXED>(book, router, native, turn, driver);
+                        let (ran, emitted) = router.core.as_mut().drive_tasks(
+                            turn,
+                            native,
+                            book,
+                            router.registry,
+                            router.index,
+                            driver,
+                        );
+                        if emitted {
+                            if !MIXED {
+                                book.flow_wakes(native);
+                            }
+                            router.pump::<_, _, _, WORK_LANES, true, true>(book, native, turn);
+                        }
                         progress.merge(ran);
                         if ran.is_exhausted() {
                             *self = scan;
-                            return (run::Outcome::Idle, progress);
+                            return ControlFlow::Break(());
                         }
                         if native.is_blocked() {
                             turn.wake.wake();
@@ -186,25 +167,16 @@ pub trait Schedule<'d, ID: Identity + 'd, R: run::Worker<'d, ID>>: Copy + Defaul
                     }
                     Guarded::Ingress => {
                         *self = scan;
-                        return (run::Outcome::Ingress, progress);
+                        return ControlFlow::Continue(());
                     }
                     Guarded::Egress => {
                         if !MIXED {
                             book.flow_wakes(native);
                         }
-                        let report = if !native.is_blocked()
-                            && (build
-                                || task
-                                || input
-                                || (Self::GUARDED
-                                    && Self::can_admit(
-                                        book,
-                                        native,
-                                        turn.limits.max_outbound_bytes,
-                                    ))) {
-                            router.pump::<_, _, WORK_LANES, true, true>(book, native, turn)
+                        let report = if !native.is_blocked() && (build || task || input || admit) {
+                            router.pump::<_, _, _, WORK_LANES, true, true>(book, native, turn)
                         } else {
-                            router.pump::<_, _, WORK_LANES, false, true>(book, native, turn)
+                            router.pump::<_, _, _, WORK_LANES, false, true>(book, native, turn)
                         };
                         if report.turns == 0 {
                             continue;
@@ -219,31 +191,22 @@ pub trait Schedule<'d, ID: Identity + 'd, R: run::Worker<'d, ID>>: Copy + Defaul
                 }
                 continue 'work;
             }
-            return (run::Outcome::Idle, progress);
+            return ControlFlow::Break(());
         }
     }
 
-    fn ingress<'s, 'w, W, X>(
+    fn ingress<'s, 'w, O: credit::Origin, W, X>(
         &mut self,
-        book: &mut Requests<'d, R>,
+        session: &mut events::Session<'_, '_, '_, '_, '_, 'd, ID, R, O, X>,
         mut input: input::Ingress<
             '_,
             's,
             'w,
             'd,
             ID,
-            impl app::Spec<
-                'd,
-                ID,
-                Fields = R::Plan,
-                Evidence = event::Retirement,
-                State = (Requests<'d, R>, R::Index, ()),
-                Work = Self,
-            >,
+            impl app::Spec<'d, ID, Fields = R::Plan, Evidence = event::Retirement>,
             W,
         >,
-        router: &mut Router<'_, R, R::Registry, R::Index>,
-        turn: &mut run::Turn<'_, '_, 'd, X>,
         driver: &mut Local<'d>,
     ) -> Result<Progress, Error>
     where
@@ -251,19 +214,17 @@ pub trait Schedule<'d, ID: Identity + 'd, R: run::Worker<'d, ID>>: Copy + Defaul
         W: wire::Spec + 'w,
         X: Plan<'d, Conn = conn::Id<'d, ID>, Fields = R::Plan, Evidence = event::Retirement>,
     {
-        use crate::server::task::works::events::Routes as _;
-
         let mut progress = Progress::default();
         let mut parsed = Ok(Poll::Ready(()));
         loop {
             let native = input.native();
-            let (selected, ran) = self.admit::<_, false>(
-                router,
-                book,
+            let mut ran = Progress::default();
+            let selected = self.advance::<_, _, false>(
+                session,
                 native,
-                turn,
                 driver,
                 !matches!(parsed, Ok(Poll::Pending)),
+                &mut ran,
             );
             progress.merge(ran);
             if let Err(cause) = parsed {
@@ -274,22 +235,12 @@ pub trait Schedule<'d, ID: Identity + 'd, R: run::Worker<'d, ID>>: Copy + Defaul
                     return Err(cause);
                 }
             }
-            if matches!(selected, run::Outcome::Idle) {
+            if selected.is_break() {
                 return Ok(progress);
             }
-            let mut events = Events::new(turn.work);
+            let mut events = Events::new(session.turn.work);
             parsed = Ok(Poll::Ready(()));
-            loop {
-                let Some(ready) = input.next_event(&mut parsed) else {
-                    match parsed {
-                        Err(cause) if !cause.is_pressure() => return Err(cause),
-                        _ => break,
-                    }
-                };
-                if ().receive(ready, &mut events, book, router, turn)?.is_break() {
-                    break;
-                }
-            }
+            let _ = events::drain::<ID, W, X, _>(&mut input, &mut events, session, &mut parsed)?;
             progress.merge(events.finish());
             if progress.is_exhausted() {
                 return Ok(progress);

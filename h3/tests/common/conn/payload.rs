@@ -9,7 +9,7 @@ use o3::{
 use sark_h3::{
     conn::{output, output::Content},
     frame::{
-        Header,
+        self, Header,
         Prefix::{Inline, Owned},
         TYPE_DATA,
     },
@@ -75,19 +75,16 @@ impl Write for output::Write<'_> {
         Ok(bytes)
     }
     fn charge(&self) -> Option<hold::Charge> {
-        let owned = |bytes: &Vec<u8>| hold::Charge {
-            logical: bytes.len(),
-            resident: bytes.capacity(),
-            owners: usize::from(!bytes.is_empty() && bytes.capacity() != 0),
+        let owned = |part: &frame::Prefix| match part {
+            Inline(_) => hold::Charge::default(),
+            Owned(bytes) => hold::Charge {
+                logical: bytes.len(),
+                resident: bytes.capacity(),
+                owners: usize::from(!bytes.is_empty() && bytes.capacity() != 0),
+            },
         };
         let (prefix, payload) = match &self.content {
-            Content::Wire { prefix, payload } => (
-                match prefix {
-                    Inline(_) => hold::Charge::default(),
-                    Owned(bytes) => owned(bytes),
-                },
-                payload.as_ref(),
-            ),
+            Content::Wire { prefix, payload } => (owned(prefix), payload.as_ref()),
             Content::Data {
                 payload: Some(Buffer::Retained(_)),
                 ..

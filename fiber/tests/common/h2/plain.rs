@@ -187,7 +187,7 @@ impl OwnedRpc {
                         let h2 = App::plain(&bank, protocol, On(Construction(failed)))
                             .map_err(|cause| Build(Setup::Protocol(cause)))?;
                         let (prepared, deadline) = plan
-                            .prepare_in(wire::Identity, &clock, session.driver(), seed)
+                            .prepare_in(wire::Identity, session.driver(), seed)
                             .map_err(|cause| Build(Setup::Listener(cause)))?;
                         let h1 = ConnectDispatch::try_new(
                             brand.token(),
@@ -210,7 +210,7 @@ impl OwnedRpc {
                         let h2 = App::plain(&bank, protocol, ())
                             .map_err(|cause| Build(Setup::Protocol(cause)))?;
                         let (prepared, deadline) = plan
-                            .prepare_in(wire::Identity, &clock, session.driver(), seed)
+                            .prepare_in(wire::Identity, session.driver(), seed)
                             .map_err(|cause| Build(Setup::Listener(cause)))?;
                         let h1 = PlainDispatch::try_new(
                             &(),

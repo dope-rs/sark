@@ -1,3 +1,4 @@
+use crate::server::response::opening::Opening;
 use crate::{
     conn::event,
     server::{
@@ -5,7 +6,8 @@ use crate::{
         lane::Plan,
         response::status,
         task::{
-            Admitted, Product, Ready, Request, Resources, Tasks, Value, WORK_LANES, identify,
+            Admitted, Phase, Product, Ready, Request, Resources, Tasks, Value, WORK_LANES,
+            identify,
             input::{admit::fields, finish},
             response, run,
         },
@@ -46,20 +48,19 @@ pub(in crate::server::task) fn buffered<
     const TASK: bool,
     const WRITABLE: bool,
     const METHOD: u8,
+    const CASE: usize,
 >(
     row: Vacant<'row, I, N>,
     (ledger, carrier, turn): Resources<'_, '_, '_, 'd, &credit::Ledger<'_, O>, X>,
     head: RequestHead<Route::Request>,
     start: admit::Start,
-    (open, ready): (
-        impl FnOnce(credit::Loan<Request<'d, Route::Request>, O>) -> I,
-        impl FnOnce(Admitted<'d, Route::Request>) -> I,
-    ),
     permit: Option<app::Permit<'turn, 'd>>,
     (app, storage): (&S, A),
 ) -> ControlTurn<crate::conn::DataBlock>
 where
-    I: run::Incoming<'d>,
+    I: run::Incoming<'d>
+        + Opening<CASE, credit::Loan<Request<'d, Route::Request>, O>>
+        + Phase<CASE, Admitted<'d, Route::Request>>,
     O: credit::Origin,
     Route: for<'v> manifold::Invoke<'d, S, &'v mut Value<'d, Route, S>, Infallible>,
     X: Plan<'d>,
@@ -71,7 +72,7 @@ where
         admit::Start::Open(track) => {
             let body = ledger
                 .start::<<Route::Request as route::Schema>::Body, Infallible, Infallible>(track);
-            row.insert(open(body.product((), head)));
+            row.insert(I::from_open(body.product((), head)));
             drop(storage);
             return ControlTurn::idle();
         }
@@ -89,7 +90,7 @@ where
             row, head, body, carrier, app, storage, turn,
         );
     }
-    row.insert(ready(slot::Product {
+    row.insert(I::from_end(slot::Product {
         tag: (),
         prefix: (),
         head,
@@ -118,16 +119,13 @@ pub(in crate::server::task) fn launch<
     X,
     const TOTAL: usize,
     const QUOTA: usize,
+    const CASE: usize,
 >(
     row: Vacant<'row, I>,
     (ledger, carrier, turn): Resources<'_, '_, '_, 'd, &mut credit::Ledger<'_, O>, X>,
     head: RequestHead<Q>,
     id: Id<'d>,
     start: admit::Start,
-    (open, done): (
-        impl FnOnce(credit::Loan<Product<'d, Q, admit::Open>, O>) -> I,
-        impl FnOnce(credit::Loan<Product<'d, Q, admit::Finished>, O>) -> I,
-    ),
     (storage, handler): (
         Tasks<'task, 'd, P, ID, Case, TOTAL>,
         Handler<'_, 'env, 'd, K, S>,
@@ -136,7 +134,9 @@ pub(in crate::server::task) fn launch<
 where
     'd: 'env,
     ID: Identity + 'd,
-    I: run::Incoming<'d>,
+    I: run::Incoming<'d>
+        + Opening<CASE, credit::Loan<Product<'d, Q, admit::Open>, O>>
+        + Phase<CASE, credit::Loan<Product<'d, Q, admit::Finished>, O>>,
     O: credit::Origin,
     Q: route::Own<'d, Infallible, Infallible>,
     P: entry::Scope<'d, Target = Target<'d, ID>>,
@@ -160,15 +160,14 @@ where
     match start {
         admit::Start::Open(track) => {
             let body = ledger.open::<Q::Codec, Infallible, Infallible>(id, track);
-            row.insert(open(body.product(id, fields)));
+            row.insert(I::from_open(body.product(id, fields)));
             ControlTurn::idle()
         }
         admit::Start::Finished(empty) => {
             let body = ledger.finish::<Q::Codec, Infallible, Infallible>(id, empty);
-            storage.finished::<I, Q, O, Future, S, K, X::Fields, X::Mode, QUOTA>(
+            storage.finished::<I, Q, O, Future, S, K, X::Fields, X::Mode, QUOTA, CASE>(
                 row,
                 body.product(id, fields),
-                done,
                 ledger,
                 (carrier, turn.mode),
                 handler,

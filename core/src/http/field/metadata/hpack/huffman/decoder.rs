@@ -7,7 +7,8 @@ use o3::{
 };
 
 use crate::http::field::metadata::{
-    block,
+    Decoded,
+    block::{self, buffer::Sealed},
     hpack::huffman::{BYTE_DECODE_MASK, BYTE_ERROR, BYTE_MAYBE_EOS, BYTE_TABLE},
 };
 
@@ -69,7 +70,10 @@ impl Decoder {
         }
     }
 
-    fn step(&mut self, byte: u8) -> Result<([u8; 2], bounded::Usize<2>, u8), Error> {
+    pub(in crate::http::field::metadata) fn step(
+        &mut self,
+        byte: u8,
+    ) -> Result<([u8; 2], bounded::Usize<2>, u8), Error> {
         let [first, second, flags, next] =
             BYTE_TABLE[self.state as usize][byte as usize].to_le_bytes();
         let count = bounded::Usize::ZERO
@@ -84,14 +88,34 @@ impl Decoder {
         input: &[u8],
         out: &'a mut Vec<u8>,
     ) -> Result<write::Staged<'a, usize>, DecodeError<alloc::Error>> {
-        let mut blocks = write::Blocks::<2>::try_new(input, out).map_err(DecodeError::Sink)?;
+        Self::stage(input, out, &mut ()).map_err(|(cause, _at)| cause)
+    }
+
+    pub(in crate::http::field::metadata) fn stage<'a>(
+        input: &[u8],
+        out: &'a mut Vec<u8>,
+        scan: &mut impl Sealed,
+    ) -> Result<write::Staged<'a, usize>, (DecodeError<alloc::Error>, Progress)> {
+        let mut blocks = write::Blocks::<2>::try_new(input, out)
+            .map_err(|cause| (DecodeError::Sink(cause), Progress::new(0, 0)))?;
         let mut decoder = Self::new();
+        let mut consumed = 0;
         while let Some((byte, block)) = blocks.take() {
-            let (bytes, count, _) = decoder.step(byte).map_err(DecodeError::InvalidEncoding)?;
+            let Ok((bytes, count)) = scan.read(&mut decoder, byte) else {
+                let progress = Progress::new(consumed, blocks.into_staged().len());
+                return Err((DecodeError::InvalidEncoding(Error), progress));
+            };
             block.write(bytes, count);
+            consumed += 1;
         }
-        decoder.finish().map_err(DecodeError::InvalidEncoding)?;
-        Ok(blocks.into_staged())
+        let staged = blocks.into_staged();
+        decoder.finish().map_err(|cause| {
+            (
+                DecodeError::InvalidEncoding(cause),
+                Progress::new(consumed, staged.len()),
+            )
+        })?;
+        Ok(staged)
     }
 
     pub fn check(input: &[u8]) -> Result<Output<block::Value>, Failure<block::Value, Infallible>> {
@@ -99,17 +123,14 @@ impl Decoder {
         let mut sink = block::Value::new();
         let mut decoded = 0;
         for (consumed, &byte) in input.iter().enumerate() {
-            let Ok((_, count, flags)) = decoder.step(byte) else {
+            let Ok((_, count)) = sink.read(&mut decoder, byte) else {
                 return Err(Failure {
                     sink,
                     cause: DecodeError::InvalidEncoding(Error),
                     progress: Progress::new(consumed, decoded),
                 });
             };
-            if count.get() != 0 {
-                sink.apply(flags);
-                decoded += count.get();
-            }
+            decoded += count.get();
         }
         Ok(Output {
             decoder,
@@ -119,70 +140,51 @@ impl Decoder {
     }
 
     pub fn feed_count(mut self, input: &[u8]) -> Result<(Self, usize), Error> {
-        let mut state = self.state as usize;
-        let mut tail = self.tail;
         let mut decoded = 0usize;
         for &byte in input {
-            let [_, _, flags, next] = BYTE_TABLE[state][byte as usize].to_le_bytes();
-            if flags & BYTE_ERROR != 0 {
-                return Err(Error);
-            }
-            decoded += usize::from(flags & BYTE_DECODE_MASK);
-            state = next as usize;
-            tail = Tail::from_flags(flags);
+            let (_, count) = ().read(&mut self, byte)?;
+            decoded += count.get();
         }
-        self.state = state as u8;
-        self.tail = tail;
         Ok((self, decoded))
     }
 
     pub fn feed_into<W: Sink>(
-        mut self,
+        self,
         input: &[u8],
         mut sink: W,
     ) -> Result<Output<W>, Failure<W, W::Error>> {
-        let mut state = self.state as usize;
-        let mut tail = self.tail;
-        let mut progress = Progress {
-            consumed: 0,
-            decoded: 0,
-        };
-        let cause = 'decode: {
-            for &byte in input {
-                let [first, second, flags, next] = BYTE_TABLE[state][byte as usize].to_le_bytes();
-                if flags & BYTE_ERROR != 0 {
-                    break 'decode DecodeError::InvalidEncoding(Error);
-                }
-                let count = flags & BYTE_DECODE_MASK;
-                if count != 0
-                    && let Err(cause) = sink.write_byte(first)
-                {
-                    break 'decode DecodeError::Sink(cause);
-                }
-                if count == 2
-                    && let Err(cause) = sink.write_byte(second)
-                {
-                    progress.decoded += 1;
-                    break 'decode DecodeError::Sink(cause);
-                }
-                progress.decoded += usize::from(count);
-                state = next as usize;
-                tail = Tail::from_flags(flags);
-                progress.consumed += 1;
-            }
-            self.state = state as u8;
-            self.tail = tail;
-            return Ok(Output {
-                decoder: self,
+        match self.write(input, &mut sink) {
+            Ok((decoder, decoded)) => Ok(Output {
+                decoder,
                 sink,
-                decoded: progress.decoded,
-            });
-        };
-        Err(Failure {
-            sink,
-            cause,
-            progress,
-        })
+                decoded,
+            }),
+            Err((cause, progress)) => Err(Failure {
+                sink,
+                cause,
+                progress,
+            }),
+        }
+    }
+
+    pub(in crate::http::field::metadata) fn write<W: Sink>(
+        mut self,
+        input: &[u8],
+        sink: &mut W,
+    ) -> Decoded<Self, W::Error> {
+        let mut progress = Progress::new(0, 0);
+        for &byte in input {
+            let (bytes, count) = ()
+                .read(&mut self, byte)
+                .map_err(|cause| (DecodeError::InvalidEncoding(cause), progress))?;
+            for &value in &bytes[..count.get()] {
+                sink.write_byte(value)
+                    .map_err(|cause| (DecodeError::Sink(cause), progress))?;
+                progress.decoded += 1;
+            }
+            progress.consumed += 1;
+        }
+        Ok((self, progress.decoded))
     }
 
     pub fn finish(self) -> Result<(), Error> {

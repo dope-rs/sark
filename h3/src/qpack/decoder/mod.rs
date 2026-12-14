@@ -21,10 +21,10 @@ use crate::{
     qpack::{dynamics, statics},
 };
 
-pub(crate) mod fields;
+mod fields;
 pub mod ingress;
 pub(crate) mod inputs;
-mod lines;
+pub(crate) mod lines;
 pub(crate) mod state;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -134,11 +134,8 @@ impl From<Infallible> for Error {
 }
 
 pub struct Decoder {
-    pub(crate) max_field_section_size: usize,
     pub(crate) encoder_stream: ingress::State,
-    pub(crate) field_pool: pool::Growing,
-    pub(crate) literals: fields::Scratch,
-    pub(crate) head_scratch: storage::Scratch,
+    pub(crate) fields: fields::Storage,
 }
 
 pub(crate) const FEEDBACK_CAPACITY: usize = state::CAPACITY;
@@ -185,11 +182,12 @@ impl Decoder {
         blocks: pool::Growing,
     ) -> Self {
         Self {
-            max_field_section_size: limit,
             encoder_stream: ingress::State::new(table),
-            field_pool: blocks,
-            literals: fields::Scratch::default(),
-            head_scratch: storage::Scratch::default(),
+            fields: fields::Storage {
+                pool: blocks,
+                limit,
+                scratch: fields::Scratch::default(),
+            },
         }
     }
 
@@ -219,21 +217,16 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, buf: &[u8]) -> Result<packed::Decoded, Error> {
-        let plan = self.prepare(buf, &mut None)?;
-        let fields = self.field_pool.try_acquire()?.ok_or(Error::PoolEmpty)?;
-        let mut fields = storage::Writer::try_new(fields)?;
-        let output = fields::RawOutput::new(&mut fields, self.max_field_section_size);
-        plan.decode(&self.encoder_stream, output)?;
+        let mut buf = inputs::Slice::tracked(buf);
+        let access = inputs::Prefix::prepare(&mut buf, &self.encoder_stream, &mut None)?;
+        let lease = self.fields.pool.try_acquire()?.ok_or(Error::PoolEmpty)?;
+        let mut fields = storage::Writer::try_new(lease)?;
+        let limit = self.fields.limit;
+        match access {
+            Some(table) => fields::raw(&mut buf, &table, &mut fields, limit)?,
+            None => fields::raw(&mut buf, &statics::TABLE, &mut fields, limit)?,
+        }
         Ok(<packed::Decoded as storage::Block>::from(fields.finish()))
-    }
-
-    pub(crate) fn prepare<'a, I: inputs::Input<'a>>(
-        &self,
-        input: I,
-        retained: &mut Option<inputs::Prefix>,
-    ) -> Result<inputs::DecodePlan<I>, Error> {
-        let table = self.encoder_stream.table();
-        inputs::Prefix::prepare(input, table.insert_count(), table.max_entries(), retained)
     }
 }
 

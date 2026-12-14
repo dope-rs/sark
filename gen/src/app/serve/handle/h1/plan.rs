@@ -1,17 +1,18 @@
-use proc_macro2::{Literal, Span, TokenStream};
+use proc_macro2::{Literal, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::{
     app::{
-        inputs::Body,
+        inputs,
         serve::{
             self,
             bounds::{Bounds, Http},
             duplex, flat,
             handle::{
-                self, decode,
+                self,
                 h1::route,
-                task::body::{Phase, Stage},
+                head,
+                task::body::{Body, Phase},
             },
         },
     },
@@ -21,12 +22,17 @@ use crate::{
 pub(in crate::app::serve) struct H1Plan<'source, 'spec> {
     pub(in crate::app::serve) cleartext: Option<&'source TokenStream>,
     pub(in crate::app::serve) source: &'source serve::ProtocolPlan<'spec>,
-    pub(in crate::app::serve) upgrade: bool,
-    pub(super) streaming: bool,
     pub(in crate::app::serve) stamp: TokenStream,
-    pub(in crate::app::serve) egress_bound: TokenStream,
+    pub(in crate::app::serve) egress: Egress,
     pub(in crate::app::serve) state: State,
     pub(in crate::app::serve) calls: Bounds,
+}
+
+pub(in crate::app::serve) struct Egress {
+    pub(super) frame: TokenStream,
+    pub(in crate::app::serve) output: TokenStream,
+    pub(in crate::app::serve) mode: TokenStream,
+    pub(super) pending: Option<TokenStream>,
 }
 
 pub(in crate::app::serve) struct State {
@@ -56,16 +62,16 @@ pub(super) enum Wait {
 }
 
 impl Layouts {
-    fn new(item: &serve::RouteSpec<'_, serve::Mode<'_>>) -> Self {
+    fn new(item: &serve::RouteSpec<'_, serve::Mode<'_>>, upgrade: bool) -> Self {
         let mut row = Self::default();
-        if !item.entry.mode.is_upgrade() {
+        if !upgrade {
             let fixed = !item.is_bodyless();
             let task = match &item.mode {
                 serve::Mode::Fiber { fiber, .. } => Some(fiber.body),
                 _ => None,
             };
-            let work = matches!(task, Some(Body::Json));
-            let finish = work || matches!(task, Some(Body::Contiguous));
+            let work = matches!(task, Some(inputs::Body::Json));
+            let finish = work || matches!(task, Some(inputs::Body::Contiguous));
             row.finish = quote!(());
             row.waits = [
                 fixed.then_some(Wait::Input(true)),
@@ -115,17 +121,18 @@ impl State {
         let mut bounds = Vec::new();
         let mut inputs = Vec::with_capacity(plan.entries.len());
         let mut count = 0;
-        for item in &plan.entries {
-            let row = Layouts::new(item);
+        let policy = head::policy_ty(spec, &plan.entries);
+        for (index, item) in plan.entries.iter().enumerate() {
+            let upgrade = item.entry.mode.is_upgrade();
+            let row = Layouts::new(item, upgrade);
             count += row.waits.iter().flatten().count();
             inputs.push(row);
-            let upgrade = item.entry.mode.is_upgrade();
             let request = &item.schema;
             if let serve::Mode::Fiber { fiber, .. } = &item.mode {
                 let codec = match &fiber.body {
-                    Body::Discarded => Some(quote!(())),
-                    Body::Segmented => Some(quote!(#core::body::Segmented)),
-                    Body::Json | Body::Contiguous => None,
+                    inputs::Body::Discarded => Some(quote!(())),
+                    inputs::Body::Segmented => Some(quote!(#core::body::Segmented)),
+                    inputs::Body::Json | inputs::Body::Contiguous => None,
                 };
                 if let Some(codec) = codec {
                     let bound = quote!(#request: #core::route::Own<'d, Codec = #codec>,);
@@ -150,7 +157,7 @@ impl State {
                         >,
                 });
             }
-            let line = route::line_type(paths, request, item.entry);
+            let (line, binding) = route::input(paths, request, item.entry, &policy, index);
             let project = route::projection(paths, request, upgrade);
             let storage = route::storage(paths, request, &line, &project);
             if upgrade {
@@ -166,22 +173,12 @@ impl State {
                         >,
                     }
                 });
-                let finished = (!matches!(item.mode, serve::Mode::Fiber { .. })).then(|| {
-                    quote! {
-                        <#project as #core::request::Projection<#request>>::Data<
-                            #core::o3::buffer::storage::Shared
-                        >: #h1::session::serve::Origin<
-                            #request, #project, #core::o3::buffer::storage::Shared
-                        >,
-                    }
-                });
                 bounds.push(quote! {
                     #project: #h1::wire::read::Storage<#request, #line>,
-                    #finished
                     for<#query_i, #query_c, #query_f>
                         #source:
                         #h1::session::serve::ReadHead<
-                            #query_i, #query_c, #query_f, #request, #project, #line,
+                            #query_i, #query_c, #query_f, #binding, #project,
                             Wire = #wire,
                             Head = #source,
                         >,
@@ -199,7 +196,6 @@ impl State {
                     pub struct #name;
                     impl #h1::session::Request for #name {
                         type Empty<'s> = ();
-                        type Selected<'s> = ::core::convert::Infallible;
                         fn has_input(&self) -> bool { false }
                         fn has_work(&self) -> bool { false }
                     }
@@ -237,9 +233,9 @@ impl State {
                         row.work[i] = path;
                         let layout = open[i].get_or_insert_with(|| {
                             let stage = if task.is_some() {
-                                Stage::Receiving(Phase::Open)
+                                Body::Receiving(Phase::Open)
                             } else {
-                                Stage::Buffered(Phase::Open)
+                                Body::Buffered(Phase::Open)
                             };
                             let (layout, codec) =
                                 stage.h1_product(paths, symbols, &item.schema, task, fixed);
@@ -248,7 +244,7 @@ impl State {
                             }
                             layout
                         });
-                        let method = if matches!(task, None | Some(Body::Discarded)) {
+                        let method = if matches!(task, None | Some(inputs::Body::Discarded)) {
                             quote!(cancel)
                         } else {
                             quote!(cancel_open)
@@ -258,10 +254,10 @@ impl State {
                     Wait::Finish(buffered) => {
                         let (stage, method) = if buffered {
                             row.buffered = path;
-                            (Stage::BufferedFinish, quote!(cancel_buf))
+                            (Body::BufferedFinish, quote!(cancel_buf))
                         } else {
                             row.finish = quote!((#path,));
-                            (Stage::Receiving(Phase::Finished), quote!(cancel_task))
+                            (Body::Receiving(Phase::Finished), quote!(cancel_task))
                         };
                         let (layout, _) =
                             stage.h1_product(paths, symbols, &item.schema, task, false);
@@ -282,7 +278,6 @@ impl State {
             pub struct #name<S: #slot::Shape>(#sum);
             impl<S: #slot::Shape> #h1::session::Request for #name<S> {
                 type Empty<'s> = #slot::Empty<'s, S, #tag> where Self: 's;
-                type Selected<'s> = #slot::Arm<'s, S, #tag, &'s mut #sum> where Self: 's;
                 fn has_input(&self) -> bool { #input_t }
                 fn has_work(&self) -> bool { #work_t }
             }
@@ -308,10 +303,7 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
         plan: &'source serve::ProtocolPlan<'spec>,
         clear: Option<&'source TokenStream>,
     ) -> Self {
-        let upgrade = plan
-            .entries
-            .iter()
-            .any(|route| route.entry.mode.is_upgrade());
+        let upgrade = plan.duplex.upgrade;
         let duplex = plan.duplex.state();
         let clock = plan.spec.state_generics.lifetime("clock");
         let core = &paths.core;
@@ -320,66 +312,40 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
             duplex.retention(paths),
             upgrade.then(|| quote!(::std::vec::Vec<::core::primitive::u8>)),
         );
-        let egress = if clear.is_some() || matches!(duplex, duplex::State::Enabled) {
-            quote!(#core::o3::buffer::resident::bound::Unbounded)
+        let frame = if plan.tasks.bodies {
+            let h1 = &paths.h1;
+            quote!(<#core::http::payload::response::dispatch::chunk::Chunk<'d> as #h1::session::output::Encode>::Frame)
         } else {
-            let driver = syn::Lifetime::new("'d", Span::call_site());
-            decode::egress(paths, plan.spec, &plan.entries, &driver)
+            quote!(::core::convert::Infallible)
         };
-        let streams = plan.entries.iter().any(serve::RouteSpec::is_streaming);
+        let fiber = &paths.fiber;
+        let gzip = quote!(#core::http::payload::compress::Gzip);
+        let output = quote!(#fiber::dope::net::link::egress::data::Content<'d, #frame, #core::o3::buffer::pool::Fixed<
+            { #gzip::SLOTS.get() }, { #gzip::CAPACITY.get() }
+        >>);
+        let bound = if clear.is_some() || matches!(duplex, duplex::State::Enabled) {
+            &quote!(#core::o3::buffer::resident::bound::Unbounded)
+        } else {
+            &plan.egress
+        };
+        let mode = quote!(#fiber::dope::manifold::network::conn::egress::exec::Guaranteed<#bound>);
+        let pending = plan.tasks.bodies.then(
+            || quote!(#fiber::dope::manifold::network::conn::egress::NonEmpty<#output, #bound>),
+        );
         let state = State::new(paths, plan);
         Self {
             cleartext: clear,
             calls: Http::One.bounds(paths, plan),
-            upgrade,
-            streaming: streams,
             stamp,
-            egress_bound: egress,
+            egress: Egress {
+                frame,
+                output,
+                mode,
+                pending,
+            },
             source: plan,
             state,
         }
-    }
-
-    pub(in crate::app::serve) fn has_tasks(&self, exec: &serve::Execution<'_, '_>) -> bool {
-        self.streaming || !exec.fibers().is_empty()
-    }
-
-    pub(in crate::app::serve) fn compression(&self, paths: &Paths) -> TokenStream {
-        let h1 = &paths.h1;
-        let core = &paths.core;
-        let routes = self
-            .source
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.mode, serve::Mode::Sync))
-            .map(|entry| &entry.entry.route);
-        quote! {
-            <#h1::wire::output::Select<{
-                false #( ||
-                    <#routes as #core::http::payload::response::dispatch::route::PolicyOf>::POLICY.allows_gzip()
-                )*
-            }> as #h1::wire::output::Selected>::Compression
-        }
-    }
-
-    pub(in crate::app::serve) fn frame(&self, paths: &Paths) -> TokenStream {
-        if self.streaming {
-            let h1 = &paths.h1;
-            let core = &paths.core;
-            quote!(<#core::http::payload::response::dispatch::chunk::Chunk<'d> as #h1::session::output::Encode>::Frame)
-        } else {
-            quote!(::core::convert::Infallible)
-        }
-    }
-
-    pub(in crate::app::serve) fn output(&self, paths: &Paths) -> TokenStream {
-        let core = &paths.core;
-        let fiber = &paths.fiber;
-        let frame = self.frame(paths);
-        let gzip = quote!(#core::http::payload::compress::Gzip);
-        quote!(#fiber::dope::net::link::egress::data::Content<'d, #frame, #core::o3::buffer::pool::Fixed<
-            { #gzip::SLOTS.get() }, { #gzip::CAPACITY.get() }
-        >>)
     }
 
     pub(super) fn connection(&self, paths: &Paths, prefix: TokenStream) -> TokenStream {

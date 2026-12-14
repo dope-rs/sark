@@ -173,13 +173,6 @@ fn task(
     )
 }
 
-fn select(phase: &Ident, variant: &Ident, value: &Ident) -> TokenStream {
-    quote!(|#value| match #value {
-        #phase::#variant(#value) => #value,
-        _ => ::core::unreachable!("phase"),
-    })
-}
-
 pub(super) fn application(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
@@ -220,10 +213,7 @@ pub(super) fn application(
                 quote!(matches!(state.2.activity(egress), #core::manifold::schedule::Quiescence::Quiet)),
                 quote!(state.2.deadline()),
                 quote! {
-                    service_state.drive(
-                        &mut router, book, input, execution,
-                        (&mut turn, driver), egress,
-                    )
+                    service_state.drive(&mut session, input, execution, driver, egress)
                 },
             )
         } else {
@@ -233,12 +223,8 @@ pub(super) fn application(
                 quote!(#h2::server::app::Layout::new(0, 0)), quote!(()),
                 TokenStream::new(), TokenStream::new(), quote!(true), quote!(None),
                 quote! {
-                    if matches!(egress, #core::manifold::schedule::Egress::Released) {
-                        book.wake_egress();
-                    }
                     Ok(<__Core::Work as #h2::server::task::works::Schedule<'d, __ID, __Core>>::ingress(
-                        execution, book, input, &mut router,
-                        &mut turn, driver,
+                        execution, &mut session, input, driver,
                     )?)
                 },
             )
@@ -288,9 +274,7 @@ pub(super) fn application(
                     #release
                     let this = self.project();
                     let (requests, index, _) = state;
-                    requests.enter(|book| {
-                        book.expire(this.#f_core, &mut this.#f_stamp.0, owner, index, native, mode)
-                    })
+                    requests.expire(this.#f_core, &mut this.#f_stamp.0, owner, index, native, mode)
                 }
 
                 fn layout(&self, _: &Self::Config) -> #h2::server::app::Layout { #layout }
@@ -345,9 +329,15 @@ pub(super) fn application(
                 {
                     let this = self.project();
                     let (registry, _) = this.#f_stamp;
-                    let (book, index, #slot) = state;
+                    let (requests, index, #slot) = state;
                     let mut router = #h2::server::task::works::Router { core: this.#f_core, registry, index };
-                    #drive
+                    requests.enter(|book| {
+                        if matches!(egress, #core::manifold::schedule::Egress::Released) {
+                            book.wake_egress();
+                        }
+                        let mut session = #h2::server::task::works::events::Session { book, router: &mut router, turn: &mut turn };
+                        #drive
+                    })
                 }
 
                 fn has_work(

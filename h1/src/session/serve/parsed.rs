@@ -1,4 +1,8 @@
-use core::{borrow::Borrow, mem::MaybeUninit, num::NonZero, ops::ControlFlow};
+use core::{
+    borrow::{Borrow, BorrowMut},
+    num::NonZero,
+    ops::ControlFlow,
+};
 use dope::{
     core::driver::route::Identity,
     manifold::network::{listener::conn, wire::Spec},
@@ -15,7 +19,7 @@ use sark_core::{
     },
     life::{exchange, sequence},
     request::Read,
-    route,
+    route::{self, field::query},
 };
 use sark_core::{
     http::h1::{field, framing},
@@ -43,13 +47,14 @@ pub struct Parsed<'fields, O, H, P, M = request::Layout> {
 }
 
 impl<O, H: Copy, P: Copy, M: Copy> Parsed<'_, &O, H, P, M> {
-    pub(in crate::session) fn retained<'input, 'cursor: 'input, 'fresh: 'input, Q, Line>(
+    pub(in crate::session) fn retained<'input, 'cursor: 'input, 'fresh: 'input, Q, B>(
         &self,
     ) -> Result<super::HeadData<Q, storage::Shared>, wire::Failure>
     where
         Q: route::Schema<RawHeaders = H, RawParams = P>,
         Q::Head: Read<Q, Layout = M>,
-        O: super::ReadHead<'input, 'cursor, 'fresh, Q, Q::Head, Line>,
+        B: query::Plan<0, Request = Q>,
+        O: super::ReadHead<'input, 'cursor, 'fresh, B, Q::Head>,
     {
         self.origin.retained(
             self.end.wire_len(),
@@ -119,7 +124,7 @@ impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
         message: super::Message<conn::Id<'d, ID>, ()>,
         inputs: super::Resources<'env, 'q, D::State, Zip, P, Q>,
         native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
-    ) -> session::Step<'step, 'turn, 'd>
+    ) -> session::Step<'turn, 'd, session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>>
     where
         L: deadline::Mode<'d, ID, TransportTag: 'd>,
         ID: Identity,
@@ -130,7 +135,7 @@ impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
         P: super::Reserve<'d, 'q, Q>,
         F: super::Paths<S, super::BufferedIn<'d, R, conn::Id<'d, ID>, NonZero<usize>, read::Fixed>>,
         C: super::Paths<S, super::BufferedIn<'d, R, conn::Id<'d, ID>, usize, ()>, Permit = ()>,
-        O: super::ReadHead<'input, 'cursor, 'fresh, R, D::Storage, D::Line>,
+        O: super::ReadHead<'input, 'cursor, 'fresh, D::Binding, D::Storage>,
         O::Head: Borrow<super::QueryInput<R, O::Wire>>,
         <R::Body as Codec<'d>>::Output<(), ()>: super::Execute<
                 'env,
@@ -238,8 +243,7 @@ impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
                     return scope.reject(input, exchange, source, denied, native);
                 }
             };
-            let mut storage = MaybeUninit::uninit();
-            let source = slot::Vacant::new(&mut storage).insert('completed: {
+            let source = 'completed: {
                 let error = match head.origin.borrowed(
                     head.end.wire_len(),
                     head.layout,
@@ -252,7 +256,7 @@ impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
                 drop(received);
                 let (input, owner) = self.origin.into_parts();
                 return scope.reject(input, exchange, owner, error.into(), native);
-            });
+            };
             let writer = &mut turn.writer;
             {
                 let target = match inputs.stream.reserve(inputs.quota) {
@@ -271,7 +275,7 @@ impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
                     stream: target,
                 };
                 let mut discard = 0;
-                let (reply, ()) = 'decode: {
+                let reply = 'decode: {
                     let (len, bytes): (usize, &[u8]) = match received {
                         Payload::Chunked(chunks) => {
                             let ranges = chunks.take_ranges();
@@ -294,8 +298,8 @@ impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
                                     }
                                 };
                                 let len = spans.len();
-                                let (reply, ()) = {
-                                    let decoded = 'ready: {
+                                let reply = {
+                                    let mut decoded = 'ready: {
                                         let error =
                                             match <R::Body as Buffer<'d>>::ranges(spans, scan, len)
                                             {
@@ -315,36 +319,21 @@ impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
                                         drop(inputs.stream);
                                         break 'project native.idle(turn, None, input, life, None);
                                     };
-                                    match decoded {
-                                        ControlFlow::Continue(ranged) => {
-                                            let mut slot = MaybeUninit::uninit();
-                                            let value = slot::Vacant::new(&mut slot).insert(ranged);
-                                            <R::Body as Buffer<'d>>::Ranged::<'_, '_, u32>::execute::<
-                                                true,
-                                                &[u8],
-                                                _,
-                                                _,
-                                            >(
-                                                native, source, value, turn, life, message, inputs
-                                            )
-                                        }
-                                        ControlFlow::Break(owned) => {
-                                            let mut slot = MaybeUninit::uninit();
-                                            let value = slot::Vacant::new(&mut slot).insert(owned);
-                                            <R::Body as Codec<'d>>::Output::<(), ()>::execute::<
-                                                true,
-                                                &[u8],
-                                                _,
-                                                _,
-                                            >(
-                                                native, source, value, turn, life, message, inputs
-                                            )
-                                        }
+                                    match &mut decoded {
+                                        ControlFlow::Continue(ranged) => ranged
+                                            .execute::<true, &[u8]>(
+                                                native, &source, turn, life, message, inputs,
+                                            ),
+                                        ControlFlow::Break(owned) => owned.execute::<true, &[u8]>(
+                                            native, &source, turn, life, message, inputs,
+                                        ),
                                     }
                                 };
+                                drop(source);
                                 let (input, owner) = self.origin.into_parts();
                                 <R::Body as Codec<'d>>::Output::<(), ()>::finish::<true, _>(
-                                    (reply, owner),
+                                    reply,
+                                    owner,
                                     input.try_prefix(consumed),
                                     0,
                                     super::RequestScope::new(turn, life),
@@ -355,37 +344,41 @@ impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
                             return step;
                         }
                         Payload::Streamed(pages, len) => {
-                            let value = match <<R::Body as Buffer<'d>>::Ingress as flow::Ingress<
-                                'd,
-                                R::Body,
-                            >>::complete(
-                                pages, scan, len
-                            ) {
-                                Ok(value) => value,
-                                Err(rejected) => {
-                                    let (pages, error) = rejected.into_parts();
-                                    drop(source);
-                                    let (input, backing) = self.origin.into_parts();
-                                    drop(pages);
-                                    reject_decode::<true, POLLED, _, _>(
-                                        life,
-                                        exchange,
-                                        backing,
-                                        &error,
-                                        &mut writer.output.reason,
-                                    );
-                                    writer.capture = Default::default();
-                                    drop(inputs.stream);
-                                    return native.idle(turn, None, input, life, None);
-                                }
-                            };
+                            let mut value =
+                                match <<R::Body as Buffer<'d>>::Ingress as flow::Ingress<
+                                    'd,
+                                    R::Body,
+                                >>::complete(pages, scan, len)
+                                {
+                                    Ok(value) => value,
+                                    Err(rejected) => {
+                                        let (pages, error) = rejected.into_parts();
+                                        drop(source);
+                                        let (input, backing) = self.origin.into_parts();
+                                        drop(pages);
+                                        reject_decode::<true, POLLED, _, _>(
+                                            life,
+                                            exchange,
+                                            backing,
+                                            &error,
+                                            &mut writer.output.reason,
+                                        );
+                                        writer.capture = Default::default();
+                                        drop(inputs.stream);
+                                        return native.idle(turn, None, input, life, None);
+                                    }
+                                };
                             break 'decode <R::Body as Codec<'d>>::Output::<(), ()>::execute::<
                                 true,
                                 &[u8],
-                                _,
-                                _,
                             >(
-                                native, source, value, turn, life, message, inputs
+                                value.borrow_mut(),
+                                native,
+                                &source,
+                                turn,
+                                life,
+                                message,
+                                inputs,
                             );
                         }
                         Payload::Inline(Immediate::Body(bytes)) => {
@@ -406,16 +399,14 @@ impl<O, H: Copy, Params: Copy, M: Copy> Parsed<'_, O, H, Params, M> {
                         Payload::Empty => (0, &[]),
                         Payload::Discarded(len) => (len, &[]),
                     };
-                    let mut slot = MaybeUninit::uninit();
-                    let value = slot::Vacant::new(&mut slot)
-                        .insert(<R::Body as Buffer<'d>>::fresh(bytes, scan, len));
-                    <R::Body as Buffer<'d>>::Ready::<'_>::execute::<true, &[u8], _, _>(
-                        native, source, value, turn, life, message, inputs,
-                    )
+                    <R::Body as Buffer<'d>>::fresh(bytes, scan, len)
+                        .execute::<true, &[u8]>(native, &source, turn, life, message, inputs)
                 };
+                drop(source);
                 let (input, owner) = self.origin.into_parts();
                 <R::Body as Codec<'d>>::Output::<(), ()>::finish::<true, _>(
-                    (reply, owner),
+                    reply,
+                    owner,
                     input.try_prefix(consumed),
                     discard,
                     scope,

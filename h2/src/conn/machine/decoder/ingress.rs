@@ -1,7 +1,6 @@
 use core::{iter, ops::ControlFlow, task::Poll};
 
 use crate::block::{Initial, Plan, Response};
-use dope::manifold::network::wire::{self, receive::scoped};
 use o3::buffer::{hold, resident, segments, storage};
 use sark_core::http::field::metadata::section::rules;
 use sark_core::life::session;
@@ -12,7 +11,7 @@ use crate::{
         event, ingress,
         ingress::{header, input},
         machine,
-        machine::decoder::{Complete, admit, chain, control, finish, frames, prepare, scope},
+        machine::decoder::{Complete, admit, chain, control, finish, frames, prepare},
     },
     frame::{self, layout, numbers},
 };
@@ -74,7 +73,7 @@ where
         self.read(source, &budget, consumed)
     }
 
-    fn read<S: hold::raw::Retain<'d>>(
+    pub(crate) fn read<S: hold::raw::Retain<'d>>(
         &mut self,
         source: &S,
         budget: &resident::Budget<'d, S::Payer>,
@@ -95,7 +94,7 @@ where
             return Ok(Poll::Ready(()));
         };
         prepare(state, egress, blocked)?;
-        let result = scope::<R, F, A, E, S>(
+        let result = frames::scope::<R, F, A, E, S>(
             input,
             headers,
             state,
@@ -111,18 +110,6 @@ where
 impl<'d, F: rules::Policy, E: event::Evidence>
     Ingress<'_, 'd, Plan, F, storage::Shared<resident::State<'d>>, rules::RejectPush, E>
 {
-    pub(crate) fn borrow_head<'w, W: wire::Spec + 'w, P: resident::Payer + 'w>(
-        &mut self,
-        head: &scoped::Head<'_, 'w, 'd, W, P>,
-        consumed: &mut usize,
-    ) -> Result<Poll<()>, conn::Error>
-    where
-        'd: 'w,
-    {
-        *consumed = 0;
-        self.read(head.input(), head.budget(), consumed)
-    }
-
     pub(crate) fn cancel(
         &mut self,
         key: crate::Key,
@@ -178,9 +165,13 @@ where
         let Some((wire, payload)) = bytes.split_first_chunk::<{ frame::HEADER_LEN }>() else {
             return Ok(Poll::Pending);
         };
-        let Some((header, payload, tail)) =
-            layout::Header::plain_block(wire, payload, state.local.max_frame_size)
-        else {
+        let Some(header) = layout::Prefix::read(wire).header() else {
+            return Ok(Poll::Pending);
+        };
+        if !header.is_plain() || header.length > state.local.max_frame_size.length() {
+            return Ok(Poll::Pending);
+        }
+        let Some((payload, tail)) = payload.split_at_checked(header.length.into_usize()) else {
             return Ok(Poll::Pending);
         };
         let stream = header.try_stream().map_err(conn::Error::ParseError)?;

@@ -8,12 +8,13 @@ use o3::buffer::{
     resident, segments,
     storage::{self, range},
 };
+use o3::mem::slot;
 use sark_core::{
     http::h1::head::line::{Parts, Request},
     request::Layout,
 };
 use sark_core::{
-    request::{self, Read, Values, Wire, binding, frame::proof},
+    request::{self, Read, Values, Wire, frame::proof},
     route,
 };
 use std::{borrow::Borrow, num::NonZero};
@@ -54,6 +55,8 @@ pub trait Storage<R: route::Schema, L>: Seal<L> + Read<R> {
         params: R::RawParams,
         raw: R::RawHeaders,
     ) -> Result<Self::Data<storage::Shared>, Failure>;
+
+    fn release(head: slot::Occupied<'_, Self::Data<storage::Shared>>) -> Self::Owner;
 }
 
 impl<R: route::Schema, L: Line> Storage<R, L> for Wire
@@ -97,8 +100,12 @@ where
         params: R::RawParams,
         raw: R::RawHeaders,
     ) -> Result<Self::Data<storage::Shared>, Failure> {
-        binding::Parsed::try_bind(owner, layout, params, raw)
+        Wire::try_bind::<R, _>(owner, layout, params, raw)
             .map_err(|rejected| Failure::Bind(rejected.discard()))
+    }
+
+    fn release(head: slot::Occupied<'_, Self::Data<storage::Shared>>) -> Self::Owner {
+        head.into_inner().release()
     }
 }
 
@@ -131,5 +138,9 @@ where
 
     fn owned(_: (), _: (), _: (), raw: R::RawHeaders) -> Result<T, Failure> {
         Ok(T::from(raw))
+    }
+
+    fn release(head: slot::Occupied<'_, T>) {
+        drop(head);
     }
 }

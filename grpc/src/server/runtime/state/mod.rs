@@ -17,6 +17,7 @@ use dope::{
 use o3::depot::{capacity::Count, queue::pool};
 use sark_core::http::field::metadata::section::rules::RawSelection;
 use sark_core::{
+    body::credit,
     life::session::report::Close,
     manifold::{
         schedule::{self, seat},
@@ -29,7 +30,7 @@ use sark_h2::{
     server::{
         app, lane,
         runtime::input,
-        task::{self, run, works},
+        task::{self, run, works::events::Session},
     },
 };
 use std::{
@@ -65,9 +66,9 @@ type Seats<'bank, 'd, G> = seat::Seats<
 type Initial<'bank, 'd, G> =
     seat::Seats<'d, Key, call::State<'d, G>, conn::DataBlock, { schedule::LANES }, &'bank Marked>;
 
-fn wake_rows<'d, G: call::Application<'d>, I: run::Family<'d>, const N: usize>(
+fn wake_rows<'d, G: call::Application<'d>, I, O: credit::Origin, const N: usize>(
     mut rows: [&mut Seats<'_, 'd, G>; N],
-    book: &mut run::Requests<'d, I, { task::WORK_LANES }>,
+    book: &mut run::Book<'_, I, O, { task::WORK_LANES }>,
     native: &mut Connection<'d, event::Retirement, Destination>,
     parent: ready::Target<'d>,
 ) {
@@ -80,7 +81,7 @@ fn wake_rows<'d, G: call::Application<'d>, I: run::Family<'d>, const N: usize>(
     }
 }
 
-enum Session<'bank, 'd, G: call::Application<'d>> {
+enum Phase<'bank, 'd, G: call::Application<'d>> {
     Cold {
         seats: Option<Initial<'bank, 'd, G>>,
         data: Count,
@@ -92,7 +93,7 @@ enum Session<'bank, 'd, G: call::Application<'d>> {
 }
 
 pub struct Active<'bank, 'd, G: call::Application<'d>> {
-    session: Session<'bank, 'd, G>,
+    session: Phase<'bank, 'd, G>,
     lease: Lease<'bank, G>,
 }
 
@@ -103,7 +104,7 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
     ) -> Result<Self, Error> {
         let (lease, issuer) = Lease::take(bank, capacity.streams())?;
         Ok(Self {
-            session: Session::Cold {
+            session: Phase::Cold {
                 seats: Some(seat::Seats::try_new(issuer)?),
                 data: Count::new(capacity.data()),
             },
@@ -112,7 +113,7 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
     }
 
     fn open(&mut self) -> Result<Store<'_, 'bank, 'd, G>, Error> {
-        let Session::Cold { seats, data } = &mut self.session else {
+        let Phase::Cold { seats, data } = &mut self.session else {
             unreachable!("cold")
         };
         let limits = self.lease.parts().1;
@@ -133,34 +134,34 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
                 return Err(error);
             }
         };
-        self.session = Session::Open { seats: paired, io };
-        let Session::Open { seats, io } = &mut self.session else {
+        self.session = Phase::Open { seats: paired, io };
+        let Phase::Open { seats, io } = &mut self.session else {
             unreachable!("open")
         };
         Ok(Store::new(seats, io, &self.lease))
     }
 
     pub fn released(&mut self) {
-        if let Session::Open { io, .. } = &mut self.session {
+        if let Phase::Open { io, .. } = &mut self.session {
             io.egress_released = true;
         }
     }
 
-    fn wake<I: run::Family<'d>>(
+    fn wake<I, O: credit::Origin>(
         &mut self,
-        book: &mut run::Requests<'d, I, { task::WORK_LANES }>,
+        book: &mut run::Book<'_, I, O, { task::WORK_LANES }>,
         native: &mut Connection<'d, event::Retirement, Destination>,
         parent: ready::Target<'d>,
     ) {
-        if let Session::Open { seats, .. } = &mut self.session {
+        if let Phase::Open { seats, .. } = &mut self.session {
             wake_rows([seats], book, native, parent);
         } else {
-            wake_rows::<G, _, 0>([], book, native, parent);
+            wake_rows::<G, _, _, 0>([], book, native, parent);
         }
     }
 
     pub fn activity(&self, egress: schedule::Egress) -> schedule::Quiescence {
-        let Session::Open { seats, io } = &self.session else {
+        let Phase::Open { seats, io } = &self.session else {
             return schedule::Quiescence::Quiet;
         };
         let marks = self.lease.parts().0;
@@ -181,8 +182,8 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
 
     pub fn deadline(&self) -> Option<clock::Deadline<'d>> {
         match &self.session {
-            Session::Cold { .. } => None,
-            Session::Open { seats, .. } => seats.deadline(),
+            Phase::Cold { .. } => None,
+            Phase::Open { seats, .. } => seats.deadline(),
         }
     }
 
@@ -196,7 +197,7 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
         {
             readyset.clear();
         }
-        if let Session::Open { seats, io } = &mut self.session {
+        if let Phase::Open { seats, io } = &mut self.session {
             let mut store = Store::new(seats, io, &self.lease);
             if let Some(report) = close.as_deref_mut() {
                 report.exchanges = store.seats.rows().len() as u32;
@@ -211,28 +212,20 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
         }
     }
 
-    pub fn drive<'s, 'w, ID, C, W, X>(
+    pub fn drive<'s, 'w, ID, C, O: credit::Origin, W, X>(
         &mut self,
-        router: &mut works::Router<'_, C, C::Registry, C::Index>,
-        book: &mut run::Requests<'d, C, { task::WORK_LANES }>,
+        session: &mut Session<'_, '_, '_, '_, '_, 'd, ID, C, O, X>,
         mut input: input::Ingress<
             '_,
             's,
             'w,
             'd,
             ID,
-            impl app::Spec<
-                'd,
-                ID,
-                Fields = FieldPlan<Destination>,
-                Evidence = event::Retirement,
-                State = (run::Requests<'d, C, { task::WORK_LANES }>, C::Index, Self),
-                Work = C::Work,
-            >,
+            impl app::Spec<'d, ID, Fields = FieldPlan<Destination>, Evidence = event::Retirement>,
             W,
         >,
         graph: &mut C::Work,
-        (turn, driver): (&mut run::Turn<'_, '_, 'd, X>, &mut Local<'d>),
+        driver: &mut Local<'d>,
         egress: schedule::Egress,
     ) -> Result<drain::Progress, app::Error<Failure>>
     where
@@ -251,38 +244,32 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
         use sark_h2::server::task::works::Schedule as _;
 
         if matches!(egress, schedule::Egress::Released) {
-            book.wake_egress();
             self.released();
         }
-        self.wake(book, input.native(), turn.wake);
-        let now = turn.now;
+        self.wake(session.book, input.native(), session.turn.wake);
         let mut progress = drain::Progress::default();
-        let (mut selected, ran) =
-            graph.admit::<_, true>(router, book, input.native(), turn, driver, true);
-        progress.merge(ran);
-        loop {
-            if matches!(selected, run::Outcome::Idle) {
-                return Ok(progress);
-            }
+        let mut selected =
+            graph.advance::<_, _, true>(session, input.native(), driver, true, &mut progress);
+        while selected.is_continue() {
             let mut parsed = Ok(Poll::Ready(()));
+            let turn = &*session.turn;
             let ran = self.pass::<ID, X, _, _, _>(
                 &mut input,
-                (turn.owner, turn.work, now, turn.wake),
-                events::Mixed { router, book, turn },
+                (turn.owner, turn.work, turn.now, turn.wake),
+                &mut *session,
                 &mut progress,
                 &mut parsed,
             )?;
             progress.merge(ran);
-            self.wake(book, input.native(), turn.wake);
-            let advance;
-            (selected, advance) = graph.admit::<_, true>(
-                router,
-                book,
+            self.wake(session.book, input.native(), session.turn.wake);
+            let mut advance = drain::Progress::default();
+            selected = graph.advance::<_, _, true>(
+                session,
                 input.native(),
-                turn,
                 driver,
                 !matches!(parsed, Ok(Poll::Pending))
                     || self.activity(schedule::Egress::Unchanged) == schedule::Quiescence::Busy,
+                &mut advance,
             );
             progress.merge(advance);
             if progress.is_exhausted() {
@@ -301,6 +288,7 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
                 _ => {}
             }
         }
+        Ok(progress)
     }
 
     pub(in crate::server) fn serve<'s, 'w, ID, W, X>(
@@ -372,8 +360,8 @@ impl<'bank, 'd, G: call::Application<'d>> Active<'bank, 'd, G> {
     {
         let mut events = drain::Events::new(work);
         let mut store = match &mut self.session {
-            Session::Open { seats, io } => Store::new(seats, io, &self.lease),
-            Session::Cold { .. } => loop {
+            Phase::Open { seats, io } => Store::new(seats, io, &self.lease),
+            Phase::Cold { .. } => loop {
                 let Some(ready) = input.next_event(parsed) else {
                     if let Err(cause) = parsed {
                         if !P::MIXED || !cause.is_pressure() {

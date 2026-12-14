@@ -86,14 +86,12 @@ pub(super) fn emit(
 pub(in crate::app) fn line(
     plan: &Plan,
     paths: &Paths,
-    input: &syn::Ident,
     cases: &BTreeMap<usize, TokenStream>,
 ) -> TokenStream {
     let core = &paths.core;
     let line = quote!(#core::http::h1::head::line);
-    let [prefix, proof, selected] = ["__prefix", "__proof", "__selected"].map(local);
+    let [prefix, proof, method] = ["__prefix", "__proof", "__method"].map(local);
     let mut methods = BTreeMap::<Method, Routes>::new();
-    let mut choices = BTreeMap::new();
     for route in &plan.routes {
         if route.method == Method::Connect || route.protocol.is_some() {
             continue;
@@ -107,19 +105,16 @@ pub(in crate::app) fn line(
         {
             continue;
         }
-        let index = route.ordinal;
-        let arm = choices
-            .entry(index)
-            .or_insert_with(|| quote::format_ident!("R{index}"));
-        let path = &route.path;
+        let body = &cases[&route.ordinal];
+        let path = syn::LitByteStr::new(&literal, route.path.span());
         let check = quote! {
-            let #prefix = match #prefix.delimiter(const {
+            #prefix = match #prefix.delimiter(const {
                 match #line::Literal::new(#path) {
                     ::core::option::Option::Some(path) => path,
                     ::core::option::Option::None => ::core::panic!("path"),
                 }
             }) {
-                ::core::result::Result::Ok(value) => break '__sark_found (__Exact::#arm, value),
+                ::core::result::Result::Ok(#proof) => { #body }
                 ::core::result::Result::Err(next) => next,
             };
         };
@@ -128,30 +123,18 @@ pub(in crate::app) fn line(
             .or_default()
             .insert(literal, check);
     }
-    if choices.is_empty() {
+    if methods.is_empty() {
         return TokenStream::new();
     }
     let tree = Tree {
         stops: b"? ",
         input: Input::Line(&prefix),
     };
-    let select = tree.select(paths, methods, quote!(#prefix.method()));
-    let names = choices.values();
-    let arms = choices.iter().map(|(index, name)| {
-        let body = &cases[index];
-        quote!(__Exact::#name => { #body })
-    });
+    let select = tree.select(paths, methods, quote!(#method));
     quote! {
-        '__sark_fast: {
-            let ::core::option::Option::Some(#prefix) = #line::Prefix::new(&mut *#input) else {
-                break '__sark_fast;
-            };
-            enum __Exact { #(#names,)* }
-            let (#selected, #proof) = '__sark_found: {
-                #select
-                break '__sark_fast;
-            };
-            match #selected { #(#arms,)* }
+        let mut #prefix = #prefix;
+        if let ::core::option::Option::Some(#method) = #prefix.method() {
+            #select
         }
     }
 }

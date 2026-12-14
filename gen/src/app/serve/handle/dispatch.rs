@@ -127,15 +127,13 @@ impl Shape {
         let (futures, makers) = context.exec.producers();
         let outputs = context.exec.outputs().map(|inline| &inline.output);
         let bounds = context.exec.outputs().map(|inline| &inline.bound);
-        let has_d = !context.exec.tasks().is_empty()
-            || (!matches!(spec.state, spec::State::Declared { .. })
-                && matches!(spec.driver, spec::Driver::Present));
-        let core_d = has_d.then(|| quote!('d,));
+        let queued = !context.exec.queued.is_empty();
+        let core_d = queued.then(|| quote!('d,));
         let args = CoreArgs {
             inputs: quote!(#g_brand, #l_env, #( #lives, )* #core_d #values),
             id: g_id.clone(),
             wire: g_wire.clone(),
-            queued: context.exec.queued().next().is_some(),
+            queued,
             tasks: quote!(#( #futures, )* #( #makers, )* #( #outputs, )* #( #bounds, )*),
         };
         let tasks = &args.tasks;
@@ -146,7 +144,7 @@ impl Shape {
                 #g_wire: #ns_fiber::dope::manifold::network::wire::Spec + #l_env,
             }
         };
-        let core_p = params(has_d.then(|| quote!('d: #l_env,)));
+        let core_p = params(queued.then(|| quote!('d: #l_env,)));
         let params = params(Some(quote!('d: #l_env,)));
         let queued = args.queued.then(|| quote!(#g_queued,));
         let storage = quote!(#g_store: #ns_fiber::manifold::runtime::Storage, #queued);

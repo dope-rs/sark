@@ -61,7 +61,7 @@ where
     } = response;
     let native = 'external: {
         let (native, fixed) = match result {
-            output::Written::Inline(native) => (native, None),
+            output::Written::Inline(native, _) => (native, None),
             output::Written::Fixed(mut native, body) => {
                 let body = body.as_slice();
                 if native.get_mut().header().write_slice(body).is_err() {

@@ -1,6 +1,8 @@
-use std::iter;
+use proc_macro2::TokenStream;
+use quote::quote;
+use syn::visit::Visit;
 
-use crate::{app::spec, runtime::paths::Paths};
+use crate::{app::spec, runtime::paths::Paths, types::Names};
 
 #[derive(Clone, Copy)]
 pub(in crate::app::serve) struct Id(usize);
@@ -78,11 +80,25 @@ impl Connect {
     }
 }
 
+#[derive(Default)]
+pub(in crate::app::serve) struct Session {
+    pub(in crate::app::serve) ty: Option<TokenStream>,
+    pub(in crate::app::serve) def: TokenStream,
+    tag: Option<syn::Ident>,
+    mux: bool,
+}
+
+pub(in crate::app::serve) struct Sessions {
+    pub(in crate::app::serve) mux: Session,
+    pub(in crate::app::serve) direct: Option<Session>,
+}
+
 /// Interns repeated registrations of each nominal duplex route family.
 pub(in crate::app::serve) struct Plan<'spec> {
     spec: &'spec spec::Spec,
     set: Vec<(&'spec syn::TypePath, bool)>,
     connect: Connect,
+    pub(in crate::app::serve) upgrade: bool,
 }
 
 impl<'spec> Plan<'spec> {
@@ -91,19 +107,22 @@ impl<'spec> Plan<'spec> {
             spec,
             set: Vec::new(),
             connect: Connect::Disabled,
+            upgrade: false,
         }
     }
 
     pub(in crate::app::serve) fn register(&mut self, entry: &'spec spec::Entry) -> Id {
         self.connect = self.connect.register(entry);
+        let upgrade = entry.mode.is_upgrade();
+        self.upgrade |= upgrade;
         for (slot, (route, enabled)) in self.set.iter_mut().enumerate() {
             if *route == &entry.route {
-                *enabled |= !entry.mode.is_upgrade();
+                *enabled |= !upgrade;
                 return Id(slot);
             }
         }
         let id = Id(self.set.len());
-        self.set.push((&entry.route, !entry.mode.is_upgrade()));
+        self.set.push((&entry.route, !upgrade));
         id
     }
 
@@ -127,81 +146,47 @@ impl<'spec> Plan<'spec> {
             })
     }
 
-    fn has_h1_only(&self) -> bool {
-        self.set.iter().any(|family| !family.1)
-    }
-
-    fn ident(&self, mux: bool) -> syn::Ident {
-        let suffix = if mux && self.has_h1_only() {
-            "TaskDuplex"
-        } else {
-            "Duplex"
-        };
-        quote::format_ident!("__{}{suffix}", self.spec.name)
-    }
-
-    fn driver(
+    pub(in crate::app::serve) fn sessions(
         &self,
-        routes: impl Iterator<Item = &'spec syn::TypePath>,
-    ) -> Option<proc_macro2::TokenStream> {
-        if matches!(self.spec.driver, spec::Driver::Absent) {
-            return None;
+        paths: &Paths,
+        env: &syn::Lifetime,
+        h1: bool,
+    ) -> Sessions {
+        let split = self.set.iter().any(|family| !family.1);
+        let suffix = if split { "TaskDuplex" } else { "Duplex" };
+        let direct = (h1 && split).then(|| self.select(paths, env, false, "Duplex"));
+        Sessions {
+            mux: self.select(paths, env, true, suffix),
+            direct,
         }
-        let mut scope = self.spec.state_generics.clone();
-        scope.include([syn::parse_quote!('d)]);
-        let types = routes
-            .cloned()
-            .map(syn::Type::Path)
-            .chain(iter::once(self.spec.state.ty().clone()))
-            .collect::<Vec<_>>();
-        let scope = scope.used_by(types.iter(), iter::empty(), true);
-        scope
-            .lifetimes
-            .iter()
-            .any(|lifetime| lifetime.ident == "d")
-            .then(|| quote::quote!('d,))
-    }
-
-    pub(in crate::app::serve) fn ty(&self, paths: &Paths, mux: bool) -> proc_macro2::TokenStream {
-        let l_env = self.spec.state_generics.lifetime("env");
-        use quote::quote;
-        let ns_core = &paths.core;
-
-        let mut families = self.families(mux);
-        match (families.next(), families.next()) {
-            (None, _) => return quote!(#ns_core::manifold::duplex::Never),
-            (Some((_, route)), None) => {
-                let state = self.spec.state.ty();
-                return quote!(<#route as #ns_core::manifold::duplex::Route<#l_env, #state>>::Session);
-            }
-            _ => {}
-        }
-        let ident = self.ident(mux);
-        let driver = self.driver(self.families(mux).map(|family| family.1));
-        let lives = &self.spec.state_generics.lifetimes;
-        let values = self.spec.state_generics.arguments();
-        quote!(#ident<#l_env, #( #lives, )* #driver #values>)
     }
 
     pub(in crate::app::serve) fn constructors(
         &self,
         paths: &Paths,
+        env: &syn::Lifetime,
         params: &proc_macro2::TokenStream,
         issuer: &proc_macro2::TokenStream,
         bounds: &proc_macro2::TokenStream,
-        mux: bool,
+        choice: &Session,
     ) -> proc_macro2::TokenStream {
+        let Some(output) = &choice.ty else {
+            return TokenStream::new();
+        };
         let core = &paths.core;
-        let env = self.spec.state_generics.lifetime("env");
         let state = self.spec.state.ty();
         let value = self.spec.state_generics.ident("__session");
-        let output = self.ty(paths, mux);
-        self.families(mux)
+        self.families(choice.mux)
             .map(|(family, route)| {
                 let slot = family.index();
                 let session =
                     quote::quote!(<#route as #core::manifold::duplex::Route<#env, #state>>::Session);
-                let wrapped = self.wrap(family, mux, quote::quote!(#value));
+                let wrapped = if let Some(ident) = &choice.tag {
+                    let variant = family.variant();
+                    quote!(#ident::#variant(#value))
+                } else {
+                    quote!(#value)
+                };
                 quote::quote! {
                     impl #params #core::manifold::duplex::Construct<#session, #slot> for #issuer
                     where #bounds {
@@ -216,41 +201,53 @@ impl<'spec> Plan<'spec> {
             .collect()
     }
 
-    pub(in crate::app::serve) fn definitions(
-        &self,
-        paths: &Paths,
-        h1: bool,
-    ) -> proc_macro2::TokenStream {
-        let direct = (h1 && self.has_h1_only()).then(|| self.definition(paths, false));
-        let mux = self.definition(paths, true);
-        quote::quote!(#direct #mux)
-    }
-
-    fn definition(&self, paths: &Paths, mux: bool) -> proc_macro2::TokenStream {
+    fn select(&self, paths: &Paths, l_env: &syn::Lifetime, mux: bool, suffix: &str) -> Session {
+        let mut choice = Session {
+            mux,
+            ..Session::default()
+        };
+        let mut families = self.families(mux);
+        let Some(first) = families.next() else {
+            return choice;
+        };
         let symbols = &self.spec.state_generics;
+        let ns_core = &paths.core;
+        let state = self.spec.state.ty();
+        let Some(second) = families.next() else {
+            let route = first.1;
+            choice.ty = Some(
+                quote!(<#route as #ns_core::manifold::duplex::Route<#l_env, #state>>::Session),
+            );
+            return choice;
+        };
+        let (variants, routes): (Vec<_>, Vec<_>) = [first, second]
+            .into_iter()
+            .chain(families)
+            .map(|(id, route)| (id.variant(), route))
+            .unzip();
+        let ident = quote::format_ident!("__{}{suffix}", self.spec.name);
+        let driver = if matches!(self.spec.driver, spec::Driver::Present) {
+            let mut names = Names::default();
+            for bound in &symbols.predicates {
+                names.visit_where_predicate(bound);
+            }
+            for route in &routes {
+                names.visit_type_path(route);
+            }
+            names.has_driver().then(|| quote!('d,))
+        } else {
+            None
+        };
         let [v_input, v_output, v_buf, v_pend, v_sess] =
             symbols.idents(["input", "output", "scratch", "pending", "session"]);
-        let l_env = self.spec.state_generics.lifetime("env");
-        use quote::quote;
-        let ns_core = &paths.core;
-
-        if self.families(mux).nth(1).is_none() {
-            return proc_macro2::TokenStream::new();
-        }
-        let ident = self.ident(mux);
-        let (variants, routes): (Vec<_>, Vec<_>) = self
-            .families(mux)
-            .map(|(family, route)| (family.variant(), route))
-            .unzip();
-        let driver = self.driver(routes.iter().copied());
-        let state = self.spec.state.ty();
-        let lives = &self.spec.state_generics.lifetimes;
-        let decls = &self.spec.state_generics.parameters;
-        let values = self.spec.state_generics.arguments();
-        let clauses = &self.spec.state_generics.predicates;
+        let lives = &symbols.lifetimes;
+        let decls = &symbols.parameters;
+        let values = symbols.arguments();
+        let clauses = &symbols.predicates;
         let bounds = quote! { #( #lives: #l_env, )* #( #clauses, )* };
         let route_b = quote!(#(#routes: #ns_core::manifold::duplex::Route<#l_env, #state>,)*);
-        quote! {
+        let ty = quote!(#ident<#l_env, #( #lives, )* #driver #values>);
+        choice.def = quote! {
             #[doc(hidden)]
             enum #ident<#l_env, #( #lives, )* #driver #( #decls, )*>
             where
@@ -262,7 +259,7 @@ impl<'spec> Plan<'spec> {
 
             impl<#l_env, #( #lives, )* 'd, #( #decls, )*>
                 #ns_core::manifold::duplex::Session<'d>
-                for #ident<#l_env, #( #lives, )* #driver #values>
+                for #ty
             where
                 #bounds
                 'd: #l_env,
@@ -287,20 +284,9 @@ impl<'spec> Plan<'spec> {
                     match self { #( Self::#variants(#v_sess) => #v_sess.activate(#v_output, #v_buf, #v_pend), )* }
                 }
             }
-        }
-    }
-
-    pub(in crate::app::serve) fn wrap(
-        &self,
-        family: Id,
-        mux: bool,
-        value: proc_macro2::TokenStream,
-    ) -> proc_macro2::TokenStream {
-        if self.families(mux).nth(1).is_none() {
-            return value;
-        }
-        let ident = self.ident(mux);
-        let kind = family.variant();
-        quote::quote!(#ident::#kind(#value))
+        };
+        choice.ty = Some(ty);
+        choice.tag = Some(ident);
+        choice
     }
 }

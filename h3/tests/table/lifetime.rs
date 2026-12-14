@@ -55,13 +55,14 @@ fn cold_fragments_no_alloc() {
     }
     .try_encode(&mut input)
     .expect("QPACK fixture");
+    input.extend_from_slice(&[0xc0, 1, b'x']);
 
     Tracker::no_alloc(|| {
         for byte in &input {
             assert_eq!(decoder.ingest(slice::from_ref(byte)), Ok(1));
         }
     });
-    assert_eq!(decoder.insert_count(), 1);
+    assert_eq!(decoder.insert_count(), 2);
 }
 
 #[test]
