@@ -34,6 +34,8 @@ pub(super) fn scalar(
                 quote::quote!(value.raw())
             } else if field.mode.plain {
                 quote::quote!(value.plain())
+            } else if field.mode.prepared && !request {
+                quote::quote!(value.prepared())
             } else {
                 quote::quote!(value.frame())
             }

@@ -14,7 +14,7 @@ use crate::{
         },
     },
     json::{
-        Backing, Plain, Raw, Text,
+        Backing, Frame, Plain, Raw, Text,
         bytes::sealed::{self, escape::Escape},
     },
     literal,
@@ -232,6 +232,15 @@ fn text_size(mut tail: &[u8], mut len: usize) -> Result<usize, Overflow> {
 impl<T: Backing> TrySize for Text<T> {
     fn try_size(&self) -> Result<usize, Overflow> {
         self.as_slice().try_size()
+    }
+}
+
+impl<T: Backing> TrySize for Frame<T> {
+    fn try_size(&self) -> Result<usize, Overflow> {
+        match self {
+            Self::Plain(text) => text.try_size(),
+            Self::Decoded(text) => text.try_size(),
+        }
     }
 }
 

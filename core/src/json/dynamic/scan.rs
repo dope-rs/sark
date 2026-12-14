@@ -1,211 +1,204 @@
 use std::str;
 
+use crate::json::{
+    dynamic::{DEPTH, Document, Error, Span, Value},
+    input::{Input as _, Taken},
+    source::string::{Checked, String},
+};
 use o3::alloc::Global;
 
-use crate::json::{
-    dynamic::{DEPTH, Error, Kind, Node, SAFE},
-    input::{Input as _, is_delimiter},
-    source::{
-        atom::{Atom, NumberState, ValueKind},
-        outputs::Decoder,
-    },
-};
-
 pub(super) struct Scan<'a> {
-    input: &'a [u8],
-    index: usize,
-    pub(super) nodes: Vec<Node>,
-    pub(super) children: Vec<u32>,
-    pub(super) text: Vec<u8>,
-}
-
-pub(super) fn parse(input: &[u8]) -> Result<Scan<'_>, Error> {
-    let mut scan = Scan {
-        input,
-        index: 0,
-        nodes: Vec::new(),
-        children: Vec::new(),
-        text: Vec::new(),
-    };
-    scan.value(1)?;
-    input.finish(&mut scan.index)?;
-    Ok(scan)
+    pub(super) input: &'a [u8],
+    pub(super) at: usize,
+    pub(super) k: u32,
+    pub(super) tape: Document,
+    pub(super) keys: Vec<Span>,
 }
 
 impl Scan<'_> {
-    fn value(&mut self, depth: u8) -> Result<u32, Error> {
+    pub(super) fn value(&mut self, depth: usize) -> Result<(), Error> {
         let input = self.input;
-        input.ws(&mut self.index);
-        let Some(&byte) = input.get(self.index) else {
-            return Err(Error::Invalid);
+        input.ws(&mut self.at);
+        let value = match input.get(self.at).ok_or(Error::Invalid)? {
+            b'{' => return self.group::<true>(depth),
+            b'[' => return self.group::<false>(depth),
+            b'"' => Value::String(self.string()?),
+            b't' | b'f' => {
+                if input.parse_bool(&mut self.at)? {
+                    Value::True
+                } else {
+                    Value::False
+                }
+            }
+            b'n' if matches!(input.take_null(&mut self.at), Taken::Yes) => Value::Null,
+            b'0'..=b'9' | b'-' => number(input, &mut self.at)?,
+            _ => return Err(Error::Invalid),
         };
-        match byte {
-            b'{' => self.group::<true>(depth),
-            b'[' => self.group::<false>(depth),
-            b'"' => self.text(),
-            _ => self.atom(byte),
-        }
+        self.tape.nodes.push(value);
+        Ok(())
     }
 
-    fn group<const OBJECT: bool>(&mut self, depth: u8) -> Result<u32, Error> {
-        if depth > DEPTH {
+    fn group<const OBJECT: bool>(&mut self, depth: usize) -> Result<(), Error> {
+        if depth == DEPTH {
             return Err(Error::Depth);
         }
-        self.index += 1;
-        let (kind, close, width) = if OBJECT {
-            (Kind::Object, b'}', 2)
-        } else {
-            (Kind::Array, b']', 1)
-        };
-        let slot = self.push(kind, 0, 0)?;
-        let mut items = Vec::new();
         let input = self.input;
-        input.ws(&mut self.index);
-        if input.get(self.index).copied() == Some(close) {
-            self.index += 1;
-        } else {
+        let close = if OBJECT { b'}' } else { b']' };
+        let pos = self.tape.nodes.len();
+        let start = self.tape.index.get(depth).ok_or(Error::Depth)?.len() as u32;
+        let mark = self.keys.len();
+        self.tape.nodes.push(Value::Null);
+        self.at += 1;
+        input.ws(&mut self.at);
+        if input.get(self.at) != Some(&close) {
             loop {
+                let id = self.tape.nodes.len() as u32;
                 if OBJECT {
-                    let key = self.text()?;
-                    input.ws(&mut self.index);
-                    input.expect_byte(&mut self.index, b':')?;
-                    let value = self.value(depth + 1)?;
+                    let name = self.string()?;
                     Global
-                        .try_reserve(&mut items, width)
+                        .try_reserve(&mut self.keys, 1)
                         .map_err(Error::Allocation)?;
-                    items.extend_from_slice(&[key, value]);
-                } else {
-                    let value = self.value(depth + 1)?;
-                    Global
-                        .try_reserve(&mut items, 1)
-                        .map_err(Error::Allocation)?;
-                    items.push(value);
+                    self.keys.push(name);
+                    self.tape.nodes.push(Value::String(name));
+                    input.ws(&mut self.at);
+                    input.expect_byte(&mut self.at, b':')?;
                 }
-                input.ws(&mut self.index);
-                match input.get(self.index).copied() {
+                self.value(depth + 1)?;
+                let ids = self.tape.index.get_mut(depth).ok_or(Error::Depth)?;
+                Global.try_reserve(ids, 1).map_err(Error::Allocation)?;
+                ids.push(id);
+                input.ws(&mut self.at);
+                match input.get(self.at) {
                     Some(b',') => {
-                        self.index += 1;
+                        self.at += 1;
                         if OBJECT {
-                            input.ws(&mut self.index);
+                            input.ws(&mut self.at);
                         }
                     }
-                    Some(byte) if byte == close => {
-                        self.index += 1;
-                        break;
-                    }
+                    Some(&byte) if byte == close => break,
                     _ => return Err(Error::Invalid),
                 }
             }
         }
-        let count = items.len() / width;
-        if OBJECT && count > 1 {
-            self.keys(&items)?;
-        }
-        let node = self.nodes.get_mut(slot as usize).ok_or(Error::Invalid)?;
-        node.first = u32::try_from(self.children.len()).map_err(|_error| Error::Limit)?;
-        node.len = u32::try_from(count).map_err(|_error| Error::Limit)?;
-        if self.children.is_empty() {
-            self.children = items;
-        } else {
-            Global
-                .try_reserve(&mut self.children, items.len())
-                .map_err(Error::Allocation)?;
-            self.children.extend_from_slice(&items);
-        }
-        Ok(slot)
-    }
-
-    fn text(&mut self) -> Result<u32, Error> {
-        let input = self.input;
-        let span = input.string_span(&mut self.index)?;
-        let start = self.text.len();
-        Global
-            .try_reserve(&mut self.text, span.decoded_len)
-            .map_err(Error::Allocation)?;
-        if span.escaped {
-            self.text.extend(Decoder::new(span.content));
-        } else {
-            self.text.extend_from_slice(span.content.bytes());
-        }
-        let first = u32::try_from(start).map_err(|_error| Error::Limit)?;
-        let len = u32::try_from(span.decoded_len).map_err(|_error| Error::Limit)?;
-        self.push(Kind::Text, first, len)
-    }
-
-    fn atom(&mut self, first: u8) -> Result<u32, Error> {
-        let start = self.index;
-        let mut atom = Atom::new(first, true)?;
-        let mut next = start + 1;
-        while let Some(&byte) = self.input.get(next) {
-            if is_delimiter(byte) {
-                break;
+        self.at += 1;
+        let end = self.tape.index.get(depth).ok_or(Error::Depth)?.len() as u32;
+        let n = end - start;
+        let node = if OBJECT {
+            if n > 1 {
+                let keys = self.keys.get_mut(mark..).ok_or(Error::Invalid)?;
+                let bytes = &self.tape.text;
+                keys.sort_unstable_by_key(|name| bytes.get(name.start as usize..name.end as usize));
+                for pair in keys.windows(2) {
+                    if let [a, b] = pair
+                        && a.bytes(&self.tape.text)? == b.bytes(&self.tape.text)?
+                    {
+                        return Err(Error::Invalid);
+                    }
+                }
             }
-            atom = atom.step(byte)?;
-            next += 1;
-        }
-        self.index = next;
-        if let Atom::Number {
-            state: NumberState::Fraction | NumberState::ExponentDigits,
-            ..
-        } = atom
-        {
-            return self.fraction(start, next);
-        }
-        match atom.finish::<()>()? {
-            ValueKind::True => self.push(Kind::True, 0, 0),
-            ValueKind::False => self.push(Kind::False, 0, 0),
-            ValueKind::Null => self.push(Kind::Null, 0, 0),
-            ValueKind::Unsigned(amount) if amount <= SAFE => self.integer(amount as i64),
-            ValueKind::Negative(amount) if amount <= SAFE => self.integer(-(amount as i64)),
-            _ => Err(Error::Invalid),
-        }
-    }
-
-    fn integer(&mut self, signed: i64) -> Result<u32, Error> {
-        let bits = signed as u64;
-        self.push(Kind::Int, bits as u32, (bits >> 32) as u32)
-    }
-
-    fn fraction(&mut self, start: usize, end: usize) -> Result<u32, Error> {
-        let bytes = self.input.get(start..end).ok_or(Error::Invalid)?;
-        let text = str::from_utf8(bytes).map_err(|_error| Error::Invalid)?;
-        let value = text.parse::<f64>().map_err(|_error| Error::Invalid)?;
-        if !value.is_finite() {
-            return Err(Error::Invalid);
-        }
-        let bits = value.to_bits();
-        self.push(Kind::Float, bits as u32, (bits >> 32) as u32)
-    }
-
-    fn keys(&self, pairs: &[u32]) -> Result<(), Error> {
-        let mut keys = Global
-            .try_vec::<&[u8]>(pairs.len() / 2)
-            .map_err(Error::Allocation)?;
-        let text = self.text.as_slice();
-        for &at in pairs.iter().step_by(2) {
-            let node = self.nodes.get(at as usize).ok_or(Error::Invalid)?;
-            let begin = node.first as usize;
-            let end = begin.checked_add(node.len as usize).ok_or(Error::Limit)?;
-            let Some(key) = text.get(begin..end) else {
-                return Err(Error::Invalid);
-            };
-            keys.push(key);
-        }
-        keys.sort_unstable();
-        for pair in keys.windows(2) {
-            if matches!(pair, [left, right] if left == right) {
-                return Err(Error::Invalid);
-            }
-        }
+            self.keys.truncate(mark);
+            Value::Object { start, end }
+        } else {
+            let mid = if n < 2 { 0 } else { self.k % n };
+            Value::Array { start, mid, end }
+        };
+        *self.tape.nodes.get_mut(pos).ok_or(Error::Invalid)? = node;
         Ok(())
     }
 
-    fn push(&mut self, kind: Kind, first: u32, len: u32) -> Result<u32, Error> {
-        let at = u32::try_from(self.nodes.len()).map_err(|_error| Error::Limit)?;
-        Global
-            .try_reserve(&mut self.nodes, 1)
-            .map_err(Error::Allocation)?;
-        self.nodes.push(Node { kind, first, len });
-        Ok(at)
+    fn string(&mut self) -> Result<Span, Error> {
+        let input = self.input;
+        input.expect_byte(&mut self.at, b'"')?;
+        let out = &mut self.tape.text;
+        let start = out.len() as u32;
+        let mut escaped = false;
+        let mut string = String::<Checked>::new();
+        let mut tail = input.get(self.at..).ok_or(Error::Invalid)?;
+        loop {
+            let (run, rest) = string.split(tail);
+            let Some((&byte, next)) = rest.split_first() else {
+                return Err(Error::Invalid);
+            };
+            out.extend_from_slice(run);
+            let Some(decoded) = string.step(byte)? else {
+                self.at = input.len() - next.len();
+                return Ok(Span {
+                    start,
+                    end: out.len() as u32,
+                    escaped,
+                });
+            };
+            let bytes = decoded.as_slice();
+            escaped |= matches!(bytes, [0..=31 | b'"' | b'\\']);
+            out.extend_from_slice(bytes);
+            tail = next;
+        }
     }
+}
+
+fn digits(input: &[u8], at: &mut usize, mut v: u64) -> u64 {
+    while let Some(&b @ b'0'..=b'9') = input.get(*at) {
+        v = v.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
+        *at += 1;
+    }
+    v
+}
+
+fn number(input: &[u8], at: &mut usize) -> Result<Value, Error> {
+    const SAFE: u64 = (1 << 53) - 1;
+    const POWERS: [f64; 23] = [
+        1., 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    let start = *at;
+    let neg = input.get(start) == Some(&b'-');
+    *at += usize::from(neg);
+    let first = *at;
+    let mut v = match input.get(first) {
+        Some(b'0') => {
+            *at += 1;
+            0
+        }
+        Some(b'1'..=b'9') => digits(input, at, 0),
+        _ => return Err(Error::Invalid),
+    };
+    let mut places = 0;
+    if input.get(*at) == Some(&b'.') {
+        *at += 1;
+        let point = *at;
+        v = digits(input, at, v);
+        places = *at - point;
+        if places == 0 {
+            return Err(Error::Invalid);
+        }
+    }
+    if matches!(input.get(*at), Some(b'e' | b'E')) {
+        *at += 1;
+        if matches!(input.get(*at), Some(b'+' | b'-')) {
+            *at += 1;
+        }
+        let exp = *at;
+        digits(input, at, 0);
+        if exp == *at {
+            return Err(Error::Invalid);
+        }
+    } else if places == 0 {
+        if *at - first > 16 || v > SAFE {
+            return Err(Error::Invalid);
+        }
+        return Ok(Value::Integer(if neg { -(v as i64) } else { v as i64 }));
+    } else if *at - first <= 20
+        && v <= SAFE
+        && let Some(&scale) = POWERS.get(places)
+    {
+        let value = v as f64 / scale;
+        return Ok(Value::Real(if neg { -value } else { value }));
+    }
+    let bytes = input.get(start..*at).ok_or(Error::Invalid)?;
+    let text = str::from_utf8(bytes).map_err(|_error| Error::Invalid)?;
+    let value = text.parse::<f64>().map_err(|_error| Error::Invalid)?;
+    if !value.is_finite() {
+        return Err(Error::Invalid);
+    }
+    Ok(Value::Real(value))
 }

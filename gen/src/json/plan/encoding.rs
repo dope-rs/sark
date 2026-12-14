@@ -158,6 +158,15 @@ impl Encoding {
                 len,
                 quote::quote!(if #value { b"true".as_slice() } else { b"false".as_slice() }),
             ),
+            Some(Scalar::Shared) if mode.prepared => Self::new(
+                len,
+                quote::quote! {
+                    match #input {
+                        #ns_core::json::Frame::Plain(#binding) => #writer.put_plain(#binding)?,
+                        #ns_core::json::Frame::Decoded(#binding) => #writer.put_str(#binding)?,
+                    }
+                },
+            ),
             Some(
                 Scalar::String | Scalar::Shared | Scalar::Borrowed | Scalar::Bytes | Scalar::Token,
             ) => {

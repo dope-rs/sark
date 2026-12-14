@@ -1,8 +1,7 @@
-use o3::buffer::storage;
-
-use crate::json::{Plain, Raw, Text};
+use crate::json::{Frame, Plain, Raw, Text};
 
 pub trait Sealed {}
-impl Sealed for Text<storage::Shared> {}
-impl Sealed for Plain<storage::Shared> {}
-impl Sealed for Raw<storage::Shared> {}
+impl<T> Sealed for Text<T> {}
+impl<T> Sealed for Frame<T> {}
+impl<T> Sealed for Plain<T> {}
+impl<T> Sealed for Raw<T> {}

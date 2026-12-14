@@ -1,7 +1,7 @@
 use o3::buffer::storage;
 
 use crate::json::{
-    Error, Plain, Raw, Result, Text, Token,
+    Error, Frame, Plain, Raw, Result, Text, Token,
     bytes::sealed::Inline,
     segment::{
         Entry, Stored, ValueKind,
@@ -45,15 +45,22 @@ impl<'a, 'd> Value<'a, 'd> {
     }
 
     pub fn frame(&self) -> Result<Text<storage::Shared>> {
-        let shared = match self.value.kind {
-            ValueKind::String { escapes: 0 } => self.materialize::<true>(),
+        Ok(match self.prepared()? {
+            Frame::Plain(text) => text.into(),
+            Frame::Decoded(text) => text,
+        })
+    }
+
+    pub fn prepared(&self) -> Result<Frame<storage::Shared>> {
+        match self.value.kind {
             ValueKind::String { escapes: 1.. } => match &self.value.stored {
-                Stored::Decoded(decoded) => decoded.try_clone().map_err(Error::Retain),
+                Stored::Decoded(decoded) => Ok(Frame::Decoded(Text::admitted(
+                    decoded.try_clone().map_err(Error::Retain)?,
+                ))),
                 _ => Err(Error::Invalid),
             },
-            _ => Err(Error::Invalid),
-        };
-        shared.map(Text::admitted)
+            _ => self.plain().map(Frame::Plain),
+        }
     }
 
     pub fn plain(&self) -> Result<Plain<storage::Shared>> {

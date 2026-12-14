@@ -2,11 +2,7 @@ use dope_test::alloc::Tracker;
 use sark_core::json::dynamic::{Document, Error};
 
 fn render(body: &[u8], k: u32) -> Vec<u8> {
-    let mut doc = Document::parse(body).expect("document");
-    doc.reorder(k).expect("reorder");
-    let mut out = Vec::new();
-    doc.try_write(&mut out).expect("write");
-    out
+    Document::reorder(body, k).expect("document")
 }
 
 #[test]
@@ -80,7 +76,7 @@ fn rejects_invalid() {
         b"\"\xff\"",
     ] {
         assert!(
-            matches!(Document::parse(body), Err(Error::Invalid)),
+            matches!(Document::reorder(body, 0), Err(Error::Invalid)),
             "{:?}",
             String::from_utf8_lossy(body)
         );
@@ -95,7 +91,7 @@ fn admits_thirty_two_levels() {
     deep[DEPTH] = b'1';
     let body = &deep[1..deep.len() - 1];
     assert_eq!(render(body, 1), body);
-    assert!(matches!(Document::parse(&deep), Err(Error::Depth)));
+    assert!(matches!(Document::reorder(&deep, 0), Err(Error::Depth)));
 }
 
 #[test]

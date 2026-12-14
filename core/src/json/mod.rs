@@ -23,6 +23,12 @@ pub use source::Source;
 pub use token::Token;
 
 #[derive(Debug)]
+pub enum Frame<T> {
+    Plain(Plain<T>),
+    Decoded(Text<T>),
+}
+
+#[derive(Debug)]
 pub enum Error {
     Invalid,
     Depth,

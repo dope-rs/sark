@@ -7,22 +7,23 @@ use std::{
 
 use o3::{
     alloc::{self, Global},
-    buffer::storage,
+    buffer::storage::Shared,
 };
 
 use crate::json::{
-    self, Error, Plain, Raw, Text,
+    self, Error, Frame, Plain, Raw, Text,
     input::{Nesting, is_delimiter},
     parsing,
     segment::{self, Atom, Cursor, Sequence, cursor::Replay, input::Input},
     source::string::Scan,
 };
-use crate::request;
 
 mod context;
 mod sealed;
 pub(super) use context::Context;
 pub(super) use sealed::Sealed;
+
+pub struct Captured<F>(Shared, bool, marker::PhantomData<F>);
 
 /// Representation of each element in a retained JSON array.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -32,78 +33,53 @@ pub enum Mode {
     Raw,
 }
 
-/// Bytes admitted by this array's selected grammar, before owner binding.
-#[repr(transparent)]
-pub struct Captured<F> {
-    bytes: storage::Shared,
-    marker: marker::PhantomData<F>,
-}
-
 /// The admitted byte domain selected for each array element.
 pub trait Capture<C: Context>: Sealed + Sized {
-    type Value;
     const MODE: Mode;
-    fn bind(context: C, bytes: Captured<Self>) -> Self::Value;
+    fn bind(context: C, bytes: Captured<Self>) -> Self;
 }
 
-impl Capture<()> for Text<storage::Shared> {
-    type Value = Self;
+impl<C: Context> Capture<C> for Text<C::Owner> {
     const MODE: Mode = Mode::Frame;
-    fn bind(_: (), bytes: Captured<Self>) -> Self::Value {
-        Self::admitted(bytes.bytes)
+    fn bind(context: C, bytes: Captured<Self>) -> Self {
+        Self::admitted(context.bind(bytes))
     }
 }
 
-impl<'d> Capture<request::Id<'d>> for Text<storage::Shared> {
-    type Value = Text<request::Bytes<'d>>;
+impl<C: Context> Capture<C> for Plain<C::Owner> {
+    const MODE: Mode = Mode::Plain;
+    fn bind(context: C, bytes: Captured<Self>) -> Self {
+        Self::admitted(context.bind(bytes))
+    }
+}
+
+impl<C: Context> Capture<C> for Raw<C::Owner> {
+    const MODE: Mode = Mode::Raw;
+    fn bind(context: C, bytes: Captured<Self>) -> Self {
+        Self::admitted(context.bind(bytes))
+    }
+}
+
+impl Capture<()> for Frame<Shared> {
     const MODE: Mode = Mode::Frame;
-    fn bind(context: request::Id<'d>, bytes: Captured<Self>) -> Self::Value {
-        Self::admitted(bytes.bytes).into_request(context)
-    }
-}
-
-impl Capture<()> for Plain<storage::Shared> {
-    type Value = Self;
-    const MODE: Mode = Mode::Plain;
-    fn bind(_: (), bytes: Captured<Self>) -> Self::Value {
-        Self::admitted(bytes.bytes)
-    }
-}
-
-impl<'d> Capture<request::Id<'d>> for Plain<storage::Shared> {
-    type Value = Plain<request::Bytes<'d>>;
-    const MODE: Mode = Mode::Plain;
-    fn bind(context: request::Id<'d>, bytes: Captured<Self>) -> Self::Value {
-        Self::admitted(bytes.bytes).into_request(context)
-    }
-}
-
-impl Capture<()> for Raw<storage::Shared> {
-    type Value = Self;
-    const MODE: Mode = Mode::Raw;
-    fn bind(_: (), bytes: Captured<Self>) -> Self::Value {
-        Self::admitted(bytes.bytes)
-    }
-}
-
-impl<'d> Capture<request::Id<'d>> for Raw<storage::Shared> {
-    type Value = Raw<request::Bytes<'d>>;
-    const MODE: Mode = Mode::Raw;
-    fn bind(context: request::Id<'d>, bytes: Captured<Self>) -> Self::Value {
-        Self::admitted(bytes.bytes).into_request(context)
+    fn bind(_: (), bytes: Captured<Self>) -> Self {
+        if bytes.1 {
+            Self::Decoded(Text::admitted(bytes.0))
+        } else {
+            Self::Plain(Plain::admitted(bytes.0))
+        }
     }
 }
 
 /// Cooperative materialization of a retained JSON array.
 /// Copy states replay only a completed string's content in this same immutable
 /// input. Their cursor and end stay with that input across budget yields.
-pub struct Frames<'d, C: Context = (), F: Capture<C> = Text<storage::Shared>> {
+pub struct Frames<'d, C: Context = (), F: Capture<C> = Text<Shared>> {
     input: Input<'d>,
     cursor: Cursor,
     state: State,
-    values: Vec<F::Value>,
+    values: Vec<F>,
     context: C,
-    marker: marker::PhantomData<F>,
 }
 
 enum State {
@@ -123,7 +99,6 @@ impl<'d, C: Context, F: Capture<C>> Frames<'d, C, F> {
             state: State::Array(Sequence::Leading),
             values: Vec::new(),
             context,
-            marker: marker::PhantomData,
         }
     }
 
@@ -137,7 +112,7 @@ impl<'d, C: Context, F: Capture<C>> Frames<'d, C, F> {
             None
         };
         self.state = if let Some(shared) = owned {
-            Self::store(slot, self.context, shared)
+            Self::store(slot, self.context, shared, false)
         } else {
             let output = Global.try_vec(len - removed).map_err(Error::Allocation)?;
             State::Copy(Replay::new(start, end, output, removed != 0))
@@ -145,18 +120,15 @@ impl<'d, C: Context, F: Capture<C>> Frames<'d, C, F> {
         Ok(())
     }
 
-    fn store(slot: alloc::raw::Vacant<'_, F::Value>, context: C, bytes: storage::Shared) -> State {
+    fn store(slot: alloc::raw::Vacant<'_, F>, context: C, bytes: Shared, decoded: bool) -> State {
         slot.insert(F::bind(
             context,
-            Captured {
-                bytes,
-                marker: marker::PhantomData,
-            },
+            Captured(bytes, decoded, marker::PhantomData),
         ));
         State::Array(Sequence::Delimiter)
     }
 
-    fn advance(&mut self, budget: NonZero<usize>) -> json::Result<ControlFlow<Vec<F::Value>>> {
+    fn advance(&mut self, budget: NonZero<usize>) -> json::Result<ControlFlow<Vec<F>>> {
         let mut left = budget.get();
         while let Some(budget) = NonZero::new(left) {
             let input = &mut self.input;
@@ -235,7 +207,7 @@ impl<'d, C: Context, F: Capture<C>> Frames<'d, C, F> {
                     if replay.is_done() {
                         let shared = replay.try_finish()?;
                         let slot = alloc::raw::Vacant::new(&mut self.values);
-                        self.state = Self::store(slot, self.context, shared);
+                        self.state = Self::store(slot, self.context, shared, replay.is_decoded());
                     } else {
                         let copied = replay.try_copy(input, budget)?;
                         left -= copied.get();
@@ -247,7 +219,7 @@ impl<'d, C: Context, F: Capture<C>> Frames<'d, C, F> {
     }
 }
 
-impl<'d, C: Context, F: Capture<C>> segment::Materialize<'d, Vec<F::Value>> for Frames<'d, C, F> {
+impl<'d, C: Context, F: Capture<C>> segment::Materialize<'d, Vec<F>> for Frames<'d, C, F> {
     fn release(&mut self, budget: &mut usize) -> Poll<()> {
         if !matches!(self.state, State::Failed(_)) {
             self.state = State::Failed(None);
@@ -262,7 +234,7 @@ impl<'d, C: Context, F: Capture<C>> segment::Materialize<'d, Vec<F::Value>> for 
         self.input.release(budget)
     }
 
-    fn step(&mut self, budget: NonZero<usize>) -> Poll<Result<Vec<F::Value>, parsing::Error<'d>>> {
+    fn step(&mut self, budget: NonZero<usize>) -> Poll<Result<Vec<F>, parsing::Error<'d>>> {
         if matches!(self.state, State::Failed(_)) {
             ready!(self.release(&mut budget.get()));
             if let State::Failed(error) = &mut self.state

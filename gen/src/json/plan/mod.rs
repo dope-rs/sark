@@ -124,7 +124,7 @@ impl Plan<'_> {
             .collect()
     }
 
-    pub(super) fn borrowed(&self, paths: &Paths) -> proc_macro2::TokenStream {
+    pub(super) fn borrowed(&self, paths: &Paths) -> TokenStream {
         let ns_core = &paths.core;
         let [v_raw, v_view] = ["__raw", "__view"].map(tokens::local);
         if self.fields.iter().any(|field| {
@@ -132,17 +132,17 @@ impl Plan<'_> {
                 || field.mode.seq
                 || types::View::new(types::View::new(&field.ty).value()).is_named("Shared")
         }) {
-            return proc_macro2::TokenStream::new();
+            return TokenStream::new();
         }
         let fields = self.fields.iter().map(|field| {
             let ident = &field.ident;
-            quote::quote!(#ident: #v_view.#ident)
+            quote!(#ident: #v_view.#ident)
         });
-        quote::quote! {
+        quote! {
             fn decode_ref<'__a>(#v_raw: &'__a [::core::primitive::u8]) ->
                 ::core::result::Result<Self, #ns_core::json::parsing::Error<'__a>> {
                 let #v_view = <Self as #ns_core::json::parsing::Request>::decode(#v_raw)?;
-                ::core::result::Result::Ok(Self { #(#fields,)* })
+                ::core::result::Result::Ok(Self { #(#fields),* })
             }
         }
     }

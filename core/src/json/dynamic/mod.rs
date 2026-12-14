@@ -1,152 +1,147 @@
-use std::convert::Infallible;
+use o3::{
+    alloc::{self, Global},
+    buffer::write::Sink as _,
+};
 
-use o3::alloc;
-
-use crate::json::{self, Text, writing::Write};
+use crate::json::{self, Plain, Text, input::Input as _, writing::Write as _};
 
 mod scan;
 
-const DEPTH: u8 = 32;
-const SAFE: u64 = (1 << 53) - 1;
+const DEPTH: usize = 32;
 
 #[derive(Debug)]
-pub enum Error<E = Infallible> {
+pub enum Error {
     Invalid,
     Depth,
     Limit,
     Allocation(alloc::Error),
-    Write(E),
+    Internal,
 }
 
 impl From<json::Error> for Error {
     fn from(error: json::Error) -> Self {
         match error {
             json::Error::Depth => Self::Depth,
+            json::Error::Allocation(cause) => Self::Allocation(cause),
             _ => Self::Invalid,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum Kind {
-    Object,
-    Array,
-    Int,
-    Float,
-    Text,
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    start: u32,
+    end: u32,
+    escaped: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Value {
+    Array { start: u32, mid: u32, end: u32 },
+    Object { start: u32, end: u32 },
+    String(Span),
+    Integer(i64),
+    Real(f64),
     True,
     False,
     Null,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Node {
-    kind: Kind,
-    first: u32,
-    len: u32,
-}
-
 #[derive(Debug)]
 pub struct Document {
-    nodes: Vec<Node>,
-    children: Vec<u32>,
-    text: Text<Vec<u8>>,
+    nodes: Vec<Value>,
+    index: [Vec<u32>; DEPTH],
+    text: Vec<u8>,
 }
 
 impl Document {
-    pub fn parse(input: &[u8]) -> Result<Self, Error> {
-        let scan = scan::parse(input)?;
-        Ok(Self {
-            nodes: scan.nodes,
-            children: scan.children,
-            text: Text::admitted(scan.text),
-        })
-    }
-
-    pub fn reorder(&mut self, k: u32) -> Result<(), Error> {
-        let shift = k as usize;
-        for node in &self.nodes {
-            if node.kind != Kind::Array || node.len < 2 {
-                continue;
-            }
-            let start = node.first as usize;
-            let end = start.checked_add(node.len as usize).ok_or(Error::Limit)?;
-            let Some(items) = self.children.get_mut(start..end) else {
-                return Err(Error::Invalid);
-            };
-            let (head, tail) = items.split_at_mut(shift % items.len());
-            head.reverse();
-            tail.reverse();
-        }
-        Ok(())
-    }
-
-    pub fn try_write<W: Write>(&self, out: &mut W) -> Result<(), Error<W::Error>> {
-        self.write(0, out)
-    }
-
-    fn write<W: Write>(&self, at: u32, out: &mut W) -> Result<(), Error<W::Error>> {
-        let node = *self.nodes.get(at as usize).ok_or(Error::Invalid)?;
-        match node.kind {
-            Kind::Object => self.pairs(&node, out),
-            Kind::Array => self.items(&node, out),
-            Kind::Text => self.quoted(&node, out),
-            Kind::Int => {
-                let bits = (u64::from(node.len) << 32) | u64::from(node.first);
-                out.put_i64(bits as i64).map_err(Error::Write)
-            }
-            Kind::Float => {
-                let bits = (u64::from(node.len) << 32) | u64::from(node.first);
-                out.put_f64(f64::from_bits(bits)).map_err(Error::Write)
-            }
-            Kind::True => out.write_slice(b"true").map_err(Error::Write),
-            Kind::False => out.write_slice(b"false").map_err(Error::Write),
-            Kind::Null => out.write_slice(b"null").map_err(Error::Write),
-        }
-    }
-
-    fn pairs<W: Write>(&self, node: &Node, out: &mut W) -> Result<(), Error<W::Error>> {
-        let start = node.first as usize;
-        let len = (node.len as usize).checked_mul(2).ok_or(Error::Limit)?;
-        let end = start.checked_add(len).ok_or(Error::Limit)?;
-        let Some(items) = self.children.get(start..end) else {
-            return Err(Error::Invalid);
+    pub fn reorder(input: &[u8], k: u32) -> Result<Vec<u8>, Error> {
+        u32::try_from(input.len()).map_err(|_error| Error::Limit)?;
+        let tape = Self {
+            nodes: Global
+                .try_vec((input.len() + DEPTH).div_ceil(2))
+                .map_err(Error::Allocation)?,
+            index: Default::default(),
+            text: Global.try_vec(input.len()).map_err(Error::Allocation)?,
         };
-        out.write_slice(b"{").map_err(Error::Write)?;
-        for (index, [key, value]) in items.as_chunks::<2>().0.iter().enumerate() {
-            if index != 0 {
-                out.write_slice(b",").map_err(Error::Write)?;
-            }
-            self.write(*key, out)?;
-            out.write_slice(b":").map_err(Error::Write)?;
-            self.write(*value, out)?;
-        }
-        out.write_slice(b"}").map_err(Error::Write)
+        let mut parser = scan::Scan {
+            input,
+            at: 0,
+            tape,
+            keys: Vec::new(),
+            k,
+        };
+        parser.value(0)?;
+        input.finish(&mut parser.at)?;
+        let mut out = Global.try_vec(input.len()).map_err(Error::Allocation)?;
+        parser.tape.write(0, &parser.tape.index, &mut out)?;
+        Ok(out)
+    }
+}
+
+impl Span {
+    fn bytes(self, text: &[u8]) -> Result<&[u8], Error> {
+        text.get(self.start as usize..self.end as usize)
+            .ok_or(Error::Internal)
     }
 
-    fn items<W: Write>(&self, node: &Node, out: &mut W) -> Result<(), Error<W::Error>> {
-        let start = node.first as usize;
-        let end = start.checked_add(node.len as usize).ok_or(Error::Limit)?;
-        let Some(values) = self.children.get(start..end) else {
-            return Err(Error::Invalid);
-        };
-        out.write_slice(b"[").map_err(Error::Write)?;
-        for (index, at) in values.iter().enumerate() {
-            if index != 0 {
-                out.write_slice(b",").map_err(Error::Write)?;
-            }
-            self.write(*at, out)?;
+    fn quote(self, text: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        let value = self.bytes(text)?;
+        if self.escaped {
+            out.put_str(&Text::admitted(value))
+        } else {
+            out.put_plain(&Plain::admitted(value))
         }
-        out.write_slice(b"]").map_err(Error::Write)
+        .map_err(Error::Allocation)
     }
+}
 
-    fn quoted<W: Write>(&self, node: &Node, out: &mut W) -> Result<(), Error<W::Error>> {
-        let start = node.first as usize;
-        let end = start.checked_add(node.len as usize).ok_or(Error::Limit)?;
-        let Some(value) = self.text.as_slice().get(start..end) else {
-            return Err(Error::Invalid);
-        };
-        out.put_str(&Text::admitted(value)).map_err(Error::Write)
+impl Document {
+    fn write(&self, at: usize, levels: &[Vec<u32>], out: &mut Vec<u8>) -> Result<(), Error> {
+        match *self.nodes.get(at).ok_or(Error::Internal)? {
+            Value::Array { start, mid, end } => {
+                let (index, lower) = levels.split_first().ok_or(Error::Internal)?;
+                let items = index
+                    .get(start as usize..end as usize)
+                    .ok_or(Error::Internal)?;
+                let (left, right) = items
+                    .split_at_checked(mid as usize)
+                    .ok_or(Error::Internal)?;
+                out.write_slice(b"[").map_err(Error::Allocation)?;
+                for (i, &child) in left.iter().rev().chain(right.iter().rev()).enumerate() {
+                    if i != 0 {
+                        out.write_slice(b",").map_err(Error::Allocation)?;
+                    }
+                    self.write(child as usize, lower, out)?;
+                }
+                out.write_slice(b"]")
+            }
+            Value::Object { start, end } => {
+                let (index, lower) = levels.split_first().ok_or(Error::Internal)?;
+                let items = index
+                    .get(start as usize..end as usize)
+                    .ok_or(Error::Internal)?;
+                out.write_slice(b"{").map_err(Error::Allocation)?;
+                for (i, &key) in items.iter().enumerate() {
+                    if i != 0 {
+                        out.write_slice(b",").map_err(Error::Allocation)?;
+                    }
+                    let Some(Value::String(name)) = self.nodes.get(key as usize) else {
+                        return Err(Error::Internal);
+                    };
+                    name.quote(&self.text, out)?;
+                    out.write_slice(b":").map_err(Error::Allocation)?;
+                    self.write(key as usize + 1, lower, out)?;
+                }
+                out.write_slice(b"}")
+            }
+            Value::String(s) => return s.quote(&self.text, out),
+            Value::Integer(v) => out.put_i64(v),
+            Value::Real(v) => out.put_f64(v),
+            Value::True => out.write_slice(b"true"),
+            Value::False => out.write_slice(b"false"),
+            Value::Null => out.write_slice(b"null"),
+        }
+        .map_err(Error::Allocation)
     }
 }

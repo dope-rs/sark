@@ -1,7 +1,7 @@
 use proc_macro2::TokenStream;
 
 use crate::{
-    json::{field, plan, scalar},
+    json::{plan, scalar},
     runtime::paths::Paths,
     types,
 };
@@ -57,9 +57,8 @@ impl Compound<'_> {
                     "unsupported JSON sequence field type",
                 ));
             }
-            let proof = field::proof_name(field.mode);
             (
-                quote::quote!(#ns_core::json::segment::frames::Frames<'d, #context, #ns_core::json::#proof<#ns_core::o3::buffer::storage::Shared>>),
+                quote::quote!(#ns_core::json::segment::frames::Frames<'d, #context, <#stored as ::core::iter::IntoIterator>::Item>),
                 quote::quote!(#ns_core::json::segment::frames::Frames::admitted(input, self.__context)),
             )
         };

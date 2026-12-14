@@ -1,12 +1,14 @@
 use crate::{
     json::scalar::{Classified, Scalar},
     runtime::paths::Paths,
+    types::View,
 };
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct FieldMode {
     pub(super) raw: bool,
     pub(super) plain: bool,
+    pub(super) prepared: bool,
     pub(super) nested: bool,
     pub(super) seq: bool,
     pub(super) flatten: bool,
@@ -31,54 +33,51 @@ impl FieldMode {
         for attr in &field.attrs {
             if attr.path().is_ident("raw") {
                 mode.raw = true;
-                continue;
-            }
-            if attr.path().is_ident("plain") {
+            } else if attr.path().is_ident("plain") {
                 mode.plain = true;
-                continue;
-            }
-            if attr.path().is_ident("field") {
-                use syn::{Meta, punctuated::Punctuated};
-                let items =
-                    attr.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)?;
-                for item in items {
-                    use syn::Error;
-                    match item {
-                        Meta::Path(path) if path.is_ident("raw") => mode.raw = true,
-                        Meta::Path(path) if path.is_ident("plain") => mode.plain = true,
-                        Meta::Path(path) if path.is_ident("nested") => mode.nested = true,
-                        Meta::Path(path) if path.is_ident("seq") => mode.seq = true,
-                        Meta::Path(path) if path.is_ident("flatten") => mode.flatten = true,
-                        Meta::NameValue(nv) if nv.path.is_ident("name") => {
-                            use syn::{Expr, Lit};
-                            let Expr::Lit(expr) = nv.value else {
-                                return Err(Error::new_spanned(
-                                    nv.value,
-                                    "#[field(name = ...)] expects a string literal",
-                                ));
-                            };
-                            if !expr.attrs.is_empty() {
-                                return Err(Error::new_spanned(
-                                    expr,
-                                    "#[field(name = ...)] expects an unadorned string literal",
-                                ));
-                            }
-                            let Lit::Str(s) = expr.lit else {
-                                return Err(Error::new_spanned(
-                                    expr.lit,
-                                    "#[field(name = ...)] expects a string literal",
-                                ));
-                            };
-                            name = Some(s.value());
-                        }
-                        other => {
-                            return Err(Error::new_spanned(
-                                other,
-                                "#[field(...)] supports only `raw`, `plain`, `nested`, `seq`, `flatten`, or `name = \"...\"`",
+            } else if attr.path().is_ident("field") {
+                attr.parse_nested_meta(|meta| {
+                    let key = &meta.path;
+                    if key.is_ident("raw") {
+                        mode.raw = true;
+                    } else if key.is_ident("plain") {
+                        mode.plain = true;
+                    } else if key.is_ident("prepared") {
+                        mode.prepared = true;
+                    } else if key.is_ident("nested") {
+                        mode.nested = true;
+                    } else if key.is_ident("seq") {
+                        mode.seq = true;
+                    } else if key.is_ident("flatten") {
+                        mode.flatten = true;
+                    } else if key.is_ident("name") {
+                        let input = meta.value()?;
+                        if input.peek(syn::Token![#]) {
+                            return Err(input.error(
+                                "#[field(name = ...)] expects an unadorned string literal",
                             ));
                         }
+                        name = Some(input.parse::<syn::LitStr>()?.value());
+                    } else {
+                        return Err(meta
+                            .error("expected raw, plain, prepared, nested, seq, flatten or name"));
                     }
-                }
+                    Ok(())
+                })?;
+            }
+        }
+        if mode.prepared {
+            let view = View::new(&field.ty);
+            if mode.raw
+                || mode.plain
+                || mode.nested
+                || mode.flatten
+                || !View::new(view.vector().unwrap_or(view.value())).is_named("Shared")
+            {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "`prepared` requires decoded Shared strings",
+                ));
             }
         }
         if mode.flatten && (mode.raw || mode.plain || mode.nested || mode.seq || name.is_some()) {
@@ -96,7 +95,6 @@ impl FieldMode {
         ty: &syn::Type,
         target: Projection<'_>,
     ) -> syn::Result<syn::Type> {
-        use crate::types::View;
         let core = &paths.core;
         let view = View::new(ty);
         let inner = if self.seq || self.nested {
@@ -138,7 +136,7 @@ impl FieldMode {
 /// Preserves the admitted byte domain in the generated public field.
 pub(super) fn proof_type(paths: &Paths, ty: &syn::Type, mode: FieldMode) -> syn::Result<syn::Type> {
     let ns_core = &paths.core;
-    let view = crate::types::View::new(ty);
+    let view = View::new(ty);
     if mode.nested || mode.flatten {
         return Ok(ty.clone());
     }
@@ -153,22 +151,18 @@ pub(super) fn proof_type(paths: &Paths, ty: &syn::Type, mode: FieldMode) -> syn:
         let inner = proof_type(paths, inner, mode)?;
         return Ok(syn::parse_quote!(::core::option::Option<#inner>));
     }
-    let class = Classified::of(ty)?;
-    let proof = match class.scalar {
-        Scalar::Shared | Scalar::Bytes | Scalar::Borrowed | Scalar::Token => proof_name(mode),
-        Scalar::String if mode.raw || mode.plain => proof_name(mode),
-        _ => return Ok(ty.clone()),
-    };
-    Ok(syn::parse_quote!(#ns_core::json::#proof<#ty>))
-}
-
-pub(super) fn proof_name(mode: FieldMode) -> syn::Ident {
-    let name = if mode.raw {
-        "Raw"
-    } else if mode.plain {
-        "Plain"
-    } else {
-        "Text"
-    };
-    syn::Ident::new(name, proc_macro2::Span::call_site())
+    match Classified::of(ty)?.scalar {
+        Scalar::Shared if mode.prepared => Ok(syn::parse_quote!(#ns_core::json::Frame<#ty>)),
+        Scalar::String if !mode.raw && !mode.plain => Ok(ty.clone()),
+        Scalar::String | Scalar::Shared | Scalar::Bytes | Scalar::Borrowed | Scalar::Token => {
+            Ok(if mode.raw {
+                syn::parse_quote!(#ns_core::json::Raw<#ty>)
+            } else if mode.plain {
+                syn::parse_quote!(#ns_core::json::Plain<#ty>)
+            } else {
+                syn::parse_quote!(#ns_core::json::Text<#ty>)
+            })
+        }
+        _ => Ok(ty.clone()),
+    }
 }
