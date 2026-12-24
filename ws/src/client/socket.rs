@@ -32,6 +32,11 @@ impl Socket {
         matches!(self.stage, Stage::Open)
     }
 
+    /// a message has begun, and has no end yet
+    pub const fn is_amid(&self) -> bool {
+        self.inbox.is_amid()
+    }
+
     pub const fn over(&self) -> Option<client::Over> {
         match self.stage {
             Stage::Wait(_) | Stage::Open => None,
@@ -69,13 +74,13 @@ impl Socket {
         &mut self,
         input: &mut io::Input<'a>,
         space: &mut queue::Space<'_>,
-        now: timer::Tick,
-        landed: timer::Tick,
+        seen: &io::Seen<'_, '_>,
     ) -> Result<client::News<'a>, client::Stop> {
+        let landed = seen.landed.unwrap_or(seen.now);
         loop {
             use crate::inbox::Stop;
             match self.stage {
-                Stage::Open => match self.inbox.next(input, space, now) {
+                Stage::Open => match self.inbox.next(input, space, seen) {
                     Ok(next) => match self.read(next, input, landed) {
                         Ok(news) => return news.map_err(client::Stop::More),
                         Err(code) => self.stage = Stage::Close(code),

@@ -37,6 +37,10 @@ impl<R: role::Role> Inbox<R> {
         }
     }
 
+    pub(crate) const fn is_amid(&self) -> bool {
+        matches!(self.held, held::Held::Part(_))
+    }
+
     /// whatever its length, a message in one frame that is all there may be lent from the window
     #[inline(always)]
     pub fn near(&mut self, input: &io::Input<'_>) -> Near<R> {
@@ -63,11 +67,11 @@ impl<R: role::Role> Inbox<R> {
         &mut self,
         input: &mut io::Input<'_>,
         space: &mut queue::Space<'_>,
-        now: timer::Tick,
+        seen: &io::Seen<'_, '_>,
     ) -> Result<Next<R>, Stop> {
         loop {
             use crate::frame::SHORT;
-            let front = match self.front(input, now)? {
+            let front = match self.front(input, seen)? {
                 Next::Front(front) if front.kind.is_asking() => front,
                 next => return Ok(next),
             };
@@ -101,19 +105,22 @@ impl<R: role::Role> Inbox<R> {
     fn front(
         &mut self,
         input: &mut io::Input<'_>,
-        now: timer::Tick,
+        seen: &io::Seen<'_, '_>,
     ) -> Result<Next<R>, crate::Close> {
+        let (now, most) = (seen.now, self.most as usize);
         loop {
             match &mut self.held {
                 held::Held::None => {}
-                held::Held::Whole(_) => return Ok(Next::Whole),
+                held::Held::Given { .. } => self.held = held::Held::None,
+                held::Held::Whole(..) => return Ok(Next::Whole),
                 held::Held::Part(part) => {
-                    part.fill(input, self.most as usize);
+                    part.fill(input, seen);
                     if part.left != 0 {
                         return self.wait(input, now);
                     }
                     if part.is_last {
-                        self.held = held::Held::Whole(part.whole()?);
+                        let (message, loan) = part.whole()?;
+                        self.held = held::Held::Whole(message, loan);
                         return Ok(Next::Whole);
                     }
                 }
@@ -129,16 +136,16 @@ impl<R: role::Role> Inbox<R> {
                 if is_more == self.held.is_none() {
                     return Err(crate::Close::PROTOCOL);
                 }
-                if front.size > (self.most as usize - self.held.size()) as u64 {
+                if front.size > (most - self.held.size()) as u64 {
                     return Err(crate::Close::LARGE);
                 }
                 if !front.is_message() || !is_all && front.count() > self.room as usize {
                     let head = input.take(front.skip.into()).unwrap_or_default();
                     match &mut self.held {
-                        held::Held::Part(part) => part.more(&front, head),
+                        held::Held::Part(part) => part.more(&front, head, most),
                         _ => {
                             use crate::inbox::part::Part;
-                            self.held = held::Held::Part(Part::new(&front, head));
+                            self.held = held::Held::Part(Part::new(&front, head, most));
                         }
                     }
                     continue;
@@ -158,8 +165,12 @@ impl<R: role::Role> Inbox<R> {
     pub fn take<'l>(&mut self) -> Option<crate::Message<'l>> {
         use std::mem::replace;
         match replace(&mut self.held, held::Held::None) {
-            held::Held::Whole(message) => {
+            held::Held::Whole(message, loan) => {
                 self.due = timer::Due::NONE;
+                self.held = match loan {
+                    Some(loan) => held::Held::Given { _loan: loan },
+                    None => held::Held::None,
+                };
                 Some(message)
             }
             held => {
