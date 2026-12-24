@@ -104,7 +104,188 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     emit(headers::header(syn::parse_macro_input!(input)))
 }
 
-/// A server out of a struct: `server(..)` names its doors, `http(..)` its limits, `resource` a field of each worker.
+/// A server out of a struct: every worker opens one of it, and `run` ends with the process
+///
+/// ```no_run
+/// use sark_fiber::run;
+/// use std::{net, num};
+///
+/// struct Inputs {
+///     door: net::SocketAddr,
+///     workers: Option<num::NonZeroUsize>,
+/// }
+///
+/// #[derive(sark::Server)]
+/// #[server(
+///     // what `run` takes, and what all other values are read from
+///     inputs = Inputs,
+///     // a door without TLS, for HTTP/1.1
+///     h1 = inputs.door,
+///     // the same for HTTP/2
+///     h2c = (net::Ipv4Addr::LOCALHOST, 8082).into(),
+///     // for HTTP/1.1, under a path
+///     unix = "/run/town.sock",
+///     // how many threads, each on a processor of its own; left out: one for each processor
+///     workers = inputs.workers,
+///     // how many connections one worker holds, at most 131,072; left out: 32,768
+///     peers = 100_000,
+///     // who hears that the doors are open: a text for stdout, or the path of a file to make; left out: nobody
+///     ready = "town",
+/// )]
+/// struct Town;
+///
+/// #[sark::routes]
+/// impl Town {
+///     #[get("/")]
+///     const HOME: &str = "a town";
+/// }
+///
+/// // prints `town listening on 127.0.0.1:8080`
+/// fn main() -> Result<(), run::Error> {
+///     let door = ([127, 0, 0, 1], 8080).into();
+///     Town::run(Inputs { door, workers: None })
+/// }
+/// ```
+///
+/// ```no_run
+/// use sark_fiber::run;
+/// use std::{net::Ipv4Addr, path};
+///
+/// struct Files {
+///     cert: path::PathBuf,
+///     key: path::PathBuf,
+/// }
+///
+/// #[derive(sark::Server)]
+/// #[server(
+///     inputs = Files,
+///     // a door with TLS, for HTTP/2 and HTTP/1.1
+///     https = (Ipv4Addr::UNSPECIFIED, 443).into(),
+///     // for HTTP/3
+///     h3 = (Ipv4Addr::UNSPECIFIED, 443).into(),
+///     // for HTTP/2 alone
+///     h2 = (Ipv4Addr::UNSPECIFIED, 8443).into(),
+///     // the certificate of all these doors and its key, as PEM files
+///     cert = inputs.cert,
+///     key = inputs.key,
+/// )]
+/// struct Town;
+///
+/// #[sark::routes]
+/// impl Town {
+///     #[get("/")]
+///     const HOME: &str = "a town";
+/// }
+///
+/// fn main() -> Result<(), run::Error> {
+///     let [cert, key] = ["town.crt", "town.key"].map(Into::into);
+///     Town::run(Files { cert, key })
+/// }
+/// ```
+///
+/// ```no_run
+/// use sark_fiber::{log, run};
+/// use std::fmt;
+///
+/// /// gzip at its sixth level, all else as in `Public`
+/// enum Small {}
+///
+/// impl run::Policy for Small {
+///     type Base = run::Public;
+///
+///     const LEVEL: i32 = 6;
+/// }
+///
+/// /// only what went wrong
+/// struct Faults;
+///
+/// impl log::Log for Faults {
+///     fn error(text: fmt::Arguments<'_>) {
+///         eprintln!("{text}");
+///     }
+///
+///     fn warn(_: fmt::Arguments<'_>) {}
+///
+///     fn info(_: fmt::Arguments<'_>) {}
+/// }
+///
+/// #[derive(sark::Server)]
+/// #[server(
+///     inputs = Vec<sark::Listener>,
+///     // all doors in one list, in place of single ones
+///     listen = inputs.clone(),
+///     // how long a peer may be silent and a page may wait; left out: `run::Public`
+///     policy = Small,
+///     // who writes the lines of the log; left out: `log::Stderr`
+///     log = Faults,
+/// )]
+/// struct Town;
+///
+/// #[sark::routes]
+/// impl Town {
+///     #[get("/")]
+///     const HOME: &str = "a town";
+/// }
+///
+/// // also `https://`, `h1-tls://`, `h2://` and `h3://`, which want `cert` and `key`
+/// fn main() -> Result<(), run::Error> {
+///     let doors = ["http://0.0.0.0:80", "h2c://localhost:8082", "unix:/run/town.sock"];
+///     Town::run(doors.map(|door| door.parse().expect("a door")).into())
+/// }
+/// ```
+///
+/// ```no_run
+/// use sark_fiber::run;
+/// use std::{net, path, time};
+///
+/// struct Inputs {
+///     door: net::SocketAddr,
+///     root: path::PathBuf,
+/// }
+///
+/// #[derive(sark::Server)]
+/// #[server(inputs = Inputs, h1 = inputs.door)]
+/// #[http(
+///     // the longest body in bytes, for pages without a `limit` of their own; left out: 1 MiB
+///     body = 16 << 10,
+///     // how often one address may ask one worker, also `PerSec` and `PerHour`; left out: as often as it likes
+///     rate = PerMin(60),
+///     // the origin whose pages may read the answers, or `*`; left out: none
+///     cors = "https://town.example",
+///     // all answers say `cache-control: private, no-store`; left out: they do not
+///     uncached = true,
+///     // a line in the log for each request, and its number as `x-request-id`; left out: neither
+///     access = true,
+///     // no answer is compressed; left out: gzip or brotli, as the peer asks
+///     coding = sark::Coding::Plain,
+/// )]
+/// struct Town {
+///     // made by each worker out of the inputs and the resources
+///     #[state(value = time::Instant::now())]
+///     start: time::Instant,
+///     // opened by each worker; `join`: how many questions a page may have out at once, left out: 1
+///     #[resource(from = inputs.root, join = 2)]
+///     maps: sark_fiber::Folder,
+/// }
+///
+/// #[sark::routes]
+/// impl Town {
+///     #[get("/age")]
+///     fn age(&self) -> u64 {
+///         self.start.elapsed().as_secs()
+///     }
+///
+///     #[get("/maps/*name")]
+///     async fn map(&self, name: sark::files::Name) -> sark::Result<sark_fiber::File> {
+///         self.maps.open(&name).await
+///     }
+/// }
+///
+/// fn main() -> Result<(), run::Error> {
+///     let door = ([127, 0, 0, 1], 8080).into();
+///     Town::run(Inputs { door, root: "maps".into() })
+/// }
+/// ```
 #[proc_macro_derive(Server, attributes(server, http, state, resource))]
 pub fn server(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     emit(server::derive(syn::parse_macro_input!(input)))
