@@ -1,3 +1,4 @@
+use dope_manifold::io;
 use o3::data::bytes::write;
 use sark::{files, head, press, reply};
 use std::rc;
@@ -17,7 +18,7 @@ impl reply::Plan for Wire {
             _ => None,
         };
         let later = match lead.size {
-            reply::Size::Later(places) => Some(places.blank()),
+            reply::Size::Later(guess) => Some(reply::Places::of(guess).blank()),
             _ => None,
         };
         let coding = lead.coding.map(Coding::name);
@@ -27,31 +28,32 @@ impl reply::Plan for Wire {
         )
     }
 
-    fn gap(&self, place: reply::Place) -> impl write::Phrase + use<> {
+    fn gap(&self, place: reply::Place, _: u64) -> impl write::Phrase + use<> {
         ("|", (place == reply::Place::Near).then_some(""))
     }
 
-    fn usual(
+    fn usual<'s>(
         &self,
         lead: reply::Lead,
         line: Option<&'static reply::Line>,
-    ) -> Option<(impl write::Phrase + use<>, impl write::Phrase + use<>)> {
+        _: &'s mut [reply::Few; 3],
+    ) -> Option<(impl write::Phrase + use<'s>, impl write::Phrase + use<'s>)> {
         line.is_none().then_some(((self.front(lead), "|"), ""))
     }
 
     fn close(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, at: usize) -> usize {
         match lead.size {
-            reply::Size::Later(places) => {
+            reply::Size::Later(guess) => {
                 let size = sheet.size() - at;
-                places.fill(sheet, at - 2, size) + 2
+                reply::Places::of(guess).fill(sheet, at - 2, size) + 2
             }
             _ => at,
         }
     }
 
     fn seal(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, seal: reply::Seal) {
-        if let reply::Size::Later(places) = lead.size {
-            places.fill(sheet, seal.front - 1, seal.size);
+        if let reply::Size::Later(guess) = lead.size {
+            reply::Places::of(guess).fill(sheet, seal.front - 1, seal.size);
         }
     }
 
@@ -95,6 +97,11 @@ impl Desk {
         text
     }
 
+    /// a turn of a worker that lends whatever is asked
+    pub fn seen() -> &'static io::Seen<'static, 'static> {
+        SEEN.with(|seen| *seen)
+    }
+
     /// who takes an answer in these codings
     pub fn takes(codings: &[u8]) -> reply::Offer {
         use sark::head::Accept;
@@ -105,8 +112,14 @@ impl Desk {
         }
     }
 
+    /// the text of a file, on a shelf of its own
+    pub fn form(text: &[u8]) -> files::Form {
+        use sark::reply::Store;
+        Store::new(text.len()).shelve(text.to_vec()).into()
+    }
+
     /// a file, as its answer is written for this head
-    pub fn asset(file: &rc::Rc<files::Asset>, head: &head::Head<'_>) -> reply::Load {
+    pub fn asset(file: &rc::Rc<files::Asset>, head: &head::Head<'_>) -> reply::Owed {
         let sent = file.clone().send(Self::on(head));
         reply::More::from(sent).text.expect("asset response")
     }
@@ -133,5 +146,15 @@ fn pen(offer: reply::Offer, press: Option<&mut press::Press>) -> reply::Pen<'_, 
         press,
         carrier: Wire,
         offer,
+        seen: Desk::seen(),
     }
+}
+
+thread_local! {
+    static SEEN: &'static io::Seen<'static, 'static> = {
+        use dope_test::{Clock, Turn};
+        let turn: &Turn = Box::leak(Turn::new().into());
+        let pass: &io::Pass<'_> = Box::leak(turn.pass(Clock::tick(0)).into());
+        Box::leak(io::Seen::from(pass).into())
+    };
 }

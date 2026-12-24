@@ -1,5 +1,6 @@
 use dope::timer;
 use dope_test::alloc;
+use sark::reply;
 use std::{hash, rc};
 
 #[path = "../src/cache/rows/mod.rs"]
@@ -8,18 +9,31 @@ mod cache;
 #[global_allocator]
 static MEMORY: alloc::Tracker = alloc::Tracker;
 
+type Text = rc::Rc<reply::Made>;
+
 const LIFE: timer::Span = timer::Span::ms(1_000);
+
+/// a text on the shelf of these rows, if there is room for it
+fn shelve<K: Eq + hash::Hash>(rows: &mut cache::Rows<K>, text: Vec<u8>) -> Option<Text> {
+    use sark::reply::Load;
+    match rows.shelve(text) {
+        Load::Shelf(text) => Some(text),
+        _ => None,
+    }
+}
 
 fn put(rows: &mut cache::Rows<String>, key: &str, text: &str, ms: u64) {
     let now = dope_test::Clock::tick(ms);
-    let text = rc::Rc::new(text.as_bytes().to_vec());
-    let key = rows.key(key.to_owned());
-    rows.keep(key, text, now.after(LIFE), now);
+    if let Some(text) = shelve(rows, text.as_bytes().to_vec()) {
+        let key = rows.key(key.to_owned());
+        rows.keep(key, text, now.after(LIFE), now);
+    }
 }
 
 fn get(rows: &cache::Rows<String>, key: &str, ms: u64) -> Option<String> {
     let text = rows.find(&rows.key(key.to_owned()), dope_test::Clock::tick(ms))?;
-    Some(String::from_utf8(text.to_vec()).expect("text"))
+    let text = (**text).as_ref().to_vec();
+    Some(String::from_utf8(text).expect("text"))
 }
 
 #[test]
@@ -41,7 +55,8 @@ fn ages() {
     for ms in dope_test::Clock::AGES {
         for life in [1_000, 60 * 86_400_000] {
             let mut rows = cache::Rows::new(1 << 16);
-            let (now, text) = (dope_test::Clock::tick(ms), rc::Rc::new(vec![1]));
+            let now = dope_test::Clock::tick(ms);
+            let text = shelve(&mut rows, vec![1]).expect("room");
             rows.keep(rows.key(7), text, now.after(timer::Span::ms(life)), now);
             for near in [ms, ms + life / 2, ms + life] {
                 assert!(
@@ -117,10 +132,8 @@ fn lend() {
         .expect("there")
         .clone();
     rows.clear();
-    assert_eq!(
-        (rc::Rc::strong_count(&share), share.as_slice()),
-        (1, &b"lent"[..])
-    );
+    let text: &[u8] = (*share).as_ref();
+    assert_eq!((rc::Rc::strong_count(&share), text), (1, &b"lent"[..]));
 }
 
 fn bound<K: Clone + Eq + hash::Hash>(name: impl Fn(u64) -> K) {
@@ -131,12 +144,12 @@ fn bound<K: Clone + Eq + hash::Hash>(name: impl Fn(u64) -> K) {
     let (mut live, mut most, mut kept) = (0, 0, 0);
     for size in [1, 100, 5_000, 200, 60_000, 1, 600_000, 1_000] {
         for n in 0..30_000_000 / (size + 1_000) {
-            use dope_test::alloc::Span;
             let key = rows.key(name(dice.roll(50_000) as u64));
-            let span = Span::begin();
+            let span = alloc::Span::begin();
             let now = dope_test::Clock::tick(n / 10);
-            let text = rc::Rc::new(vec![7; dice.roll(size as usize)]);
-            rows.keep(key.clone(), text, now.after(LIFE), now);
+            if let Some(text) = shelve(&mut rows, vec![7; dice.roll(size as usize)]) {
+                rows.keep(key.clone(), text, now.after(LIFE), now);
+            }
             if n % 7 == 0 {
                 rows.remove(&rows.key(name(dice.roll(50_000) as u64)));
             }
@@ -160,4 +173,34 @@ fn small() {
 fn names() {
     bound(|key| format!("{key}{}", "/a".repeat(key as usize % 3_000)));
     bound(|key| (key as u8, vec![format!("{key}"); 3], Some(vec![key; 9])));
+}
+
+/// texts that are still on their way count until they are out, whoever has forgotten them
+#[test]
+fn away() {
+    const MOST: usize = 1 << 20;
+    const SIZE: usize = 10_000;
+    let mut rows = cache::Rows::new(MOST);
+    let now = dope_test::Clock::tick(0);
+    let span = alloc::Span::begin();
+    let mut out = Vec::with_capacity(1_000);
+    for key in 0..1_000 {
+        if let Some(text) = shelve(&mut rows, vec![7; SIZE]) {
+            rows.keep(rows.key(key), text.clone(), now.after(LIFE), now);
+            out.push(text);
+        }
+    }
+    let used = span.finish();
+    let live = used.bytes - used.released;
+    assert!(live <= MOST + 8_000, "{live} bytes for {MOST}");
+    assert!(out.len() > 90, "{} texts", out.len());
+    // the first of them are at hand all the same, for to drop them would have freed nothing
+    assert!(rows.find(&rows.key(0), now).is_some());
+    rows.clear();
+    assert!(shelve(&mut rows, vec![7; SIZE]).is_none(), "they are gone");
+    out.clear();
+    assert!(
+        shelve(&mut rows, vec![7; SIZE]).is_some(),
+        "there is room again"
+    );
 }

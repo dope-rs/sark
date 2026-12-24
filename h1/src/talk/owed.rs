@@ -7,10 +7,12 @@ use std::ops;
 /// what is still to do when the page of a message is done
 pub enum Owed {
     /// a text goes out, and behind it a file of so many bytes
-    Sends(bytes::Rest<reply::Load>, crate::After, Option<u64>),
+    Sends(bytes::Rest<reply::Owed>, crate::After, Option<u64>),
     File(crate::After, u64),
     /// its body goes back out of the window
     Echoes(crate::After),
+    /// nothing of its answer is out, for there was no place for it: another goes out in its stead
+    Busy(crate::After),
     /// a body that nobody reads, at most so many bytes of it
     Skips(crate::Body, usize),
     Close,
@@ -18,8 +20,9 @@ pub enum Owed {
 
 impl Owed {
     /// as far as it goes: what it waits for, or else the file that is left to send
-    pub(crate) fn turn<'w, O: io::Out<'w, reply::Load>>(
+    pub(crate) fn turn<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
+        ink: &mut reply::Ink,
         wire: &mut io::Io<'w, '_, O>,
         is_dry: bool,
     ) -> ops::ControlFlow<io::Step, Option<talk::Flow>> {
@@ -43,6 +46,18 @@ impl Owed {
                         }
                     }
                     after.next(None)
+                }
+                Self::Busy(after) => {
+                    use sark::{
+                        Refusal, Response as _,
+                        reply::{Out, Sent},
+                    };
+                    let pen = after.pen(ink, &wire.seen);
+                    let sent = Refusal::Busy.send(Out::new(pen, wire.out.space()));
+                    if matches!(sent, Sent::Busy) {
+                        return ops::ControlFlow::Break(io::Step::Close);
+                    }
+                    after.follow(sent)
                 }
                 Self::Skips(body, spare) => match body.read(wire.input.bytes()) {
                     Ok((_, 0)) if !is_dry => {

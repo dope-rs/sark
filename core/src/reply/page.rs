@@ -1,6 +1,6 @@
 use crate::{
     files, head, press,
-    reply::{self, Plan as _},
+    reply::{self, Plan as _, apart},
 };
 use o3::data::bytes::write::{self, Phrase as _};
 
@@ -20,6 +20,7 @@ pub(crate) struct Page<'a, C: reply::Carrier, H, T> {
 impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> {
     #[inline(always)]
     pub(super) fn write<B: reply::Body<M>, M>(mut self, body: B) -> reply::Sent {
+        use crate::reply::Few;
         let (offer, plan) = (self.pen.offer, &self.pen.carrier);
         let is_plain = offer.is_plain(B::MOST) && !plan.is_open() && plan.is_plain();
         let is_quiet = offer.is_silent && const { !C::WIRE.can_cut() };
@@ -30,8 +31,9 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
         self.pen.carrier = self.pen.carrier.plain();
         if const { H::NONE && (T::NONE || T::LINE.is_some()) }
             && self.status == crate::Status::OK
-            && let lead = sized::<C::Plan, B, M>(lead, &body)
-            && let Some(both) = self.pen.carrier.usual(lead, T::LINE)
+            && let lead = sized::<C::Plan, T, B, M>(lead, &body)
+            && let mut few = Few::BLANK
+            && let Some(both) = self.pen.carrier.usual(lead, T::LINE, &mut few)
         {
             return self.usual(lead, both, body);
         }
@@ -52,7 +54,7 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
             }
             let mut sheet = C::open(self.room, text.most());
             sheet.run(text);
-            return done(sheet, 0, whole.text.len());
+            return reply::Sent::done(sheet, (0, whole.text.len()), self.pen.seen);
         }
         self.write(whole.text)
     }
@@ -69,7 +71,7 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
             && let Some(most) = self.pen.carrier.echo(bytes)
         {
             let lead = offer.lead(self.status, &BYTES, size);
-            return self.ahead(lead, reply::Place::Far, most);
+            return self.ahead(lead, (reply::Place::Far, most), None);
         }
         self.write(bytes)
     }
@@ -88,7 +90,13 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
             return self.over();
         }
         let lead = reply::Lead::new(self.status, media, size);
-        self.ahead(lead, reply::Place::None, 0)
+        self.ahead(lead, (reply::Place::None, 0), None)
+    }
+
+    /// a head without the body of so many bytes that it tells of
+    #[inline(never)]
+    fn head(self, lead: reply::Lead, size: u64) -> reply::Sent {
+        self.ahead(lead, (reply::Place::None, size), None)
     }
 
     pub(super) fn open(self, media: &'static reply::Media) -> reply::Opened {
@@ -97,8 +105,8 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
         }
         let is_quiet = self.pen.offer.is_silent;
         let lead = reply::Lead::new(self.status, media, reply::Size::Open);
-        let sent = self.ahead(lead, reply::Place::Open, 0);
-        if is_quiet {
+        let sent = self.ahead(lead, (reply::Place::Open, 0), None);
+        if is_quiet || matches!(sent, reply::Sent::Busy) {
             reply::Opened::Ends(sent)
         } else {
             reply::Opened::Flows(sent)
@@ -146,9 +154,10 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
             reply::Place::None
         };
         let lead = reply::Lead::new(self.status, &reply::BLANK, reply::Size::None);
-        let sent = self.ahead(lead, place, size);
+        let sent = self.ahead(lead, (place, size), None);
         if is_far {
-            sent.then(Some(reply::Then::File(rest)))
+            use crate::reply::Then;
+            sent.then(Then::File(rest))
         } else {
             sent
         }
@@ -157,12 +166,12 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
     fn bring(self, lead: reply::Lead, load: reply::Load) -> reply::Sent {
         let size = load.as_ref().len() as u64;
         if size == 0 || self.pen.offer.is_silent {
-            return self.ahead(lead, reply::Place::None, size);
+            return self.head(lead, size);
         }
         if size <= NEAR {
             return lay((self, lead, load.as_ref()));
         }
-        self.ahead(lead, reply::Place::Far, size).and(load)
+        self.ahead(lead, (reply::Place::Far, size), Some(load))
     }
 
     #[inline(never)]
@@ -185,7 +194,7 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
             let mut sheet = reply::Sheet::default();
             self.pen.carrier.trail(&mut sheet, &self.trailers);
             let head = sheet.size();
-            return done(sheet, head, 0);
+            return reply::Sent::done(sheet, (head, 0), self.pen.seen);
         }
         if self.status.is_error() {
             reply::Sent::lost(None)
@@ -194,14 +203,19 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
         }
     }
 
-    /// the head alone, its body goes out by itself or there is none
+    /// the head alone: `load` follows it by itself, its wire sends the body, or there is none
     #[inline(always)]
-    fn ahead(self, lead: reply::Lead, place: reply::Place, size: u64) -> reply::Sent {
+    fn ahead(
+        self,
+        lead: reply::Lead,
+        (place, size): (reply::Place, u64),
+        load: Option<reply::Load>,
+    ) -> reply::Sent {
         let is_quiet = self.pen.offer.is_silent;
-        let plan = self.pen.carrier;
-        let front = plan.front(lead);
-        let gap = plan.gap(place);
-        let start = front.size();
+        let (plan, seen) = (self.pen.carrier, self.pen.seen);
+        let front = front::<C::Plan, H>(&plan, lead);
+        let gap = plan.gap(place, size);
+        let blank = gap.size();
         let most = if const { H::NONE && T::NONE } {
             front.most() + gap.most()
         } else {
@@ -209,6 +223,7 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
         };
         let mut sheet = C::open(self.room, most);
         sheet.run(front);
+        let start = sheet.size();
         let mut lines = reply::Lines::new(C::WIRE, &mut sheet);
         self.headers.write(&mut lines);
         let is_alone = place == reply::Place::None;
@@ -216,8 +231,10 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
             self.trailers.write(&mut lines);
         }
         sheet.run(gap);
+        let front = plan.frame(&mut sheet, (place, size), start);
         let seal = reply::Seal {
-            front: start,
+            front,
+            gap: blank,
             at: sheet.size(),
             size: size as usize,
             place: match place {
@@ -228,11 +245,17 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
         };
         plan.seal(&mut sheet, lead, seal);
         let head = sheet.size();
-        let sent = done(fit::<C::Plan>(sheet, head), head, 0);
-        if const { !T::NONE } && place == reply::Place::Far {
-            return sent.then(tail(&plan, &self.trailers));
+        let sheet = sheet.fit(<C::Plan as reply::Plan>::LONG);
+        let lines = if const { !T::NONE } && place == reply::Place::Far {
+            use crate::reply::apart::tail;
+            tail(&plan, &self.trailers)
+        } else {
+            None
+        };
+        if load.is_none() && lines.is_none() {
+            return reply::Sent::done(sheet, (head, 0), seen);
         }
-        sent
+        reply::Sent::both(sheet, (load, lines), seen)
     }
 
     /// behind a front that was spelled when the program was compiled
@@ -258,22 +281,25 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
             sheet.is_own() || size > most || const { !T::NONE } && sheet.spare() < ENDS
         });
         if is_apart {
+            let gap = plan.gap(reply::Place::Near, lead.size.guess()).size();
             let seal = reply::Seal {
-                front: at - plan.gap(reply::Place::Near).size(),
+                front: at - gap,
+                gap,
                 at,
                 size,
                 place: reply::Place::Near,
                 is_last: const { T::NONE },
             };
-            return apart((self.pen.carrier, lead, seal), sheet, &self.trailers);
+            let seen = self.pen.seen;
+            return apart::apart((self.pen.carrier, lead, seal), sheet, &self.trailers, seen);
         }
         let at = plan.close(&mut sheet, lead, at);
         if self.pen.offer.is_silent {
             sheet.cut(at);
-            return done(sheet, 0, 0);
+            return reply::Sent::done(sheet, (0, 0), self.pen.seen);
         }
         sheet.run(end);
-        done(sheet, 0, size)
+        reply::Sent::done(sheet, (0, size), self.pen.seen)
     }
 }
 
@@ -319,17 +345,36 @@ fn asked<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body
     sent
 }
 
-/// what is known of a body before it is written, for a wire that says it and an answer that has not said it itself
+/// what is known of a body before it is written, unless its answer has said it itself; HTTP/2 says none before trailers
 #[inline(always)]
-fn sized<P: reply::Plan, B: reply::Body<M>, M>(mut lead: reply::Lead, body: &B) -> reply::Lead {
+fn sized<P: reply::Plan, T: reply::Headers, B: reply::Body<M>, M>(
+    mut lead: reply::Lead,
+    body: &B,
+) -> reply::Lead {
+    if const {
+        use crate::reply::Wire;
+        matches!(P::WIRE, Wire::Two) && !T::NONE
+    } {
+        lead.size = reply::Size::None;
+    }
     if const { P::EXACT } && matches!(lead.size, reply::Size::Later(_)) {
-        use crate::reply::Places;
         lead.size = match body.size() {
             Some(size) => reply::Size::Known(size as u64),
-            None => reply::Size::Later(Places::of(body.guess())),
+            None => reply::Size::Later(body.guess() as u64),
         };
     }
     lead
+}
+
+/// the front of a head, and what its wire says before it; the lines of a page are taken for some 64 bytes
+#[inline(always)]
+fn front<P: reply::Plan, H: reply::Headers>(
+    plan: &P,
+    lead: reply::Lead,
+) -> impl write::Phrase + use<P, H> {
+    let front = plan.front(lead);
+    let lines = if const { H::NONE } { 0 } else { 64 };
+    (plan.begin(front.size() + lines), front)
 }
 
 /// a head of any kind, and the body behind it
@@ -337,17 +382,25 @@ fn lay<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body<M
     (page, lead, body): (Page<'_, C, H, T>, reply::Lead, B),
 ) -> reply::Sent {
     let (plan, is_quiet) = (&page.pen.carrier, page.pen.offer.is_silent);
-    let lead = sized::<C::Plan, B, M>(lead, &body);
+    let lead = sized::<C::Plan, T, B, M>(lead, &body);
+    if const { T::NONE }
+        && is_quiet
+        && let reply::Size::Known(size) = lead.size
+    {
+        return page.head(lead, size);
+    }
     let place = if is_quiet {
         reply::Place::None
     } else {
         reply::Place::Near
     };
-    let front = plan.front(lead);
-    let gap = plan.gap(place);
+    let front = front::<C::Plan, H>(plan, lead);
+    let guess = lead.size.near(&body);
+    let gap = plan.gap(place, guess);
     let blank = gap.size();
     let mut seal = reply::Seal {
-        front: front.size(),
+        front: 0,
+        gap: blank,
         at: blank,
         size: 0,
         place,
@@ -359,15 +412,24 @@ fn lay<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body<M
         usize::MAX
     };
     let mut sheet = C::open(page.room, most);
-    let laid = if const { H::NONE } {
+    let laid = if const { H::NONE && !<C::Plan as reply::Plan>::FRAMES } {
+        seal.front = front.size();
         seal.at += seal.front;
         body.write(&mut sheet, (front, gap))
     } else {
         sheet.run(front);
+        seal.front = sheet.size();
         let mut lines = reply::Lines::new(C::WIRE, &mut sheet);
         page.headers.write(&mut lines);
-        seal.at += sheet.size();
-        body.write(&mut sheet, gap)
+        if const { <C::Plan as reply::Plan>::FRAMES } {
+            sheet.run(gap);
+            seal.front = plan.frame(&mut sheet, (place, guess), seal.front);
+            seal.at = sheet.size();
+            body.write(&mut sheet, "")
+        } else {
+            seal.at += sheet.size();
+            body.write(&mut sheet, gap)
+        }
     };
     if let Err(error) = laid {
         return fail(error, page.pen);
@@ -378,14 +440,15 @@ fn lay<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body<M
         plan.seal(&mut sheet, lead, seal);
         let head = sheet.size() - seal.size;
         sheet.cut(head);
-        return done(sheet, head, 0);
+        return reply::Sent::done(sheet, (head, 0), page.pen.seen);
     }
     let long = <C::Plan as reply::Plan>::LONG;
     let is_apart = plan
         .most()
         .is_some_and(|most| sheet.is_own() || seal.size > most || seal.at - blank > long);
     if is_quiet || is_apart {
-        return apart((page.pen.carrier, lead, seal), sheet, &page.trailers);
+        let seen = page.pen.seen;
+        return apart::apart((page.pen.carrier, lead, seal), sheet, &page.trailers, seen);
     }
     plan.seal(&mut sheet, lead, seal);
     let head = seal.at + sheet.size() - end;
@@ -395,10 +458,11 @@ fn lay<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body<M
         let is_long = sheet.is_own() || sheet.size() - size > long;
         if is_long && plan.most().is_some() {
             sheet.cut(size);
-            return apart((page.pen.carrier, lead, seal), sheet, &page.trailers);
+            let seen = page.pen.seen;
+            return apart::apart((page.pen.carrier, lead, seal), sheet, &page.trailers, seen);
         }
     }
-    done(sheet, head, seal.size)
+    reply::Sent::done(sheet, (head, seal.size), page.pen.seen)
 }
 
 #[cold]
@@ -406,93 +470,4 @@ fn lay<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body<M
 fn fail<P: reply::Plan>(error: crate::Error, pen: reply::Pen<'_, P>) -> reply::Sent {
     use crate::reply::{Out, Response as _};
     error.send(Out::new(pen, reply::Sheet::default()))
-}
-
-#[inline(always)]
-fn fit<P: reply::Plan>(sheet: reply::Sheet<'_>, head: usize) -> reply::Sheet<'_> {
-    if head > P::LONG {
-        Vec::from(sheet).into()
-    } else {
-        sheet
-    }
-}
-
-/// a body that does not fit behind its head goes out by itself, and what stands behind it after that
-#[inline(never)]
-fn apart<P: reply::Plan, T: reply::Headers>(
-    (plan, lead, seal): (P, reply::Lead, reply::Seal),
-    mut sheet: reply::Sheet<'_>,
-    trailers: &T,
-) -> reply::Sent {
-    let at = seal.at - plan.gap(seal.place).size();
-    let has_body = seal.place != reply::Place::None;
-    let is_own = sheet.is_own() || at > P::LONG;
-    let mut body = Vec::new();
-    if has_body && is_own {
-        body = sheet.into();
-        sheet = body[..at].to_vec().into();
-    } else if has_body {
-        body = sheet.text()[seal.at..].to_vec();
-    }
-    sheet.cut(at);
-    sheet = fit::<P>(sheet, at);
-    let place = if has_body {
-        reply::Place::Far
-    } else {
-        reply::Place::None
-    };
-    let gap = plan.gap(place);
-    let far = reply::Seal {
-        at: at + gap.size(),
-        place,
-        ..seal
-    };
-    sheet.run(gap);
-    plan.seal(&mut sheet, lead, far);
-    let head = sheet.size();
-    if !has_body {
-        return done(sheet, head, 0);
-    }
-    let sent = if is_own {
-        body.splice(..seal.at, Vec::from(sheet));
-        kept(body.into(), head)
-    } else {
-        done(sheet, head, 0).and(body.into())
-    };
-    if const { T::NONE } {
-        sent
-    } else {
-        sent.then(tail(&plan, trailers))
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn tail(plan: &impl reply::Plan, trailers: &impl reply::Headers) -> Option<reply::Then> {
-    let mut sheet = reply::Sheet::default();
-    plan.after(&mut sheet, trailers);
-    (sheet.size() != 0).then(|| reply::Then::Lines(sheet.into()))
-}
-
-#[inline(always)]
-fn done(sheet: reply::Sheet<'_>, head: usize, size: usize) -> reply::Sent {
-    match sheet.finish() {
-        None => reply::Sent::Near(size),
-        Some(text) => kept(text, head),
-    }
-}
-
-#[cold]
-fn kept(text: reply::Load, head: usize) -> reply::Sent {
-    use crate::reply::More;
-    let text = match text {
-        reply::Load::Own(text) if head == 0 => return reply::Sent::Text(text),
-        text => text,
-    };
-    let more = More {
-        text: Some(text),
-        head,
-        ..More::default()
-    };
-    reply::Sent::More(more.into())
 }

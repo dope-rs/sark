@@ -134,40 +134,9 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
         site.stop(space, refusal)
     }
 
-    /// takes what has come of a body: is it whole
-    #[inline(always)]
-    fn gather(
-        input: &mut io::Input<'_>,
-        kept: &mut head::Kept,
-        left: &mut crate::Body,
-        is_dry: bool,
-    ) -> Result<bool, sark::Refusal> {
-        let mut used = 0;
-        let said = loop {
-            if !left.has_body() {
-                break Ok(true);
-            }
-            match left.read(&input.bytes()[used..]) {
-                Ok((_, 0)) if is_dry => break Err(sark::Refusal::Slow),
-                Ok((_, 0)) => break Ok(false),
-                Ok((part, count)) => {
-                    if !part.is_empty()
-                        && let Err(refusal) = kept.push(part)
-                    {
-                        break Err(refusal);
-                    }
-                    used += count;
-                }
-                Err(refusal) => break Err(refusal),
-            }
-        };
-        input.take(used);
-        said
-    }
-
     /// what an answer still owes goes out, and into its seat only if it has to wait
     #[inline(never)]
-    fn settle<'w, O: io::Out<'w, reply::Load>>(
+    fn settle<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         (host, mut own): Mine<'_, 'd, A>,
         mut owed: talk::Owed,
@@ -175,7 +144,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
         wire: &mut io::Io<'w, 'd, O>,
     ) -> io::Pause {
         let is_dry = is_late || wire.seen.ended;
-        match owed.turn(wire, is_dry) {
+        match owed.turn(&mut host.ink, wire, is_dry) {
             ops::ControlFlow::Continue(None) => io::Step::Rest.into(),
             ops::ControlFlow::Continue(Some(flow)) => {
                 let (state, _) = own.lend().keep();
@@ -193,7 +162,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
 
     /// a message goes on where it stood
     #[inline(never)]
-    fn resume<'w, O: io::Out<'w, reply::Load>>(
+    fn resume<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         (host, mut own): Mine<'_, 'd, A>,
         is_late: bool,
@@ -205,7 +174,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
             let (state, work) = own.lend().keep();
             let (refusal, after) = match state {
                 None => return io::Step::Rest.into(),
-                Some(crate::State::Owes(owed)) => match owed.turn(wire, is_dry) {
+                Some(crate::State::Owes(owed)) => match owed.turn(&mut host.ink, wire, is_dry) {
                     ops::ControlFlow::Break(step) => return step.into(),
                     ops::ControlFlow::Continue(flow) => {
                         *state = flow.map(|flow| crate::State::Flows(flow.into()));
@@ -214,52 +183,53 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
                 },
                 Some(crate::State::Left(left)) => {
                     let sark::Host { app, ink, .. } = &mut *host;
-                    let pen = After::LAST.pen(ink);
+                    let pen = After::LAST.pen(ink, &wire.seen);
                     return match left.turn::<A>((app, work), wire.seen, pen) {
                         Some(due) => io::Step::Wait.by(due),
                         None => io::Step::Close.into(),
                     };
                 }
-                Some(crate::State::Comes(after, kept, held, _)) => {
-                    if wire.out.space().spare() < ROOM {
+                Some(crate::State::Comes(after, kept, ..)) => {
+                    use dope_manifold::io::Joined;
+                    if wire.input.is_empty() && !is_dry {
+                        after.tell(&wire.seen);
+                        return io::Step::Read.into();
+                    }
+                    if wire.out.space().spare() < ROOM && wire.out.widen(&wire.seen).is_err() {
                         return wire.out.tide().full().into();
                     }
-                    let near = if held.is_some() && kept.body().is_empty() {
-                        after.left.whole(wire.input.bytes())
-                    } else {
-                        None
-                    };
-                    let came = if let Some((near, behind)) = near {
-                        after.left = crate::Body::None;
-                        Ok((Some(near), wire.input.bytes().len() - behind.len()))
-                    } else {
-                        use std::rc::Rc;
-                        let kept = Rc::make_mut(kept);
-                        match Self::gather(&mut wire.input, kept, &mut after.left, is_dry) {
-                            Ok(false) => return io::Step::Read.into(),
-                            Ok(true) => Ok((None, 0)),
-                            Err(refusal) => Err(refusal),
-                        }
-                    };
-                    match came {
-                        Err(refusal) => (refusal, After::LAST),
-                        Ok((near, used)) => {
-                            use crate::talk::whole::call;
-                            let mine = (&mut *host, own.lend());
-                            let mut site =
-                                crate::Site::<A, T>::new(mine, &self.peer, &wire.seen, is_late);
-                            let went = call(&mut site, &mut wire.out.space(), near);
-                            wire.input.take(used);
-                            if went == crate::Went::Waits {
-                                self.is_due = !site.due.is_none();
-                                return io::Step::Wait.by(site.due);
+                    let mut came = Joined::default();
+                    let most = kept.spare() as u64;
+                    let joined = after.left.join(&mut wire.input, &mut came, most);
+                    let all = wire.input.take(came.end()).unwrap_or_default();
+                    let near = (&all[..came.len()], &wire.input);
+                    if let Err(refusal) = joined {
+                        (refusal, After::LAST)
+                    } else if after.left.has_body() {
+                        use crate::talk::whole::add;
+                        match add(kept, near, &wire.seen).err() {
+                            Some(refusal) => (refusal, After::LAST),
+                            None if is_dry => (sark::Refusal::Slow, After::LAST),
+                            None => {
+                                after.tell(&wire.seen);
+                                return io::Step::Read.into();
                             }
-                            if site.owed.is_none() {
-                                return io::Step::Rest.into();
-                            }
-                            site.keep();
-                            continue;
                         }
+                    } else {
+                        use crate::talk::whole::call;
+                        let mine = (&mut *host, own.lend());
+                        let mut site =
+                            crate::Site::<A, T>::new(mine, &self.peer, &wire.seen, is_late);
+                        let went = call(&mut site, &mut wire.out.space(), near);
+                        if went == crate::Went::Waits {
+                            self.is_due = !site.due.is_none();
+                            return io::Step::Wait.by(site.due);
+                        }
+                        if site.owed.is_none() {
+                            return io::Step::Rest.into();
+                        }
+                        site.keep();
+                        continue;
                     }
                 }
                 Some(crate::State::Runs(after, _)) => {
@@ -306,7 +276,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
     type Host = sark::Host<A::Host>;
     type Hold = ();
     type Work = talk::Own<'d, A>;
-    type Load = reply::Load;
+    type Load = reply::Owed;
     type Error = convert::Infallible;
 
     const RX: usize = WINDOW;
@@ -325,7 +295,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
         }
     }
 
-    fn turn<'w, O: io::Out<'w, reply::Load>>(
+    fn turn<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         io::Turn {
             host,
@@ -340,8 +310,10 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
         if let keep::Work::Kept((state, work)) = &mut own
             && let Some(crate::State::Pipe(..)) = state
         {
-            if let Some(pause) = pipe::turn::<A, O>(state, host, work, wire) {
-                return Ok(pause);
+            while let Some(pause) = pipe::turn::<A, O>(state, host, work, wire) {
+                if pause.step != io::Step::Room || wire.out.widen(&wire.seen).is_err() {
+                    return Ok(pause);
+                }
             }
             self.is_pipe = false;
         }
@@ -352,12 +324,11 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
             {
                 use sark::{Seat, reply::Out};
                 let sark::Host { app, ink, .. } = &mut *host;
-                let mut pen = after.pen(ink);
+                let mut pen = after.pen(ink, &wire.seen);
                 pen.terms = kept.as_ref().and_then(|kept| kept.terms());
                 let seat = Seat {
                     work,
-                    now: wire.seen.now,
-                    wake: wire.seen.wake(),
+                    seen: &wire.seen,
                 };
                 match A::poll(app, seat, Out::new(pen, wire.out.space())) {
                     ops::ControlFlow::Break(due) => {
@@ -389,7 +360,10 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
         }
         let mut space = wire.out.space();
         if space.spare() < ROOM {
-            return Ok(wire.out.tide().full().into());
+            if wire.out.widen(&wire.seen).is_err() {
+                return Ok(wire.out.tide().full().into());
+            }
+            space = wire.out.space();
         }
         let mut site = crate::Site::<A, T>::new((host, own), &self.peer, &wire.seen, is_late);
         let size = wire.input.bytes().len();

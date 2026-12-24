@@ -1,5 +1,4 @@
 use crate::talk;
-use dope::queue;
 use dope_manifold::io;
 use sark::reply;
 use std::{ops, rc};
@@ -15,6 +14,8 @@ pub struct Flow {
     came: io::Joined,
     link: rc::Rc<sark::Link>,
     wire: Wire,
+    /// how long the line in front of its last piece was, and the next one's probably
+    lead: usize,
     room: u64,
     is_asked: bool,
     pub(crate) is_slow: bool,
@@ -39,6 +40,7 @@ impl Flow {
             room: link.most as u64,
             link,
             wire: Wire::Shut,
+            lead: usize::MAX,
             is_asked,
             is_slow: false,
         }
@@ -63,11 +65,14 @@ impl Flow {
     ) -> ops::ControlFlow<sark::Pause, Next>
     where
         A: sark::App<'d>,
-        O: io::Out<'w, reply::Load>,
+        O: io::Out<'w, reply::Owed>,
     {
         loop {
             use dope_manifold::io::Step;
-            if self.is_shut() && wire.out.space().spare() < OPENING {
+            if self.is_shut()
+                && wire.out.space().spare() < OPENING
+                && wire.out.widen(&wire.seen).is_err()
+            {
                 return ops::ControlFlow::Break(wire.out.tide().full().into());
             }
             let fault = self.join(&mut wire.input, wire.seen.ended).err();
@@ -77,9 +82,9 @@ impl Flow {
                 return ops::ControlFlow::Continue(self.fail(refusal));
             }
             let step = if self.wire == Wire::Chunks {
-                self.run::<A, O, 6, 2>(host, work, wire)
+                self.run::<A, O, 2>(host, work, wire)
             } else {
-                self.run::<A, O, 0, 0>(host, work, wire)
+                self.run::<A, O, 0>(host, work, wire)
             };
             let Some(step) = step else {
                 return ops::ControlFlow::Continue(Ok(Some(talk::Owed::Close)));
@@ -93,7 +98,7 @@ impl Flow {
                 ops::ControlFlow::Break(pause) => pause,
             };
             if let Some(opening) = self.link.take() {
-                if let Some(owed) = self.open(host, opening, wire.out.space()) {
+                if let Some(owed) = self.open(host, opening, wire) {
                     return ops::ControlFlow::Continue(Ok(Some(owed)));
                 }
                 continue;
@@ -104,11 +109,14 @@ impl Flow {
                     return ops::ControlFlow::Continue(self.fail(refusal));
                 }
                 self.came.close(&mut wire.input);
+                self.after.tell(&wire.seen);
                 if self.is_asked {
                     self.is_asked = wire.out.space().put(talk::CONTINUE).is_err();
                 }
             }
-            return ops::ControlFlow::Break(pause);
+            if pause.step != Step::Room || wire.out.widen(&wire.seen).is_err() {
+                return ops::ControlFlow::Break(pause);
+            }
         }
     }
 
@@ -122,24 +130,14 @@ impl Flow {
 
     /// joins all that has come of the body, as far as it is right
     fn join(&mut self, input: &mut io::Input<'_>, is_gone: bool) -> Result<(), sark::Refusal> {
-        while self.after.left.has_body() {
-            let mut left = self.after.left;
-            let (part, size) = left.read(&input.bytes()[self.came.end()..])?;
-            let count = part.len();
-            if (self.came.len() + count) as u64 > self.room {
-                return Err(sark::Refusal::Large);
-            }
-            if size == 0 {
-                break;
-            }
-            self.came.join(input, size - count..size, size);
-            self.after.left = left;
-            self.is_asked &= self.came.is_empty() && left.has_body();
-        }
-        if is_gone && self.came.is_empty() && self.after.left.has_body() {
+        let left = &mut self.after.left;
+        let joined = left.join(input, &mut self.came, self.room);
+        let is_bare = self.came.is_empty() && left.has_body();
+        self.is_asked &= is_bare;
+        if joined.is_ok() && is_gone && is_bare {
             return Err(sark::Refusal::Bad);
         }
-        Ok(())
+        joined
     }
 
     /// what the head asks with all that its page has not read
@@ -149,7 +147,7 @@ impl Flow {
         after
     }
 
-    fn run<'w, 'd, A, O, const HEAD: usize, const TAIL: usize>(
+    fn run<'w, 'd, A, O, const TAIL: usize>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         work: &mut A::Work,
@@ -157,18 +155,24 @@ impl Flow {
     ) -> Option<ops::ControlFlow<sark::Pause, reply::Sent>>
     where
         A: sark::App<'d>,
-        O: io::Out<'w, reply::Load>,
+        O: io::Out<'w, reply::Owed>,
     {
+        use crate::body::Size;
         use dope_manifold::io::{Frame, Seen};
         let most = match self.wire {
             Wire::Sized(left) => left.min(usize::MAX as u64) as usize,
             _ => usize::MAX,
         };
+        let head = if const { TAIL != 0 } {
+            Size::room(wire.out.space().spare())
+        } else {
+            0
+        };
         let sark::Host { app, ink, .. } = host;
         let mut after = self.owes();
         after.ends(self.is_shut() && self.is_asked);
         after.skip();
-        let mut pen = after.pen(ink);
+        let mut pen = after.pen(ink, &wire.seen);
         pen.carrier.link = Some(&self.link);
         let from = wire.input.at();
         let mut inner = io::Io {
@@ -178,31 +182,38 @@ impl Flow {
             },
             units: &mut *wire.units,
             input: wire.input.front(self.came.len())?,
-            out: Frame::<O, HEAD, TAIL>::new(&mut wire.out, most),
+            out: Frame::<O, 0, TAIL>::behind(&mut wire.out, most, (self.lead, head)),
         };
         let step = A::flow(app, work, &mut inner, pen);
         let read = (inner.input.at() - from) as usize;
-        if let Some((head, body, tail)) = inner.out.seal() {
+        let size = inner.out.size();
+        if size != 0 {
             if let Wire::Sized(left) = &mut self.wire {
-                *left -= body.len() as u64;
+                *left -= size as u64;
             }
-            head.copy_from_slice(&size(body.len())[..HEAD]);
-            tail.copy_from_slice(&b"\r\n"[..TAIL]);
+            let line = const { TAIL != 0 }.then(|| Size::of(size));
+            let line = line.as_ref().map_or(&b""[..], Size::as_ref);
+            self.lead = line.len();
+            inner.out.close(line, &b"\r\n"[..TAIL]).ok()?;
         }
         self.came.leave(&mut wire.input, read);
         self.room = self.room.saturating_sub(read as u64);
         Some(step)
     }
 
-    fn open<S>(
+    fn open<'w, 'd, S, O>(
         &mut self,
         host: &mut sark::Host<S>,
         opening: reply::Opening,
-        mut space: queue::Space<'_>,
-    ) -> Option<talk::Owed> {
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Option<talk::Owed>
+    where
+        O: io::Out<'w, reply::Owed>,
+    {
         use crate::Said;
         use sark::reply::{Opened, Out};
         use std::mem::take;
+        let mut space = wire.out.space();
         if take(&mut self.is_asked) && space.put(talk::CONTINUE).is_err() {
             return Some(talk::Owed::Close);
         }
@@ -213,7 +224,7 @@ impl Flow {
         };
         let is_quiet = self.after.said.contains(Said::SILENT);
         self.after.ends(is_quiet || self.wire == Wire::Raw);
-        let pen = self.after.pen(&mut host.ink);
+        let pen = self.after.pen(&mut host.ink, &wire.seen);
         match opening.send(Out::new(pen, space)) {
             Opened::Flows(sent) if sent.is_out() => None,
             Opened::Flows(_) | Opened::Ends(_) => Some(talk::Owed::Close),
@@ -235,13 +246,7 @@ impl Flow {
             Wire::Sized(0) if !sent.is_lost() => b"",
             _ => return Some(talk::Owed::Close),
         };
-        let last = reply::Load::Fixed(last).into();
+        let last = reply::Owed::from(last).into();
         Some(talk::Owed::Sends(last, self.after, None))
     }
-}
-
-fn size(count: usize) -> [u8; 6] {
-    use o3::proof::decimal::Printer;
-    let [[a, b], [c, d]] = (count as u16).to_be_bytes().map(Printer::<u8>::hex);
-    [a, b, c, d, b'\r', b'\n']
 }

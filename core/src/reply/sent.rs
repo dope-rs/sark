@@ -1,6 +1,5 @@
 use crate::{files, reply};
-use dope_manifold::log;
-use std::rc;
+use dope_manifold::{io, log};
 
 /// how much of an answer is out, and what the wire has still to send
 #[must_use]
@@ -8,22 +7,107 @@ pub enum Sent {
     /// all is out, with so many bytes of the body
     Near(usize),
     /// the head is out and this text follows
-    Text(rc::Rc<Vec<u8>>),
+    Text(reply::Own),
     More(Box<reply::More>),
+    /// there is no place for its text: nothing of it is out, and nothing is kept
+    Busy,
 }
 
 const _: () = assert!(size_of::<Sent>() == 16);
 
-impl From<Sent> for Box<reply::More> {
-    fn from(sent: Sent) -> Self {
-        match sent {
-            Sent::More(more) => more,
-            sent => Self::new(sent.into()),
+impl From<reply::More> for Sent {
+    fn from(mut more: reply::More) -> Self {
+        if more.is_bare() {
+            match more.text.take() {
+                None => return Self::Near(more.near),
+                Some(text) if more.near == 0 => return text.into(),
+                text => more.text = text,
+            }
+        }
+        Self::More(more.into())
+    }
+}
+
+impl From<reply::Owed> for Sent {
+    fn from(text: reply::Owed) -> Self {
+        match text.try_into() {
+            Ok(text) => Self::Text(text),
+            Err(text) => {
+                let more = reply::More {
+                    text: Some(text),
+                    ..reply::More::default()
+                };
+                Self::More(more.into())
+            }
         }
     }
 }
 
 impl Sent {
+    /// what lies in its window is out with so many bytes of a body, a text on the heap once it has its place
+    #[inline(always)]
+    pub(super) fn done(
+        sheet: reply::Sheet<'_>,
+        (head, size): (usize, usize),
+        seen: &io::Seen<'_, '_>,
+    ) -> Self {
+        match sheet.finish() {
+            None => Self::Near(size),
+            Some(text) => Self::hand(None, (Some(text), head), None, seen),
+        }
+    }
+
+    /// a head, and what follows it by itself; on the heap they are one text
+    pub(super) fn both(
+        mut sheet: reply::Sheet<'_>,
+        (load, lines): (Option<reply::Load>, Option<reply::Load>),
+        seen: &io::Seen<'_, '_>,
+    ) -> Self {
+        let load = match load {
+            Some(load) if !sheet.is_own() && lines.is_none() => {
+                let Ok(text) = load.owe(seen) else {
+                    return Self::Busy;
+                };
+                sheet.finish();
+                return text.into();
+            }
+            load => load,
+        };
+        if !sheet.is_own() {
+            return Self::hand(Some(sheet), (load, 0), lines, seen);
+        }
+        let head = sheet.size();
+        let text = match load {
+            Some(load) => [sheet.text(), load.as_ref()].concat(),
+            None => sheet.into(),
+        };
+        Self::hand(None, (Some(text.into()), head), lines, seen)
+    }
+
+    /// a text with so much of a head in front, and lines behind it: each has its place before `front` goes out
+    #[inline(never)]
+    pub(super) fn hand(
+        front: Option<reply::Sheet<'_>>,
+        (text, head): (Option<reply::Load>, usize),
+        lines: Option<reply::Load>,
+        seen: &io::Seen<'_, '_>,
+    ) -> Self {
+        let owe = |text: Option<reply::Load>| text.map(|text| text.owe(seen)).transpose();
+        let (Ok(text), Ok(lines)) = (owe(text), owe(lines)) else {
+            return Self::Busy;
+        };
+        if let Some(front) = front {
+            front.finish();
+        }
+        let more = reply::More {
+            text,
+            head,
+            then: lines.map(reply::Then::Lines),
+            ..reply::More::default()
+        };
+        more.into()
+    }
+
     pub fn lost(error: Option<crate::Error>) -> Self {
         let more = reply::More {
             is_lost: true,
@@ -33,25 +117,27 @@ impl Sent {
         Self::More(more.into())
     }
 
-    pub(super) fn and(self, load: reply::Load) -> Self {
-        match (self, load) {
-            (Self::Near(_), reply::Load::Own(text)) => Self::Text(text),
-            (sent, load) => {
-                let mut more = Box::<reply::More>::from(sent);
-                more.push(load);
-                Self::More(more)
-            }
+    /// what is left of it, unless nothing of it is out at all
+    fn more(self) -> Option<Box<reply::More>> {
+        match self {
+            Self::More(more) => Some(more),
+            Self::Busy => None,
+            sent => Some(Box::new(sent.into())),
         }
     }
 
-    pub(super) fn then(self, then: Option<reply::Then>) -> Self {
-        let mut more = Box::<reply::More>::from(self);
-        more.then = then;
+    pub(super) fn then(self, then: reply::Then) -> Self {
+        let Some(mut more) = self.more() else {
+            return Self::Busy;
+        };
+        more.then = Some(then);
         Self::More(more)
     }
 
     pub fn caused(self, error: crate::Error) -> Self {
-        let mut more = Box::<reply::More>::from(self);
+        let Some(mut more) = self.more() else {
+            return Self::Busy;
+        };
         more.error = Some(error);
         Self::More(more)
     }
@@ -60,8 +146,13 @@ impl Sent {
         matches!(self, Self::Near(_))
     }
 
+    /// what has begun can not be brought to its end
     pub fn is_lost(&self) -> bool {
-        matches!(self, Self::More(more) if more.is_lost)
+        match self {
+            Self::More(more) => more.is_lost,
+            Self::Busy => true,
+            Self::Near(_) | Self::Text(_) => false,
+        }
     }
 
     /// does a file follow, or an answer that waits for one

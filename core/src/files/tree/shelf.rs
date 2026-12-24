@@ -1,6 +1,9 @@
-use crate::files::{
-    self,
-    tree::{self, names},
+use crate::{
+    files::{
+        self,
+        tree::{self, names},
+    },
+    reply,
 };
 use dope::{file, timer};
 use dope_sys::file::watch;
@@ -21,10 +24,14 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    pub fn open(root: &path::Path) -> io::Result<Self> {
+    /// so many bytes of files are at hand, if there is memory for them
+    pub const ROOM: usize = 32 << 20;
+
+    /// with `room` bytes for its files
+    pub fn open(root: &path::Path, room: usize) -> io::Result<Self> {
         Ok(Self {
             root: tree::root::Root::open(root)?,
-            names: names::Names::default(),
+            names: names::Names::new(room),
             seen: None,
             is_late: false,
             path: Vec::new(),
@@ -55,7 +62,7 @@ impl Shelf {
     fn hear(&mut self, now: timer::Tick) {
         use std::mem::MaybeUninit;
         if !self.names.gone.is_empty() {
-            self.names.part();
+            self.names.part(64);
         }
         if self.root.is_new(now) {
             self.names.clear();
@@ -131,12 +138,17 @@ impl Shelf {
         if !matches!(told, Err(watch::Error::Full(_))) {
             return told;
         }
-        self.names.part();
+        self.names.part(64);
         self.names.watch()?.dir(folder.as_fd())
     }
 
+    /// room for a text of so many bytes; `None`: what is on its way to somebody leaves none
+    pub fn room(&mut self, size: usize) -> Option<reply::Made> {
+        self.names.room(size)
+    }
+
     pub fn keep(&mut self, due: &files::Due, asset: &rc::Rc<files::Asset>) {
-        if due.is_on() {
+        if due.is_on() && !asset.is_short() {
             let kept = names::Kept::File(asset.clone());
             self.names.fill(&due.name, kept);
         }

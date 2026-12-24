@@ -9,11 +9,12 @@ fn value(field: &field::Field<'_>) -> proc_macro2::TokenStream {
     }
 }
 
-fn least(
+/// how long these are: the constant that none is under, what a value is not under, and about so much
+fn sums(
     root: &proc_macro2::TokenStream,
     fields: &[field::Field<'_>],
-) -> [proc_macro2::TokenStream; 2] {
-    let mut sums = [quote::quote!(1), quote::quote!(1)];
+) -> [proc_macro2::TokenStream; 3] {
+    let mut sums = [quote::quote!(1), quote::quote!(1), quote::quote!(1)];
     for field in fields.iter().filter(|field| !field.is_omit()) {
         let (value, ty) = (value(field), field.ty);
         let more = if field.is_flat() {
@@ -22,9 +23,10 @@ fn least(
             let name = text::quoted(&field.name).len() + 2;
             quote::quote!(+ #name)
         };
-        let [least, size] = &mut sums;
-        least.extend(quote::quote!(+ <#ty as #root::Encode<_>>::LEAST #more));
-        size.extend(quote::quote!(+ #root::Encode::least(#value) #more));
+        let [constant, least, guess] = &mut sums;
+        constant.extend(quote::quote!(+ <#ty as #root::Encode<_>>::LEAST #more));
+        least.extend(quote::quote!(+ #root::Encode::least(#value) #more));
+        guess.extend(quote::quote!(+ #root::Encode::guess(#value) #more));
     }
     sums
 }
@@ -116,17 +118,22 @@ fn methods(
     used: &proc_macro2::TokenStream,
     open: proc_macro2::TokenStream,
     close: proc_macro2::TokenStream,
-    [least, size]: [proc_macro2::TokenStream; 2],
+    [constant, least, guess]: [proc_macro2::TokenStream; 3],
     code: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     quote::quote! {
         const OPEN: &'static str = #open;
         const CLOSE: &'static str = #close;
-        const LEAST: usize = #least;
+        const LEAST: usize = #constant;
 
         #[inline(always)]
         fn least(&self) -> usize {
-            #size
+            #least
+        }
+
+        #[inline(always)]
+        fn guess(&self) -> usize {
+            #guess
         }
 
         #[inline(always)]
@@ -170,6 +177,7 @@ pub(in crate::json) fn write(
                 [
                     quote::quote!(#kind::LEAST),
                     quote::quote!(#root::Encode::least(&self.0)),
+                    quote::quote!(#root::Encode::guess(&self.0)),
                 ],
                 quote::quote!(#root::Encode::field(&self.0, __out, __head)),
             )
@@ -184,7 +192,7 @@ pub(in crate::json) fn write(
                 &used,
                 quote::quote!(#open),
                 quote::quote!("}"),
-                least(root, &fields),
+                sums(root, &fields),
                 record(root, target, &args, &used, &fields, &mut extra),
             )
         }
@@ -225,6 +233,11 @@ pub(in crate::json) fn write(
             #[inline(always)]
             fn least(&self) -> usize {
                 #root::Encode::least(self)
+            }
+
+            #[inline(always)]
+            fn guess(&self) -> usize {
+                #root::Encode::guess(self)
             }
         }
         impl #head #root::Response for #target #tail {

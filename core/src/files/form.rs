@@ -8,10 +8,10 @@ pub struct Form {
     pub body: files::Body,
 }
 
-impl From<Vec<u8>> for Form {
-    fn from(text: Vec<u8>) -> Self {
+impl From<reply::Made> for Form {
+    fn from(text: reply::Made) -> Self {
         Self {
-            tag: files::Tag::text(&text),
+            tag: files::Tag::text(text.as_ref()),
             body: files::Body::Here(rc::Rc::new(text)),
         }
     }
@@ -20,7 +20,7 @@ impl From<Vec<u8>> for Form {
 impl Form {
     pub fn size(&self) -> u64 {
         match &self.body {
-            files::Body::Here(text) => text.len() as u64,
+            files::Body::Here(text) => text.as_ref().as_ref().len() as u64,
             files::Body::Far(far) => far.size,
         }
     }
@@ -33,16 +33,20 @@ impl Form {
         })
     }
 
-    pub(super) fn weight(&self) -> usize {
-        match &self.body {
-            files::Body::Here(text) => text.len(),
-            files::Body::Far(_) => 0,
-        }
+    /// is its text on its way to somebody
+    pub(super) fn is_out(&self) -> bool {
+        matches!(&self.body, files::Body::Here(text) if reply::Made::is_out(text))
+    }
+
+    /// is it sent from the disk only because the shelf had no room for it
+    pub(super) const fn is_short(&self) -> bool {
+        use crate::files::Facts;
+        matches!(&self.body, files::Body::Far(far) if far.size <= Facts::NEAR)
     }
 }
 
 pub(super) enum Open<'a> {
-    Here(&'a rc::Rc<Vec<u8>>),
+    Here(&'a rc::Rc<reply::Made>),
     Disk(rc::Rc<file::File>),
 }
 

@@ -134,7 +134,12 @@ fn media() {
         ("dir.js/a", "application/octet-stream"),
         ("a.", "application/octet-stream"),
     ] {
-        let asset = rc::Rc::new(files::Asset::new(name, 0, Vec::new().into(), [None, None]));
+        let asset = rc::Rc::new(files::Asset::new(
+            name,
+            0,
+            desk::Desk::form(b""),
+            [None, None],
+        ));
         let sent = desk::Desk::asset(&asset, &head::Head::NONE);
         let text = str::from_utf8(sent.as_ref()).expect("headers");
         assert!(
@@ -149,7 +154,7 @@ fn wants() {
     use sark::reply::Value;
     let mut sheet = reply::Sheet::default();
     let body: Vec<u8> = (0..1000).map(|i| i as u8).collect();
-    let form = files::Form::from(body.clone());
+    let form = desk::Desk::form(&body);
     form.tag.write(&mut sheet);
     let asset = rc::Rc::new(files::Asset::new("file.txt", CHANGED, form, [None, None]));
     let tag = String::from_utf8_lossy(sheet.text()).into_owned();
@@ -256,7 +261,7 @@ fn far() {
     use dope::file::{self, How};
     use dope_test::Dir;
     use sark::{
-        files::{Body, Facts, Far},
+        files::{Body, Facts, Far, Form},
         reply::{More, Then, Value},
     };
     use std::fs;
@@ -270,8 +275,8 @@ fn far() {
     let how = How::READ.beneath();
     let body = Body::Far(Far::new(root, c"a.js".into(), how, facts.size));
     let tag = facts.tag();
-    let form = files::Form { tag, body };
-    let packed = [None, Some(files::Form::from(b"br".to_vec()))];
+    let form = Form { tag, body };
+    let packed = [None, Some(desk::Desk::form(b"br"))];
     let asset = rc::Rc::new(files::Asset::new("a.js", facts.changed, form, packed));
     let ask = |lines: &str, verb, accept: &str| {
         let text = format!("{lines}\r\n");
@@ -333,7 +338,7 @@ fn far() {
 
 #[test]
 fn forms() {
-    let form = |text: &str| files::Form::from(text.as_bytes().to_vec());
+    let form = |text: &str| desk::Desk::form(text.as_bytes());
     let one = rc::Rc::new(files::Asset::new("a.css", 0, form("plain"), [None, None]));
     let packed = [Some(form("gzip")), Some(form("br"))];
     let all = rc::Rc::new(files::Asset::new("a.css", 0, form("plain"), packed));

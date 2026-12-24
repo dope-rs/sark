@@ -1,7 +1,7 @@
 use crate::reply;
 use o3::{
     data::bytes::write,
-    proof::{decimal, range},
+    proof::{decimal, range, width},
 };
 
 /// the blank places for a length that nobody knows yet, in front of the body
@@ -10,19 +10,23 @@ pub struct Places(range::Fitted<usize, range::Degree<{ Self::MOST }>>);
 
 impl Places {
     const MOST: usize = 15;
-    pub(in crate::reply) const NONE: Self = Self(range::Fitted::ZERO);
 
     /// as many as this length has figures
     #[inline(always)]
-    pub(in crate::reply) fn of(length: usize) -> Self {
-        Self(range::Degree::mask(match length {
-            0..1000 => 1 + usize::from(length > 9) + usize::from(length > 99),
-            1000..100_000 => 4 + usize::from(length > 9999),
-            _ => decimal::Printer::new(length).width().get(),
-        }))
+    pub fn of(length: u64) -> Self {
+        Self(range::Degree::mask(Self::letters(length)))
     }
 
-    pub(in crate::reply) const fn count(self) -> usize {
+    /// how many letters a number has: of a short one they stand in the row of a table that has the letters too
+    #[inline(always)]
+    pub(in crate::reply) fn letters<T: width::Bitwidth>(number: T) -> usize {
+        match range::Fitted::try_new(number) {
+            Ok(few) => decimal::Printer::word::<999>(few).1 as usize,
+            Err(_long) => decimal::Printer::new(number).width().get(),
+        }
+    }
+
+    pub const fn count(self) -> usize {
         self.0.get()
     }
 
@@ -36,42 +40,19 @@ impl Places {
     #[inline(always)]
     pub fn fill(self, sheet: &mut reply::Sheet<'_>, end: usize, length: usize) -> usize {
         use std::mem::take;
-        const LINE: usize = 8;
         if let Ok(few) = range::Fitted::try_new(length)
             && let (word, count) = decimal::Printer::word::<999_999>(few)
             && count as usize == self.count()
-            && let Some(line) = sheet.text().get_mut(end.wrapping_sub(LINE)..)
-            && let Some(last) = line.first_chunk_mut::<LINE>()
+            && let Some(head) = sheet.text().get_mut(..end)
+            && let Some(last) = head.last_chunk_mut()
         {
             let word = word << (u64::BITS - 8 * count);
             *last = (u64::from_le_bytes(*last) | word).to_le_bytes();
             return end;
         }
         let size = sheet.size();
-        *sheet = Self::put(take(sheet), (end - self.count(), end), length);
+        let from = end - self.count();
+        *sheet = take(sheet).put((from, end), decimal::Printer::new(length));
         end + sheet.size() - size
-    }
-
-    /// a number takes the place of these letters, and what stands behind them moves if it has more or fewer
-    #[cold]
-    #[inline(never)]
-    pub(in crate::reply) fn put(
-        mut sheet: reply::Sheet<'_>,
-        (from, end): (usize, usize),
-        number: usize,
-    ) -> reply::Sheet<'_> {
-        let size = sheet.size();
-        sheet.run(decimal::Printer::new(number));
-        let count = sheet.size() - size;
-        let text = &mut sheet.text()[from..];
-        let (kept, last) = (end - from, size - from);
-        let mut letters = [0; decimal::Printer::<usize>::LIMIT];
-        letters[..count].copy_from_slice(&text[last..]);
-        if count != kept {
-            text.copy_within(kept..last, count);
-        }
-        text[..count].copy_from_slice(&letters[..count]);
-        sheet.cut(size + count - kept);
-        sheet
     }
 }

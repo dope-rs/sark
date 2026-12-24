@@ -4,7 +4,7 @@ use o3::{
     data::bytes::write,
     proof::{decimal, width},
 };
-use std::{convert, fmt, mem};
+use std::{convert, fmt};
 
 /// where a text is written: into the room of the answer, on the heap when that is full, or to the brotli coder
 pub struct Sheet<'a> {
@@ -23,7 +23,8 @@ impl<'a> Sheet<'a> {
             Writer,
             derive::{Close, Open},
         };
-        let mut writer = Writer::new(mem::take(self));
+        use std::mem::take;
+        let mut writer = Writer::new(take(self));
         let rest = value.field(&mut writer, (head, Open::of(value)));
         writer.run((rest, Close::of(value)));
         let result;
@@ -88,36 +89,22 @@ impl<'a> Sheet<'a> {
         Some(self)
     }
 
-    /// a number below a thousand in four places
-    #[inline(always)]
-    pub fn few<const BLANK: u8>(number: usize) -> Option<&'static [u8; 4]> {
-        Few::<BLANK>::ALL.get(number)
-    }
-
-    /// a length into its five blank places in front of `end`; how many letters it took beyond them
-    #[inline(always)]
-    pub fn number<const BLANK: u8>(&mut self, end: usize, number: usize) -> usize {
-        const {
-            use crate::reply::Kind;
-            assert!(Kind::WIDTH == 5)
+    /// a few bytes take the place of others, and what stands behind them moves if they are more or fewer
+    #[cold]
+    #[inline(never)]
+    pub fn put(mut self, (from, end): (usize, usize), bytes: impl write::Phrase) -> Self {
+        let mut few = [0; 32];
+        let mut few = write::Spill::new(&mut few);
+        few.run(bytes);
+        let (count, size) = (few.count(), self.size());
+        if let Some(more) = few.live().get(end - from..) {
+            self.run(more);
         }
-        let line = self.text.live().get_mut(..end).unwrap_or_default();
-        if let Some(few) = Self::few::<BLANK>(number)
-            && let Some(place) = line.last_chunk_mut()
-        {
-            *place = *few;
-            return 0;
-        }
-        if let Some(five) = five::<BLANK>(number)
-            && let Some(place) = line.last_chunk_mut()
-        {
-            *place = five;
-            return 0;
-        }
-        use crate::reply::Places;
-        let size = self.size();
-        *self = Places::put(mem::take(self), (end - 5, end), number);
-        self.size() - size
+        let text = self.text();
+        text.copy_within(end..size, from + count);
+        text[from..from + count].copy_from_slice(few.live());
+        self.cut(size + count + from - end);
+        self
     }
 
     /// how much fits where the text lies
@@ -131,6 +118,16 @@ impl<'a> Sheet<'a> {
         self.text.is_heap()
     }
 
+    /// on the heap if there is more than `most` of it
+    #[inline(always)]
+    pub(super) fn fit(self, most: usize) -> Self {
+        if self.size() > most {
+            Vec::from(self).into()
+        } else {
+            self
+        }
+    }
+
     pub fn cut(&mut self, size: usize) {
         self.text.truncate(size);
     }
@@ -139,34 +136,6 @@ impl<'a> Sheet<'a> {
     pub fn finish(self) -> Option<reply::Load> {
         self.text.finish().err().map(reply::Load::from)
     }
-}
-
-struct Few<const BLANK: u8>;
-
-impl<const BLANK: u8> Few<BLANK> {
-    const ALL: &'static [[u8; 4]; 1000] = &{
-        let mut all = [[BLANK; 4]; 1000];
-        let mut number = 0;
-        while number < all.len() {
-            let [a, b, c] = decimal::Figures::three(number as u64);
-            let a = if number < 100 { BLANK } else { a };
-            let b = if number < 10 { BLANK } else { b };
-            all[number] = [BLANK, a, b, c];
-            number += 1;
-        }
-        all
-    };
-}
-
-/// a number of at most five figures in five places
-#[inline(always)]
-fn five<const BLANK: u8>(number: usize) -> Option<[u8; 5]> {
-    if number >= 100_000 {
-        return None;
-    }
-    let [_, _, a, b] = Few::<BLANK>::ALL[number / 1000];
-    let [c, d, e] = decimal::Figures::three((number % 1000) as u64);
-    Some([a, b, c, d, e])
 }
 
 #[cold]

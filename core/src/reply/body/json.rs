@@ -21,6 +21,11 @@ impl<M, T: crate::Encode<M> + ?Sized> reply::Body<M> for Json<'_, T> {
         self.0.least()
     }
 
+    #[inline(always)]
+    fn guess(&self) -> usize {
+        self.0.guess()
+    }
+
     fn parts(&self, out: &mut reply::Sheet<'_>) -> Option<crate::Result<()>> {
         Some(out.json(self.0, ""))
     }
@@ -43,6 +48,11 @@ macro_rules! values {
             #[inline(always)]
             fn least(&self) -> usize {
                 crate::Encode::least(self)
+            }
+
+            #[inline(always)]
+            fn guess(&self) -> usize {
+                crate::Encode::guess(self)
             }
         }
 

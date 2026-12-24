@@ -1,15 +1,16 @@
+use crate::reply;
 use std::{ops, rc};
 
 /// a part of a text that others hold too
 #[derive(Clone)]
 pub struct Part {
-    text: rc::Rc<Vec<u8>>,
+    text: rc::Rc<reply::Made>,
     from: u32,
     to: u32,
 }
 
 impl Part {
-    pub(crate) fn new(text: rc::Rc<Vec<u8>>, place: ops::Range<u64>) -> Option<Self> {
+    pub(crate) fn new(text: rc::Rc<reply::Made>, place: ops::Range<u64>) -> Option<Self> {
         let from = place.start.try_into().ok()?;
         let to = place.end.try_into().ok()?;
         let part = Self { text, from, to };
@@ -17,7 +18,8 @@ impl Part {
     }
 
     fn get(&self) -> Option<&[u8]> {
-        self.text.get(self.from as usize..self.to as usize)
+        let text = self.text.as_ref().as_ref();
+        text.get(self.from as usize..self.to as usize)
     }
 }
 

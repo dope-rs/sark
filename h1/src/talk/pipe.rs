@@ -11,7 +11,7 @@ pub(crate) fn turn<'w, 'd, A, O>(
 ) -> Option<sark::Pause>
 where
     A: sark::App<'d>,
-    O: io::Out<'w, reply::Load>,
+    O: io::Out<'w, reply::Owed>,
 {
     use sark::Way;
     use std::ops::ControlFlow;
@@ -19,16 +19,17 @@ where
         return None;
     };
     let sark::Host { app, ink, .. } = host;
-    let mut pen = after.pen(ink);
+    let seen = wire.seen;
+    let mut pen = after.pen(ink, &seen);
     pen.carrier.link = Some(link);
     match A::flow(app, work, wire, pen) {
         ControlFlow::Break(pause) if link.way() == Way::Open => Some(patient(pause)),
         ControlFlow::Break(pause) => rest(link, pause, &mut wire.out),
         ControlFlow::Continue(sent) => {
             use std::mem::replace;
-            let next = over(after, link, sent).map(crate::State::Owes);
+            let next = over(after, link, sent, &wire.seen).map(crate::State::Owes);
             if let Some(crate::State::Pipe(_, link)) = replace(state, next) {
-                host.links.give(link);
+                host.links.put(link);
             }
             None
         }
@@ -49,7 +50,7 @@ const fn patient(pause: sark::Pause) -> sark::Pause {
 }
 
 #[cold]
-fn rest<'w, O: io::Out<'w, reply::Load>>(
+fn rest<'w, O: io::Out<'w, reply::Owed>>(
     link: &sark::Link,
     pause: sark::Pause,
     out: &mut O,
@@ -67,13 +68,18 @@ fn rest<'w, O: io::Out<'w, reply::Load>>(
 }
 
 #[cold]
-fn over(after: &crate::After, link: &sark::Link, sent: reply::Sent) -> Option<talk::Owed> {
+fn over(
+    after: &crate::After,
+    link: &sark::Link,
+    sent: reply::Sent,
+    seen: &io::Seen<'_, '_>,
+) -> Option<talk::Owed> {
     if !link.is_pipe() {
         return after.follow(sent);
     }
     let last = link.last(sent.is_lost());
-    if !last.is_empty() {
-        link.hold(reply::Load::Fixed(last));
+    if !last.is_empty() && link.hold(last.into(), seen).is_err() {
+        return Some(talk::Owed::Close);
     }
     Some(match link.rest() {
         Some(rest) => talk::Owed::Sends(rest, crate::After::LAST, None),

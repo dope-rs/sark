@@ -130,7 +130,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
                 } else {
                     None
                 };
-                self.later(head, after, held, shape.most);
+                self.later(head, (after, held), shape.most);
                 return (Went::Stays, came);
             };
             (after.left, rest) = (crate::Body::None, behind);
@@ -146,10 +146,11 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
         let went = match self.call::<P>(space, page, &req, asks, (&after, echo)) {
             ops::ControlFlow::Continue(sent) => {
                 if let Some(link) = link {
-                    self.host.links.give(link);
+                    self.host.links.put(link);
                 }
                 if let Some(size) = echo.and_then(|echo| echo.size()) {
-                    return (self.leave(sent, &after.back(size)), rest.len() + size);
+                    let went = self.leave(sent, &after.back(size));
+                    return (went, rest.len() + size);
                 }
                 self.leave(sent, &after)
             }
@@ -201,15 +202,14 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
     fn later(
         &mut self,
         front: &head::Head<'_>,
-        after: crate::After,
-        held: Option<A::Held>,
+        (after, held): (crate::After, Option<A::Held>),
         most: usize,
     ) {
         use sark::head::Kept;
-        use std::rc::Rc;
+        let spare = &mut self.host.spare;
         let kept = match held {
-            Some(_) => self.host.spare.body(most),
-            None => Rc::new(Kept::new(front, most)),
+            Some(_) => spare.body(most),
+            None => spare.take(Kept::came(front, most, self.seen)),
         };
         self.stay(crate::State::Comes(after, kept, held, self.seen.now));
     }
@@ -256,13 +256,12 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
             let (_, work) = self.own.lend().keep();
             Some(Seat {
                 work,
-                now: self.seen.now,
-                wake: self.seen.wake(),
+                seen: self.seen,
             })
         } else {
             None
         };
-        let mut pen = after.pen(ink);
+        let mut pen = after.pen(ink, self.seen);
         pen.terms = P::SHAPE.terms(req.head);
         pen.carrier.echo = echo;
         A::Around::call(
@@ -288,7 +287,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
     {
         use sark::Around as _;
         let sark::Host { app, ink, .. } = &mut *self.host;
-        let pen = after.pen(ink);
+        let pen = after.pen(ink, self.seen);
         let sent = A::Around::refuse::<P, _>(app, req, refusal, reply::Out::new(pen, space.lend()));
         self.leave(sent, after)
     }
@@ -299,7 +298,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
         refusal: impl sark::Response,
         after: crate::After,
     ) -> Went {
-        let pen = after.pen(&mut self.host.ink);
+        let pen = after.pen(&mut self.host.ink, self.seen);
         let sent = refusal.send(reply::Out::new(pen, space.lend()));
         self.leave(sent, &after)
     }

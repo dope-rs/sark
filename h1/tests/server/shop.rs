@@ -4,7 +4,11 @@ use sark::{Response as _, head, json, reply, request};
 use std::{ops, rc};
 
 static KIND: reply::Media = reply::Media::new("text/html");
-const PIECES: &[&str] = &["ab", "", "cde"];
+const PIECES: &[usize] = &[2, 0, 3];
+/// one letter to five for their sizes, and back
+pub(super) const SIZES: &[usize] = &[
+    1, 15, 16, 255, 2, 256, 4095, 3, 4096, 65_535, 17, 65_536, 1, 70_000,
+];
 
 pub(super) struct Shop;
 
@@ -15,8 +19,15 @@ pub(super) enum Hold {
     None,
     Reads(String, Vec<u8>, usize),
     Counts(Option<rc::Rc<sark::Link>>),
-    Opens(rc::Rc<sark::Link>),
-    Writes(&'static [&'static str]),
+    Opens(rc::Rc<sark::Link>, Letters),
+    Writes(Letters),
+}
+
+/// what a page writes: pieces of so many letters, or so many letters as they fit
+#[derive(Clone, Copy)]
+pub(super) enum Letters {
+    Pieces(&'static [usize]),
+    All(usize),
 }
 
 /// a page of these tests, what they share stands in `Page`
@@ -82,7 +93,7 @@ struct Parts<const MOST: usize>;
 
 /// writes its answer in pieces, and says how long it is if it knows
 #[derive(Clone, Copy)]
-struct Pour;
+struct Pour(Letters);
 
 #[derive(Clone, Copy)]
 struct Json;
@@ -95,6 +106,8 @@ enum Say<const PACKS: bool> {
     Fill(usize),
     Load(usize),
     Json(Blind),
+    Torn(Torn),
+    File,
     Empty(sark::Status),
 }
 
@@ -114,6 +127,22 @@ impl sark::Encode for Blind {
 
     fn least(&self) -> usize {
         self.least
+    }
+}
+
+/// a text that breaks off behind so many letters, and what is said then
+#[derive(Clone, Copy)]
+struct Torn(usize, sark::Status);
+
+impl sark::Encode for Torn {
+    fn encode(&self, out: &mut json::Writer<'_>) {
+        use sark::Error;
+        out.string(&"x".repeat(self.0));
+        out.fail(Error::literal(self.1, "torn"));
+    }
+
+    fn least(&self) -> usize {
+        self.0
     }
 }
 
@@ -405,7 +434,7 @@ impl Show for Pour {
         _: reply::Out<'_, C>,
     ) -> Option<reply::Sent> {
         let link = request.link.expect("a page that flows has a link");
-        *hold = Hold::Opens(link.clone());
+        *hold = Hold::Opens(link.clone(), self.0);
         None
     }
 }
@@ -452,6 +481,12 @@ impl<const PACKS: bool> Show for Say<PACKS> {
             Self::Fill(size) => "x".repeat(size).send(out),
             Self::Load(size) => out.load(&KIND, vec![b'y'; size].into()),
             Self::Json(text) => out.json(&text),
+            Self::Torn(text) => out.json(&text),
+            Self::File => {
+                use sark::{files::Asset, reply::Store};
+                let text = Store::new(4).shelve(b"a {}".to_vec());
+                rc::Rc::new(Asset::new("a.css", 0, text.into(), [None, None])).send(out)
+            }
             Self::Empty(status) => out.status(status).with(Extra).blank(),
         })
     }
@@ -487,11 +522,14 @@ impl<'d> sark::App<'d> for Shop {
             b"/json" => return visit.page(Page(Json)),
             b"/parts" => return visit.page(Page(Parts::<{ 1 << 16 }>)),
             b"/eight" => return visit.page(Page(Parts::<8>)),
-            b"/pour" => return visit.page(Page(Pour)),
+            b"/pour" => return visit.page(Page(Pour(Letters::Pieces(PIECES)))),
+            b"/sizes" => return visit.page(Page(Pour(Letters::Pieces(SIZES)))),
+            b"/long" => return visit.page(Page(Pour(Letters::All(200_000)))),
             b"/vary" => return visit.page(Page(Say::<true>::Text("ab"))),
             b"/ok" if verb == sark::Verb::Post => return visit.miss(sark::Refusal::Method(READ)),
             b"/ok" => Say::Text("ok"),
             b"/whole" => Say::Whole(const { &reply::Whole::new("ok") }),
+            b"/file" => Say::File,
             b"/none" => return visit.miss(sark::Refusal::Missing),
             b"/blank" => Say::Empty(sark::Status::NO_CONTENT),
             b"/fresh" => Say::Empty(sark::Status::NOT_MODIFIED),
@@ -500,6 +538,8 @@ impl<'d> sark::App<'d> for Shop {
                 Some((b"/fill/", size)) => Say::Fill(size),
                 Some((b"/load/", size)) => Say::Load(size),
                 Some((b"/zero/", size)) => Say::Json(Blind { size, least: 0 }),
+                Some((b"/torn/", size)) => Say::Torn(Torn(size, sark::Status::FORBIDDEN)),
+                Some((b"/well/", size)) => Say::Torn(Torn(size, sark::Status::OK)),
                 Some((b"/true/", size)) => Say::Json(Blind { size, least: size }),
                 Some((b"/high/", size)) => Say::Json(Blind {
                     size,
@@ -519,7 +559,7 @@ impl<'d> sark::App<'d> for Shop {
         }
     }
 
-    fn flow<'w, O: io::Out<'w, reply::Load>, P: reply::Plan>(
+    fn flow<'w, O: io::Out<'w, reply::Owed>, P: reply::Plan>(
         hold: &mut Hold,
         (): &mut (),
         wire: &mut io::Io<'w, 'd, O>,
@@ -557,17 +597,21 @@ impl<'d> sark::App<'d> for Shop {
                 }
                 pause(Step::Read)
             }
-            Hold::Opens(link) => {
+            Hold::Opens(link, letters) => {
                 link.open(&KIND, &Extra);
-                *hold = Hold::Writes(PIECES);
+                *hold = Hold::Writes(*letters);
                 pause(Step::Room)
             }
-            Hold::Writes([piece, rest @ ..]) => {
-                assert!(wire.out.space().put(piece.as_bytes()).is_ok());
-                *hold = Hold::Writes(rest);
+            Hold::Writes(Letters::Pieces([size, rest @ ..])) => {
+                assert!(wire.out.space().put("x".repeat(*size).as_bytes()).is_ok());
+                *hold = Hold::Writes(Letters::Pieces(rest));
                 pause(Step::Room)
             }
-            Hold::None | Hold::Writes([]) => ops::ControlFlow::Continue(reply::Sent::Near(0)),
+            Hold::Writes(Letters::All(left @ 1..)) => {
+                *left -= wire.out.space().pour("x".repeat(*left).as_bytes());
+                pause(Step::Room)
+            }
+            Hold::None | Hold::Writes(_) => ops::ControlFlow::Continue(reply::Sent::Near(0)),
         }
     }
 }

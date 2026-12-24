@@ -118,6 +118,8 @@ fn requests() {
         (b"GET / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding:Chunked\r\n\r\n", Body::Chunked(Chunks::NEW), "/", "", "x", false),
         (b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length:9223372036854775807\r\n\r\n", Body::sized(i64::MAX as u64), "/", "", "x", false),
     ] {
+        use dope_manifold::io::Seen;
+        use dope_test::{Clock, Turn};
         use sark::head::{Host, Kept};
         use sark_h1::Said;
         cuts(text);
@@ -128,7 +130,9 @@ fn requests() {
         assert_eq!(read.after.left, body);
         assert_eq!(read.after.said.contains(Said::LAST), last);
         assert!(!read.head.body.expect);
-        let kept = Kept::new(&read.head, 0);
+        let turn = Turn::new();
+        let pass = turn.pass(Clock::tick(0));
+        let kept = Kept::new(&read.head, b"", 0, &Seen::from(&pass)).expect("kept");
         let head = kept.head();
         assert_eq!(head.body.length, read.head.body.length);
         assert_eq!(head.target.path, path.as_bytes());

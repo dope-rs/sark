@@ -476,16 +476,19 @@ fn row(text: &mut rows::Pad, open: &mut rows::Open<'_, '_>, name: &str, value: &
 
 fn bare<'a>(head: &'a sark::head::Head<'a>) -> request::Request<'a> {
     use sark::request::Body;
+    use std::cell::Cell;
     request::Request {
         head,
         body: Body::new(b""),
         peer: &None,
         link: None,
+        room: Cell::new(usize::MAX),
     }
 }
 
 #[test]
 fn wires() {
+    use dope_test::Turn;
     const LINK: [&str; 5] = [
         "connection",
         "host",
@@ -494,12 +497,15 @@ fn wires() {
         "expect",
     ];
     let mut author = Author(dope_test::Dice(0x1357_9bdf_0246_8ace));
+    let turn = Turn::new();
     let mut seen = [0; 2];
     for _ in 0..ROUNDS {
         use crate::{
             rules::names,
             shop::{Asks, told},
         };
+        use dope_manifold::io::Seen;
+        use dope_test::Clock;
         use sark::{
             Refusal, Spare,
             pack::rows::{Rows, Section, Tally},
@@ -540,6 +546,8 @@ fn wires() {
             panic!("malformed: {from}");
         };
         let own = sound.head();
+        let pass = turn.pass(Clock::tick(0));
+        let site = &Seen::from(&pass);
         if is_known {
             use crate::{rules::known, shop::Told};
             let want = known(&head, &LINK);
@@ -547,7 +555,9 @@ fn wires() {
             assert_eq!(near, want, "{from}");
             for all in [false, true] {
                 use sark::header;
-                let kept = sound.keep::<Told>(&mut Spare::default(), &own, 64, all);
+                let mut spare = Spare::new(0);
+                let kept = sound.keep::<Told>(&mut spare, (&own, b""), (64, all), site);
+                let kept = kept.expect("kept");
                 assert_eq!(kept.head().read::<Told>().concat(), want, "kept: {from}");
                 let lines = kept.head().lines.find(header!("host"));
                 let host = lines.expect("one").map(|text| text.raw().to_vec());
@@ -561,7 +571,9 @@ fn wires() {
         let near = told(&bare(&own), sound.read::<Asks<'_>>(own.target.query)).map_err(code);
         assert_eq!(near, want, "{from}");
         for all in [false, true] {
-            let kept = sound.keep::<Asks<'_>>(&mut Spare::default(), &own, 64, all);
+            let mut spare = Spare::new(0);
+            let kept = sound.keep::<Asks<'_>>(&mut spare, (&own, b""), (64, all), site);
+            let kept = kept.expect("kept");
             let late = kept.head();
             assert_eq!(late.target, own.target);
             let host = own.host.filter(|_host| all);

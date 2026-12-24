@@ -130,7 +130,7 @@ impl reply::Plan for Pieces {
         "head|"
     }
 
-    fn gap(&self, place: reply::Place) -> impl write::Phrase + use<> {
+    fn gap(&self, place: reply::Place, _: u64) -> impl write::Phrase + use<> {
         (place == reply::Place::Near).then_some("near|")
     }
 
@@ -174,6 +174,7 @@ fn pieces(
         press: None,
         carrier: Pieces(most),
         offer: reply::Offer::default(),
+        seen: desk::Desk::seen(),
     };
     let sent = send(reply::Out::new(pen, reply::Sheet::from(space)));
     window.truncate(end as usize);
@@ -218,19 +219,52 @@ fn trailers() {
                 assert_eq!(format!("{text}{head}"), "head|");
                 assert_eq!(tail, body);
                 assert!(
-                    matches!(more.then, Some(reply::Then::Lines(text)) if text == lines.as_bytes()),
+                    matches!(more.then, Some(reply::Then::Lines(text)) if text.as_ref() == lines.as_bytes()),
                     "{most} {size} {end}"
                 );
             }
         }
     }
-    let load = || reply::Load::Own(vec![b'b'; 9000].into());
+    let load = || reply::Load::from(vec![b'b'; 9000]);
     let (text, sent) = pieces(100, 4096, sark::head::Head::NONE, |out| {
         out.trailers(End(3)).load(&reply::BYTES, load())
     });
     let more = reply::More::from(sent);
     assert_eq!((text.as_slice(), more.head), (b"head|".as_slice(), 0));
-    assert!(matches!(more.then, Some(reply::Then::Lines(text)) if text == b"x-end: eee\r\n"));
+    assert!(
+        matches!(more.then, Some(reply::Then::Lines(text)) if text.as_ref() == b"x-end: eee\r\n")
+    );
+}
+
+/// where nothing is left to lend, not a letter of a text that must wait goes out; one that fits asks nobody
+#[test]
+fn poor() {
+    use dope_manifold::io::Seen;
+    use dope_test::{Clock, Turn};
+    let turn = Turn::poor();
+    let pass = turn.pass(Clock::tick(0));
+    let seen = Seen::from(&pass);
+    for (count, is_busy) in [(100, false), (5000, true), (9000, true)] {
+        let text = || "b".repeat(count);
+        for way in 0..3 {
+            let (mut window, mut end) = ([0; 4096], 0);
+            let pen = reply::Pen {
+                terms: None,
+                press: None,
+                carrier: Pieces(1 << 14),
+                offer: reply::Offer::default(),
+                seen: &seen,
+            };
+            let out = reply::Out::new(pen, queue::Space::new(&mut window, &mut end));
+            let sent = match way {
+                0 => out.write(text().as_str()),
+                1 => out.load(&reply::BYTES, text().into_bytes().into()),
+                _ => out.trailers(End(3)).write(text().as_str()),
+            };
+            assert_eq!(matches!(sent, reply::Sent::Busy), is_busy, "{count} {way}");
+            assert_eq!(end == 0, is_busy, "{count} {way}");
+        }
+    }
 }
 
 /// a packet that is nearly full: it gives what it is asked for and not a byte more
@@ -253,6 +287,7 @@ fn tight() {
             press: None,
             carrier: Pieces(4096),
             offer: reply::Offer::default(),
+            seen: desk::Desk::seen(),
         };
         let out = reply::Out::new(pen, Packet(&mut window, &mut end));
         let sent = out.write(sark::Text(number));
@@ -299,7 +334,7 @@ fn crowded() {
     let file = Rc::new(Asset::new(
         "a.txt",
         0,
-        vec![b'b'; 9000].into(),
+        desk::Desk::form(&[b'b'; 9000]),
         [None, None],
     ));
     let (text, sent) = pieces(100, 2, sark::head::Head::NONE, |out| file.send(out));
@@ -425,6 +460,7 @@ impl<T: error::Error + 'static> error::Error for Lost<T> {
 #[test]
 fn cause() {
     use dope::{Away, Unsure};
+    use dope_manifold::desk::Miss;
     use std::fs::read;
     let Err(missing) = read("") else {
         panic!("an empty path");
@@ -445,6 +481,12 @@ fn cause() {
             Lost("no database", Some(Away)).into(),
             "503",
             &format!("503 Service Unavailable: no database: {}", Away),
+        ),
+        (
+            // what a database has answered finds no room here
+            Miss::Full.into(),
+            "503",
+            &format!("503 Service Unavailable: {}: {}", Miss::Full, Away),
         ),
         (
             Lost("INCR", Some(Unsure)).into(),
@@ -693,6 +735,34 @@ fn lines() {
             }
         }
     }
+}
+
+/// what is secret says so to every peer behind the first, over each wire and with each form of a name
+#[test]
+fn secret() {
+    use sark::reply::Secret;
+    const OWN: &reply::Field = &reply::Field::new(sark::head::Name::answer("x-key"));
+    const COOKIE: &reply::Field = &reply::Field::new(sark::head::Name::answer("set-cookie"));
+    for (wire, own, cookie) in [
+        (
+            reply::Wire::One,
+            b"x-key: 1\r\n".as_slice(),
+            b"set-cookie: 1\r\n".as_slice(),
+        ),
+        (reply::Wire::Two, b"\x10\x05x-key\x011", b"\x1f\x28\x011"),
+        (reply::Wire::Three, b"\x35x-key\x011", b"\x7e\x011"),
+    ] {
+        let mut out = reply::Sheet::default();
+        let mut lines = reply::Lines::new(wire, &mut out);
+        lines.field(OWN, &Secret(1));
+        lines.field(COOKIE, &Some(Secret(1)));
+        lines.field(OWN, &Secret(None::<u8>));
+        assert_eq!(out.text(), [own, cookie].concat(), "{wire:?}");
+        let mut plain = reply::Sheet::default();
+        reply::Lines::new(wire, &mut plain).field(OWN, &1);
+        assert_eq!(plain.text() == own, wire == reply::Wire::One);
+    }
+    assert_eq!(format!("{:?}", Secret("key")), "Secret");
 }
 
 #[test]

@@ -1,15 +1,17 @@
-use crate::files::{self, sum, tree::due};
+use crate::{
+    files::{self, sum, tree::due},
+    reply,
+};
 use dope::native;
 use dope_sys::file::watch;
 use std::{collections, ops, rc};
 
-const MOST: usize = 32 << 20;
 /// a name with its place, here and in the kernel
 const NOTE: usize = 1024;
 /// names that one load may look at and leave where they are
 const LOOKS: u32 = 64;
 
-const _: () = assert!(3 * files::Facts::NEAR as usize <= MOST / 4);
+const _: () = assert!(3 * files::Facts::NEAR as usize <= files::Shelf::ROOM / 4);
 
 type Map<K, T> = collections::HashMap<K, T, sum::Key>;
 
@@ -25,8 +27,14 @@ struct Place {
     is_used: bool,
 }
 
+impl Place {
+    /// is it on its way to somebody
+    fn is_out(&self) -> bool {
+        matches!(&self.kept, Kept::File(asset) if asset.is_out())
+    }
+}
+
 /// every name with what stands under it, and who tells of those in a folder
-#[derive(Default)]
 pub(super) struct Names {
     pub(super) watch: Option<native::Watch>,
     /// names that are being opened
@@ -40,10 +48,23 @@ pub(super) struct Names {
     dirs: Map<watch::Dir, due::Name>,
     /// what is on no shelf any more and has still to be let go
     pub(super) gone: Vec<Kept>,
-    size: usize,
+    room: reply::Store,
 }
 
 impl Names {
+    pub(super) fn new(most: usize) -> Self {
+        Self {
+            watch: None,
+            dues: due::Dues::default(),
+            places: Map::default(),
+            order: collections::BTreeSet::new(),
+            hand: due::Name::from(Vec::new()),
+            dirs: Map::default(),
+            gone: Vec::new(),
+            room: reply::Store::new(most),
+        }
+    }
+
     /// the folder that a name stands in, none above the first one
     pub(super) fn above(path: &[u8]) -> Option<&[u8]> {
         match path.iter().rposition(|byte| *byte == b'/') {
@@ -74,6 +95,12 @@ impl Names {
         is_told && !self.places.contains_key(path)
     }
 
+    pub(super) fn room(&mut self, size: usize) -> Option<reply::Made> {
+        self.make(size);
+        let text = || self.room.shelve(Vec::with_capacity(size));
+        self.room.is_free(size).then(text)
+    }
+
     /// what was being opened is at hand now, if there is room
     pub(super) fn fill(&mut self, path: &[u8], kept: Kept) {
         let weight = match &kept {
@@ -81,7 +108,7 @@ impl Names {
             Kept::File(asset) => NOTE + asset.weight(),
         };
         self.make(weight);
-        let is_free = self.size + weight <= MOST;
+        let is_free = self.room.is_free(weight);
         let name = self.dues.borrow_mut().take(path);
         let Some(name) = name.filter(|_name| is_free) else {
             return self.gone.push(kept);
@@ -89,7 +116,7 @@ impl Names {
         if let Kept::Dir(dir) = &kept {
             self.dirs.insert(*dir, name.clone());
         }
-        self.size += weight;
+        self.room.size += weight;
         self.order.insert(name.clone());
         let place = Place {
             kept,
@@ -110,7 +137,7 @@ impl Names {
             return;
         };
         self.order.remove(path);
-        self.size -= place.weight;
+        self.room.size -= place.weight;
         if matches!(place.kept, Kept::Dir(_)) {
             let ends = [b'/', b'/' + 1];
             let [first, last] = ends.map(|end| due::Name::from([path, &[end]].concat()));
@@ -118,7 +145,7 @@ impl Names {
             dues.extract_if(below.clone(), |_name| true).for_each(drop);
             for name in self.order.extract_if(below, |_name| true) {
                 if let Some(place) = self.places.remove(&name) {
-                    self.size -= place.weight;
+                    self.room.size -= place.weight;
                     self.gone.push(place.kept);
                 }
             }
@@ -147,12 +174,12 @@ impl Names {
         self.gone.extend(places);
         self.order.clear();
         self.dirs.clear();
-        self.size = 0;
+        self.room.size = 0;
     }
 
-    /// a few of those that are gone, so that no pass stands still for all of them
-    pub(super) fn part(&mut self) {
-        for _ in 0..64.max(self.gone.len() / 64) {
+    /// some of those that are gone, so that no pass stands still for all of them
+    pub(super) fn part(&mut self, least: usize) {
+        for _ in 0..least.max(self.gone.len() / 64) {
             let Some(kept) = self.gone.pop() else {
                 break;
             };
@@ -165,21 +192,23 @@ impl Names {
         }
     }
 
-    /// room for so much more: names that were not found since the hand came by go
+    /// room for so much more: names that were not found since the hand came by go, if they are on their way to nobody
     fn make(&mut self, more: usize) {
         let mut looks = 0;
-        while self.size + more > MOST && looks < LOOKS {
-            use std::mem::take;
+        while !self.room.is_free(more) && looks < LOOKS {
             let ahead = (ops::Bound::Unbounded, ops::Bound::Excluded(&*self.hand));
             let name = self.order.range::<[u8], _>(ahead).next_back();
             let Some(name) = name.or_else(|| self.order.last()).cloned() else {
                 break;
             };
+            use std::mem::take;
             let place = self.places.get_mut(&name);
-            if place.is_some_and(|place| take(&mut place.is_used)) || self.is_home(&name) {
+            let is_used = place.is_some_and(|place| take(&mut place.is_used) || place.is_out());
+            if is_used || self.is_home(&name) {
                 looks += 1;
             } else {
                 self.fall(&name);
+                self.part(1);
             }
             self.hand = name;
         }

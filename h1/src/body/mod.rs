@@ -1,9 +1,12 @@
 pub(crate) mod chunk;
 pub(crate) mod chunks;
 mod coding;
+mod size;
 
 pub(crate) use coding::Coding;
+pub(crate) use size::Size;
 
+use dope_manifold::io;
 use std::num;
 
 /// what has not come of a body
@@ -64,6 +67,29 @@ impl Body {
             Self::Open => window,
         };
         Ok((part, part.len()))
+    }
+
+    /// joins all that has come of it where it lies, as far as it is right and not more than `most`
+    pub(crate) fn join(
+        &mut self,
+        input: &mut io::Input<'_>,
+        came: &mut io::Joined,
+        most: u64,
+    ) -> Result<(), sark::Refusal> {
+        while self.has_body() {
+            let mut left = *self;
+            let (part, size) = left.read(&input.bytes()[came.end()..])?;
+            let count = part.len();
+            if (came.len() + count) as u64 > most {
+                return Err(sark::Refusal::Large);
+            }
+            if size == 0 {
+                break;
+            }
+            came.join(input, size - count..size, size);
+            *self = left;
+        }
+        Ok(())
     }
 
     /// so many bytes of the part that was read last were not taken

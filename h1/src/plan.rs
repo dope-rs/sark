@@ -1,5 +1,6 @@
 use o3::data::bytes::write;
 use sark::reply;
+use std::cell;
 
 /// how an answer is spelled on HTTP/1.1
 pub(crate) struct Plan<'a> {
@@ -9,6 +10,8 @@ pub(crate) struct Plan<'a> {
     pub(crate) echo: Option<&'a crate::Echo<'a>>,
     /// what says that an answer in pieces has begun
     pub(crate) link: Option<&'a sark::Link>,
+    /// what its head has kept for a length that nobody knew yet
+    places: cell::Cell<Option<reply::Places>>,
 }
 
 const OK: &write::Fixed<32> = &write::Fixed::new(reply::Media::ONE);
@@ -26,6 +29,7 @@ impl<'a> Plan<'a> {
             said,
             echo: None,
             link: None,
+            places: cell::Cell::new(None),
         }
     }
 
@@ -43,11 +47,24 @@ impl<'a> Plan<'a> {
         };
         let (known, later) = match lead.size {
             reply::Size::Known(size) => (Some((Printer::new(size), end)), None),
-            reply::Size::Later(places) => (None, Some((places.blank(), end))),
+            reply::Size::Later(guess) => {
+                let places = reply::Places::of(guess);
+                self.places.set(Some(places));
+                (None, Some((places.blank(), end)))
+            }
             reply::Size::Open | reply::Size::None => (None, None),
         };
         let kind = (lead.kind(reply::Wire::One), (known, later));
         ((ok, other), (self.date.as_bytes(), kind))
+    }
+
+    /// what this head has kept; an error's page is laid with the pen of the one that broke off
+    #[inline(always)]
+    fn kept(&self, lead: reply::Lead) -> Option<reply::Places> {
+        match lead.size {
+            reply::Size::Later(_) => self.places.get(),
+            _ => None,
+        }
     }
 }
 
@@ -61,7 +78,7 @@ impl<'a> reply::Plan for Plan<'a> {
     }
 
     #[inline(always)]
-    fn gap(&self, place: reply::Place) -> impl write::Phrase + use<'a> {
+    fn gap(&self, place: reply::Place, _: u64) -> impl write::Phrase + use<'a> {
         let is_old = self.said.contains(crate::Said::OLD);
         let is_last = self.said.contains(crate::Said::LAST);
         let chunks = (place == reply::Place::Open && !is_old).then_some(CHUNKS);
@@ -75,23 +92,25 @@ impl<'a> reply::Plan for Plan<'a> {
     }
 
     #[inline(always)]
-    fn usual(
+    fn usual<'s>(
         &self,
         lead: reply::Lead,
         line: Option<&'static reply::Line>,
-    ) -> Option<(impl write::Phrase + use<'a>, impl write::Phrase + use<'a>)> {
+        _: &'s mut [reply::Few; 3],
+    ) -> Option<(
+        impl write::Phrase + use<'a, 's>,
+        impl write::Phrase + use<'a, 's>,
+    )> {
         line.is_none().then_some((self.head(lead, ENDS), ""))
     }
 
     #[inline(always)]
     fn close(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, at: usize) -> usize {
-        match lead.size {
-            reply::Size::Later(places) => {
-                let size = sheet.size() - at;
-                places.fill(sheet, at - ENDS.len(), size) + ENDS.len()
-            }
-            _ => at,
-        }
+        let Some(places) = self.kept(lead) else {
+            return at;
+        };
+        let size = sheet.size() - at;
+        places.fill(sheet, at - ENDS.len(), size) + ENDS.len()
     }
 
     #[inline(always)]
@@ -102,7 +121,7 @@ impl<'a> reply::Plan for Plan<'a> {
 
     #[inline(always)]
     fn seal(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, seal: reply::Seal) {
-        if let reply::Size::Later(places) = lead.size {
+        if let Some(places) = self.kept(lead) {
             places.fill(sheet, seal.front - END.len(), seal.size);
         }
     }

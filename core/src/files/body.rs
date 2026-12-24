@@ -1,8 +1,8 @@
-use crate::files;
+use crate::{files, reply};
 use std::rc;
 
 /// the text of a file, or where it lies on the disk
 pub enum Body {
-    Here(rc::Rc<Vec<u8>>),
+    Here(rc::Rc<reply::Made>),
     Far(files::Far),
 }

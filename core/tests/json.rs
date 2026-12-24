@@ -567,6 +567,28 @@ fn least() {
     same(&BTreeMap::from([("", [0u8; 0])]));
 }
 
+/// rows that are alike are guessed to the letter, and only the first of them is asked
+#[test]
+fn guess() {
+    use sark::Encode as _;
+    let town = |name: &str| Town {
+        name: name.into(),
+        rating: Rating { score: 0, count: 0 },
+        near: vec!["one".into(), "two".into()],
+        sea: Some(true),
+    };
+    for count in [0, 1, 2, 40] {
+        let towns: Vec<_> = (0..count).map(|_| town("here")).collect();
+        let size = common::Text::write(&towns).len();
+        assert!(size - towns.guess() <= count, "{count}");
+        assert_eq!((&towns, Some(&towns)).guess(), (&towns, &towns).least());
+    }
+    assert_eq!(
+        [town("a"), town("a longer name")].guess(),
+        [town("a"), town("b")].least()
+    );
+}
+
 #[test]
 fn lent() {
     let lone = Town {

@@ -1,5 +1,5 @@
 use crate::shop;
-use dope::{queue, wake};
+use dope::queue;
 use dope_manifold::io::{self, Protocol as _};
 use o3::data::bytes;
 use sark::reply;
@@ -28,7 +28,7 @@ struct Wire<'b> {
     echoed: &'b mut usize,
 }
 
-impl<'w> io::Out<'w, reply::Load> for Wire<'_> {
+impl<'w> io::Out<'w, reply::Owed> for Wire<'_> {
     fn space(&mut self) -> queue::Space<'_> {
         queue::Space::new(self.output, self.sent)
     }
@@ -37,7 +37,7 @@ impl<'w> io::Out<'w, reply::Load> for Wire<'_> {
         queue::Space::new(self.output, self.sent)
     }
 
-    fn send(&mut self, mut text: io::Text<'_, 'w, reply::Load>) -> Result<(), io::Step> {
+    fn send(&mut self, mut text: io::Text<'_, 'w, reply::Owed>) -> Result<(), io::Step> {
         let from = *self.sent;
         let said = text.copy(self.space());
         if matches!(text, io::Text::Came(..)) {
@@ -48,7 +48,7 @@ impl<'w> io::Out<'w, reply::Load> for Wire<'_> {
 
     fn frame<const HEAD: usize>(
         &mut self,
-        rest: &mut bytes::Rest<reply::Load>,
+        rest: &mut bytes::Rest<reply::Owed>,
         most: usize,
     ) -> Result<(&mut [u8; HEAD], usize), queue::Full> {
         io::Text::Load(rest).frame(self.space(), most)
@@ -70,7 +70,7 @@ pub(super) struct Lane {
     host: sark::Host<shop::Hold>,
     work: <Server as io::Protocol<'static>>::Work,
     server: Server,
-    bell: wake::Bell,
+    turn: dope_test::Turn,
     output: Vec<u8>,
 }
 
@@ -87,6 +87,7 @@ impl Lane {
             shop::Hold::default(),
             Press::new(1).expect("press"),
             Clock::new(dope_test::Clock::tick(0)),
+            1 << 20,
         );
         let from = Origin {
             leaf: None,
@@ -98,19 +99,21 @@ impl Lane {
             server: Server::open(&mut host, &mut (), from),
             host,
             work: (None, ()),
-            bell: wake::Bell::new().expect("bell"),
+            turn: dope_test::Turn::new(),
             output: vec![0; room],
         }
     }
 
+    /// its worker has nothing left to lend
+    pub(super) fn poor() -> Self {
+        Self {
+            turn: dope_test::Turn::poor(),
+            ..Self::new()
+        }
+    }
+
     fn turn(&mut self, window: &mut Vec<u8>, is_ended: bool, said: &mut Said) {
-        use dope::wake::At;
-        use dope_manifold::io::Pass;
-        let pass = Pass {
-            now: dope_test::Clock::tick(0),
-            bell: &self.bell,
-            bells: At::FIRST.rows(0),
-        };
+        let pass = self.turn.pass(dope_test::Clock::tick(0));
         loop {
             use dope_manifold::{
                 io::{Input, Io, Seen, Turn, Units},
@@ -157,7 +160,16 @@ impl Lane {
     }
 
     /// a text comes in steps of so many bytes, over and over, then nothing more
-    pub(super) fn run(mut self, text: &[u8], steps: &[usize]) -> Said {
+    pub(super) fn run(self, text: &[u8], steps: &[usize]) -> Said {
+        self.land(text, steps, false)
+    }
+
+    /// all of a text and its peer's end in one landing
+    pub(super) fn last(self, text: &[u8]) -> Said {
+        self.land(text, &[text.len()], true)
+    }
+
+    fn land(mut self, text: &[u8], steps: &[usize], is_last: bool) -> Said {
         use std::mem::take;
         const GO: &str = "HTTP/1.1 100 Continue\r\n\r\n";
         let mut said = Said::default();
@@ -171,7 +183,7 @@ impl Lane {
             let (more, tail) = rest.split_at(count);
             window.extend_from_slice(more);
             rest = tail;
-            self.turn(&mut window, false, &mut said);
+            self.turn(&mut window, is_last && rest.is_empty(), &mut said);
         }
         if !said.is_shut {
             let mut last = Said::default();

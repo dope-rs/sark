@@ -7,6 +7,7 @@ mod encode;
 mod error;
 mod judged;
 mod least;
+mod nested;
 mod number;
 mod pairs;
 mod read;

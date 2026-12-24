@@ -1,5 +1,6 @@
 //! a `Response` writes through an `Out`, whose `Pen` has the wire's `Plan`, into a `Sheet`; `Sent` is what remains
 
+mod apart;
 mod body;
 mod headers;
 mod load;
@@ -7,6 +8,7 @@ mod out;
 mod page;
 mod pen;
 mod response;
+mod secret;
 mod sent;
 mod sheet;
 mod value;
@@ -14,18 +16,22 @@ mod wire;
 
 pub use body::{Body, phrase::Phrase, text::Text, whole::Whole};
 pub use headers::Headers;
-pub use load::{Load, more::More, opened::Opened, opening::Opening, part::Part, then::Then};
+pub use load::{
+    Load, made::Made, more::More, opened::Opened, opening::Opening, owed::Owed, own::Own,
+    part::Part, store::Store, then::Then,
+};
 pub use out::Out;
 pub(crate) use page::Page;
 pub use pen::{
     Pen, along::Along, carrier::Carrier, ink::Ink, note::Note, offer::Offer, room::Room, way::Way,
 };
 pub use response::Response;
+pub use secret::Secret;
 pub use sent::Sent;
 pub use sheet::Sheet;
 pub use value::Value;
 pub use wire::{
-    Wire, field::Field, kind::Kind, lead::Lead, line::Line, lines::Lines, media::Media,
+    Wire, few::Few, field::Field, kind::Kind, lead::Lead, line::Line, lines::Lines, media::Media,
     place::Place, places::Places, plan::Plan, seal::Seal, size::Size,
 };
 

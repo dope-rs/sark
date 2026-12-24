@@ -1,4 +1,5 @@
 use crate::talk;
+use dope_manifold::io;
 use sark::{head, reply};
 
 /// so much of a body that nobody reads is passed
@@ -45,7 +46,11 @@ impl After {
     }
 
     #[inline(always)]
-    pub(crate) fn pen<'a>(&self, ink: &'a mut reply::Ink) -> reply::Pen<'a, crate::Plan<'a>> {
+    pub(crate) fn pen<'a>(
+        &self,
+        ink: &'a mut reply::Ink,
+        seen: &'a io::Seen<'a, 'a>,
+    ) -> reply::Pen<'a, crate::Plan<'a>> {
         use sark::reply::Offer;
         let reply::Ink { press, clock } = ink;
         reply::Pen {
@@ -57,6 +62,14 @@ impl After {
                 accept: self.accept,
                 is_silent: self.said.contains(crate::Said::SILENT),
             },
+            seen,
+        }
+    }
+
+    /// so much of the body is still to come, as its head has said
+    pub(crate) fn tell(&self, seen: &io::Seen<'_, '_>) {
+        if let crate::Body::Length(left) = self.left {
+            seen.tell(left.get());
         }
     }
 
@@ -84,11 +97,11 @@ impl After {
         match sent {
             reply::Sent::Near(_) => self.next(None),
             reply::Sent::Text(text) => {
-                use sark::reply::Load;
-                let text = Load::Own(text).into();
-                Some(talk::Owed::Sends(text, self, None))
+                use sark::reply::Owed;
+                Some(talk::Owed::Sends(Owed::from(text).into(), self, None))
             }
             reply::Sent::More(more) => self.more(*more),
+            reply::Sent::Busy => Some(talk::Owed::Busy(self)),
         }
     }
 
@@ -102,7 +115,7 @@ impl After {
             Some(Then::Lines(_)) | None => None,
         };
         match more.text {
-            Some(load) => Some(talk::Owed::Sends(load.into(), self, file)),
+            Some(text) => Some(talk::Owed::Sends(text.into(), self, file)),
             None => self.next(file),
         }
     }

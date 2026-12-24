@@ -132,6 +132,11 @@ fn lengths() {
 #[test]
 fn forms() {
     let load = "y".repeat(9000);
+    let file = concat!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/css; charset=utf-8\r\ncontent-length: 4\r\n",
+        "etag: \"c57ac87d680fe308\"\r\nlast-modified: Thu, 01 Jan 1970 00:00:00 GMT\r\n",
+        "accept-ranges: bytes\r\n\r\n"
+    );
     for (ask, want) in [
         ("GET /whole HTTP/1.1\r\nHost: a", &*text("ok", "")),
         (
@@ -152,6 +157,8 @@ fn forms() {
                 "HTTP/1.1 200 OK\r\n{PLAIN}vary: accept-encoding\r\ncontent-length: 2\r\n\r\nab"
             ),
         ),
+        ("GET /file HTTP/1.1\r\nHost: a", &(file.to_owned() + "a {}")),
+        ("HEAD /file HTTP/1.1\r\nHost: a", file),
         (
             "GET /blank HTTP/1.1\r\nHost: a",
             &format!("HTTP/1.1 204 No Content\r\n{EXTRA}\r\n"),
@@ -173,6 +180,34 @@ fn forms() {
     }
 }
 
+/// a worker with nothing to lend: a long text of a page is refused, before a letter of it is out, and all else goes on
+#[test]
+fn poor() {
+    let ask = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n");
+    let (ok, busy) = (text("ok", ""), empty("503 Service Unavailable", ""));
+    let asks = ["/ok", "/load/9000", "/ok", "/zero/100000", "/ok"].map(ask);
+    let all = asks.concat();
+    for step in [all.len(), 1000, 7, 1] {
+        let said = lane::Lane::poor().run(all.as_bytes(), &[step]);
+        assert_eq!(said.text, [&*ok, &busy, &ok, &busy, &ok].concat(), "{step}");
+    }
+    let said = lane::Lane::poor().run(ask("/load/4096").as_bytes(), &[100]);
+    let load = "y".repeat(4096);
+    assert_eq!(said.text, whole((HTML, 4096), "", &load));
+    let body = "b".repeat(20_000);
+    for path in ["alone", "echo"] {
+        let ask = format!(
+            "POST /{path} HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let said = lane::Lane::poor().run(ask.as_bytes(), &[1000]);
+        assert!(said.text.starts_with("HTTP/1.1 503 "), "{:.100}", said.text);
+    }
+    let ask = b"POST /few HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello";
+    let said = lane::Lane::poor().run(ask, &[1]);
+    assert_eq!(said.text, text("hello", ""));
+}
+
 /// an answer that its page writes in pieces
 #[test]
 fn pours() {
@@ -181,12 +216,12 @@ fn pours() {
         (
             "GET /pour HTTP/1.1\r\nHost: a",
             format!(
-                "{head}{EXTRA}transfer-encoding: chunked\r\n\r\n0002\r\nab\r\n0003\r\ncde\r\n0\r\n\r\n"
+                "{head}{EXTRA}transfer-encoding: chunked\r\n\r\n2\r\nxx\r\n3\r\nxxx\r\n0\r\n\r\n"
             ),
         ),
         (
             "GET /pour HTTP/1.0",
-            format!("{head}{EXTRA}{CLOSE}\r\nabcde"),
+            format!("{head}{EXTRA}{CLOSE}\r\nxxxxx"),
         ),
         (
             "HEAD /pour HTTP/1.1\r\nHost: a",
@@ -194,10 +229,41 @@ fn pours() {
         ),
         (
             "GET /pour HTTP/1.0\r\nConnection: keep-alive",
-            format!("{head}{EXTRA}{CLOSE}\r\nabcde"),
+            format!("{head}{EXTRA}{CLOSE}\r\nxxxxx"),
         ),
     ] {
         check(&format!("{ask}\r\n\r\n"), &want);
+    }
+}
+
+/// each piece has its size in front of it, in as many letters as that has, whatever the one before it had
+#[test]
+fn sizes() {
+    use crate::shop::SIZES;
+    let head = format!("HTTP/1.1 200 OK\r\n{HTML}{EXTRA}transfer-encoding: chunked\r\n\r\n");
+    let ask = |path: &str| format!("GET /{path} HTTP/1.1\r\nHost: a\r\n\r\n");
+    let pieces = SIZES.iter();
+    let pieces = pieces.map(|size| format!("{size:x}\r\n{}\r\n", "x".repeat(*size)));
+    let want = format!("{head}{}0\r\n\r\n", pieces.collect::<String>());
+    let said = lane::Lane::with(1 << 17).run(ask("sizes").as_bytes(), &[100]);
+    assert!(said.text == want, "{:.300}", said.text);
+    for room in (8192..8200)
+        .chain(65_536..65_552)
+        .chain([34 << 10, 1 << 17])
+    {
+        let said = lane::Lane::with(room).run(ask("long").as_bytes(), &[100]);
+        let mut rest = said.text.strip_prefix(&head).expect("head");
+        let mut sum = 0;
+        while let Some((size, tail)) = rest.split_once("\r\n") {
+            let count = usize::from_str_radix(size, 16).expect("size");
+            assert_eq!(size, format!("{count:x}"), "{room}");
+            let body = tail.get(..count).expect("body");
+            assert!(count <= room && body.bytes().all(|byte| byte == b'x'));
+            rest = tail[count..].strip_prefix("\r\n").expect("end");
+            sum += count;
+            assert!(count != 0 || rest.is_empty(), "{room}");
+        }
+        assert_eq!(sum, 200_000, "{room}");
     }
 }
 
@@ -213,23 +279,23 @@ fn parts() {
         (
             "/parts",
             format!("{ten}0\r\n\r\n"),
-            "0003\r\n30;\r\n0\r\n\r\n",
+            "3\r\n30;\r\n0\r\n\r\n",
             false,
         ),
         ("/parts", "0\r\n\r\n".to_owned(), "0\r\n\r\n", false),
         (
             "/parts",
             format!("{ten}1;a=b\r\nx\r\n0\r\nt: 1\r\n\r\n"),
-            "0003\r\n31;\r\n0\r\n\r\n",
+            "3\r\n31;\r\n0\r\n\r\n",
             false,
         ),
         // what is broken or too much is said when the page has had what stands in front of it
-        ("/parts", format!("{ten}x\r\n"), "0003\r\n30;\r\n", true),
-        ("/eight", ten.clone(), "0002\r\n6;\r\n", true),
+        ("/parts", format!("{ten}x\r\n"), "3\r\n30;\r\n", true),
+        ("/eight", ten.clone(), "2\r\n6;\r\n", true),
         (
             "/eight",
             "8\r\nabcdefgh\r\n0\r\n\r\n".to_owned(),
-            "0002\r\n8;\r\n0\r\n\r\n",
+            "2\r\n8;\r\n0\r\n\r\n",
             false,
         ),
     ] {
@@ -409,6 +475,43 @@ fn halves() {
     }
 }
 
+/// a body that is wrong and its peer's end in one landing: what is wrong with the body is said
+#[test]
+fn ended() {
+    let head = "POST /eight HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (body, status) in [
+        ("14\r\n01234567890123456789\r\n", "413 Content Too Large"),
+        ("z\r\n", "400 Bad Request"),
+        ("2\r\n", "400 Bad Request"),
+    ] {
+        let said = lane::Lane::new().last(format!("{head}{body}").as_bytes());
+        assert_eq!(said.text, empty(status, CLOSE), "{body}");
+    }
+}
+
+/// a body that breaks off while it is written leaves nothing of itself in the answer that says so
+#[test]
+fn torn() {
+    let pages = [("torn", "403 Forbidden"), ("well", "200 OK")];
+    for (size, (page, status)) in [1, 5, 50, 500, 5000, 20_000]
+        .into_iter()
+        .flat_map(|size| pages.map(|page| (size, page)))
+    {
+        let ask = format!("GET /{page}/{size} HTTP/1.1\r\nHost: a\r\n\r\n").repeat(2);
+        for line in ["", "Accept-Encoding: gzip\r\n", "Connection: close\r\n"] {
+            let ask = ask.replace("\r\n\r\n", &format!("\r\n{line}\r\n"));
+            let said = lane::Lane::new().run(ask.as_bytes(), &[ask.len()]);
+            let (link, times) = if line.starts_with("Conn") {
+                (CLOSE, 1)
+            } else {
+                ("", 2)
+            };
+            let want = whole((PLAIN, 4), link, "torn").replace("200 OK", status);
+            assert_eq!(said.text, want.repeat(times), "{page} {size} {line}");
+        }
+    }
+}
+
 /// more answers than the wire takes at a time
 #[test]
 fn pipeline() {
@@ -457,7 +560,7 @@ fn loud() {
             let mut peer = dope_test::Server::reach(address).expect("connect");
             for part in long(size).as_bytes().chunks(step) {
                 peer.write_all(part).expect("head");
-                thread::sleep(time::Duration::from_millis(1));
+                thread::sleep(time::Duration::from_micros(part.len() as u64 / 10));
             }
             let answer = http::Answer::last(&mut peer).expect("answer");
             answer.check(431, b"");
