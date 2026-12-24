@@ -1,0 +1,620 @@
+mod common;
+
+use common::signed;
+use sark::press;
+use sark_fiber::run;
+use std::{io, net, path};
+
+#[derive(clap::Parser)]
+struct Args {
+    #[arg(long)]
+    door: Option<net::SocketAddr>,
+    #[arg(long)]
+    role: Option<Role>,
+    #[arg(long)]
+    listen: Vec<sark::Listener>,
+    #[command(flatten)]
+    pair: Pair,
+    #[command(flatten)]
+    ways: Ways,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Role {
+    Sign,
+    Idle,
+    Site,
+    Gate,
+}
+
+#[derive(clap::Args)]
+struct Pair {
+    #[arg(long, default_value = "none")]
+    cert: path::PathBuf,
+    #[arg(long, default_value = "none")]
+    key: path::PathBuf,
+}
+
+#[derive(clap::Args)]
+struct Ways {
+    #[arg(long, default_value = "http://localhost")]
+    left: sark_client::Config,
+    #[arg(long, default_value = "http://localhost")]
+    right: sark_client::Config,
+}
+
+#[derive(sark::Server)]
+#[server(inputs = Args, listen = inputs.listen, workers = 1, peers = 8,
+         cert = inputs.pair.cert, key = inputs.pair.key)]
+struct Site;
+
+#[sark::routes]
+impl Site {
+    #[get("/first/item")]
+    const FIRST: &str = "order";
+
+    #[get("/second/item")]
+    fn second() -> String {
+        "paid".repeat(2048)
+    }
+
+    #[get("/first/large")]
+    fn large() -> String {
+        "\0".repeat((16 << 20) + 1)
+    }
+}
+
+#[derive(sark::Server)]
+#[server(inputs = Args, policy = run::Public, h1 = inputs.door.expect("door"), workers = 1, peers = 8)]
+struct Gate {
+    #[resource(from = inputs.ways.left, join = 2)]
+    left: sark_client::Client,
+    #[resource(from = inputs.ways.right)]
+    right: sark_client::Client,
+}
+
+#[sark::routes]
+impl Gate {
+    #[get("/")]
+    async fn fetch(&self) -> sark::Result<String> {
+        let mut text = self.left.get("/item").await?.text()?.to_owned();
+        let right = self.right.get("/item").await?;
+        assert_eq!(right.header("content-encoding"), None);
+        assert_eq!(right.body.len(), 8192);
+        text.push_str(&right.text()?[..4]);
+        let error = self.left.get("/large").await.err().expect("bomb");
+        assert_eq!(
+            error.miss,
+            sark_client::Miss::Open(sark_client::Fault::Gzip(press::Fault::Long))
+        );
+        Ok(text)
+    }
+}
+
+fn servers() -> io::Result<()> {
+    use dope_test::{Cert, Dir, http::Answer};
+    let dir = Dir::new(env!("CARGO_TARGET_TMPDIR"), "client");
+    let Cert { cert, key } = Cert::new(&dir)?;
+    let [cert, key] = [&cert.display().to_string(), &key.display().to_string()];
+    let left = dope_test::Server::new(&["--role", "site"])?;
+    let right = dope_test::Server::new(&["--role", "site", "--cert", cert, "--key", key])?;
+    let first = format!("http://{}/first", left.addr);
+    let second = format!("https://{}/second/", right.addr);
+    let gate = [
+        "--role", "gate", "--cert", cert, "--left", &first, "--right", &second,
+    ];
+    let gate = dope_test::Server::new(&gate)?;
+    Answer::ask(&mut gate.dial()?, "GET /", "")?.check(200, b"orderpaid");
+    Ok(())
+}
+
+struct Once;
+
+#[dope_fiber::service]
+impl Once {
+    async fn serve(&mut self, api: signed::Signed) {
+        use sark::Verb;
+        use sark_client::{Head, Wrong};
+        use std::rc::Rc;
+        let mut head = Head::new(Verb::Post, "/buy").expect("path");
+        head.header("id", 7).expect("id");
+        let head = Rc::new(head);
+        let order = |text| {
+            use common::signed::Order;
+            use sark_client::Act;
+            let head = head.clone();
+            api.0.ask(Order { head, text }, Act::from(Verb::Post))
+        };
+        let error = order(&[b' '; 64 << 10]).await.err().expect("no room");
+        let full = sark_client::Fault::Ask(Wrong::Space);
+        assert_eq!(error.miss, sark_client::Miss::Unsent(full));
+        let reply = order(b"buy").await.expect("buy");
+        assert_eq!(reply.body, b"ok");
+        let lost = order(b"").await.err().expect("lost");
+        assert!(matches!(
+            lost.miss,
+            sark_client::Miss::Open(sark_client::Fault::Link(_))
+        ));
+    }
+}
+
+fn status(error: sark_client::Error) -> u16 {
+    sark::Error::from(error).parts().0.code().get()
+}
+
+fn sign(door: net::SocketAddr) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let listener = net::TcpListener::bind(door)?;
+    drop(listener.accept()?);
+    let mut peer = listener.accept()?.0;
+    let head = request(&mut peer, "POST /v1/buy");
+    assert_eq!(
+        head,
+        format!(
+            "POST /v1/buy HTTP/1.1\r\nHost: {door}\r\nid: 7\r\nkey: a b\r\nContent-Length: 3\r\n\r\n"
+        )
+    );
+    let mut data = [0; 3];
+    peer.read_exact(&mut data)?;
+    assert_eq!(&data, b"buy");
+    peer.write_all(OK)?;
+    request(&mut peer, "GET /v1/time");
+    Ok(())
+}
+
+struct Cases;
+
+#[dope_fiber::service]
+impl Cases {
+    async fn serve(&mut self, client: sark_client::Client) {
+        use dope_fiber::{
+            Op,
+            ask::Asked,
+            several::{Either, TryJoin},
+        };
+        use sark::Status;
+        let answer = client
+            .post("/pay")
+            .header("token", "ab\r\ncd")
+            .json(&42)
+            .limit(3)
+            .timeout(std::time::Duration::from_secs(2))
+            .await
+            .expect("pay");
+        assert_eq!(answer.status, Status::CREATED);
+        assert_eq!(answer.header("retry-after"), Some("2"));
+        let receipt: u32 = answer.json().expect("receipt");
+        assert_eq!(receipt, 123);
+        for cut in 0..=OK.len() {
+            let reply = client.get("/cut").await.expect("cut");
+            assert_eq!(reply.body, b"ok", "{cut}");
+        }
+        for (query, code) in [
+            (client.head("/head"), 200),
+            (client.delete("/delete"), 204),
+            (client.get("/cache"), 304),
+            (client.get("/redirect"), 302),
+        ] {
+            let answer = query.limit(0).await.expect("empty");
+            assert_eq!(answer.status.code().get(), code);
+            assert!(answer.body.is_empty());
+        }
+        let (one, two) = (client.get("/a"), client.get("/b"))
+            .try_join()
+            .await
+            .expect("join");
+        assert_eq!(one.text().expect("a"), "a");
+        assert_eq!(two.body, b"b");
+        let big = client
+            .put("/big")
+            .body(vec![1; 1 << 20])
+            .await
+            .expect("big");
+        assert_eq!(big.body.len(), 1 << 20);
+        assert!(big.body.iter().all(|&byte| byte == 2));
+        let close = client
+            .get("/close")
+            .header("Accept-Encoding", "identity")
+            .await
+            .expect("close");
+        assert_eq!(close.body, b"done");
+        let end = client.get("/end").await.expect("eof");
+        assert_eq!(end.body, b"tail");
+        for (bad, why) in BAD {
+            let error = client.get("/bad").limit(5).await.err().expect(bad);
+            assert_eq!(error.miss, sark_client::Miss::Open(*why), "{bad}");
+            assert_eq!(error.attempts, 1);
+        }
+        let loss = client.get("/first").await.err().expect("lost");
+        assert!(
+            matches!(
+                loss.miss,
+                sark_client::Miss::Open(sark_client::Fault::Link(_))
+            ),
+            "{loss}"
+        );
+        assert_eq!(loss.attempts, 1);
+        for (call, verb) in [
+            (client.post("/once"), "POST"),
+            (client.patch("/once"), "PATCH"),
+            (client.get("/once").once(), "GET"),
+        ] {
+            client.get("/warm").await.expect("warm");
+            let err = call.await.err().expect("open");
+            assert!(
+                matches!(
+                    err.miss,
+                    sark_client::Miss::Open(sark_client::Fault::Link(_))
+                ),
+                "{err}"
+            );
+            assert_eq!(err.attempts, 1);
+            assert!(err.to_string().starts_with(&format!("HTTP {verb} to")));
+            assert_eq!(status(err), 502);
+        }
+        client.get("/warm").await.expect("warm");
+        let again = client.get("/again").await.expect("again");
+        assert_eq!((again.attempts, again.body), (2, b"ok".as_slice()));
+        let twice = client
+            .put("/twice")
+            .body(b"put")
+            .await
+            .err()
+            .expect("twice");
+        assert_eq!(twice.attempts, 2);
+        assert!(
+            matches!(
+                twice.miss,
+                sark_client::Miss::Open(sark_client::Fault::Link(_))
+            ),
+            "{twice}"
+        );
+        assert_eq!(status(twice), 503);
+        client.get("/rest").await.expect("rest");
+        dope_fiber::time::sleep(std::time::Duration::from_millis(60)).await;
+        let fresh = client.post("/fresh").await.expect("fresh");
+        assert_eq!(fresh.attempts, 1);
+        let pause = std::time::Duration::from_millis(120);
+        let late = client
+            .post("/late")
+            .timeout(pause)
+            .await
+            .err()
+            .expect("late");
+        assert_eq!(
+            (late.attempts, late.miss),
+            (1, sark_client::Miss::Open(sark_client::Fault::Late))
+        );
+        assert_eq!(status(late), 502);
+        client.get("/warm").await.expect("warm");
+        let asking = Asked::from(client.get("/drop")).into_owned();
+        assert!(matches!(
+            dope_fiber::time::sleep(pause).select(asking).await,
+            Either::Left(())
+        ));
+        let early = client
+            .post("/early")
+            .body(vec![0; 8 << 20])
+            .await
+            .expect("early");
+        let status = early.status;
+        assert_eq!(status.code().get(), 413);
+        let Err(error) = early.error_for_status() else {
+            panic!("413 is no error");
+        };
+        assert_eq!(
+            error.miss,
+            sark_client::Miss::Open(sark_client::Fault::Status(status))
+        );
+        let text = error.to_string();
+        let end = " failed, the answer was 413 Content Too Large";
+        assert!(
+            text.starts_with("HTTP request to http://127.0.0.1:") && text.ends_with(end),
+            "{text}"
+        );
+        assert!(std::error::Error::source(&error).is_none());
+        let last = client
+            .get("/last")
+            .timeout(std::time::Duration::from_secs(2))
+            .await
+            .expect("last");
+        assert_eq!(last.body, b"ok");
+    }
+}
+
+struct Down;
+
+#[dope_fiber::service]
+impl Down {
+    async fn serve(&mut self, client: sark_client::Client) {
+        use std::error::Error as _;
+        let error = client
+            .post("/secret")
+            .header("secret", "hidden")
+            .await
+            .err()
+            .expect("down");
+        let text = error.to_string();
+        assert!(text.contains("http://127.0.0.1:"), "{text}");
+        assert!(!text.contains("secret") && !text.contains("hidden"));
+        assert!(
+            matches!(
+                error.miss,
+                sark_client::Miss::Unsent(sark_client::Fault::Link(_))
+            ),
+            "{text}"
+        );
+        assert_eq!(error.attempts, 2);
+        assert!(error.source().is_some_and(|why| {
+            use dope::Away;
+            why.is::<Away>()
+        }));
+        assert_eq!(sark::Error::from(error).parts().0.code().get(), 503);
+    }
+}
+
+struct Quiet;
+
+#[dope_fiber::service]
+impl Quiet {
+    async fn serve(&mut self, _client: sark_client::Client) {
+        dope_fiber::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+struct Idle;
+
+#[dope_fiber::service]
+impl Idle {
+    async fn serve(&mut self, client: sark_client::Client) {
+        use dope_fiber::several::TryJoin;
+        for path in ["/idle", "/ready"] {
+            let wait = std::time::Duration::from_secs(2);
+            let (one, two) = (
+                client.get(path).timeout(wait),
+                client.get(path).timeout(wait),
+            )
+                .try_join()
+                .await
+                .expect("both lanes");
+            assert_eq!((one.attempts, two.attempts), (1, 1));
+            dope_fiber::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+    }
+}
+
+fn idle(door: net::SocketAddr) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let listener = net::TcpListener::bind(door)?;
+    drop(listener.accept()?);
+    let mut short = listener.accept()?.0;
+    let mut long = listener.accept()?.0;
+    request(&mut short, "GET /idle");
+    request(&mut long, "GET /idle");
+    short.write_all(
+        b"HTTP/1.1 200 OK\r\nKeep-Alive: max=3, Timeout=1\r\nContent-Length: 2\r\n\r\nok",
+    )?;
+    long.write_all(OK)?;
+    assert_eq!(short.read(&mut [0])?, 0);
+    let mut fresh = listener.accept()?.0;
+    request(&mut long, "GET /ready");
+    request(&mut fresh, "GET /ready");
+    long.write_all(OK)?;
+    fresh.write_all(OK)
+}
+
+const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+const BAD: &[(&str, sark_client::Fault)] = &[
+    ("101 Switch\r\n\r\n", sark_client::Fault::Switch),
+    (
+        "200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+        sark_client::Fault::Wire(sark::Refusal::Bad),
+    ),
+    (
+        "200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n",
+        sark_client::Fault::Wire(sark::Refusal::Bad),
+    ),
+    (
+        "200 OK\r\nTransfer-Encoding: chunked\r\n\r\nz\r\n",
+        sark_client::Fault::Wire(sark::Refusal::Bad),
+    ),
+    (
+        "200 OK\r\nContent-Length: 100000000\r\n\r\n",
+        sark_client::Fault::Limit(5),
+    ),
+    (
+        "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n",
+        sark_client::Fault::Limit(5),
+    ),
+    (
+        "200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nxx",
+        sark_client::Fault::Gzip(press::Fault::Broken),
+    ),
+];
+
+fn request(peer: &mut net::TcpStream, line: &str) -> String {
+    use dope_test::http::Head;
+    let Head(head) = Head::read(peer).expect(line);
+    assert!(
+        head.starts_with(&format!("{line} HTTP/1.1\r\n")),
+        "{line} {head}"
+    );
+    head
+}
+
+fn serve(door: net::SocketAddr) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let listener = net::TcpListener::bind(door)?;
+    drop(listener.accept()?);
+    let mut peer = listener.accept()?.0;
+    peer.set_nodelay(true)?;
+    let head = request(&mut peer, "POST /v1/pay");
+    let lower = head.to_ascii_lowercase();
+    for field in [
+        "token: ab  cd",
+        "accept-encoding: gzip",
+        "content-type: application/json",
+        "content-length: 2",
+        &format!("host: {door}"),
+    ] {
+        assert!(lower.lines().any(|line| line == field), "{head}");
+    }
+    let mut data = [0; 2];
+    peer.read_exact(&mut data)?;
+    assert_eq!(&data, b"42");
+    peer.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 201 Created\r\nRetry-After: 2\r\nTransfer-Encoding: chunked\r\n\r\n2;x=\"a\"\r\n12\r\n1\r\n3\r\n0\r\nX-End: 1\r\n\r\n")?;
+    for cut in 0..=OK.len() {
+        use std::thread::sleep;
+        request(&mut peer, "GET /v1/cut");
+        peer.write_all(&OK[..cut])?;
+        sleep(std::time::Duration::from_millis(1));
+        peer.write_all(&OK[cut..])?;
+    }
+    for (line, head) in [
+        ("HEAD /v1/head", "200 OK\r\nContent-Length: 123"),
+        ("DELETE /v1/delete", "204 No Content"),
+        ("GET /v1/cache", "304 Not Modified\r\nContent-Length: 123"),
+        (
+            "GET /v1/redirect",
+            "302 Found\r\nLocation: /else\r\nContent-Length: 0",
+        ),
+        ("GET /v1/a", "200 OK\r\nContent-Length: 1\r\n\r\na"),
+        ("GET /v1/b", "200 OK\r\nContent-Length: 1\r\n\r\nb"),
+    ] {
+        request(&mut peer, line);
+        write!(peer, "HTTP/1.1 {head}")?;
+        if !head.contains("\r\n\r\n") {
+            peer.write_all(b"\r\n\r\n")?;
+        }
+    }
+    let head = request(&mut peer, "PUT /v1/big");
+    assert!(head.contains("Content-Length: 1048576\r\n"));
+    let mut body = vec![0; 1 << 20];
+    peer.read_exact(&mut body)?;
+    assert!(body.iter().all(|&byte| byte == 1));
+    body.fill(2);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n")?;
+    peer.write_all(&body)?;
+    let head = request(&mut peer, "GET /v1/close");
+    assert!(head.contains("Accept-Encoding: identity\r\n"));
+    assert_eq!(
+        head.to_ascii_lowercase()
+            .matches("accept-encoding:")
+            .count(),
+        1
+    );
+    peer.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndone")?;
+    assert_eq!(peer.read(&mut data)?, 0);
+    peer = listener.accept()?.0;
+    request(&mut peer, "GET /v1/end");
+    peer.write_all(b"HTTP/1.1 200 OK\r\n\r\ntail")?;
+    drop(peer);
+    for (bad, _) in BAD {
+        let mut peer = listener.accept()?.0;
+        request(&mut peer, "GET /v1/bad");
+        write!(peer, "HTTP/1.1 {bad}")?;
+    }
+    request(&mut listener.accept()?.0, "GET /v1/first");
+    for line in [
+        "POST /v1/once",
+        "PATCH /v1/once",
+        "GET /v1/once",
+        "GET /v1/again",
+    ] {
+        let mut peer = listener.accept()?.0;
+        request(&mut peer, "GET /v1/warm");
+        peer.write_all(OK)?;
+        request(&mut peer, line);
+        if line == "GET /v1/again" {
+            peer.write_all(HEAD)?;
+            peer.write_all(b"o")?;
+        }
+    }
+    for retry in [false, true] {
+        let mut peer = listener.accept()?.0;
+        if !retry {
+            request(&mut peer, "GET /v1/again");
+            peer.write_all(OK)?;
+        }
+        request(&mut peer, "PUT /v1/twice");
+        let mut put = [0; 3];
+        peer.read_exact(&mut put)?;
+        assert_eq!(&put, b"put");
+    }
+    let mut peer = listener.accept()?.0;
+    request(&mut peer, "GET /v1/rest");
+    peer.write_all(OK)?;
+    drop(peer);
+    for (good, slow) in [
+        ("POST /v1/fresh", "POST /v1/late"),
+        ("GET /v1/warm", "GET /v1/drop"),
+    ] {
+        let mut peer = listener.accept()?.0;
+        request(&mut peer, good);
+        peer.write_all(OK)?;
+        request(&mut peer, slow);
+        assert_eq!(peer.read(&mut data)?, 0);
+    }
+    let mut peer = listener.accept()?.0;
+    request(&mut peer, "POST /v1/early");
+    peer.write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n")?;
+    let mut last = listener.accept()?.0;
+    request(&mut last, "GET /v1/last");
+    last.write_all(OK)
+}
+
+fn calls() -> io::Result<()> {
+    use dope::native::Engine;
+    use dope_fiber::Service as _;
+    use dope_manifold::log::Stderr;
+    use std::num::NonZeroU32;
+    let bank = dope_test::Server::new(&["--role", "sign"])?;
+    let origin = format!("http://{}/v1", bank.addr).parse().expect("bank");
+    Once.run::<Engine, Stderr, 1>(&origin).expect("signed");
+    let config = |addr: net::SocketAddr, path: &str| -> sark_client::Config {
+        format!("http://{addr}{path}").parse().expect("origin")
+    };
+    let peer = dope_test::Server::new(&[])?;
+    let mut one = config(peer.addr, "/v1");
+    one.max_connections = Some(NonZeroU32::MIN);
+    one.run(Cases).expect("client");
+    let lanes = dope_test::Server::new(&["--role", "idle"])?;
+    let mut two = config(lanes.addr, "");
+    two.max_connections = NonZeroU32::new(2);
+    two.run(Idle).expect("idle");
+    let door = net::TcpListener::bind(("127.0.0.1", 0))?;
+    door.set_nonblocking(true)?;
+    config(door.local_addr()?, "").run(Quiet).expect("quiet");
+    assert!(door.accept().is_err(), "a connection that nobody asked for");
+    let [nobody] = dope_test::Server::free()?;
+    config(nobody, "").run(Down).expect("down");
+    Ok(())
+}
+
+fn main() {
+    let mut args: Args = clap::Parser::parse();
+    if let Some(door) = args.door {
+        match args.role {
+            Some(Role::Site) => {
+                args.listen.push(if args.pair.cert.exists() {
+                    sark::Listener::H1(door)
+                } else {
+                    sark::Listener::Http(door)
+                });
+                Site::run(args).expect("site");
+            }
+            Some(Role::Sign) => sign(door).expect("sign"),
+            Some(Role::Idle) => idle(door).expect("idle"),
+            Some(Role::Gate) => {
+                args.ways.right.ca = Some(args.pair.cert.clone());
+                Gate::run(args).expect("gate");
+            }
+            None => serve(door).expect("peer"),
+        }
+    } else {
+        calls().expect("calls");
+        servers().expect("servers");
+        println!("client ok");
+    }
+}

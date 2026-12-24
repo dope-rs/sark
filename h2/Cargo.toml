@@ -1,0 +1,21 @@
+[package]
+name = "sark-h2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "HTTP/2 server"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+exclude.workspace = true
+
+[dependencies]
+dope.workspace = true
+dope-manifold.workspace = true
+o3.workspace = true
+sark.workspace = true
+
+[dev-dependencies]
+dope-sys.workspace = true
+dope-test.workspace = true
+dope-tls.workspace = true

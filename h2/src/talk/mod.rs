@@ -1,0 +1,281 @@
+use dope_manifold::io;
+use sark::reply;
+use std::{marker, ops};
+
+mod ask;
+mod asker;
+mod flow;
+mod later;
+mod send;
+mod site;
+mod state;
+mod stream;
+mod went;
+mod whole;
+
+pub(crate) use ask::Ask;
+pub(crate) use asker::Asker;
+pub(crate) use flow::Flow;
+pub(crate) use later::Later;
+pub(crate) use send::Send;
+pub(crate) use site::Site;
+pub(crate) use state::State;
+pub(crate) use stream::Stream;
+pub(crate) use went::Went;
+
+/// one stream, from the call of its page to the end of its answer
+pub struct Talk<A> {
+    pub(crate) own: Stream,
+    moved: bool,
+    app: marker::PhantomData<fn(A)>,
+}
+
+fn follow(hold: &mut crate::Shared, own: &mut Stream, sent: reply::Sent, end: State) {
+    let more = reply::More::from(sent);
+    hold.encoder.sent();
+    hold.spend(&mut own.cap, more.near);
+    own.state = State::follow(more, end);
+}
+
+impl<A> From<Stream> for Talk<A> {
+    fn from(own: Stream) -> Self {
+        Self {
+            own,
+            moved: false,
+            app: marker::PhantomData,
+        }
+    }
+}
+
+impl<A> Default for Talk<A> {
+    fn default() -> Self {
+        Stream::default().into()
+    }
+}
+
+impl<'d, A: sark::App<'d>> Talk<A> {
+    fn step<I: io::Io<'d, Peer = (), Load = reply::Load>>(
+        &mut self,
+        io::Turn {
+            host,
+            hold,
+            work,
+            io: mut wire,
+        }: io::Turn<'_, 'd, Self, I>,
+    ) -> Result<io::Answer<I>, crate::Code> {
+        let work = work.keep();
+        let own = &mut self.own;
+        let sark::Host { app, ink, .. } = host;
+        let id = own.id;
+        own.is_shut = false;
+        loop {
+            use crate::ROOM;
+            let sent = match &mut own.state {
+                State::Sends(send) => {
+                    if send.is_ahead()
+                        && let Err(stall) = send.head(&mut wire, id, &mut hold.encoder)
+                    {
+                        return Ok(wire.again(stall));
+                    }
+                    let mut is_done = send.is_done();
+                    while !is_done {
+                        let most = hold.most(&own.cap);
+                        if most == 0 {
+                            own.is_shut = true;
+                            return Ok(wire.wait());
+                        }
+                        match send.data(&mut wire, id, most) {
+                            Ok((sent, is_over)) => {
+                                hold.spend(&mut own.cap, sent);
+                                is_done = is_over;
+                            }
+                            Err(stall) => return Ok(wire.again(stall)),
+                        }
+                    }
+                    let tail = send.tail();
+                    own.state = tail.map_or(State::Close, State::Sends);
+                    continue;
+                }
+                State::End => {
+                    let last = crate::Frame::data(id.get(), 0, true);
+                    if let Err(stall) = wire.space().put(&last) {
+                        return Ok(wire.again(stall));
+                    }
+                    own.state = State::Close;
+                    return Ok(wire.close());
+                }
+                State::Close => return Ok(wire.close()),
+                State::Left(left) => {
+                    let pen = hold.pen(ink, (id, hold.most(&own.cap)), own.offer);
+                    return Ok(match left.turn::<A, _>((app, work), &wire, pen) {
+                        Some(due) => wire.wait().by(due),
+                        None => wire.close(),
+                    });
+                }
+                State::Runs(kept) => {
+                    if let Err(stall) = wire.space().fits(ROOM) {
+                        return Ok(wire.again(stall));
+                    }
+                    let mut pen = hold.pen(ink, (id, hold.most(&own.cap)), own.offer);
+                    pen.terms = kept.as_ref().and_then(|kept| kept.terms());
+                    match A::poll(app, work, &mut wire, pen) {
+                        ops::ControlFlow::Break(due) => {
+                            use sark::Due;
+                            let due = due.unwrap_or(Due::NONE);
+                            own.is_due = !due.is_none();
+                            return Ok(wire.wait().by(due));
+                        }
+                        ops::ControlFlow::Continue(sent) => sent,
+                    }
+                }
+                State::Flows(flow) => {
+                    use crate::talk::flow::Wire;
+                    let is_open = match &mut flow.wire {
+                        Wire::Shut(_) => {
+                            if let Err(stall) = wire.space().fits(ROOM) {
+                                return Ok(wire.again(stall));
+                            }
+                            false
+                        }
+                        Wire::Open(ahead, _) => {
+                            if let Some(head) = ahead {
+                                if let Err(stall) = head.head(&mut wire, id, &mut hold.encoder) {
+                                    return Ok(wire.again(stall));
+                                }
+                                *ahead = None;
+                            }
+                            true
+                        }
+                    };
+                    let mut pen = hold.pen(ink, (id, hold.most(&own.cap)), own.offer);
+                    pen.carrier.is_open = is_open;
+                    let before = flow.held();
+                    let (step, wrote) =
+                        flow.poll::<A, I>(app, work, &mut wire, pen, own.come.is_last)?;
+                    hold.spend(&mut own.cap, wrote);
+                    use sark::Pause;
+                    match step {
+                        ops::ControlFlow::Continue(sent) => match flow.wire {
+                            Wire::Shut(_) => sent,
+                            Wire::Open(_, left) => {
+                                if sent.is_lost() || left.is_some_and(|n| n != 0) {
+                                    return Err(crate::Code::Internal);
+                                }
+                                follow(hold, own, sent, State::End);
+                                continue;
+                            }
+                        },
+                        ops::ControlFlow::Break(Pause { step, due }) => {
+                            if let Wire::Shut(link) = &flow.wire
+                                && let Some(opening) = link.take()
+                            {
+                                use sark::reply::{Opened, Out};
+                                let most = hold.most(&own.cap);
+                                let pen = hold.pen(ink, (id, most), own.offer);
+                                let sent = match opening.send(Out::new(pen, wire.space())) {
+                                    Opened::Flows(sent) => sent,
+                                    Opened::Ends(sent) => {
+                                        follow(hold, own, sent, State::Close);
+                                        continue;
+                                    }
+                                };
+                                let more = reply::More::from(sent);
+                                hold.encoder.sent();
+                                let text = more.text;
+                                let ahead = text.map(|load| Send::new(load, more.head, None));
+                                flow.wire = Wire::Open(ahead, None);
+                                continue;
+                            }
+                            own.is_due = !due.is_none();
+                            if step == io::Step::Read && (1..before).contains(&flow.held()) {
+                                if let Err(stall) = wire.spend() {
+                                    self.moved = true;
+                                    return Ok(wire.again(stall));
+                                }
+                                continue;
+                            }
+                            let left = hold.most(&own.cap);
+                            use dope_manifold::io::Why;
+                            own.is_shut = is_open
+                                && match step {
+                                    io::Step::Again(Why::Room) => left == 0,
+                                    io::Step::Again(Why::Never) => {
+                                        use crate::Settings;
+                                        left < Settings::INITIAL.frame as usize
+                                    }
+                                    _ => false,
+                                };
+                            let step = if own.is_shut { io::Step::Wait } else { step };
+                            return Ok(wire.say(step).by(due));
+                        }
+                    }
+                }
+            };
+            follow(hold, own, sent, State::Close);
+        }
+    }
+}
+
+impl<'d, A: sark::App<'d>> io::Protocol<'d> for Talk<A> {
+    type Host = sark::Host<A::Host>;
+    type Hold = crate::Shared;
+    type Work = A::Work;
+    type Load = reply::Load;
+    type Error = crate::Code;
+
+    const RX: usize = crate::Frame::MOST;
+    const TX: usize = crate::SENDS;
+    const DUPLEX: bool = true;
+    const FIRST: bool = true;
+
+    fn open(_: &mut Self::Host, _: &mut Self::Hold, _: io::Origin) -> Self {
+        Self::default()
+    }
+
+    fn late(&mut self, _: Option<&mut Self::Work>) -> ops::ControlFlow<()> {
+        if self.own.is_due || matches!(self.own.state, State::Left(_)) {
+            ops::ControlFlow::Continue(())
+        } else {
+            ops::ControlFlow::Break(())
+        }
+    }
+
+    fn turn<I: io::Io<'d, Peer = (), Load = reply::Load>>(
+        &mut self,
+        io::Turn {
+            host,
+            hold,
+            work,
+            io: mut wire,
+        }: io::Turn<'_, 'd, Self, I>,
+    ) -> Result<io::Answer<I>, crate::Code> {
+        let held = self.own.held();
+        let turn = io::Turn {
+            host,
+            hold: &mut *hold,
+            work,
+            io: &mut wire,
+        };
+        let said = self.step(turn)?.open();
+        if said.step() == io::Step::Close {
+            return Ok(said.pass(wire));
+        }
+        if self.own.held() < held {
+            self.moved = true;
+            self.own.rest();
+        }
+        if let Some(more) = self.own.lacks(&hold.trunk.pile) {
+            let frame = crate::Frame::window(Some(self.own.id), more);
+            if let Err(stall) = wire.space().put(&frame) {
+                return Ok(wire.again(stall));
+            }
+            self.own.come.give(more);
+        }
+        Ok(said.pass(wire))
+    }
+
+    fn has_moved(&mut self, _: bool) -> bool {
+        use std::mem::take;
+        take(&mut self.moved)
+    }
+}

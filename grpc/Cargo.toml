@@ -1,0 +1,28 @@
+[package]
+name = "sark-grpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "gRPC server over HTTP/2 and HTTP/3"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+exclude.workspace = true
+
+[dependencies]
+dope-fiber.workspace = true
+o3.workspace = true
+prost.workspace = true
+sark.workspace = true
+sark-fiber.workspace = true
+sark-gen.workspace = true
+
+[dev-dependencies]
+clap.workspace = true
+dope.workspace = true
+dope-test.workspace = true
+prost = { workspace = true, features = ["derive"] }
+
+[[test]]
+name = "server"
+harness = false

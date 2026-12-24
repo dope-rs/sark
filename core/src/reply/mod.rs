@@ -1,0 +1,36 @@
+//! a `Response` writes through an `Out`, whose `Pen` has the wire's `Plan`, into a `Sheet`; `Sent` is what remains
+
+mod body;
+mod headers;
+mod load;
+mod out;
+mod page;
+mod pen;
+mod response;
+mod sent;
+mod sheet;
+mod value;
+mod wire;
+
+pub use body::{Body, phrase::Phrase, text::Text, whole::Whole};
+pub use headers::Headers;
+pub use load::{Load, more::More, opened::Opened, opening::Opening, part::Part, then::Then};
+pub use out::Out;
+pub(crate) use page::Page;
+pub use pen::{
+    Pen, along::Along, carrier::Carrier, ink::Ink, note::Note, offer::Offer, room::Room, way::Way,
+};
+pub use response::Response;
+pub use sent::Sent;
+pub use sheet::Sheet;
+pub use value::Value;
+pub use wire::{
+    Wire, field::Field, kind::Kind, lead::Lead, line::Line, lines::Lines, media::Media,
+    place::Place, plan::Plan, seal::Seal, size::Size,
+};
+
+pub static BLANK: Media = Media::new("");
+pub static PLAIN: Media = Media::new("text/plain; charset=utf-8");
+pub static HTML: Media = Media::new("text/html; charset=utf-8");
+pub static JSON: Media = Media::new("application/json");
+pub static BYTES: Media = Media::new("application/octet-stream");

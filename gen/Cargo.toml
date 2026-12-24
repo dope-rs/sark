@@ -1,0 +1,24 @@
+[package]
+name = "sark-gen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Macros for servers, routes, forms, headers, cookies and JSON"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+exclude.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro-crate.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+
+# by path alone, or the package would ask for crates that stand on it
+[dev-dependencies]
+sark = { path = "../core" }
+sark-fiber = { path = "../fiber" }

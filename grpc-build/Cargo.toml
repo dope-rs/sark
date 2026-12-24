@@ -1,0 +1,19 @@
+[package]
+name = "sark-grpc-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Generates Rust code from .proto files"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+exclude.workspace = true
+
+[dependencies]
+proc-macro-crate.workspace = true
+prost-build.workspace = true
+
+[dev-dependencies]
+dope-test.workspace = true
+# no test names it: what is written for a crate says `::sark_grpc` if its manifest has it
+sark-grpc.workspace = true

@@ -1,0 +1,171 @@
+use crate::client::{self, Law as _};
+use dope::{timer, wake};
+use dope_manifold::{conn, desk, io, keep};
+use std::{marker, ops};
+
+pub struct Link<'d, H, I> {
+    live: Option<Live<'d>>,
+    host: marker::PhantomData<fn(&mut H, I)>,
+}
+
+struct Live<'d> {
+    at: client::At,
+    wake: wake::Wake<'d>,
+    due: timer::Due,
+    socket: client::Socket,
+}
+
+impl<'d, H: client::Hear<'d, I>, I> conn::Kind<'d> for Link<'d, H, I> {
+    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+    type Intake = conn::Own<{ desk::LANES }>;
+    type Door = desk::Dial<'d, client::Pool<H::Law>, I>;
+    type Pace = client::Pool<H::Law>;
+    const BESIDE: bool = true;
+}
+
+impl<'d, H: client::Hear<'d, I>, I> dope_tls::Secure<'d, dope_tls::Client> for Link<'d, H, I> {
+    fn tls(host: &mut H, hold: &mut Self::Hold, _: u8) -> Option<dope_tls::Client> {
+        let at = client::At::new(host.desk(), hold)?;
+        host.tls(at)
+    }
+}
+
+impl<'d, H: client::Hear<'d, I>, I> desk::Carry<'d, client::Pool<H::Law>> for Link<'d, H, I> {
+    fn blame(cause: io::Cause<&client::Over>) -> client::Over {
+        use dope_manifold::desk::Miss;
+        match cause {
+            io::Cause::Protocol(why) => *why,
+            io::Cause::Native(code) => Miss::Refused(code).into(),
+            io::Cause::Late => client::Fault::Late.into(),
+            io::Cause::Full => {
+                use crate::ask::Wrong;
+                Wrong::Space.into()
+            }
+            io::Cause::Peer | io::Cause::Layer => Miss::Lost.into(),
+            io::Cause::Done | io::Cause::Spare => client::Over::Closed(None),
+        }
+    }
+}
+
+impl<'d, H: client::Hear<'d, I>, I> io::Protocol<'d> for Link<'d, H, I> {
+    type Host = H;
+    type Hold = desk::Lane<'d, client::Pool<H::Law>>;
+    type Work = keep::Table<(), 1>;
+    type Error = client::Over;
+    type Load = &'d [u8];
+    const RX: usize = {
+        use crate::frame::SHORT;
+        assert!(H::Law::RX >= SHORT as usize && H::Law::RX <= u32::MAX as usize - 32768);
+        H::Law::RX
+    };
+    const TX: usize = {
+        use crate::frame::PONG;
+        assert!(
+            H::Law::TX >= PONG,
+            "a pong of 125 bytes fits into the window"
+        );
+        H::Law::TX
+    };
+    const DUPLEX: bool = true;
+    const FIRST: bool = true;
+
+    fn open(_: &mut H, _: &mut Self::Hold, _: io::Origin<'_>) -> Self {
+        Self {
+            live: None,
+            host: marker::PhantomData,
+        }
+    }
+
+    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+        &mut self,
+        io::Turn {
+            host,
+            hold,
+            work,
+            mut io,
+        }: io::Turn<'_, 'd, Self, P>,
+    ) -> Result<io::Answer<P>, client::Over> {
+        let now = io.now();
+        let landed = io.landed();
+        let work = work.keep();
+        let Some(live) = &mut self.live else {
+            use crate::client::Ask;
+            let desk = host.desk();
+            let place = client::At::new(desk, hold).zip(work.open(desk));
+            let (at, member) = place.ok_or(client::Fault::Number)?;
+            let (socket, key) =
+                client::Socket::new(desk.own.keys.fork(), H::Law::MOST, Self::RX as u32);
+            let due = now.after(H::Law::ANSWER);
+            self.live = Some(Live {
+                at,
+                wake: member.wake(io.wake()),
+                due,
+                socket,
+            });
+            host.ask(at, Ask::new(&mut io.space(), key))?.end()?;
+            return Ok(io.read().by(due));
+        };
+        let mut is_rung = false;
+        if live.socket.is_open() {
+            is_rung = live.due.is_past(now);
+            if is_rung {
+                live.due = timer::Due::NONE;
+            }
+            is_rung |= work.ready().is_some();
+        }
+        loop {
+            use crate::client::Flow;
+            let (mut input, space) = io.split(());
+            let mut space = space.apart();
+            let flow = if is_rung {
+                let say = &mut live.socket.say(space);
+                host.call(live.at, now, live.wake, say)
+            } else if host.is_busy() {
+                use crate::client::Stop;
+                use dope_manifold::io::Why;
+                return Stop::Full(Why::Spent).answer(io, live.due);
+            } else {
+                use crate::client::News;
+                let news = match live.socket.hear(&mut input, &mut space, now, landed) {
+                    Ok(news) => news,
+                    Err(stop) => return stop.answer(io, live.due),
+                };
+                if matches!(news, News::Open) {
+                    hold.clean(host.desk());
+                    live.due = timer::Due::NONE;
+                }
+                let say = &mut live.socket.say(space);
+                host.hear(live.at, now, live.wake, news, say)
+            };
+            match flow {
+                Flow::Go(due) => live.due = due,
+                Flow::Renew if hold.quit(host.desk()).is_ok() => return Ok(io.close()),
+                Flow::Renew => {}
+                Flow::Close(code) => live.socket.close(code),
+            }
+            use std::mem::take;
+            if !take(&mut is_rung)
+                && let Err(stall) = io.spend()
+            {
+                return Ok(io.again(stall).by(live.due));
+            }
+        }
+    }
+
+    fn late(&mut self, work: Option<&mut Self::Work>) -> ops::ControlFlow<()> {
+        if work.is_some() && self.live.as_ref().is_some_and(|live| live.socket.is_open()) {
+            ops::ControlFlow::Continue(())
+        } else {
+            ops::ControlFlow::Break(())
+        }
+    }
+
+    fn end(self, host: &mut H, cause: io::Cause<client::Over>) {
+        use dope_manifold::desk::Carry;
+        if let Some(live) = self.live {
+            let why = live.socket.over();
+            let why = why.unwrap_or_else(|| Self::blame(cause.as_ref()));
+            host.over(live.at, why);
+        }
+    }
+}

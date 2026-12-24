@@ -1,0 +1,42 @@
+[package]
+name = "sark-fiber"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "HTTP/1.1, HTTP/2 and HTTP/3 servers with async handlers"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+exclude.workspace = true
+
+[dependencies]
+dope.workspace = true
+dope-fiber.workspace = true
+dope-manifold.workspace = true
+dope-quic.workspace = true
+dope-runtime.workspace = true
+dope-sys.workspace = true
+dope-tls.workspace = true
+o3.workspace = true
+pin-project-lite.workspace = true
+sark.workspace = true
+sark-h1.workspace = true
+sark-h2.workspace = true
+sark-h3.workspace = true
+sark-ws.workspace = true
+
+[dev-dependencies]
+clap.workspace = true
+dope-test.workspace = true
+
+[[test]]
+name = "around"
+harness = false
+
+[[test]]
+name = "assets"
+harness = false
+
+[[test]]
+name = "start"
+harness = false
