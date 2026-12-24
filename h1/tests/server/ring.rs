@@ -78,7 +78,8 @@ pub(super) fn serve() -> net::SocketAddr {
         use std::num::NonZeroU32;
         let rows = NonZeroU32::new(64).expect("rows");
         let need = Need {
-            row: 2 << 10,
+            rest: [2 << 10; 2],
+            work: 0,
             window: 16 << 10,
         };
         let purse = Purse::cut(1 << 30, NonZeroU32::MIN, rows, need);

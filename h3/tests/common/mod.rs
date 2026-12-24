@@ -23,7 +23,7 @@ type Next<'d> = worker::After<worker::Zero, First<'d>>;
 
 /// what the guests of a play may fill
 const PURSE: limit::Purse = limit::Purse {
-    seats: 0,
+    house: dope_test::HOUSE,
     line: num::NonZeroU32::MIN,
     tails: 0,
     windows: 0,
