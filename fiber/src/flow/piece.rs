@@ -1,4 +1,4 @@
-use dope_manifold::io;
+use dope::queue;
 use o3::data::bytes::{self, write};
 use sark::reply;
 use std::{cell, task};
@@ -34,7 +34,7 @@ impl Piece {
         value: impl sark::Response<M>,
         carrier: impl reply::Plan,
         lead: &cell::Cell<Option<reply::Lead>>,
-        mut space: Option<&mut io::Space<'_, io::Apart>>,
+        mut space: Option<&mut queue::Space<'_>>,
     ) -> sark::Result<Option<reply::Load>> {
         use sark::reply::{More, Offer, Out, Pen};
         let pen = Pen {
@@ -44,12 +44,10 @@ impl Piece {
             offer: Offer::default(),
         };
         let mut end = 0;
-        let mut own = space
+        let own = space
             .as_mut()
-            .map(|space| io::Space::<io::Apart>::new(space.rest(), &mut end));
-        let sheet = own
-            .as_mut()
-            .map_or_else(reply::Sheet::default, |space| space.into());
+            .map(|space| queue::Space::new(space.lend().rest(), &mut end));
+        let sheet = own.map_or_else(reply::Sheet::default, reply::Sheet::from);
         let more = More::from(value.send(Out::new(pen, sheet)));
         if let Some(lead) = lead.get()
             && lead.status.is_error()
@@ -69,7 +67,7 @@ impl Piece {
 
     pub(crate) fn write<M>(
         value: impl sark::Response<M>,
-        space: Option<&mut io::Space<'_, io::Apart>>,
+        space: Option<&mut queue::Space<'_>>,
     ) -> sark::Result<(Self, &'static reply::Media)> {
         use sark::reply::BLANK;
         let lead = cell::Cell::new(None);
@@ -84,14 +82,11 @@ impl Piece {
 
     pub(crate) fn pour(&mut self, turn: &mut dope_fiber::Turn<'_>) -> task::Poll<()> {
         if let Some(rest) = &mut self.0 {
-            while !rest.as_ref().is_empty() {
-                match turn.io.space.pour(rest.as_ref()) {
-                    Ok(count) => rest.take(count),
-                    Err(stall) => {
-                        turn.io.stall(stall);
-                        return task::Poll::Pending;
-                    }
-                }
+            let count = turn.io.space.pour(rest.as_ref());
+            rest.take(count);
+            if !rest.as_ref().is_empty() {
+                turn.io.full();
+                return task::Poll::Pending;
             }
         }
         self.0 = None;

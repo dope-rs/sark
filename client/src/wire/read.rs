@@ -135,11 +135,11 @@ impl Read {
     pub(super) fn feed<Q: crate::Request>(
         &mut self,
         mut order: desk::Order<'_, '_, crate::Pool<Q>>,
-        mut input: io::Input<'_>,
+        input: &mut io::Input<'_>,
         ended: bool,
         idle: timer::Span,
     ) -> Result<Then, crate::Fault> {
-        self.head(&mut input, idle)?;
+        self.head(input, idle)?;
         let State::Body { info, body, idle } = &mut self.state else {
             return Ok(Then::More);
         };
@@ -214,7 +214,7 @@ impl Read {
             input.take(used).ok_or(sark::Refusal::Bad)?;
             Some(take(&mut self.kept))
         } else {
-            if order.part(&mut input, size).is_err() {
+            if order.part(input, size).is_err() {
                 return Err(crate::Fault::Limit(self.limit));
             }
             input.take(used - size).ok_or(sark::Refusal::Bad)?;

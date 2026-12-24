@@ -46,6 +46,11 @@ impl<B: reply::Body<M>, M> reply::Body<M> for Packed<'_, B> {
         out.run([END]);
         Ok(())
     }
+
+    /// a text is mostly packed to a third, or a fourth
+    fn guess(&self) -> usize {
+        self.coder.state.at as usize / 4
+    }
 }
 
 impl Coder {

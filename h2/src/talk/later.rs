@@ -8,12 +8,12 @@ use sark::{head, pack::rows, request};
 use std::{num, rc};
 
 /// the requests whose body has not come, and where each goes when it has
-pub(crate) struct Later<'x, 't, 's, 'd, A: sark::App<'d>, T, B> {
-    pub(crate) site: &'x mut talk::Site<'t, 's, 'd, A, T, B>,
+pub(crate) struct Later<'x, 't, 's, 'd, A: sark::App<'d>, T> {
+    pub(crate) site: &'x mut talk::Site<'t, 's, 'd, A, T>,
     pub(crate) waits: &'x mut crate::Waits<A::Held>,
 }
 
-impl<'d, A, T, B> Later<'_, '_, '_, 'd, A, T, B>
+impl<'d, A, T> Later<'_, '_, '_, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,
@@ -92,7 +92,7 @@ where
             if let Some(more) = wait.lacks(&site.shared.trunk.pile) {
                 use crate::Frame;
                 let frame = Frame::window(Some(stream), more);
-                if let Err(_stall) = site.space.put(&frame) {
+                if site.space.put(&frame).is_err() {
                     return crate::Went::Cut(crate::Code::Internal);
                 }
                 wait.give(more);
@@ -101,9 +101,13 @@ where
             }
             return crate::Went::Done;
         }
-        match self.waits.line.take(at) {
-            Some((_, wait)) => self.goes((stream, data.is_last), wait, None),
-            None => crate::Went::Cut(crate::Code::Internal),
+        let Some((_, wait)) = self.waits.line.take(at) else {
+            return crate::Went::Cut(crate::Code::Internal);
+        };
+        match self.goes((stream, data.is_last), wait, None) {
+            // more of its body is on its way: its peer hears at once that nobody reads
+            crate::Went::Early(_) => crate::Went::Cut(crate::Code::Done),
+            went => went,
         }
     }
 

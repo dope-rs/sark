@@ -1,18 +1,19 @@
-use dope_manifold::io;
+use dope::queue;
 
-pub enum Stop<B> {
-    Full(io::Stall<B>),
+pub enum Stop {
+    /// what is said back does not fit
+    Full,
     Over(Option<crate::Close>),
     Fault(crate::Close),
 }
 
-impl<B> From<io::Stall<B>> for Stop<B> {
-    fn from(stall: io::Stall<B>) -> Self {
-        Self::Full(stall)
+impl From<queue::Full> for Stop {
+    fn from(queue::Full: queue::Full) -> Self {
+        Self::Full
     }
 }
 
-impl<B> From<crate::Close> for Stop<B> {
+impl From<crate::Close> for Stop {
     fn from(code: crate::Close) -> Self {
         Self::Fault(code)
     }

@@ -30,11 +30,8 @@ const fn spell(text: &str) -> Option<write::Fixed<512>> {
         return None;
     }
     use o3::proof::decimal::Number;
-    let kind = PLAIN.kind(Wire::One, None);
-    let lines = kind.text.as_bytes().split_at(kind.size).0;
     let head = write::Fixed::BLANK
-        .and(lines)
-        .and(b"content-length: ")
+        .join(&PLAIN.kind(Wire::One, None).text)
         .and(Number::literal(text.len()).as_str().as_bytes());
     Some(head.and(b"\r\n\r\n").and(text.as_bytes()))
 }

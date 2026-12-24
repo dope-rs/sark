@@ -1,4 +1,4 @@
-use dope_manifold::io;
+use dope::queue;
 use sark::reply;
 
 /// the place of one request to this origin
@@ -8,7 +8,7 @@ pub struct Out<'a> {
 }
 
 impl<'a> Out<'a> {
-    pub(crate) fn new<B>(space: io::Space<'a, B>, origin: &'a crate::Origin) -> Self {
+    pub(crate) fn new(space: queue::Space<'a>, origin: &'a crate::Origin) -> Self {
         Self {
             sheet: space.into(),
             origin,

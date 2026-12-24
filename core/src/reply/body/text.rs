@@ -15,6 +15,11 @@ impl<T: reply::Phrase> reply::Body for Text<T> {
     }
 
     #[inline(always)]
+    fn size(&self) -> Option<usize> {
+        Some(self.0.size())
+    }
+
+    #[inline(always)]
     fn most(&self) -> usize {
         use o3::data::bytes::write::Phrase as _;
         self.0.text().most()

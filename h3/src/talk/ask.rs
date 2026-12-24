@@ -3,30 +3,34 @@ use dope_manifold::io;
 use sark::{pack::rows, reply};
 
 /// a request whose page is looked for
-pub(crate) struct Ask<'x, 't, 'w, 'd, A: sark::App<'d>, R> {
+pub(crate) struct Ask<'x, 't, 'w, 'd, A: sark::App<'d>, O> {
     site: &'x mut talk::Site<'t, 'w, 'd, A>,
-    room: R,
+    out: &'x mut O,
     sound: rows::Sound<'x>,
     query: &'x mut rows::Pad,
     is_bare: bool,
 }
 
-impl<'x, 't, 'w, 'r, 'd, A: sark::App<'d>, R: io::Room<'r>> Ask<'x, 't, 'w, 'd, A, R> {
+impl<'x, 't, 'w, 'd, A, O> Ask<'x, 't, 'w, 'd, A, O>
+where
+    A: sark::App<'d>,
+    O: io::Out<'w, reply::Load>,
+{
     /// `query` takes the letters of a query for a page that wants to see them
     pub(crate) fn go(
         site: &'x mut talk::Site<'t, 'w, 'd, A>,
-        room: R,
+        out: &'x mut O,
         section: &'x rows::Section<'x>,
         query: &'x mut rows::Pad,
     ) -> crate::Result<talk::Went> {
         let sound = match section.sound() {
             Ok(sound) => sound,
-            Err(fault) => return site.fault(room, fault.into(), reply::Offer::default()),
+            Err(fault) => return site.fault(out, fault.into(), reply::Offer::default()),
         };
         if sound.is_tunnel() {
-            return site.tell(room, sark::Refusal::Bad, reply::Offer::default());
+            return site.tell(out, sark::Refusal::Bad, reply::Offer::default());
         }
-        let is_bare = site.behind.is_bare();
+        let is_bare = site.is_bare();
         if is_bare && sound.length().is_some_and(|size| size != 0) {
             use crate::Code;
             let is_code = section.check(query).is_ok();
@@ -34,14 +38,14 @@ impl<'x, 't, 'w, 'r, 'd, A: sark::App<'d>, R: io::Room<'r>> Ask<'x, 't, 'w, 'd, 
         }
         let Some((verb, found)) = sound.route() else {
             let offer = reply::Offer::default();
-            return match site.behind.discard(sound.length()) {
-                Ok(()) => site.tell(room, (), offer),
-                Err(fault) => site.fault(room, fault, offer),
+            return match site.discard(sound.length()) {
+                Ok(()) => site.tell(out, (), offer),
+                Err(fault) => site.fault(out, fault, offer),
             };
         };
         let ask = Self {
             site,
-            room,
+            out,
             sound,
             query,
             is_bare,
@@ -50,7 +54,11 @@ impl<'x, 't, 'w, 'r, 'd, A: sark::App<'d>, R: io::Room<'r>> Ask<'x, 't, 'w, 'd, 
     }
 }
 
-impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Visit<'d, A> for Ask<'_, '_, '_, 'd, A, R> {
+impl<'w, 'd, A, O> sark::Visit<'d, A> for Ask<'_, '_, 'w, 'd, A, O>
+where
+    A: sark::App<'d>,
+    O: io::Out<'w, reply::Load>,
+{
     type Out = crate::Result<talk::Went>;
 
     fn page<P: sark::Page<'d, A>>(self, page: P) -> crate::Result<talk::Went> {
@@ -60,7 +68,7 @@ impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Visit<'d, A> for Ask<'_, '
         };
         let Self {
             site,
-            room,
+            out,
             sound,
             query,
             is_bare,
@@ -75,17 +83,17 @@ impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Visit<'d, A> for Ask<'_, '
             accept: near.accept,
             is_silent: near.verb == sark::Verb::Head,
         };
-        let peer = site.peer;
+        let (peer, now) = (site.peer, site.seen.now);
         let bare = |head| Request::new(head, Body::NONE, peer);
-        let (mut room, mut data) = (room, b"".as_slice());
+        let mut data = b"".as_slice();
         let head = if is_bare && is_near {
-            let admitted = A::Around::admit::<P>(site.app, &bare(&near), false, site.now);
+            let admitted = A::Around::admit::<P>(site.app, &bare(&near), false, now);
             if let Err(refusal) = admitted.and_then(|()| P::late(&near)) {
-                return site.deny::<P>(room, (sound, query), refusal, offer);
+                return site.deny::<P>(out, (sound, query), refusal, offer);
             }
             asks = match sound.asks::<A, P>(query) {
                 Ok(asks) => Some(asks),
-                Err(fault) => return site.fault(room, fault.into(), offer),
+                Err(fault) => return site.fault(out, fault.into(), offer),
             };
             kept = None;
             &near
@@ -94,20 +102,19 @@ impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Visit<'d, A> for Ask<'_, '
             (far, asks) = if is_near {
                 match sound.asks::<A, P>(query) {
                     Ok(asks) => (near, Some(asks)),
-                    Err(fault) => return site.fault(room, fault.into(), offer),
+                    Err(fault) => return site.fault(out, fault.into(), offer),
                 }
             } else {
                 match sound.letters(query) {
                     Ok(head) => (head, None),
-                    Err(fault) => return site.fault(room, fault.into(), offer),
+                    Err(fault) => return site.fault(out, fault.into(), offer),
                 }
             };
             let req = bare(&far);
-            if let Err(refusal) = A::Around::admit::<P>(site.app, &req, !is_bare, site.now) {
-                return site.refuse::<P>(room, &req, refusal, offer);
+            if let Err(refusal) = A::Around::admit::<P>(site.app, &req, !is_bare, now) {
+                return site.refuse::<P>(out, &req, refusal, offer);
             }
-            let more;
-            (room, more) = match site.more(room, page, (sound, &req), &mut asks, offer) {
+            let more = match site.more(out, page, (sound, &req), &mut asks, offer) {
                 Ok(more) => more,
                 Err(told) => return told,
             };
@@ -123,9 +130,9 @@ impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Visit<'d, A> for Ask<'_, '
         let asks = asks.unwrap_or_else(|| sound.read::<P::Asks<'_>>(head.target.query));
         let told = if const { P::SHAPE.flows } {
             link = None;
-            site.flow(room, page, (req, &mut link), asks, offer)
+            site.flow(out.space(), page, (req, &mut link), asks, offer)
         } else {
-            site.run(room, page, &req, asks, offer)
+            site.run(out, page, &req, asks, offer)
         };
         if let Some(kept) = kept {
             site.spare.give(kept);
@@ -136,7 +143,7 @@ impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Visit<'d, A> for Ask<'_, '
     fn miss(self, refusal: sark::Refusal) -> crate::Result<talk::Went> {
         let Self {
             site,
-            room,
+            out,
             sound,
             query,
             ..
@@ -146,8 +153,8 @@ impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Visit<'d, A> for Ask<'_, '
             ..reply::Offer::default()
         };
         match sound.letters(query) {
-            Ok(_head) => site.tell(room, refusal, offer),
-            Err(fault) => site.fault(room, fault.into(), offer),
+            Ok(_head) => site.tell(out, refusal, offer),
+            Err(fault) => site.fault(out, fault.into(), offer),
         }
     }
 }

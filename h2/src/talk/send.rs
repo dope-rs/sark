@@ -41,52 +41,55 @@ impl Send {
         })
     }
 
-    pub(crate) fn head<'d, I: io::Io<'d, Peer = ()>>(
+    pub(crate) fn head<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
-        wire: &mut I,
+        out: &mut O,
         stream: num::NonZeroU32,
         encoder: &mut crate::Encoder,
-    ) -> Result<(), io::Stall<I::Brand>> {
+    ) -> Result<(), io::Step> {
         use crate::frame::{
             flag::{LAST, WHOLE},
             kind::HEADERS,
         };
-        use dope_manifold::io::Why;
         use o3::data::bytes::write::Fixed;
         const HEAD: usize = crate::Frame::HEAD;
-        let never = || io::Stall::new(Why::Never);
-        let header = self.rest.as_ref().get(..self.head).ok_or_else(never)?;
-        let mut space = wire.space();
-        space.fits(16)?;
-        let most = space.left().min(crate::Frame::MOST);
+        let header = self.rest.as_ref().get(..self.head).ok_or(io::Step::Stuck)?;
+        let mut space = out.space();
+        if space.spare() < 16 {
+            return Err(out.tide().full());
+        }
+        let most = space.spare().min(crate::Frame::MOST);
         let (kind, bits, start, update) = if self.is_begun {
             use crate::frame::kind::MORE;
             (MORE, 0, 0, None)
         } else if self.is_tail {
             (HEADERS, LAST, 0, encoder.update())
         } else if header.len() <= most {
-            space.put(header)?;
+            space.put(header).map_err(|_full| io::Step::Stuck)?;
             self.went(self.head);
             return Ok(());
         } else {
-            let first = header.first_chunk::<HEAD>().ok_or_else(never)?;
+            let first = header.first_chunk::<HEAD>().ok_or(io::Step::Stuck)?;
             (HEADERS, first[4] & LAST, HEAD, None)
         };
         let told = update.map_or(&b""[..], Fixed::as_bytes);
-        let block = header.get(start..).ok_or_else(never)?;
+        let block = header.get(start..).ok_or(io::Step::Stuck)?;
         let n = block.len().min(most - HEAD - told.len());
         let whole = u8::from(n == block.len()) * WHOLE;
         let size = (told.len() + n) as u32;
-        space.put(&crate::Frame::head(kind, bits | whole, stream.get(), size))?;
-        space.put(told)?;
-        space.put(&block[..n])?;
+        let front = crate::Frame::head(kind, bits | whole, stream.get(), size);
+        space
+            .put(&front)
+            .and_then(|()| space.put(told))
+            .and_then(|()| space.put(&block[..n]))
+            .map_err(|_full| io::Step::Stuck)?;
         if update.is_some() {
             encoder.sent();
         }
         self.is_begun = true;
         self.went(start + n);
         if self.is_ahead() {
-            Err(io::Stall::new(Why::Room))
+            Err(io::Step::Room)
         } else {
             Ok(())
         }
@@ -99,13 +102,15 @@ impl Send {
     }
 
     /// one frame of its body, how much that was and whether it was the last
-    pub(crate) fn data<'d, I: io::Io<'d, Peer = (), Load = reply::Load>>(
+    pub(crate) fn data<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
-        wire: &mut I,
+        out: &mut O,
         stream: num::NonZeroU32,
         most: usize,
-    ) -> Result<(usize, bool), io::Stall<I::Brand>> {
-        let (head, sent) = wire.frame((), &mut self.rest, most)?;
+    ) -> Result<(usize, bool), io::Step> {
+        let Ok((head, sent)) = out.frame(&mut self.rest, most) else {
+            return Err(out.tide().full());
+        };
         let is_done = self.is_done();
         *head = crate::Frame::data(stream.get(), sent, is_done && self.tail.is_none());
         Ok((sent, is_done))

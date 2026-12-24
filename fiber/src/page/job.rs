@@ -1,5 +1,5 @@
 use crate::{
-    disk,
+    disk, host,
     page::{self, outs},
     run,
 };
@@ -56,79 +56,74 @@ pub trait Job: page::Polls + Default {
     }
 
     #[inline(always)]
-    fn again<'d, A, I, E>(
+    fn again<'d, A: run::Server, E: outs::Outs>(
         host: &mut crate::Host<'d, A>,
         ((still, asks), access): &mut Work<'d, A, Self>,
-        io: &mut I,
+        (time, lent): host::Wire<'_, 'd>,
         ends: E,
-    ) -> (task::Poll<reply::Sent>, dope_manifold::io::Pause)
-    where
-        A: run::Server,
-        I: io::Io<'d, Peer = ()>,
-        E: outs::Outs,
-    {
+    ) -> (task::Poll<reply::Sent>, u32, sark::Pause) {
         let (mut job, used) = still.parts();
-        let (step, rest) = host.turn(asks, used, io, |turn| {
-            if const { A::AROUND } {
-                use crate::around::Along;
-                job.as_mut().poll(turn, Along::<A, _>::new(ends, access))
-            } else {
-                job.as_mut().poll(turn, ends)
-            }
-        });
-        let task::Poll::Ready(sent) = step else {
-            return (step, rest);
+        let mut turn = host.turn((&mut *asks, &mut *used), (time, lent));
+        let step = if const { A::AROUND } {
+            use crate::around::Along;
+            let ends = Along::<A, _>::new(ends, access);
+            job.as_mut().poll(&mut turn, ends)
+        } else {
+            job.as_mut().poll(&mut turn, ends)
         };
-        match job.over(used, sent, (host.disk(), io.wake())) {
+        let at = turn.io.input.at();
+        let pause = turn.rest();
+        host.back(asks);
+        let task::Poll::Ready(sent) = step else {
+            return (step, at, pause);
+        };
+        match job.over(used, sent, (host.disk(), time.1)) {
+            task::Poll::Pending => (task::Poll::Pending, at, io::Step::Wait.into()),
+            step => (step, at, pause),
+        }
+    }
+
+    /// what waited is polled as it was called, without a wire
+    #[inline(always)]
+    fn goes<'d, A: run::Server, C: reply::Carrier>(
+        host: &mut crate::Host<'d, A>,
+        seat: sark::Seat<'_, 'd, Work<'d, A, Self>>,
+        out: reply::Out<'_, C>,
+    ) -> ops::ControlFlow<Option<timer::Due>, reply::Sent> {
+        let mut end = 0;
+        let lent = dope_fiber::Lent::alone(&mut end);
+        let wire = ((seat.now, seat.wake), lent);
+        let (step, _, pause) = Self::again(host, seat.work, wire, out);
+        match step {
+            task::Poll::Ready(sent) => ops::ControlFlow::Continue(sent),
             task::Poll::Pending => {
-                let (step, due) = (dope_manifold::io::Step::Wait, timer::Due::NONE);
-                (task::Poll::Pending, dope_manifold::io::Pause { step, due })
-            }
-            step => (step, rest),
-        }
-    }
-
-    #[inline(always)]
-    fn goes<'d, 'p, A, I, P>(
-        host: &mut crate::Host<'d, A>,
-        work: &mut Work<'d, A, Self>,
-        io: &mut I,
-        pen: reply::Pen<'p, P>,
-    ) -> ops::ControlFlow<Option<timer::Due>, reply::Sent>
-    where
-        A: run::Server,
-        I: io::Io<'d, Peer = ()>,
-        P: reply::Plan,
-    {
-        use crate::page::outs::Later;
-        use dope_manifold::io::Gone;
-        use sark::reply::Load;
-        let mut wire = Gone::<Load>::new(io.now(), io.wake());
-        match Self::again(host, work, &mut wire, Later::new(pen, io)) {
-            (task::Poll::Ready(sent), _) => ops::ControlFlow::Continue(sent),
-            (task::Poll::Pending, rest) => {
-                let waits = rest.step == dope_manifold::io::Step::Wait;
-                ops::ControlFlow::Break(waits.then_some(rest.due))
+                let waits = pause.step == io::Step::Wait;
+                ops::ControlFlow::Break(waits.then_some(pause.due))
             }
         }
     }
 
+    /// what reads or writes as it goes has the wire itself
     #[inline(always)]
-    fn flow<'d, 'p, A, I, P>(
+    fn flow<'w, 'd, A, O, P>(
         host: &mut crate::Host<'d, A>,
         work: &mut Work<'d, A, Self>,
-        io: &mut I,
-        pen: reply::Pen<'p, P>,
-    ) -> ops::ControlFlow<dope_manifold::io::Pause, reply::Sent>
+        wire: &mut io::Io<'w, 'd, O>,
+        pen: reply::Pen<'_, P>,
+    ) -> ops::ControlFlow<sark::Pause, reply::Sent>
     where
         A: run::Server,
-        I: io::Io<'d, Peer = ()>,
+        O: io::Out<'w, reply::Load>,
         P: reply::Plan,
     {
         use crate::page::outs::Wire;
-        match Self::again(host, work, io, Wire(pen)) {
-            (task::Poll::Ready(sent), _) => ops::ControlFlow::Continue(sent),
-            (task::Poll::Pending, pause) => ops::ControlFlow::Break(pause),
+        let time = (wire.seen.now, wire.seen.wake());
+        let lent = dope_fiber::Lent::on(wire);
+        let (step, at, pause) = Self::again(host, work, (time, lent), Wire(pen));
+        wire.input.take((at - wire.input.at()) as usize);
+        match step {
+            task::Poll::Ready(sent) => ops::ControlFlow::Continue(sent),
+            task::Poll::Pending => ops::ControlFlow::Break(pause),
         }
     }
 

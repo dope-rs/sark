@@ -221,6 +221,11 @@ pub(in crate::json) fn write(
             ) -> #root::Result<()> {
                 __out.json(&self, __head)
             }
+
+            #[inline(always)]
+            fn least(&self) -> usize {
+                #root::Encode::least(self)
+            }
         }
         impl #head #root::Response for #target #tail {
             fn send<__C: #root::reply::Carrier, __H: #root::reply::Headers>(

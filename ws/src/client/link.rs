@@ -76,17 +76,18 @@ impl<'d, H: client::Hear<'d, I>, I> io::Protocol<'d> for Link<'d, H, I> {
         }
     }
 
-    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
             host,
             hold,
             work,
-            mut io,
-        }: io::Turn<'_, 'd, Self, P>,
-    ) -> Result<io::Answer<P>, client::Over> {
-        let now = io.now();
-        let landed = io.landed();
+            io: wire,
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, client::Over> {
+        use dope_manifold::io::Step;
+        let now = wire.seen.now;
+        let landed = wire.seen.landed.unwrap_or(now);
         let work = work.keep();
         let Some(live) = &mut self.live else {
             use crate::client::Ask;
@@ -98,12 +99,12 @@ impl<'d, H: client::Hear<'d, I>, I> io::Protocol<'d> for Link<'d, H, I> {
             let due = now.after(H::Law::ANSWER);
             self.live = Some(Live {
                 at,
-                wake: member.wake(io.wake()),
+                wake: member.wake(wire.seen.wake()),
                 due,
                 socket,
             });
-            host.ask(at, Ask::new(&mut io.space(), key))?.end()?;
-            return Ok(io.read().by(due));
+            host.ask(at, Ask::new(wire.out.space(), key))?.end()?;
+            return Ok(Step::Read.by(due));
         };
         let mut is_rung = false;
         if live.socket.is_open() {
@@ -115,20 +116,17 @@ impl<'d, H: client::Hear<'d, I>, I> io::Protocol<'d> for Link<'d, H, I> {
         }
         loop {
             use crate::client::Flow;
-            let (mut input, space) = io.split(());
-            let mut space = space.apart();
             let flow = if is_rung {
-                let say = &mut live.socket.say(space);
+                let say = &mut live.socket.say(wire.out.space());
                 host.call(live.at, now, live.wake, say)
             } else if host.is_busy() {
-                use crate::client::Stop;
-                use dope_manifold::io::Why;
-                return Stop::Full(Why::Spent).answer(io, live.due);
+                return Ok(Step::Spent.by(live.due));
             } else {
                 use crate::client::News;
-                let news = match live.socket.hear(&mut input, &mut space, now, landed) {
+                let mut space = wire.out.space();
+                let news = match live.socket.hear(&mut wire.input, &mut space, now, landed) {
                     Ok(news) => news,
-                    Err(stop) => return stop.answer(io, live.due),
+                    Err(stop) => return stop.pause(&mut wire.out, live.due),
                 };
                 if matches!(news, News::Open) {
                     hold.clean(host.desk());
@@ -139,15 +137,13 @@ impl<'d, H: client::Hear<'d, I>, I> io::Protocol<'d> for Link<'d, H, I> {
             };
             match flow {
                 Flow::Go(due) => live.due = due,
-                Flow::Renew if hold.quit(host.desk()).is_ok() => return Ok(io.close()),
+                Flow::Renew if hold.quit(host.desk()).is_ok() => return Ok(Step::Close.into()),
                 Flow::Renew => {}
                 Flow::Close(code) => live.socket.close(code),
             }
             use std::mem::take;
-            if !take(&mut is_rung)
-                && let Err(stall) = io.spend()
-            {
-                return Ok(io.again(stall).by(live.due));
+            if !take(&mut is_rung) && wire.units.spend().is_err() {
+                return Ok(Step::Spent.by(live.due));
             }
         }
     }

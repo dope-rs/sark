@@ -1,17 +1,17 @@
-use crate::around;
+use crate::around::{self, ids};
 use dope_manifold::log;
 use sark::{reply, request};
 use std::{net, time};
 
 /// a request that is logged, for as long as it is here
 pub(super) struct Call<'r> {
-    pub(super) id: u64,
+    pub(super) id: ids::Id,
     pub(super) start: time::Instant,
     pub(super) request: &'r request::Request<'r>,
 }
 
 impl<'r> Call<'r> {
-    pub(super) fn new(id: u64, request: &'r request::Request<'r>) -> Self {
+    pub(super) fn new(id: ids::Id, request: &'r request::Request<'r>) -> Self {
         Self {
             id,
             start: time::Instant::now(),

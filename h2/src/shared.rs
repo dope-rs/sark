@@ -1,8 +1,11 @@
 use crate::{talk, window};
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::{io, keep};
 use sark::reply;
 use std::num;
+
+/// so many streams whose answer came first may stay for the end of their request
+const HALF: usize = 16;
 
 /// a row for each stream whose page was called
 pub(crate) type Streams<'d, A> =
@@ -162,7 +165,7 @@ impl Shared {
         self.trunk.cap.spend(more.near);
         let state = crate::State::follow(more, crate::State::Close);
         let own = talk::Stream::new(asker, (left, self.settings.window), state);
-        crate::Went::Open(self.enter(stream, own).at as u8)
+        crate::Went::Open(self.enter(stream, own).at as u32)
     }
 
     pub(crate) fn leave<'d, A>(
@@ -209,14 +212,25 @@ impl Shared {
         Lost::Stays
     }
 
+    /// its answer came first: the stream stays for the end of its request, if not too many do
+    pub(crate) fn early(&mut self, stream: num::NonZeroU32, near: usize) -> crate::Went {
+        if self.roll.half.len() == HALF {
+            return crate::Went::Cut(crate::Code::Done);
+        }
+        let mut cap = crate::Cap::new(self.settings.window);
+        cap.spend(near);
+        self.roll.half.enter(stream, cap);
+        crate::Went::Done
+    }
+
     /// a stream is over before its time, the frame that says so may have to wait
-    pub(crate) fn cut<B>(
+    pub(crate) fn cut(
         &mut self,
         stream: num::NonZeroU32,
         code: crate::Code,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         now: timer::Tick,
-    ) -> Result<Result<(), io::Stall<B>>, crate::Fault> {
+    ) -> Result<Result<(), queue::Full>, crate::Fault> {
         if code != crate::Code::Done {
             use sark::Cost;
             self.quota.charge(Cost::Broken, now)?;

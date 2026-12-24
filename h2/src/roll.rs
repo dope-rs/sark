@@ -4,6 +4,8 @@ use std::num;
 /// the streams that have a row, and which of them there were
 pub(crate) struct Roll {
     rows: crate::Line<u8>,
+    /// answered at their head, before their request has ended
+    pub(crate) half: crate::Line<crate::Cap>,
     /// the newest that the peer has opened
     pub(crate) last: u32,
     cut: u32,
@@ -15,6 +17,7 @@ impl Default for Roll {
         use crate::STREAMS;
         Self {
             rows: crate::Line::default(),
+            half: crate::Line::default(),
             last: 0,
             cut: 0,
             most: STREAMS,
@@ -64,12 +67,30 @@ impl Roll {
         self.rows.hide(stream)
     }
 
+    /// a part of a body that nobody reads: its peer may end the stream, else it hears that
+    pub(crate) fn part(&mut self, stream: num::NonZeroU32, is_last: bool) -> crate::Went {
+        use crate::Code;
+        if self.half.find(stream).is_none() {
+            return if self.is_cut(stream) {
+                crate::Went::Done
+            } else {
+                crate::Went::Cut(Code::Closed)
+            };
+        }
+        if is_last {
+            self.half.remove(stream);
+            return crate::Went::Done;
+        }
+        crate::Went::Cut(Code::Done)
+    }
+
     pub(crate) fn cut(&mut self, stream: num::NonZeroU32) {
+        self.half.remove(stream);
         self.cut = self.cut.max(stream.get());
     }
 
     /// may the peer still speak on it without having heard that it is over
-    pub(crate) const fn is_cut(&self, stream: num::NonZeroU32) -> bool {
-        stream.get() <= self.cut
+    pub(crate) fn is_cut(&self, stream: num::NonZeroU32) -> bool {
+        stream.get() <= self.cut && self.half.find(stream).is_none()
     }
 }

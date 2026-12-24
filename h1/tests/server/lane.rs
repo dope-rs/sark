@@ -1,6 +1,7 @@
 use crate::shop;
-use dope::{timer, wake};
+use dope::{queue, wake};
 use dope_manifold::io::{self, Protocol as _};
+use o3::data::bytes;
 use sark::reply;
 
 /// as the shell of TLS holds, more than a head may have
@@ -20,63 +21,45 @@ pub(super) struct Said {
     pub(super) asked: usize,
 }
 
-struct Wire<'d, 'b> {
-    wake: wake::Wake<'d>,
-    input: &'b mut [u8],
+/// where its answers go: so many bytes at a time, and how many of them came back out of the window
+struct Wire<'b> {
     output: &'b mut [u8],
-    read: &'b mut u32,
     sent: &'b mut u32,
     echoed: &'b mut usize,
-    is_ended: bool,
 }
 
-impl<'d> io::Io<'d> for Wire<'d, '_> {
-    type Peer = ();
-    type Brand = io::Apart;
-    type Load = reply::Load;
-    type Room<'r>
-        = io::Space<'r, Self::Brand>
-    where
-        Self: 'r;
-
-    fn now(&self) -> timer::Tick {
-        dope_test::Clock::tick(0)
+impl<'w> io::Out<'w, reply::Load> for Wire<'_> {
+    fn space(&mut self) -> queue::Space<'_> {
+        queue::Space::new(self.output, self.sent)
     }
 
-    fn landed(&self) -> timer::Tick {
-        self.now()
+    fn near(&mut self, _: usize) -> queue::Space<'_> {
+        queue::Space::new(self.output, self.sent)
     }
 
-    fn wake(&self) -> wake::Wake<'d> {
-        self.wake
+    fn send(&mut self, mut text: io::Text<'_, 'w, reply::Load>) -> Result<(), io::Step> {
+        let from = *self.sent;
+        let said = text.copy(self.space());
+        if matches!(text, io::Text::Came(..)) {
+            *self.echoed += (*self.sent - from) as usize;
+        }
+        said.map_err(|_full| self.tide().full())
     }
 
-    fn is_ended(&self) -> bool {
-        self.is_ended
+    fn frame<const HEAD: usize>(
+        &mut self,
+        rest: &mut bytes::Rest<reply::Load>,
+        most: usize,
+    ) -> Result<(&mut [u8; HEAD], usize), queue::Full> {
+        io::Text::Load(rest).frame(self.space(), most)
     }
 
-    fn taken(&self) -> u32 {
-        *self.read
-    }
-
-    fn spend(&mut self) -> Result<(), io::Stall<io::Apart>> {
-        Ok(())
-    }
-
-    fn parts(&mut self, (): ()) -> (io::Input<'_>, io::Space<'_, io::Apart>) {
-        let from = *self.read as usize;
-        (
-            io::Input::new(&mut self.input[from..], self.read),
-            io::Space::new(self.output, self.sent),
-        )
-    }
-
-    fn echo(&mut self, (): (), count: usize) -> Result<usize, io::Stall<io::Apart>> {
-        let (mut input, mut space) = self.parts(());
-        let count = space.pour(&input.bytes()[..count])?;
-        input.take(count);
-        *self.echoed += count;
-        Ok(count)
+    fn tide(&mut self) -> io::Tide {
+        if *self.sent == 0 {
+            io::Tide::Clear
+        } else {
+            io::Tide::Busy
+        }
     }
 
     fn fin(&mut self) {}
@@ -121,34 +104,51 @@ impl Lane {
     }
 
     fn turn(&mut self, window: &mut Vec<u8>, is_ended: bool, said: &mut Said) {
+        use dope::wake::At;
+        use dope_manifold::io::Pass;
+        let pass = Pass {
+            now: dope_test::Clock::tick(0),
+            bell: &self.bell,
+            bells: At::FIRST.rows(0),
+        };
         loop {
             use dope_manifold::{
-                io::{Step, Turn},
+                io::{Input, Io, Seen, Turn, Units},
                 keep::Work,
             };
-            let [mut read, mut sent] = [0; 2];
-            let answer = self.server.turn(Turn {
+            let mut sent = 0;
+            let mut wire = Io {
+                seen: Seen {
+                    now: pass.now,
+                    landed: None,
+                    ended: is_ended,
+                    part: 0,
+                    row: 0,
+                    pass: &pass,
+                },
+                units: &mut Units::new(1),
+                input: Input::new(window, 0),
+                out: Wire {
+                    output: &mut self.output,
+                    sent: &mut sent,
+                    echoed: &mut said.echoed,
+                },
+            };
+            let Ok(pause) = self.server.turn(Turn {
                 hold: &mut (),
                 work: Work::Kept(&mut self.work),
                 host: &mut self.host,
-                io: Wire {
-                    wake: self.bell.wake(0),
-                    input: window,
-                    output: &mut self.output,
-                    read: &mut read,
-                    sent: &mut sent,
-                    echoed: &mut said.echoed,
-                    is_ended,
-                },
+                io: &mut wire,
             });
-            let Ok(step) = answer.map(|answer| answer.open().step());
+            let read = wire.input.at();
+            let step = pause.step;
             window.drain(..read as usize);
             said.bytes.extend(&self.output[..sent as usize]);
-            if step == Step::Close {
+            if step == io::Step::Close {
                 said.is_shut = true;
                 return;
             }
-            let is_again = matches!(step, Step::Again(_));
+            let is_again = matches!(step, io::Step::Room | io::Step::Stuck | io::Step::Spent);
             if !is_again && (window.is_empty() || read == 0 && sent == 0) {
                 said.is_shut = is_ended;
                 return;

@@ -21,7 +21,7 @@ impl<'a> reply::Plan for Head<'a> {
         };
         kind.head(match lead.size {
             reply::Size::Known(size) => size as usize,
-            reply::Size::Later | reply::Size::Open | reply::Size::None => 0,
+            reply::Size::Later(_) | reply::Size::Open | reply::Size::None => 0,
         })
     }
 
@@ -32,7 +32,7 @@ impl<'a> reply::Plan for Head<'a> {
 
     #[inline(always)]
     fn seal(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, seal: reply::Seal) {
-        if lead.size != reply::Size::Later {
+        if !matches!(lead.size, reply::Size::Later(_)) {
             return;
         }
         let ([_, short], more) = frame::Kind::Text.head(seal.size);

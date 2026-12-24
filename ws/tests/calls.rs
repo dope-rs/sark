@@ -1,6 +1,6 @@
 pub mod common;
 
-use dope::timer;
+use dope::{queue, timer};
 use dope_fiber::{ask, resource, time};
 use dope_manifold::{conn, desk, io};
 use dope_sys::kernel;
@@ -89,8 +89,8 @@ impl desk::Pool for Calls {
 struct Call<'a>(&'a str);
 
 impl ask::Note<Miss> for Call<'_> {
-    fn note(&self, _: usize, space: &mut io::Space<'_, io::Apart>) -> Result<Option<usize>, Miss> {
-        space.put(self.0.as_bytes()).map_err(|_stall| Miss::Full)?;
+    fn note(&self, _: usize, space: &mut queue::Space<'_>) -> Result<Option<usize>, Miss> {
+        space.put(self.0.as_bytes()).map_err(|_full| Miss::Full)?;
         Ok(None)
     }
 }
@@ -166,12 +166,16 @@ impl<'d, H: desk::Lend<'d, Calls, I>, I> io::Protocol<'d> for Lane<'d, H, I> {
         }
     }
 
-    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            host, hold, mut io, ..
-        }: io::Turn<'_, 'd, Self, P>,
-    ) -> Result<io::Answer<P>, client::Over> {
+            host,
+            hold,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, client::Over> {
+        use dope_manifold::{desk::Next, io::Step};
         let desk = host.desk();
         let Some(socket) = &mut self.socket else {
             use crate::client::{Ask, Socket};
@@ -179,18 +183,17 @@ impl<'d, H: desk::Lend<'d, Calls, I>, I> io::Protocol<'d> for Lane<'d, H, I> {
             let token = format!("Bearer {}", desk.own.count);
             let (socket, key) = Socket::new(desk.own.keys.fork(), 1 << 16, 8192);
             self.socket = Some(socket);
-            Ask::new(&mut io.space(), key)
+            Ask::new(wire.out.space(), key)
                 .get("localhost", "/calls")?
                 .header("Authorization", &token)?
                 .end()?;
-            let due = io.now().after(timer::Span::ms(1000));
-            return Ok(io.read().by(due));
+            let due = wire.seen.now.after(timer::Span::ms(1000));
+            return Ok(Step::Read.by(due));
         };
-        let now = io.now();
+        let now = wire.seen.now;
         let stop = loop {
             use sark_ws::client::News;
-            let (mut input, mut space) = io.split(());
-            match socket.hear(&mut input, &mut space, now, now) {
+            match socket.hear(&mut wire.input, &mut wire.out.space(), now, now) {
                 Ok(News::Open) => hold.clean(desk),
                 Ok(News::Message { message, .. }) => {
                     let [tag, text @ ..] = message.bytes() else {
@@ -206,21 +209,18 @@ impl<'d, H: desk::Lend<'d, Calls, I>, I> io::Protocol<'d> for Lane<'d, H, I> {
                 Err(stop) => break stop,
             }
         };
-        use dope_manifold::desk::Next;
         while socket.is_open()
-            && let Some(Next::Query(pull)) = hold.pull(desk, io.wake())
+            && let Some(Next::Query(pull)) = hold.pull(desk, wire.seen.wake())
         {
             let pull = pull.slot();
             let text = [&[b'0' + pull.number()], pull.ask().bytes].concat();
-            let (_, space) = io.split(());
-            if socket.say(space.apart()).binary(&text).is_err() {
-                use dope_manifold::io::{Stall, Why};
-                return Ok(io.again(Stall::new(Why::Room)));
+            if socket.say(wire.out.space()).binary(&text).is_err() {
+                return Ok(Step::Room.into());
             }
             self.held.push(pull.mark(usize::MAX).0);
         }
         use dope::timer::Due;
-        stop.answer(io, Due::NONE)
+        stop.pause(&mut wire.out, Due::NONE)
     }
 
     fn late(&mut self, _: Option<&mut ()>) -> ops::ControlFlow<()> {

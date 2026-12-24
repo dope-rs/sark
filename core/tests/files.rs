@@ -244,7 +244,7 @@ fn wants() {
     let sent = desk::Desk::asset(&asset, &ask.head);
     let text = str::from_utf8(sent.as_ref()).expect("head");
     assert!(
-        text.starts_with("200|")
+        text.starts_with("200||||")
             && text.contains("content-length: 1000\r\n")
             && text.ends_with('|')
     );
@@ -350,7 +350,7 @@ fn forms() {
             let sent = desk::Desk::asset(file, &req);
             let text = str::from_utf8(sent.as_ref()).expect("response");
             assert!(
-                text.starts_with("200|") && text.ends_with(&format!("|{body}")),
+                text.starts_with("200||||") && text.ends_with(&format!("|{body}")),
                 "{text}"
             );
             assert!(text.contains(&format!("content-length: {}\r\n", body.len())));

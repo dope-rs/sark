@@ -1,6 +1,5 @@
 use o3::data::bytes::write;
 use sark::{
-    head,
     pack::{self, hpack},
     reply,
 };
@@ -47,7 +46,7 @@ impl<'a> reply::Plan for Plan<'a> {
         });
         let size = match lead.size {
             reply::Size::Known(size) => Some(length(size)),
-            reply::Size::Later | reply::Size::Open | reply::Size::None => None,
+            reply::Size::Later(_) | reply::Size::Open | reply::Size::None => None,
         };
         (
             ([0; HEAD], self.encoder.update()),
@@ -58,10 +57,10 @@ impl<'a> reply::Plan for Plan<'a> {
     #[inline(always)]
     fn usual(
         &self,
-        (media, coding): (&'static reply::Media, Option<head::Coding>),
+        lead: reply::Lead,
         line: Option<&'static reply::Line>,
     ) -> Option<(impl write::Phrase + use<'a>, impl write::Phrase + use<'a>)> {
-        let kind = media.kind(Self::WIRE, coding);
+        let kind = lead.media.kind(Self::WIRE, lead.coding);
         let front = self.encoder.usual(kind, line.is_none())?;
         let end = match line {
             Some(line) => {
@@ -74,7 +73,7 @@ impl<'a> reply::Plan for Plan<'a> {
     }
 
     #[inline(always)]
-    fn close(&self, sheet: &mut reply::Sheet<'_>, at: usize) -> usize {
+    fn close(&self, sheet: &mut reply::Sheet<'_>, _: reply::Lead, at: usize) -> usize {
         let text = sheet.text();
         let size = ((text.len() - at) as u32) << 8;
         let id = self.stream.get().to_be_bytes();
@@ -104,7 +103,7 @@ impl<'a> reply::Plan for Plan<'a> {
             let data = crate::Frame::data(id, seal.size, seal.is_last);
             at -= HEAD;
             sheet.text()[at..at + HEAD].copy_from_slice(&data);
-        } else if lead.size == reply::Size::Later {
+        } else if matches!(lead.size, reply::Size::Later(_)) {
             sheet.run(length(seal.size as u64));
             at = sheet.size();
         }

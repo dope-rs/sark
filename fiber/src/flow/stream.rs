@@ -2,7 +2,7 @@ use crate::flow;
 use sark::{head, reply, request};
 use std::{marker, pin, rc, task};
 
-const ROOM: u32 = 512;
+const ROOM: usize = 512;
 
 /// an answer written as it comes
 pub struct Stream {
@@ -74,15 +74,16 @@ impl<M, T: sark::Response<M>> dope_fiber::Op for Send<'_, T, M> {
             return task::Poll::Pending;
         }
         if let Some(value) = this.value.take() {
-            let space = &mut turn.io.space;
-            let place = match space.fits(ROOM) {
-                Ok(()) => Some(space),
-                Err(_) if space.is_sent() && space.left() != 0 => None,
-                Err(stall) => {
-                    turn.io.stall(stall);
-                    this.value = Some(value);
-                    return task::Poll::Pending;
-                }
+            use dope_manifold::io::Tide;
+            let spare = turn.io.space.spare();
+            let place = if spare >= ROOM {
+                Some(&mut turn.io.space)
+            } else if spare != 0 && turn.io.tide() == Tide::Clear {
+                None
+            } else {
+                turn.io.full();
+                this.value = Some(value);
+                return task::Poll::Pending;
             };
             (this.piece, _) = flow::Piece::write(value, place)?;
         }

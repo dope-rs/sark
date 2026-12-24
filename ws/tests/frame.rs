@@ -1,6 +1,6 @@
 pub mod common;
 
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::io;
 use dope_test::ws;
 use sark_ws::{frame, inbox, role};
@@ -10,10 +10,10 @@ type Front = (frame::Kind, Vec<u8>, usize);
 fn read<R: common::Side>(wire: &mut [u8]) -> Result<(Option<Front>, usize), sark_ws::Close> {
     use sark_ws::inbox::Stop;
     let mut own = inbox::Inbox::<R>::new(R::pen(), 1 << 40, 1 << 14, timer::Span::NEVER);
-    let (mut start, mut end) = (0, 0);
+    let mut end = 0;
     let mut window = [0; 256];
-    let mut space = io::Space::<io::Apart>::new(&mut window, &mut end);
-    let mut input = io::Input::new(wire, &mut start);
+    let mut space = queue::Space::new(&mut window, &mut end);
+    let mut input = io::Input::new(wire, 0);
     let front = match own.next(&mut input, &mut space, dope_test::Clock::tick(0)) {
         Ok(inbox::Next::More(_)) => None,
         Err(Stop::Fault(code)) => return Err(code),
@@ -25,7 +25,7 @@ fn read<R: common::Side>(wire: &mut [u8]) -> Result<(Option<Front>, usize), sark
             Some((kind, front.open(bytes).to_vec(), count))
         }
     };
-    Ok((front, start as usize))
+    Ok((front, input.at() as usize))
 }
 
 #[test]
@@ -78,10 +78,9 @@ fn heads() {
 }
 
 fn front<R: common::Side>(wire: &mut [u8]) -> frame::Front<R> {
-    let mut space = [0; 2];
-    let mut space = io::Space::<io::Apart>::new(&mut [], space.first_mut().expect("end"));
-    let mut start = 0;
-    let mut input = io::Input::new(wire, &mut start);
+    let mut end = 0;
+    let mut space = queue::Space::new(&mut [], &mut end);
+    let mut input = io::Input::new(wire, 0);
     let mut own = inbox::Inbox::<R>::new(R::pen(), 1 << 14, 1 << 14, timer::Span::NEVER);
     match own.next(&mut input, &mut space, dope_test::Clock::tick(0)) {
         Ok(inbox::Next::Front(front)) => front,
@@ -125,7 +124,7 @@ fn writes() -> Result<(), sark_ws::Close> {
     for size in near.chain([65_535, 65_536, 70_000]) {
         let mut window = vec![0xee; 70_100];
         let mut end = 0;
-        let mut space = io::Space::<io::Apart>::new(&mut window, &mut end);
+        let mut space = queue::Space::new(&mut window, &mut end);
         let body = &data[..size];
         assert!(frame::Kind::Text.write(&mut space, body).is_ok());
         let wire = ws::Frame::wire(0x81, body, None);
@@ -133,7 +132,7 @@ fn writes() -> Result<(), sark_ws::Close> {
         assert_eq!(&window[..wire.len()], wire);
         assert_eq!(window[wire.len()], 0xee);
         let mut end = 0;
-        let mut space = io::Space::<io::Apart>::new(&mut window[..wire.len() - 1], &mut end);
+        let mut space = queue::Space::new(&mut window[..wire.len() - 1], &mut end);
         assert!(frame::Kind::Text.write(&mut space, body).is_err());
         assert_eq!(end, 0);
     }

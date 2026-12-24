@@ -82,7 +82,7 @@ impl<'a> dope_fiber::Op for Open<'a> {
         let name = self.0.names.get(self.0.choice.get());
         let name = name.filter(|name| !name.is_empty());
         use sark::reply::Sheet;
-        let mut sheet = Sheet::from(&mut turn.io.space);
+        let mut sheet = Sheet::from(turn.io.space.lend());
         sheet.run(accept.head(name, &link.switch()));
         if let Some(head) = sheet.finish() {
             link.hold(head);

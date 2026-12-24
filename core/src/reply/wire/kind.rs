@@ -41,7 +41,7 @@ impl Kind {
         let size = text.len();
         let length = wire.name::<32>("content-length");
         text = match wire {
-            reply::Wire::One => text.join(&length).and(b"     \r\n"),
+            reply::Wire::One => text.join(&length),
             reply::Wire::Two => text,
             reply::Wire::Three => text.join(&length).and(&[Self::WIDTH as u8]).and(b"00000"),
         };

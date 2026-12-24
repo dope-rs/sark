@@ -1,4 +1,5 @@
 use crate::reply;
+use dope::queue;
 use dope_manifold::io;
 
 /// where an answer goes, opened once, with the length if known
@@ -7,9 +8,15 @@ pub trait Room<'r> {
     fn open(self, most: usize) -> reply::Sheet<'r>;
 }
 
-impl<'r, R: io::Room<'r>> Room<'r> for R {
+impl<'r, 'w, O: io::Out<'w, reply::Load>> Room<'r> for &'r mut O {
     fn open(self, most: usize) -> reply::Sheet<'r> {
         self.near(most).into()
+    }
+}
+
+impl<'r> Room<'r> for queue::Space<'r> {
+    fn open(self, _: usize) -> reply::Sheet<'r> {
+        self.into()
     }
 }
 

@@ -8,6 +8,7 @@ pub(super) mod line;
 pub(super) mod lines;
 pub(super) mod media;
 pub(super) mod place;
+pub(super) mod places;
 pub(super) mod plan;
 pub(super) mod seal;
 pub(super) mod size;

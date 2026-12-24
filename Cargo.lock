@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "dope"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "dope-kqueue",
  "dope-sys",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "dope-dns"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "dope-fiber"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "dope",
  "dope-dns",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "dope-gen"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "dope-kqueue"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "dope-sys",
  "libc",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "dope-manifold"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "dope",
  "dope-sys",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "dope-quic"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "dope-runtime"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "dope",
  "dope-sys",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "dope-sys"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "libc",
  "o3",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "dope-test"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "dope-tls"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "dope-uring"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "dope-sys",
  "libc",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "sark"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "sark-client"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "clap",
  "dope",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "sark-fiber"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "clap",
  "dope",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "sark-gen"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "sark-grpc"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "clap",
  "dope",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "sark-grpc-build"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "dope-test",
  "proc-macro-crate",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "sark-h1"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "sark-h2"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "sark-h3"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "sark-ws"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "dope",
  "dope-dns",
@@ -864,15 +864,15 @@ dependencies = [
 
 [[package]]
 name = "tent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "o3",
- "tent_codegen",
+ "tent-gen",
 ]
 
 [[package]]
-name = "tent_codegen"
-version = "0.5.0"
+name = "tent-gen"
+version = "0.5.1"
 dependencies = [
  "proc-macro2",
  "quote",

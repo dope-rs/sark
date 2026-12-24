@@ -44,6 +44,6 @@ pub(crate) const BUDGET: u32 = 8 << 20;
 /// what the send buffer of a connection holds: its page has 64 KiB with a head of 256 bytes
 const SENDS: usize = (64 << 10) - 256;
 /// room for the longest frame that is written without a body
-const ROOM: u32 = 1 << 10;
+const ROOM: usize = 1 << 10;
 
 const _: () = assert!(STREAMS <= u8::MAX as usize);

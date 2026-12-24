@@ -34,25 +34,23 @@ pub trait App<'d>: Sized {
         false
     }
 
-    fn poll<'p, I: io::Io<'d, Peer = ()>, P: reply::Plan>(
+    /// a page that waited, as it was called
+    fn poll<C: reply::Carrier>(
         _: &mut Self::Host,
-        _: &mut Self::Work,
-        _: &mut I,
-        _: reply::Pen<'p, P>,
+        _: crate::Seat<'_, 'd, Self::Work>,
+        _: reply::Out<'_, C>,
     ) -> ops::ControlFlow<Option<timer::Due>, reply::Sent> {
         ops::ControlFlow::Break(None)
     }
 
-    fn flow<'p, I: io::Io<'d, Peer = ()>, P: reply::Plan>(
+    /// a page that reads or writes as it goes
+    fn flow<'w, O: io::Out<'w, reply::Load>, P: reply::Plan>(
         _: &mut Self::Host,
         _: &mut Self::Work,
-        _: &mut I,
-        _: reply::Pen<'p, P>,
+        _: &mut io::Io<'w, 'd, O>,
+        _: reply::Pen<'_, P>,
     ) -> ops::ControlFlow<crate::Pause, reply::Sent> {
         use dope_manifold::io::Step;
-        ops::ControlFlow::Break(crate::Pause {
-            step: Step::Close,
-            due: timer::Due::NONE,
-        })
+        ops::ControlFlow::Break(Step::Close.into())
     }
 }

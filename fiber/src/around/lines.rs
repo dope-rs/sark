@@ -1,4 +1,7 @@
-use crate::{around, run};
+use crate::{
+    around::{self, ids},
+    run,
+};
 use o3::data::bytes::write;
 use sark::reply;
 use std::marker;
@@ -13,27 +16,18 @@ impl<S: run::Server> Lines<S> {
     ];
 
     #[inline(always)]
-    pub(super) fn on(wire: reply::Wire, id: Option<u64>) -> impl write::Phrase + Copy {
+    pub(super) fn on(wire: reply::Wire, id: Option<ids::Id>) -> impl write::Phrase + Copy {
         let end = (wire == reply::Wire::One).then_some(b"\r\n");
         let text = const { &Self::TEXT };
-        (&text[wire as usize], id.map(|id| (digits(id), end)))
+        (&text[wire as usize], id.map(|id| (id, end)))
     }
 
-    pub(super) fn text(wire: reply::Wire, id: Option<u64>) -> Vec<u8> {
+    pub(super) fn text(wire: reply::Wire, id: Option<ids::Id>) -> Vec<u8> {
         use sark::reply::Sheet;
         let mut sheet = Sheet::default();
         sheet.run(Self::on(wire, id));
         sheet.into()
     }
-}
-
-fn digits(id: u64) -> [u8; 16] {
-    let mut text = [0; 16];
-    for (pair, byte) in text.as_chunks_mut().0.iter_mut().zip(id.to_be_bytes()) {
-        use o3::proof::decimal::Printer;
-        *pair = Printer::<u8>::hex(byte);
-    }
-    text
 }
 
 const fn spell<S: run::Server>(wire: reply::Wire) -> write::Fixed<256> {

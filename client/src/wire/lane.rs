@@ -16,14 +16,15 @@ pub struct Lane<'d, Q: crate::Request, H, I> {
 }
 
 impl<'d, Q: crate::Request, H, I> Lane<'d, Q, H, I> {
-    fn go<P: io::Io<'d, Peer = (), Load = reply::Load>>(&mut self, mut io: P) -> io::Answer<P> {
+    fn go<'w>(&mut self, out: &mut impl io::Out<'w, reply::Load>) -> io::Pause {
         if let Some(rest) = &mut self.load {
-            if let Err(stall) = io.carry((), rest) {
-                return io.again(stall);
+            use dope_manifold::io::Text;
+            if let Err(step) = out.send(Text::Load(rest)) {
+                return step.into();
             }
             self.load = None;
         }
-        io.read()
+        io::Step::Read.into()
     }
 }
 
@@ -92,28 +93,32 @@ impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> io::Protoco
         }
     }
 
-    fn turn<P: io::Io<'d, Peer = (), Load = reply::Load>>(
+    fn turn<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
         io::Turn {
-            hold, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, P>,
-    ) -> Result<io::Answer<P>, crate::Fault> {
+            hold,
+            host,
+            io: peer,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, crate::Fault> {
         use dope_manifold::desk::Next;
         let desk = host.desk();
-        let ended = io.is_ended();
-        let now = io.now();
+        let ended = peer.seen.ended;
+        let now = peer.seen.now;
         let idle = desk.own.idle;
         if let Some((tag, read)) = &mut self.asked {
+            use dope_manifold::io::Tide;
             let order = tag.open(desk);
             let then = if order.is_left() {
                 None
             } else {
                 use crate::wire::read::Then;
-                match read.feed(order, io.input(), ended, idle)? {
+                match read.feed(order, &mut peer.input, ended, idle)? {
                     Then::More if ended => {
                         return Err(crate::Fault::Link(dope_manifold::desk::Miss::Lost));
                     }
-                    Then::More => return Ok(self.go(io)),
+                    Then::More => return Ok(self.go(&mut peer.out)),
                     Then::Whole { info, kept, idle } => {
                         if let Some((tag, _)) = self.asked.take() {
                             match kept {
@@ -125,30 +130,30 @@ impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> io::Protoco
                     }
                 }
             };
-            if self.load.is_some() || !io.space().is_sent() {
+            if self.load.is_some() || peer.out.tide() != Tide::Clear {
                 return Err(crate::Fault::Cut);
             }
             let Some(wait) = then else {
-                return Ok(io.close());
+                return Ok(io::Step::Close.into());
             };
             self.is_used = true;
             self.due = now.after(wait);
         }
-        if ended || !io.input().is_empty() {
-            return Ok(io.close());
+        if ended || !peer.input.is_empty() {
+            return Ok(io::Step::Close.into());
         }
         if self.due.is_none() {
             self.due = now.after(idle);
         } else if self.due.is_past(now) {
             if !Q::WARM || hold.quit(desk).is_ok() {
-                return Ok(io.close());
+                return Ok(io::Step::Close.into());
             }
             self.due = now.after(timer::Span::ms(1_000));
         }
-        while let Some(Next::Query(pull)) = hold.pull(desk, io.wake()) {
+        while let Some(Next::Query(pull)) = hold.pull(desk, peer.seen.wake()) {
             let query = pull.ask().query;
             use crate::Out;
-            let whole = match query.write(Out::new(io.space(), &self.origin)) {
+            let whole = match query.write(Out::new(peer.out.space(), &self.origin)) {
                 Ok(whole) => whole,
                 Err(why) => {
                     pull.refuse(why.into());
@@ -160,9 +165,9 @@ impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> io::Protoco
             self.due = timer::Due::NONE;
             self.load = whole.load.cloned().map(Into::into);
             self.asked = Some((pull.mark(usize::MAX).0, read));
-            return Ok(self.go(io));
+            return Ok(self.go(&mut peer.out));
         }
-        Ok(io.rest().by(self.due))
+        Ok(io::Step::Rest.by(self.due))
     }
 
     fn late(&mut self, _: Option<&mut ()>) -> ops::ControlFlow<()> {

@@ -218,7 +218,7 @@ fn rooms() {
         use crate::common::desk::Desk;
         use sark::reply::Offer;
         let text = Desk::new(size).send(Offer::default(), read(&body));
-        let front = format!("200|application/json||{:>5}|", body.len());
+        let front = format!("200|application/json||{}|", body.len());
         assert!(text == format!("{front}|{body}").as_bytes(), "{size}");
     }
 }

@@ -26,7 +26,7 @@ pub use sheet::Sheet;
 pub use value::Value;
 pub use wire::{
     Wire, field::Field, kind::Kind, lead::Lead, line::Line, lines::Lines, media::Media,
-    place::Place, plan::Plan, seal::Seal, size::Size,
+    place::Place, places::Places, plan::Plan, seal::Seal, size::Size,
 };
 
 pub static BLANK: Media = Media::new("");

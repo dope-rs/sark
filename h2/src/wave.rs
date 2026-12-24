@@ -1,4 +1,5 @@
 use crate::{frame, hpack, shared, talk};
+use dope::queue;
 use dope_manifold::{io, keep};
 use sark::pack::rows;
 use std::num;
@@ -7,8 +8,8 @@ use std::num;
 const LEAST: u32 = 1 << 10;
 
 /// one turn of a connection: the frames that its peer has sent
-pub(crate) struct Wave<'t, 's, 'd, A: sark::App<'d>, T, B> {
-    pub(crate) site: talk::Site<'t, 's, 'd, A, T, B>,
+pub(crate) struct Wave<'t, 's, 'd, A: sark::App<'d>, T> {
+    pub(crate) site: talk::Site<'t, 's, 'd, A, T>,
     pub(crate) waits: &'t mut crate::Waits<A::Held>,
     pub(crate) input: io::Input<'t>,
     /// so many frames before others have their turn
@@ -16,16 +17,16 @@ pub(crate) struct Wave<'t, 's, 'd, A: sark::App<'d>, T, B> {
 }
 
 /// why it stops
-pub(crate) enum Halt<B> {
+pub(crate) enum Halt {
     /// a stream has something to do
     Row(u8),
-    Full(io::Stall<B>),
+    Full,
     /// no frame is whole any more, and is nothing of one left
     Dry(bool),
     Turn,
 }
 
-impl<'t, 's, 'd, A, T, B> Wave<'t, 's, 'd, A, T, B>
+impl<'t, 's, 'd, A, T> Wave<'t, 's, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,
@@ -35,10 +36,10 @@ where
         &mut self,
         decoder: &mut hpack::Decoder,
         slate: &mut rows::Slate,
-    ) -> Result<Halt<B>, crate::Fault> {
+    ) -> Result<Halt, crate::Fault> {
         while let Some(stream) = self.waits.late(self.site.now, T::READ) {
-            if let Err(stall) = self.fail(stream, crate::Code::Cancel)? {
-                return Ok(Halt::Full(stall));
+            if self.fail(stream, crate::Code::Cancel)?.is_err() {
+                return Ok(Halt::Full);
             }
         }
         if decoder.begun.is_some()
@@ -48,8 +49,8 @@ where
         }
         loop {
             use crate::frame::kind::{DATA, HEADERS};
-            if let Err(stall) = self.site.space.fits(crate::ROOM) {
-                return Ok(Halt::Full(stall));
+            if self.site.space.spare() < crate::ROOM {
+                return Ok(Halt::Full);
             }
             let Some(front) = crate::Front::read(self.input.bytes())? else {
                 return Ok(Halt::Dry(self.input.is_empty()));
@@ -99,9 +100,9 @@ where
         &mut self,
         decoder: &mut hpack::Decoder,
         slate: &mut rows::Slate,
-    ) -> Result<Option<Halt<B>>, crate::Fault> {
-        if let Err(stall) = self.site.space.fits(crate::ROOM) {
-            return Ok(Some(Halt::Full(stall)));
+    ) -> Result<Option<Halt>, crate::Fault> {
+        if self.site.space.spare() < crate::ROOM {
+            return Ok(Some(Halt::Full));
         }
         while let Some(begun) = &mut decoder.begun {
             begun.fits(0)?;
@@ -132,7 +133,7 @@ where
 
     /// a frame that brings nothing for a page
     #[inline(never)]
-    fn other(&mut self, front: crate::Front) -> Result<Option<Halt<B>>, crate::Fault> {
+    fn other(&mut self, front: crate::Front) -> Result<Option<Halt>, crate::Fault> {
         let heard = match front.control(&mut self.input) {
             Ok(None) => return Ok(Some(Halt::Dry(false))),
             Ok(Some(control)) => self.read(control),
@@ -152,7 +153,7 @@ where
         &mut self,
         stream: num::NonZeroU32,
         went: crate::Went,
-    ) -> Result<Option<Halt<B>>, crate::Fault> {
+    ) -> Result<Option<Halt>, crate::Fault> {
         match went {
             crate::Went::Done => Ok(None),
             went => self.halt(stream, went),
@@ -165,11 +166,15 @@ where
         &mut self,
         stream: num::NonZeroU32,
         went: crate::Went,
-    ) -> Result<Option<Halt<B>>, crate::Fault> {
+    ) -> Result<Option<Halt>, crate::Fault> {
+        let went = match went {
+            crate::Went::Early(near) => self.site.shared.early(stream, near as usize),
+            went => went,
+        };
         Ok(match went {
-            crate::Went::Done => None,
-            crate::Went::Open(at) => Some(Halt::Row(at)),
-            crate::Went::Cut(code) => self.fail(stream, code)?.err().map(Halt::Full),
+            crate::Went::Done | crate::Went::Early(_) => None,
+            crate::Went::Open(at) => Some(Halt::Row(at as u8)),
+            crate::Went::Cut(code) => self.fail(stream, code)?.err().map(|_full| Halt::Full),
             crate::Went::End(code) => return Err(crate::Fault::end(code)),
         })
     }
@@ -239,10 +244,13 @@ where
         if is_sound && let Some(went) = self.later().came(stream, END) {
             return Ok(went);
         }
-        if self.waits.line.find(stream).is_some() {
+        let roll = &mut self.site.shared.roll;
+        if is_sound && roll.half.remove(stream).is_some() {
+            return Ok(crate::Went::Done);
+        }
+        if self.waits.line.find(stream).is_some() || roll.half.find(stream).is_some() {
             return Ok(crate::Went::Cut(crate::Code::Protocol));
         }
-        let roll = &self.site.shared.roll;
         let Some(at) = roll.find(stream)? else {
             let is_cut = roll.is_cut(stream);
             return is_cut.then_some(crate::Went::Done).ok_or(crate::Fault::BAD);
@@ -290,11 +298,10 @@ where
         stream: num::NonZeroU32,
         data: frame::Data<'_>,
     ) -> Result<crate::Went, crate::Fault> {
-        let roll = &self.site.shared.roll;
+        let roll = &mut self.site.shared.roll;
         Ok(match roll.find(stream)? {
             Some(at) => self.site.body(at, data),
-            None if roll.is_cut(stream) => crate::Went::Done,
-            None => crate::Went::Cut(crate::Code::Closed),
+            None => roll.part(stream, data.is_last),
         })
     }
 
@@ -303,7 +310,7 @@ where
         &mut self,
         stream: num::NonZeroU32,
         code: crate::Code,
-    ) -> Result<Result<(), io::Stall<B>>, crate::Fault> {
+    ) -> Result<Result<(), queue::Full>, crate::Fault> {
         let site = &mut self.site;
         if let Some(wait) = self.waits.line.remove(stream) {
             site.work.rise(wait.seat, site.host);
@@ -313,7 +320,7 @@ where
         site.shared.cut(stream, code, &mut site.space, site.now)
     }
 
-    /// a fault on a stream that is over does no harm
+    /// a fault on a stream that we have cut does no harm: its peer may not have heard of it
     #[cold]
     fn skip(&mut self, fault: crate::Fault) -> Result<(), crate::Fault> {
         let Some(id) = fault.stream else {
@@ -322,7 +329,10 @@ where
         let roll = &self.site.shared.roll;
         let is_ours = id.get() <= roll.last && id.get() & 1 != 0;
         let is_open = self.waits.line.find(id).is_some();
-        if !is_open && (fault.code == crate::Code::Protocol || is_ours) && roll.find(id)?.is_none()
+        if !is_open
+            && (fault.code == crate::Code::Protocol || is_ours)
+            && roll.find(id)?.is_none()
+            && roll.is_cut(id)
         {
             return Ok(());
         }
@@ -348,9 +358,12 @@ where
                     cap.shift(old, new).map_err(crate::Fault::end)?;
                 }
             }
+            for (_, cap) in shared.roll.half.iter_mut() {
+                cap.shift(old, new).map_err(crate::Fault::end)?;
+            }
         }
         let sent = site.space.put(&crate::Frame::ack());
-        sent.map_err(|_stall| crate::Fault::LOST)
+        sent.map_err(|_full| crate::Fault::LOST)
     }
 
     /// the row that has something to do now
@@ -367,7 +380,7 @@ where
             frame::Control::Ack => self.site.shared.settings.is_heard = true,
             frame::Control::Ping(data) => {
                 let sent = self.site.space.put(&crate::Frame::pong(data));
-                sent.map_err(|_stall| crate::Fault::LOST)?;
+                sent.map_err(|_full| crate::Fault::LOST)?;
             }
             frame::Control::Goaway => {
                 use crate::shared::Phase;
@@ -383,6 +396,8 @@ where
                 } else if let Some(at) = site.shared.roll.find(stream)? {
                     site.shared.quota.charge(sark::Cost::Reset, now)?;
                     site.shared.lose::<A, T>(at, site.work, site.host);
+                } else {
+                    site.shared.roll.half.remove(stream);
                 }
             }
             frame::Control::Other => {}
@@ -435,6 +450,10 @@ where
                 }
                 return Ok(Some(at));
             }
+        } else if let Some((at, _)) = shared.roll.half.find(stream)
+            && let Some(cap) = shared.roll.half.get_mut(at)
+        {
+            cap.add(more).map_err(wrong)?;
         }
         Ok(None)
     }
@@ -468,7 +487,7 @@ where
         Ok(None)
     }
 
-    pub(crate) fn later(&mut self) -> talk::Later<'_, 't, 's, 'd, A, T, B> {
+    pub(crate) fn later(&mut self) -> talk::Later<'_, 't, 's, 'd, A, T> {
         talk::Later {
             site: &mut self.site,
             waits: &mut *self.waits,

@@ -1,6 +1,8 @@
 pub mod desk;
+mod odd;
 mod text;
 
+pub use odd::Odd;
 pub use text::Text;
 
 use sark::{head, request};

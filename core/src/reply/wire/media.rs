@@ -7,7 +7,6 @@ pub struct Media {
     pub name: &'static str,
     pub(in crate::reply) packs: bool,
     kinds: [[reply::Kind; 4]; 3],
-    one: [write::Fixed<256>; 4],
     three: [write::Fixed<256>; 4],
 }
 
@@ -29,10 +28,6 @@ impl Media {
                 all(reply::Wire::Two, name),
                 all(reply::Wire::Three, name),
             ],
-            one: {
-                let [none, plain, gzip, brotli] = all(reply::Wire::One, name);
-                [one(&none), one(&plain), one(&gzip), one(&brotli)]
-            },
             three: {
                 let [none, plain, gzip, brotli] = all(reply::Wire::Three, name);
                 [three(&none), three(&plain), three(&gzip), three(&brotli)]
@@ -44,11 +39,6 @@ impl Media {
     pub const ONE: &'static [u8; 23] = b"HTTP/1.1 200 OK\r\ndate: ";
     /// a 200 up to its date on HTTP/3, the length of HEADERS blank
     pub const THREE: &'static [u8; 10] = b"\x01\x80\0\0\0\0\0\xd9\x56\x1d";
-
-    /// all that stands before the body of a 200 on HTTP/1.1, its date and its length blank
-    pub const fn one(&self, coding: Option<head::Coding>) -> &write::Fixed<256> {
-        &self.one[place(coding)]
-    }
 
     /// all that stands before the body of a 200 on HTTP/3, its date and its lengths blank
     pub const fn three(&self, coding: Option<head::Coding>) -> &write::Fixed<256> {
@@ -62,11 +52,6 @@ impl Media {
 }
 
 const BLANK: [u8; 29] = [b' '; 29];
-
-const fn one(kind: &reply::Kind) -> write::Fixed<256> {
-    let front = write::Fixed::new(Media::ONE).and(&BLANK);
-    front.join(&kind.text).and(b"\r\n")
-}
 
 const fn three(kind: &reply::Kind) -> write::Fixed<256> {
     let (_, lines) = Media::THREE.split_at(5);

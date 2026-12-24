@@ -1,4 +1,4 @@
-use dope::wake;
+use dope_manifold::io;
 use dope_quic::stream;
 
 /// the pile of one connection, and the bodies that wait for a share of it
@@ -23,11 +23,11 @@ impl Queue {
     }
 
     /// a turn of the connection, if one who stands would find his share now
-    pub(crate) fn ring(&self, wake: wake::Wake<'_>) {
+    pub(crate) fn ring(&self, seen: &io::Seen<'_, '_>) {
         let held = self.pile.held();
         let mut waits = self.waits.iter();
         if waits.any(|wait| sark::Pile::fits(held, wait.1)) {
-            wake.wake();
+            seen.wake().wake();
         }
     }
 

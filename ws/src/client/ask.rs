@@ -1,5 +1,5 @@
 use crate::{ask, upgrade};
-use dope_manifold::io;
+use dope::queue;
 use sark::reply;
 
 const FIXED: &str =
@@ -11,7 +11,7 @@ pub struct Ask<'a> {
 }
 
 impl<'a> Ask<'a> {
-    pub fn new<B>(space: &'a mut io::Space<'_, B>, key: upgrade::Key) -> Self {
+    pub fn new(space: queue::Space<'a>, key: upgrade::Key) -> Self {
         Self {
             sheet: space.into(),
             key,

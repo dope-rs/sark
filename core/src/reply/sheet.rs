@@ -1,5 +1,5 @@
 use crate::{press::brotli, reply};
-use dope_manifold::io;
+use dope::queue;
 use o3::{
     data::bytes::write,
     proof::{decimal, width},
@@ -114,8 +114,9 @@ impl<'a> Sheet<'a> {
             *place = five;
             return 0;
         }
+        use crate::reply::Places;
         let size = self.size();
-        *self = long(mem::take(self), end, number);
+        *self = Places::put(mem::take(self), (end - 5, end), number);
         self.size() - size
     }
 
@@ -177,43 +178,19 @@ fn blank(text: &mut [u8]) {
     }
 }
 
-/// a number of six letters or more takes the place of five, and what stands behind them moves on
-#[cold]
-#[inline(never)]
-fn long(mut sheet: Sheet<'_>, end: usize, number: usize) -> Sheet<'_> {
-    let size = sheet.size();
-    sheet.run(decimal::Printer::new(number));
-    let count = sheet.size() - size;
-    let text = &mut sheet.text()[end - 5..];
-    let mut letters = [0; decimal::Printer::<usize>::LIMIT];
-    letters[..count].copy_from_slice(&text[text.len() - count..]);
-    text.copy_within(5..text.len() - count, count);
-    text[..count].copy_from_slice(&letters[..count]);
-    sheet.cut(size + count - 5);
-    sheet
-}
-
 impl Default for Sheet<'_> {
     fn default() -> Self {
         Vec::new().into()
     }
 }
 
-impl<'a, B> From<io::Space<'a, B>> for Sheet<'a> {
+impl<'a> From<queue::Space<'a>> for Sheet<'a> {
     #[inline(always)]
-    fn from(space: io::Space<'a, B>) -> Self {
+    fn from(space: queue::Space<'a>) -> Self {
         Self {
             text: space.text(),
             press: None,
         }
-    }
-}
-
-impl<'a, B> From<&'a mut io::Space<'_, B>> for Sheet<'a> {
-    #[inline(always)]
-    fn from(space: &'a mut io::Space<'_, B>) -> Self {
-        use dope_manifold::io::Room as _;
-        space.space().into()
     }
 }
 

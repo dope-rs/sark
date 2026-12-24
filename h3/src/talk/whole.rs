@@ -3,15 +3,19 @@ use dope_manifold::io;
 use sark::{head, reply, request};
 
 /// a request whose body has been gathered
-pub(crate) struct Whole<'x, 't, 'w, 'd, A: sark::App<'d>, R> {
+pub(crate) struct Whole<'x, 't, 'w, 'd, A: sark::App<'d>, O> {
     pub site: &'x mut talk::Site<'t, 'w, 'd, A>,
-    pub room: R,
+    pub out: &'x mut O,
     pub req: &'x request::Request<'x>,
     pub offer: reply::Offer,
     pub refusal: Option<sark::Refusal>,
 }
 
-impl<'x, 'r, 'd, A: sark::App<'d>, R: io::Room<'r>> Whole<'x, '_, '_, 'd, A, R> {
+impl<'x, 'w, 'd, A, O> Whole<'x, '_, 'w, 'd, A, O>
+where
+    A: sark::App<'d>,
+    O: io::Out<'w, reply::Load>,
+{
     /// the page that waited, by what it kept or by its path
     pub(crate) fn go(self, held: Option<A::Held>, kept: &head::Kept) -> crate::Result<talk::Went> {
         match held {
@@ -28,13 +32,17 @@ impl<'x, 'r, 'd, A: sark::App<'d>, R: io::Room<'r>> Whole<'x, '_, '_, 'd, A, R> 
         match self.refusal {
             Some(refusal) => self
                 .site
-                .refuse::<P>(self.room, self.req, refusal, self.offer),
-            None => self.site.run(self.room, page, self.req, asks, self.offer),
+                .refuse::<P>(self.out, self.req, refusal, self.offer),
+            None => self.site.run(self.out, page, self.req, asks, self.offer),
         }
     }
 }
 
-impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Visit<'d, A> for Whole<'_, '_, '_, 'd, A, R> {
+impl<'w, 'd, A, O> sark::Visit<'d, A> for Whole<'_, '_, 'w, 'd, A, O>
+where
+    A: sark::App<'d>,
+    O: io::Out<'w, reply::Load>,
+{
     type Out = crate::Result<talk::Went>;
 
     fn page<P: sark::Page<'d, A>>(self, page: P) -> crate::Result<talk::Went> {
@@ -46,11 +54,15 @@ impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Visit<'d, A> for Whole<'_,
     }
 
     fn miss(self, refusal: sark::Refusal) -> crate::Result<talk::Went> {
-        self.site.tell(self.room, refusal, self.offer)
+        self.site.tell(self.out, refusal, self.offer)
     }
 }
 
-impl<'r, 'd, A: sark::App<'d>, R: io::Room<'r>> sark::Again<'d, A> for Whole<'_, '_, '_, 'd, A, R> {
+impl<'w, 'd, A, O> sark::Again<'d, A> for Whole<'_, '_, 'w, 'd, A, O>
+where
+    A: sark::App<'d>,
+    O: io::Out<'w, reply::Load>,
+{
     type Out = crate::Result<talk::Went>;
 
     fn page<P: sark::Page<'d, A>>(self, page: P, held: P::Held) -> crate::Result<talk::Went> {

@@ -1,9 +1,9 @@
 use crate::{client, frame};
-use dope_manifold::io;
+use dope::queue;
 
 pub struct Say<'a> {
     pub(super) keys: &'a mut client::Keys,
-    pub(super) space: io::Space<'a, io::Apart>,
+    pub(super) space: queue::Space<'a>,
 }
 
 impl Say<'_> {
@@ -26,6 +26,6 @@ impl Say<'_> {
     fn send(&mut self, kind: frame::Kind, body: &[u8]) -> Result<(), client::Full> {
         use crate::role::{Client, Role as _};
         let sent = Client::write(self.keys, kind, &mut self.space, body);
-        sent.map_err(|_stall| client::Full)
+        sent.map_err(|_full| client::Full)
     }
 }

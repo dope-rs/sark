@@ -2,6 +2,7 @@ use crate::talk;
 use dope::timer;
 use dope_manifold::io;
 use dope_quic::{app, codec, stream};
+use sark::reply;
 use std::ops;
 
 /// our stream and its SETTINGS: no rows are kept, nobody waits for one, the greatest head
@@ -72,25 +73,26 @@ impl Control {
         Ok(self.quota.charge(sark::Cost::Reset, now)?)
     }
 
-    pub(crate) fn turn<'d, I: io::Io<'d, Peer = ()>>(
+    pub(crate) fn turn<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
         stream: &mut app::Hold,
-        mut io: I,
-    ) -> crate::Result<io::Answer<I>> {
+        wire: &mut io::Io<'w, '_, O>,
+    ) -> crate::Result<io::Pause> {
         use crate::qpack::{decoder, encoder};
+        use dope_manifold::io::{Seen, Step};
         let id = stream.id;
         if id.side() == dope_quic::stream::Side::Server {
             if !self.is_told {
-                if let Err(stall) = io.space().put(HELLO.as_slice().as_flattened()) {
-                    return Ok(io.again(stall));
+                let mut space = wire.out.space();
+                if space.put(HELLO.as_slice().as_flattened()).is_err() {
+                    return Ok(wire.out.tide().full().into());
                 }
                 self.is_told = true;
             }
-            return Ok(io.rest());
+            return Ok(Step::Rest.into());
         }
-        let ended = io.is_ended();
-        let now = io.now();
-        let mut input = io.input();
+        let Seen { ended, now, .. } = wire.seen;
+        let input = &mut wire.input;
         let kind = match self
             .theirs
             .streams
@@ -101,7 +103,7 @@ impl Control {
             None => {
                 let mut reader = codec::Reader::new(input.bytes());
                 let Ok(kind) = reader.varint() else {
-                    return Ok(if ended { io.close() } else { io.read() });
+                    return Ok(if ended { Step::Close } else { Step::Read }.into());
                 };
                 let width = input.bytes().len() - reader.left();
                 input.take(width);
@@ -113,7 +115,7 @@ impl Control {
                     _ => {
                         self.quota.charge(sark::Cost::Frame, now)?;
                         stream.stop(crate::Code::Creation.into());
-                        return Ok(io.close());
+                        return Ok(Step::Close.into());
                     }
                 };
                 if self.theirs.streams[at].replace(id).is_some() {
@@ -126,18 +128,17 @@ impl Control {
             return Err(crate::Code::Critical);
         }
         match kind {
-            CONTROL => self.read(&mut input, stream.bi, now)?,
-            ENCODER => encoder(&mut input)?,
-            _ => decoder(&mut input)?,
+            CONTROL => self.read(input, stream.bi, now)?,
+            ENCODER => encoder(input)?,
+            _ => decoder(input)?,
         }
-        Ok(
-            if input.is_empty() && (kind != CONTROL || !self.theirs.first && self.theirs.skip == 0)
-            {
-                io.rest()
-            } else {
-                io.read()
-            },
-        )
+        let is_over = kind != CONTROL || !self.theirs.first && self.theirs.skip == 0;
+        let step = if input.is_empty() && is_over {
+            Step::Rest
+        } else {
+            Step::Read
+        };
+        Ok(step.into())
     }
 
     fn read(

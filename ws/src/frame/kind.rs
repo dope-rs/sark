@@ -1,4 +1,4 @@
-use dope_manifold::io;
+use dope::queue;
 
 type More = (Option<[u8; 2]>, Option<[u8; 8]>);
 
@@ -54,18 +54,18 @@ impl Kind {
     }
 
     /// a whole frame without a key
-    pub fn write<B>(self, space: &mut io::Space<'_, B>, body: &[u8]) -> Result<(), io::Stall<B>> {
+    pub fn write(self, space: &mut queue::Space<'_>, body: &[u8]) -> Result<(), queue::Full> {
         let (_, place) = self.cut(space, &[], body.len())?;
         place.copy_from_slice(body);
         Ok(())
     }
 
-    pub(crate) fn cut<'a, B>(
+    pub(crate) fn cut<'a>(
         self,
-        space: &'a mut io::Space<'_, B>,
+        space: &mut queue::Space<'a>,
         key: &[u8],
         size: usize,
-    ) -> Result<(&'a mut [u8], &'a mut [u8]), io::Stall<B>> {
+    ) -> Result<(&'a mut [u8], &'a mut [u8]), queue::Full> {
         let (first, (word, long)) = self.head(size);
         let word = word.as_slice().as_flattened();
         let long = long.as_slice().as_flattened();

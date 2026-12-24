@@ -30,8 +30,8 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
         self.pen.carrier = self.pen.carrier.plain();
         if const { H::NONE && (T::NONE || T::LINE.is_some()) }
             && self.status == crate::Status::OK
-            && let kind = (lead.media, lead.coding)
-            && let Some(both) = self.pen.carrier.usual(kind, T::LINE)
+            && let lead = sized::<C::Plan, B, M>(lead, &body)
+            && let Some(both) = self.pen.carrier.usual(lead, T::LINE)
         {
             return self.usual(lead, both, body);
         }
@@ -244,13 +244,16 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
         body: B,
     ) -> reply::Sent {
         let plan = &self.pen.carrier;
-        let at = front.size();
+        let start = front.size();
         let most = body.most().saturating_add(front.most() + end.most());
         let mut sheet = C::open(self.room, most);
         if let Err(error) = body.write(&mut sheet, front) {
             return fail(error, self.pen);
         }
-        let size = sheet.size() - at;
+        let (at, size) = match lead.size {
+            reply::Size::Known(size) => (sheet.size() - size as usize, size as usize),
+            _ => (start, sheet.size() - start),
+        };
         let is_apart = plan.most().is_some_and(|most| {
             sheet.is_own() || size > most || const { !T::NONE } && sheet.spare() < ENDS
         });
@@ -264,7 +267,7 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
             };
             return apart((self.pen.carrier, lead, seal), sheet, &self.trailers);
         }
-        let at = plan.close(&mut sheet, at);
+        let at = plan.close(&mut sheet, lead, at);
         if self.pen.offer.is_silent {
             sheet.cut(at);
             return done(sheet, 0, 0);
@@ -316,16 +319,25 @@ fn asked<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body
     sent
 }
 
+/// what is known of a body before it is written, for a wire that says it and an answer that has not said it itself
+#[inline(always)]
+fn sized<P: reply::Plan, B: reply::Body<M>, M>(mut lead: reply::Lead, body: &B) -> reply::Lead {
+    if const { P::EXACT } && matches!(lead.size, reply::Size::Later(_)) {
+        use crate::reply::Places;
+        lead.size = match body.size() {
+            Some(size) => reply::Size::Known(size as u64),
+            None => reply::Size::Later(Places::of(body.guess())),
+        };
+    }
+    lead
+}
+
 /// a head of any kind, and the body behind it
 fn lay<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body<M>, M>(
-    (page, mut lead, body): (Page<'_, C, H, T>, reply::Lead, B),
+    (page, lead, body): (Page<'_, C, H, T>, reply::Lead, B),
 ) -> reply::Sent {
     let (plan, is_quiet) = (&page.pen.carrier, page.pen.offer.is_silent);
-    if const { <C::Plan as reply::Plan>::EXACT }
-        && let Some(size) = body.size()
-    {
-        lead.size = reply::Size::Known(size as u64);
-    }
+    let lead = sized::<C::Plan, B, M>(lead, &body);
     let place = if is_quiet {
         reply::Place::None
     } else {

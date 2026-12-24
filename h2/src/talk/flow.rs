@@ -1,5 +1,4 @@
 use crate::talk;
-use dope::{timer, wake};
 use dope_manifold::io;
 use sark::reply;
 use std::{ops, rc};
@@ -21,56 +20,6 @@ pub(crate) struct Flow {
     pub(crate) room: usize,
     pub(crate) bytes: Vec<u8>,
     start: u32,
-}
-
-/// the wire of a page whose body has been put aside
-struct Feed<'a, I> {
-    wire: &'a mut I,
-    bytes: &'a mut [u8],
-    start: &'a mut u32,
-    is_last: bool,
-}
-
-impl<'d, I: io::Io<'d, Peer = ()>> io::Io<'d> for Feed<'_, I> {
-    type Peer = ();
-    type Brand = I::Brand;
-    type Load = I::Load;
-    type Room<'r>
-        = io::Space<'r, Self::Brand>
-    where
-        Self: 'r;
-
-    fn now(&self) -> timer::Tick {
-        self.wire.now()
-    }
-
-    fn landed(&self) -> timer::Tick {
-        self.wire.landed()
-    }
-
-    fn wake(&self) -> wake::Wake<'d> {
-        self.wire.wake()
-    }
-
-    fn is_ended(&self) -> bool {
-        self.is_last
-    }
-
-    fn taken(&self) -> u32 {
-        *self.start
-    }
-
-    fn spend(&mut self) -> Result<(), io::Stall<I::Brand>> {
-        self.wire.spend()
-    }
-
-    fn parts(&mut self, (): ()) -> (io::Input<'_>, io::Space<'_, I::Brand>) {
-        let space = self.wire.space();
-        let bytes = &mut self.bytes[*self.start as usize..];
-        (io::Input::new(bytes, self.start), space)
-    }
-
-    fn fin(&mut self) {}
 }
 
 impl Flow {
@@ -120,50 +69,64 @@ impl Flow {
         Ok(Ok(()))
     }
 
-    pub(crate) fn poll<'d, A, I>(
+    /// how its page goes on, and how much of its answer is written
+    pub(crate) fn poll<'w, 'd, A, O>(
         &mut self,
-        app: &mut A::Host,
-        work: &mut A::Work,
-        io: &mut I,
+        (app, work): (&mut A::Host, &mut A::Work),
+        wire: &mut io::Io<'w, 'd, O>,
         pen: reply::Pen<'_, crate::Plan<'_>>,
         is_last: bool,
-    ) -> Result<(Step, usize), crate::Code>
+    ) -> (Step, usize)
     where
         A: sark::App<'d>,
-        I: io::Io<'d, Peer = (), Load = reply::Load>,
+        O: io::Out<'w, reply::Load>,
     {
+        use dope_manifold::io::{Input, Seen};
         const HEAD: usize = crate::Frame::HEAD;
         let (stream, most) = (pen.carrier.stream, pen.carrier.most);
-        let held = self.held();
-        let mut feed = Feed {
-            wire: io,
-            bytes: &mut self.bytes,
-            start: &mut self.start,
-            is_last,
+        let seen = Seen {
+            ended: is_last,
+            ..wire.seen
         };
+        let units = &mut *wire.units;
+        let input = Input::new(&mut self.bytes[self.start as usize..], self.start);
         let mut wrote = 0;
-        let step = match &mut self.wire {
-            Wire::Shut(_) => A::flow(app, work, &mut feed, pen),
+        let step;
+        match &mut self.wire {
+            Wire::Shut(_) => {
+                use dope_manifold::io::Aside;
+                let mut aside = io::Io {
+                    seen,
+                    units,
+                    input,
+                    out: Aside(&mut wire.out),
+                };
+                step = A::flow(app, work, &mut aside, pen);
+                self.start = aside.input.at();
+            }
             Wire::Open(_, left) => {
                 let most = left.map_or(most, |n| n.min(most as u64) as usize);
-                let mut frame = dope_manifold::io::Frame::<HEAD, 0>::new(held, most, is_last);
-                let mut inner = frame.io(&mut feed, ()).ok_or(crate::Code::Internal)?;
-                let step = A::flow(app, work, &mut inner, pen);
-                if let Some((head, body, [])) = frame.seal(&mut feed, ()) {
+                let mut aside = io::Io {
+                    seen,
+                    units,
+                    input,
+                    out: io::Frame::<_, HEAD, 0>::new(&mut wire.out, most),
+                };
+                step = A::flow(app, work, &mut aside, pen);
+                self.start = aside.input.at();
+                if let Some((head, body, [])) = aside.out.seal() {
                     wrote = body.len();
                     *head = crate::Frame::data(stream.get(), wrote, false);
                     if let Some(left) = left {
                         *left -= wrote as u64;
                     }
                 }
-                frame.close(&mut feed, ());
-                step
             }
-        };
+        }
         if self.start as usize == self.bytes.len() {
             self.bytes.clear();
             self.start = 0;
         }
-        Ok((step, wrote))
+        (step, wrote)
     }
 }

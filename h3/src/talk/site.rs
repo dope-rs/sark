@@ -1,5 +1,5 @@
 use crate::talk;
-use dope::{timer, wake};
+use dope::{queue, timer};
 use dope_manifold::{io, keep};
 use sark::{head, pack::rows, reply, request};
 use std::{net, ops, rc};
@@ -15,12 +15,6 @@ pub(crate) enum Went {
     Waits(timer::Due),
 }
 
-/// what came behind a head
-pub(crate) struct Behind<'t, 'w> {
-    pub input: &'t mut io::Input<'w>,
-    pub ended: bool,
-}
-
 /// what a request finds
 pub(crate) struct Site<'t, 'w, 'd, A: sark::App<'d>> {
     pub app: &'t mut A::Host,
@@ -28,9 +22,9 @@ pub(crate) struct Site<'t, 'w, 'd, A: sark::App<'d>> {
     pub spare: &'t mut sark::Spare<head::Kept>,
     pub peer: &'t Option<net::SocketAddr>,
     pub work: keep::Work<'t, talk::Work<A::Held, A::Work>>,
-    pub behind: Behind<'t, 'w>,
-    pub now: timer::Tick,
-    pub wake: wake::Wake<'d>,
+    pub seen: &'t io::Seen<'w, 'd>,
+    /// what came behind its head
+    pub input: &'t mut io::Input<'w>,
 }
 
 /// what a request has beside its first lines
@@ -39,22 +33,21 @@ pub(super) struct More<'b> {
     pub data: &'b [u8],
 }
 
-impl Behind<'_, '_> {
-    pub(super) fn is_bare(&self) -> bool {
-        self.ended && self.input.is_empty()
+impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
+    /// nothing came behind its head, and nothing will
+    pub(super) const fn is_bare(&self) -> bool {
+        self.seen.ended && self.input.is_empty()
     }
 
     /// a body that nobody reads, judged if it is all there
     pub(super) fn discard(&mut self, left: Option<u64>) -> Result<(), talk::Fault> {
-        if !self.ended || self.input.is_empty() {
+        if !self.seen.ended || self.input.is_empty() {
             return Ok(());
         }
         let mut body = talk::Body::new(left, usize::MAX);
         body.join(self.input, true).map(drop)
     }
-}
 
-impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
     fn after(&mut self, sent: reply::Sent) -> crate::Result<Went> {
         match sent {
             reply::Sent::Near(_) => Ok(Went::Over),
@@ -73,7 +66,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
 
     pub(crate) fn tell<'r>(
         &mut self,
-        room: impl io::Room<'r>,
+        room: impl reply::Room<'r>,
         answer: impl sark::Response,
         offer: reply::Offer,
     ) -> crate::Result<Went> {
@@ -84,7 +77,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
 
     pub(crate) fn fault<'r>(
         &mut self,
-        room: impl io::Room<'r>,
+        room: impl reply::Room<'r>,
         fault: talk::Fault,
         offer: reply::Offer,
     ) -> crate::Result<Went> {
@@ -94,7 +87,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
 
     pub(super) fn refuse<'r, P: sark::Page<'d, A>>(
         &mut self,
-        room: impl io::Room<'r>,
+        room: impl reply::Room<'r>,
         req: &request::Request<'_>,
         refusal: sark::Refusal,
         offer: reply::Offer,
@@ -110,7 +103,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
     #[cold]
     pub(super) fn deny<'r, P: sark::Page<'d, A>>(
         &mut self,
-        room: impl io::Room<'r>,
+        room: impl reply::Room<'r>,
         (sound, query): (rows::Sound<'_>, &mut rows::Pad),
         refusal: sark::Refusal,
         offer: reply::Offer,
@@ -127,7 +120,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
     /// the page answers now, or says until when it waits
     fn call<'a, 'r, P: sark::Page<'d, A>>(
         &mut self,
-        room: impl io::Room<'r>,
+        room: impl reply::Room<'r>,
         page: P,
         req: &request::Request<'a>,
         asks: <P::Asks<'a> as sark::head::Fields<'a>>::Slots,
@@ -141,8 +134,8 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
             use sark::Seat;
             seat = Some(Seat {
                 work: &mut self.work.lend().keep().1,
-                now: self.now,
-                wake: self.wake,
+                now: self.seen.now,
+                wake: self.seen.wake(),
             });
         }
         let out = reply::Out::new(pen, room);
@@ -151,24 +144,23 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
     }
 
     /// the page reads the body itself
-    pub(super) fn flow<'a, 'r, P: sark::Page<'d, A>>(
+    pub(super) fn flow<'a, P: sark::Page<'d, A>>(
         &mut self,
-        room: impl io::Room<'r>,
+        mut space: queue::Space<'_>,
         page: P,
         (mut req, link): (request::Request<'a>, &'a mut Option<rc::Rc<sark::Link>>),
         asks: <P::Asks<'a> as sark::head::Fields<'a>>::Slots,
         offer: reply::Offer,
     ) -> crate::Result<Went> {
-        let mut room = room.space();
         if self.is_urged(req.head) {
-            urge(&mut room)?;
+            urge(&mut space)?;
         }
         let link = link.insert(rc::Rc::new(sark::Link::new(
             reply::Wire::Three,
             P::SHAPE.most,
         )));
         req.link = Some(link);
-        match self.call(room, page, &req, asks, offer) {
+        match self.call(space, page, &req, asks, offer) {
             ops::ControlFlow::Continue(told) => told,
             ops::ControlFlow::Break(_) => {
                 use crate::talk::Flow;
@@ -181,7 +173,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
 
     pub(super) fn run<'a, 'r, P: sark::Page<'d, A>>(
         &mut self,
-        room: impl io::Room<'r>,
+        room: impl reply::Room<'r>,
         page: P,
         req: &request::Request<'a>,
         asks: <P::Asks<'a> as sark::head::Fields<'a>>::Slots,
@@ -200,18 +192,18 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
 
     /// does the peer wait for a word of ours before it sends its body
     fn is_urged(&self, head: &head::Head<'_>) -> bool {
-        head.body.expect && !self.behind.ended && self.behind.input.is_empty()
+        head.body.expect && !self.seen.ended && self.input.is_empty()
     }
 
     /// what the page asks beside its first lines, or how the request ends without it
-    pub(super) fn more<'a, 'r, P: sark::Page<'d, A>, R: io::Room<'r>>(
+    pub(super) fn more<'a, P: sark::Page<'d, A>>(
         &mut self,
-        room: R,
+        out: &mut impl io::Out<'w, reply::Load>,
         page: P,
         (sound, bare): (rows::Sound<'a>, &request::Request<'_>),
         asks: &mut Option<<P::Asks<'a> as sark::head::Fields<'a>>::Slots>,
         offer: reply::Offer,
-    ) -> Result<(R, More<'w>), crate::Result<Went>> {
+    ) -> Result<More<'w>, crate::Result<Went>> {
         let shape = P::SHAPE;
         let head = bare.head;
         let late = P::late(head);
@@ -220,20 +212,19 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
         if const { P::SHAPE.is_whole() } {
             let is_urged = self.is_urged(head);
             let mut body = talk::Body::new(head.body.length, usize::MAX);
-            let Behind { input, ended } = &mut self.behind;
-            let is_last = match body.join(input, *ended) {
+            let is_last = match body.join(self.input, self.seen.ended) {
                 Ok(is_last) => is_last,
-                Err(fault) => return Err(self.fault(room, fault, offer)),
+                Err(fault) => return Err(self.fault(out, fault, offer)),
             };
             if !is_last {
                 use crate::talk::Gather;
                 use sark::Room;
                 if is_urged {
-                    urge(&mut room.space()).map_err(Err)?;
+                    urge(&mut out.space()).map_err(Err)?;
                 }
                 let most = shape.most as u64;
                 let need = head.body.length.map_or(most, |size| size.min(most));
-                let (now, spare) = (self.now, &mut *self.spare);
+                let spare = &mut *self.spare;
                 let held = asks
                     .take()
                     .and_then(<P::Asks<'a> as sark::head::Fields<'a>>::hold)
@@ -245,7 +236,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
                 let gather = Box::new(Gather {
                     held,
                     kept,
-                    since: now,
+                    since: self.seen.now,
                     body,
                     room: Room::new(need),
                     offer,
@@ -255,39 +246,34 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
             }
             let size = body.text.len();
             if size > shape.most {
-                return Err(self.refuse::<P>(room, bare, sark::Refusal::Large, offer));
+                return Err(self.refuse::<P>(out, bare, sark::Refusal::Large, offer));
             }
-            data = self
-                .behind
-                .input
-                .take(size)
-                .ok_or(Err(crate::Code::Internal))?;
+            data = self.input.take(size).ok_or(Err(crate::Code::Internal))?;
         } else if !shape.flows
-            && let Err(fault) = self.behind.discard(head.body.length)
+            && let Err(fault) = self.discard(head.body.length)
         {
-            return Err(self.fault(room, fault, offer));
+            return Err(self.fault(out, fault, offer));
         }
         if let Err(refusal) = late {
-            return Err(self.refuse::<P>(room, bare, refusal, offer));
+            return Err(self.refuse::<P>(out, bare, refusal, offer));
         }
         let kept = is_whole
             .then(|| sound.whole(self.spare, head, data))
             .transpose();
-        let kept = match kept {
-            Ok(kept) => kept,
-            Err(refusal) => return Err(self.tell(room, refusal, offer)),
-        };
-        Ok((room, More { kept, data }))
+        match kept {
+            Ok(kept) => Ok(More { kept, data }),
+            Err(refusal) => Err(self.tell(out, refusal, offer)),
+        }
     }
 }
 
 /// 100, before the body is waited for
-fn urge<B>(space: &mut io::Space<'_, B>) -> crate::Result<()> {
+fn urge(space: &mut queue::Space<'_>) -> crate::Result<()> {
     use o3::data::bytes::write::Fixed;
     static HEAD: Fixed<16> = {
         let line: Fixed<16> = reply::Wire::Three.line(":status", b"100");
         Fixed::new(&[1, 2 + line.len() as u8, 0, 0]).join(&line)
     };
     let put = space.put(HEAD.as_bytes());
-    put.map_err(|_stall| crate::Code::Internal)
+    put.map_err(|_full| crate::Code::Internal)
 }

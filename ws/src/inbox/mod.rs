@@ -1,5 +1,5 @@
 use crate::{frame, role};
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::io;
 
 mod held;
@@ -59,12 +59,12 @@ impl<R: role::Role> Inbox<R> {
         }
     }
 
-    pub fn next<B>(
+    pub fn next(
         &mut self,
         input: &mut io::Input<'_>,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         now: timer::Tick,
-    ) -> Result<Next<R>, Stop<B>> {
+    ) -> Result<Next<R>, Stop> {
         loop {
             use crate::frame::SHORT;
             let front = match self.front(input, now)? {

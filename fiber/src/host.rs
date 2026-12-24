@@ -1,7 +1,7 @@
 use crate::{around, disk, run};
-use dope::random;
+use dope::{random, timer, wake};
 use dope_fiber::{ask, resource};
-use dope_manifold::{desk, io, keep, worker};
+use dope_manifold::{desk, keep, worker};
 use dope_quic::stream;
 
 type Stream<'d, A> = keep::Slot<<A as sark::App<'d>>::Work, sark_h2::Talk<A>>;
@@ -16,6 +16,9 @@ type Quic<'d, A> = keep::Slot<
     ),
     stream::Flow,
 >;
+
+/// when a turn is, who wakes its page, and what of a wire is lent to it
+pub(crate) type Wire<'t, 'd> = ((timer::Tick, wake::Wake<'d>), dope_fiber::Lent<'t>);
 
 pub(crate) type Base<'d, A> =
     resource::Host<'d, <A as run::Server>::Pools, <A as run::Server>::Log>;
@@ -71,21 +74,21 @@ impl<'d, A: run::Server> Host<'d, A> {
         self.doors.get(usize::from(door))
     }
 
-    /// one poll with the questions of a page
+    /// one turn of a page with its questions; behind it `back` for these
     #[inline(always)]
-    pub(crate) fn turn<I: io::Io<'d, Peer = ()>, T>(
-        &mut self,
-        asks: &mut A::Asks<'d>,
-        used: &mut keep::Use,
-        io: &mut I,
-        poll: impl FnOnce(&mut dope_fiber::Turn<'_>) -> T,
-    ) -> (T, io::Pause) {
-        use dope_fiber::{Gated as _, ask::Asks as _};
-        let mut turn = dope_fiber::Turn::on(io, self.base.gate(), &self.table, asks, used);
-        let said = poll(&mut turn);
-        let rest = turn.rest();
+    pub(crate) fn turn<'t>(
+        &'t mut self,
+        (asks, used): (&'t mut A::Asks<'d>, &'t mut keep::Use),
+        (time, lent): Wire<'t, 'd>,
+    ) -> dope_fiber::Turn<'t> {
+        use dope_fiber::Gated as _;
+        dope_fiber::Turn::new(time, lent, self.base.gate(), (&self.table, asks), used)
+    }
+
+    #[inline(always)]
+    pub(crate) fn back(&mut self, asks: &mut A::Asks<'d>) {
+        use dope_fiber::ask::Asks as _;
         asks.back(&mut self.base);
-        (said, rest)
     }
 }
 

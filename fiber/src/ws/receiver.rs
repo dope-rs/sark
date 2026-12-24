@@ -59,8 +59,8 @@ impl<'s> Receiver<'s> {
                     turn.by(due);
                     return task::Poll::Pending;
                 }
-                Err(Stop::Full(stall)) => {
-                    turn.io.stall(stall);
+                Err(Stop::Full) => {
+                    turn.io.full();
                     return task::Poll::Pending;
                 }
                 Err(Stop::Over(_)) => {

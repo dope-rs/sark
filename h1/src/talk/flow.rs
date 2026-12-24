@@ -1,10 +1,11 @@
 use crate::talk;
+use dope::queue;
 use dope_manifold::io;
 use sark::reply;
 use std::{ops, rc};
 
 /// the room that its opening needs
-const OPENING: u32 = 8 << 10;
+const OPENING: usize = 8 << 10;
 const END: &[u8] = b"0\r\n\r\n";
 
 /// a page that reads its body and writes its answer in pieces
@@ -54,52 +55,45 @@ impl Flow {
         self.wire == Wire::Shut
     }
 
-    pub(crate) fn turn<'d, A, I>(
+    pub(crate) fn turn<'w, 'd, A, O>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         work: &mut A::Work,
-        io: &mut I,
+        wire: &mut io::Io<'w, 'd, O>,
     ) -> ops::ControlFlow<sark::Pause, Next>
     where
         A: sark::App<'d>,
-        I: io::Io<'d, Peer = (), Load = reply::Load>,
+        O: io::Out<'w, reply::Load>,
     {
         loop {
             use dope_manifold::io::Step;
-            if self.is_shut()
-                && let Err(stall) = io.space().fits(OPENING)
-            {
-                use dope::timer::Due;
-                let pause = sark::Pause {
-                    step: Step::Again(stall.why()),
-                    due: Due::NONE,
-                };
-                return ops::ControlFlow::Break(pause);
+            if self.is_shut() && wire.out.space().spare() < OPENING {
+                return ops::ControlFlow::Break(wire.out.tide().full().into());
             }
-            let fault = self.join(io).err();
+            let fault = self.join(&mut wire.input, wire.seen.ended).err();
             if let Some(refusal) = fault
                 && self.came.is_empty()
             {
                 return ops::ControlFlow::Continue(self.fail(refusal));
             }
             let step = if self.wire == Wire::Chunks {
-                self.run::<A, I, 6, 2>(host, work, io)
+                self.run::<A, O, 6, 2>(host, work, wire)
             } else {
-                self.run::<A, I, 0, 0>(host, work, io)
+                self.run::<A, O, 0, 0>(host, work, wire)
             };
             let Some(step) = step else {
                 return ops::ControlFlow::Continue(Ok(Some(talk::Owed::Close)));
             };
             let pause = match step {
                 ops::ControlFlow::Continue(sent) => {
-                    self.came.close(&mut io.input());
+                    self.came.close(&mut wire.input);
                     self.after = self.owes();
                     return ops::ControlFlow::Continue(Ok(self.end(sent)));
                 }
                 ops::ControlFlow::Break(pause) => pause,
             };
             if let Some(opening) = self.link.take() {
-                if let Some(owed) = self.open(host, opening, io.space()) {
+                if let Some(owed) = self.open(host, opening, wire.out.space()) {
                     return ops::ControlFlow::Continue(Ok(Some(owed)));
                 }
                 continue;
@@ -109,9 +103,9 @@ impl Flow {
                 if let Some(refusal) = fault {
                     return ops::ControlFlow::Continue(self.fail(refusal));
                 }
-                self.came.close(&mut io.input());
+                self.came.close(&mut wire.input);
                 if self.is_asked {
-                    self.is_asked = io.space().put(talk::CONTINUE).is_err();
+                    self.is_asked = wire.out.space().put(talk::CONTINUE).is_err();
                 }
             }
             return ops::ControlFlow::Break(pause);
@@ -127,9 +121,7 @@ impl Flow {
     }
 
     /// joins all that has come of the body, as far as it is right
-    fn join<'d, I: io::Io<'d, Peer = ()>>(&mut self, io: &mut I) -> Result<(), sark::Refusal> {
-        let is_gone = io.is_ended();
-        let mut input = io.input();
+    fn join(&mut self, input: &mut io::Input<'_>, is_gone: bool) -> Result<(), sark::Refusal> {
         while self.after.left.has_body() {
             let mut left = self.after.left;
             let (part, size) = left.read(&input.bytes()[self.came.end()..])?;
@@ -140,7 +132,7 @@ impl Flow {
             if size == 0 {
                 break;
             }
-            self.came.join(&mut input, size - count..size, size);
+            self.came.join(input, size - count..size, size);
             self.after.left = left;
             self.is_asked &= self.came.is_empty() && left.has_body();
         }
@@ -157,17 +149,17 @@ impl Flow {
         after
     }
 
-    fn run<'d, A, I, const HEAD: usize, const TAIL: usize>(
+    fn run<'w, 'd, A, O, const HEAD: usize, const TAIL: usize>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         work: &mut A::Work,
-        io: &mut I,
+        wire: &mut io::Io<'w, 'd, O>,
     ) -> Option<ops::ControlFlow<sark::Pause, reply::Sent>>
     where
         A: sark::App<'d>,
-        I: io::Io<'d, Peer = (), Load = reply::Load>,
+        O: io::Out<'w, reply::Load>,
     {
-        use dope_manifold::io::{Frame, Io as _};
+        use dope_manifold::io::{Frame, Seen};
         let most = match self.wire {
             Wire::Sized(left) => left.min(usize::MAX as u64) as usize,
             _ => usize::MAX,
@@ -178,28 +170,35 @@ impl Flow {
         after.skip();
         let mut pen = after.pen(ink);
         pen.carrier.link = Some(&self.link);
-        let is_whole = !self.after.left.has_body();
-        let mut frame = Frame::<HEAD, TAIL>::new(self.came.len(), most, is_whole);
-        let mut inner = frame.io(io, ())?;
+        let from = wire.input.at();
+        let mut inner = io::Io {
+            seen: Seen {
+                ended: !self.after.left.has_body(),
+                ..wire.seen
+            },
+            units: &mut *wire.units,
+            input: wire.input.front(self.came.len())?,
+            out: Frame::<O, HEAD, TAIL>::new(&mut wire.out, most),
+        };
         let step = A::flow(app, work, &mut inner, pen);
-        let read = inner.taken() as usize;
-        if let Some((head, body, tail)) = frame.seal(io, ()) {
+        let read = (inner.input.at() - from) as usize;
+        if let Some((head, body, tail)) = inner.out.seal() {
             if let Wire::Sized(left) = &mut self.wire {
                 *left -= body.len() as u64;
             }
             head.copy_from_slice(&size(body.len())[..HEAD]);
             tail.copy_from_slice(&b"\r\n"[..TAIL]);
         }
-        self.came.leave(&mut io.input(), read);
+        self.came.leave(&mut wire.input, read);
         self.room = self.room.saturating_sub(read as u64);
         Some(step)
     }
 
-    fn open<S, B>(
+    fn open<S>(
         &mut self,
         host: &mut sark::Host<S>,
         opening: reply::Opening,
-        mut space: io::Space<'_, B>,
+        mut space: queue::Space<'_>,
     ) -> Option<talk::Owed> {
         use crate::Said;
         use sark::reply::{Opened, Out};
@@ -215,7 +214,7 @@ impl Flow {
         let is_quiet = self.after.said.contains(Said::SILENT);
         self.after.ends(is_quiet || self.wire == Wire::Raw);
         let pen = self.after.pen(&mut host.ink);
-        match opening.send(Out::new(pen, &mut space)) {
+        match opening.send(Out::new(pen, space)) {
             Opened::Flows(sent) if sent.is_out() => None,
             Opened::Flows(_) | Opened::Ends(_) => Some(talk::Owed::Close),
         }

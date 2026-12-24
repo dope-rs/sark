@@ -124,4 +124,12 @@ impl reply::Body for Packed<'_> {
             }
         }
     }
+
+    /// a text is mostly packed to a third, or a fourth
+    fn guess(&self) -> usize {
+        match self {
+            Self::Brotli(_, text) | Self::Gzip(_, text) => text.len() / 4,
+            Self::Stored(text) => text.0.len(),
+        }
+    }
 }

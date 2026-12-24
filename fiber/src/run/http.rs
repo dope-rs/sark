@@ -26,25 +26,24 @@ impl<'d, S: run::Server> dope_tls::Secure<'d, dope_tls::Server<'d>> for Http<S> 
 impl<S> Http<S> {
     /// the first bytes say which of the two it is, and that one has the turn
     #[cold]
-    fn begin<'d, I: io::Io<'d, Peer = (), Load = reply::Load>>(
+    fn begin<'w, 'd, O: io::Out<'w, reply::Load>>(
         &mut self,
         from: io::Origin<'_>,
-        mut turn: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, convert::Infallible>
+        turn: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, convert::Infallible>
     where
         S: run::Server,
     {
-        use dope_manifold::io::Protocol as _;
+        use dope_manifold::io::{Protocol as _, Step};
         use sark_h2::Preface;
         use std::task::Poll;
-        let mut input = turn.io.input();
-        let is_empty = input.is_empty();
-        *self = match Preface::take(&mut input) {
+        let is_empty = turn.io.input.is_empty();
+        *self = match Preface::take(&mut turn.io.input) {
             Poll::Ready(None) => Self::One(One::open(turn.host, turn.hold, from)),
             Poll::Ready(met) => Self::Two(Box::new(Two::start(from, met))),
-            Poll::Pending if turn.io.is_ended() => return Ok(turn.io.close()),
-            Poll::Pending if is_empty => return Ok(turn.io.rest()),
-            Poll::Pending => return Ok(turn.io.read()),
+            Poll::Pending if turn.io.seen.ended => return Ok(Step::Close.into()),
+            Poll::Pending if is_empty => return Ok(Step::Rest.into()),
+            Poll::Pending => return Ok(Step::Read.into()),
         };
         self.turn(turn)
     }
@@ -76,10 +75,10 @@ impl<'d, S: run::Server> io::Protocol<'d> for Http<S> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, convert::Infallible> {
+        turn: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, convert::Infallible> {
         match self {
             Self::One(http) => http.turn(io::Turn {
                 hold: turn.hold,

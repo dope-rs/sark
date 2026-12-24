@@ -1,9 +1,9 @@
 pub mod common;
 
 use crate::common::desk;
-use dope_manifold::io;
+use dope::queue;
 use o3::data::bytes::write;
-use sark::reply;
+use sark::{json, reply};
 use std::{error, fmt};
 
 const READ: sark::Allow = sark::Allow::only(sark::Verb::Get).with(sark::Verb::Head);
@@ -20,9 +20,9 @@ fn check<M>(answer: impl reply::Response<M>, head: &str, body: &[u8]) {
 fn responses() {
     use sark::{Refusal, request::Body};
     use std::borrow::Cow;
-    let plain = "200|text/plain; charset=utf-8|identity|    1||";
-    let short = "200|text/plain; charset=utf-8||    1||";
-    let bytes = "200|application/octet-stream||    1||";
+    let plain = "200|text/plain; charset=utf-8|identity|1||";
+    let short = "200|text/plain; charset=utf-8||1||";
+    let bytes = "200|application/octet-stream||1||";
     check((), "204|||||", b"");
     check(sark::Status::NOT_FOUND, "404|||0||", b"");
     check("a", plain, b"a");
@@ -31,15 +31,15 @@ fn responses() {
     check(Cow::Owned("c".into()), short, b"c");
     check(
         sark::Text((7u8, -8i8)),
-        "200|text/plain; charset=utf-8||    3||",
+        "200|text/plain; charset=utf-8||3||",
         b"7-8",
     );
     check(sark::Text("d"), plain, b"d");
     check(b"e".as_slice(), bytes, b"e");
     check(vec![b'f'], bytes, b"f");
     check(Body::new(b"g"), bytes, b"g");
-    check(true, "200|application/json|identity|    4||", b"true");
-    let header = "201|text/plain; charset=utf-8|identity|    1|allow: GET, HEAD\r\n|";
+    check(true, "200|application/json|identity|4||", b"true");
+    let header = "201|text/plain; charset=utf-8|identity|1|allow: GET, HEAD\r\n|";
     check((sark::Status::CREATED, (READ, "a")), header, b"a");
     check((sark::Status::CREATED, READ, "a"), header, b"a");
     check(Refusal::Method(READ), "405|||0|allow: GET, HEAD\r\n|", b"");
@@ -47,7 +47,7 @@ fn responses() {
     check(Err::<(), _>(sark::Status::FORBIDDEN), "403|||0||", b"");
     check(
         sark::Error::literal(sark::Status::UNAUTHORIZED, "x"),
-        "401|text/plain; charset=utf-8|identity|    1||",
+        "401|text/plain; charset=utf-8|identity|1||",
         b"x",
     );
 }
@@ -168,14 +168,14 @@ fn pieces(
 ) -> (Vec<u8>, reply::Sent) {
     let mut window = vec![0; size];
     let mut end = 0;
-    let mut space = io::Space::<io::Apart>::new(&mut window, &mut end);
+    let space = queue::Space::new(&mut window, &mut end);
     let pen = reply::Pen {
         terms: request.terms(),
         press: None,
         carrier: Pieces(most),
         offer: reply::Offer::default(),
     };
-    let sent = send(reply::Out::new(pen, reply::Sheet::from(&mut space)));
+    let sent = send(reply::Out::new(pen, reply::Sheet::from(space)));
     window.truncate(end as usize);
     (window, sent)
 }
@@ -236,15 +236,9 @@ fn trailers() {
 /// a packet that is nearly full: it gives what it is asked for and not a byte more
 struct Packet<'a>(&'a mut [u8], &'a mut u32);
 
-impl<'a> io::Room<'a> for Packet<'a> {
-    type Brand = io::Apart;
-
-    fn near(self, most: usize) -> io::Space<'a, io::Apart> {
-        io::Space::new(&mut self.0[..most], self.1)
-    }
-
-    fn space(self) -> io::Space<'a, io::Apart> {
-        io::Space::new(self.0, self.1)
+impl<'a> reply::Room<'a> for Packet<'a> {
+    fn open(self, most: usize) -> reply::Sheet<'a> {
+        queue::Space::new(&mut self.0[..most], self.1).into()
     }
 }
 
@@ -396,7 +390,7 @@ fn hex() {
     assert_eq!(out.text(), b"00afff");
     check(
         sark::Text(hex),
-        "200|text/plain; charset=utf-8||    6||",
+        "200|text/plain; charset=utf-8||6||",
         b"00afff",
     );
 }
@@ -480,7 +474,7 @@ fn html() {
     use sark::http::Html;
     check(
         Html(Page),
-        "200|text/html; charset=utf-8|identity|    9||",
+        "200|text/html; charset=utf-8|identity|9||",
         b"<p>hi</p>",
     );
     #[derive(tent::Template)]
@@ -495,6 +489,58 @@ fn html() {
         "400|||0||",
         b"",
     );
+}
+
+/// a text of so many letters as JSON, which says that they are no fewer than `least`
+struct Blind {
+    size: usize,
+    least: usize,
+}
+
+impl sark::Encode for Blind {
+    fn encode(&self, out: &mut json::Writer<'_>) {
+        out.string(&"x".repeat(self.size - 2));
+    }
+
+    fn least(&self) -> usize {
+        self.least
+    }
+}
+
+impl reply::Response for Blind {
+    fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
+        out.json(&self)
+    }
+}
+
+/// a length stands in as many places as it has figures, wherever its body ends in the window
+#[test]
+fn widths() {
+    const SIZES: [usize; 8] = [2, 9, 10, 99, 100, 999, 1000, 1001];
+    let plain = reply::Offer::default();
+    let silent = reply::Offer {
+        is_silent: true,
+        ..plain
+    };
+    for (size, least) in SIZES
+        .into_iter()
+        .flat_map(|size| [0, size, 10 * size].map(|least| (size, least)))
+    {
+        let text = format!("\"{}\"", "x".repeat(size - 2));
+        for room in (0..64).chain(size + 20..size + 80) {
+            let mut site = desk::Desk::new(room);
+            for (offer, body) in [(plain, text.as_str()), (silent, "")] {
+                assert_eq!(
+                    String::from_utf8_lossy(&site.send(offer, Blind { size, least })),
+                    format!("200|application/json||{size}||{body}")
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&site.send(offer, (READ, Blind { size, least }))),
+                    format!("200|application/json||{size}|allow: GET, HEAD\r\n|{body}")
+                );
+            }
+        }
+    }
 }
 
 struct Fail;
@@ -528,23 +574,23 @@ fn places() {
         for (offer, body) in [(plain, "body"), (silent, "")] {
             assert_eq!(
                 String::from_utf8_lossy(&site.send(offer, (READ, "body"))),
-                format!("200|{media}||    4|allow: GET, HEAD\r\n|{body}")
+                format!("200|{media}||4|allow: GET, HEAD\r\n|{body}")
             );
             assert_eq!(
                 String::from_utf8_lossy(&site.send(offer, sark::Text(("bo", "dy")))),
-                format!("200|{media}||    4||{body}")
+                format!("200|{media}||4||{body}")
             );
         }
         for (offer, body) in [(plain, long.as_str()), (silent, "")] {
             assert_eq!(
                 String::from_utf8_lossy(&site.send(offer, sark::Text(long.as_str()))),
-                format!("200|{media}|| 1024||{body}")
+                format!("200|{media}||1024||{body}")
             );
         }
         for (offer, body) in [(plain, "load"), (silent, "")] {
             assert_eq!(
                 String::from_utf8_lossy(&site.send(offer, b"load".to_vec())),
-                format!("200|application/octet-stream||    4||{body}")
+                format!("200|application/octet-stream||4||{body}")
             );
         }
         for (offer, body, coding) in [
@@ -554,7 +600,7 @@ fn places() {
         ] {
             assert_eq!(
                 String::from_utf8_lossy(&site.send(offer, Fail)),
-                format!("400|{media}|{coding}|    3||{body}")
+                format!("400|{media}|{coding}|3||{body}")
             );
         }
         packed(
@@ -601,11 +647,11 @@ fn coding() {
         (
             desk::Desk::takes(b"gzip"),
             &input[..1023],
-            "identity| 1023||",
+            "identity|1023||",
         ),
-        (desk::Desk::takes(b""), &input, "identity| 1024||"),
-        (desk::Desk::takes(b"identity"), &input, "identity| 1024||"),
-        (reply::Offer::default(), &input, "| 1024||"),
+        (desk::Desk::takes(b""), &input, "identity|1024||"),
+        (desk::Desk::takes(b"identity"), &input, "identity|1024||"),
+        (reply::Offer::default(), &input, "|1024||"),
     ] {
         for size in [0, 40, 100, 200, 290, 4096] {
             assert_eq!(
@@ -615,7 +661,7 @@ fn coding() {
         }
     }
     let bytes = desk::Desk::new(4096).send(desk::Desk::takes(b"gzip"), input.as_bytes());
-    assert!(bytes.starts_with(b"200|application/octet-stream|| 1024||xxx"));
+    assert!(bytes.starts_with(b"200|application/octet-stream||1024||xxx"));
     let text = desk::Desk::new(4096).send(desk::Desk::takes(b"gzip"), input.as_str());
     packed(&text, &input);
 }

@@ -140,7 +140,7 @@ impl<'a, S: run::Server> Watch<'a, S> {
         }
     }
 
-    fn id(&self) -> Option<u64> {
+    fn id(&self) -> Option<ids::Id> {
         Some(self.slot.as_ref()?.as_ref()?.id())
     }
 

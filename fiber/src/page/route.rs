@@ -17,7 +17,7 @@ pub trait Route: place::Make + Sized {
         (slot, input): (pin::Pin<&mut place::Cell<'d, Self, N>>, Self::Input),
         host: &mut crate::Host<'d, A>,
         (asks, used): (&mut A::Asks<'d>, &mut keep::Use),
-        (now, wake): (timer::Tick, wake::Wake<'d>),
+        time: (timer::Tick, wake::Wake<'d>),
         out: reply::Out<'o, C>,
     ) -> ops::ControlFlow<timer::Due, reply::Sent>
     where
@@ -26,18 +26,21 @@ pub trait Route: place::Make + Sized {
         C: reply::Carrier,
     {
         use crate::page::end::End;
-        use dope_manifold::io::Gone;
-        use sark::reply::Load;
+        use dope_fiber::Lent;
         use std::task::Poll;
-        let mut wire = Gone::<Load>::new(now, wake);
-        let end = End(out);
-        match host.turn(asks, used, &mut wire, |turn| slot.first(input, turn, end)) {
-            (Poll::Ready(sent), _) => ops::ControlFlow::Continue(sent),
-            (Poll::Pending, rest) => {
+        let mut end = 0;
+        let lent = Lent::alone(&mut end);
+        let mut turn = host.turn((&mut *asks, &mut *used), (time, lent));
+        let step = slot.first(input, &mut turn, End(out));
+        let pause = turn.rest();
+        host.back(asks);
+        match step {
+            Poll::Ready(sent) => ops::ControlFlow::Continue(sent),
+            Poll::Pending => {
                 if *used == keep::Use::Blank {
                     *used = keep::Use::Live;
                 }
-                ops::ControlFlow::Break(rest.due)
+                ops::ControlFlow::Break(pause.due)
             }
         }
     }

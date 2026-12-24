@@ -16,6 +16,8 @@ enum Case {
     Plain,
     Tls,
     Drip,
+    /// other answers go before the one to the upgrade
+    Hint,
     Deny(u16),
     /// this of the answer is changed into that, which is this fault
     Bad(&'static str, &'static str, client::Fault),
@@ -453,6 +455,10 @@ fn script(mut peer: impl io::Read + io::Write, case: Case) {
     use std::thread::sleep;
     let answer = answer(&request(&mut peer, case == Case::Drip));
     let mut bytes = answer.as_bytes().to_vec();
+    if case == Case::Hint {
+        let front = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+        bytes.splice(..0, front.bytes());
+    }
     let code = match case {
         Case::Late => return gone(&mut peer),
         Case::Deny(status) => {
@@ -706,6 +712,7 @@ fn halt() {
 fn messages() {
     run(Case::Plain);
     run(Case::Drip);
+    run(Case::Hint);
 }
 
 #[test]
@@ -841,7 +848,8 @@ fn parts() {
 
 #[test]
 fn joined() -> Result<(), sark_ws::Close> {
-    use dope_manifold::io::{Apart, Input, Space};
+    use dope::queue::Space;
+    use dope_manifold::io::Input;
     use dope_test::Clock;
     use sark_ws::{
         inbox::{Inbox, Next},
@@ -854,11 +862,10 @@ fn joined() -> Result<(), sark_ws::Close> {
     let most = num::NonZeroUsize::new(9999).expect("size");
     socket.parts(&text, most, &mut window);
     let mut own = Inbox::<Server>::new((), 1 << 20, 1 << 14, timer::Span::NEVER);
-    let mut start = 0;
-    let mut input = Input::new(&mut window, &mut start);
+    let mut input = Input::new(&mut window, 0);
     let mut out = [0; 2];
     let mut none = 0;
-    let mut space = Space::<Apart>::new(&mut out, &mut none);
+    let mut space = Space::new(&mut out, &mut none);
     let now = Clock::tick(0);
     let next = own.next(&mut input, &mut space, now);
     assert!(matches!(next, Ok(Next::Whole)));

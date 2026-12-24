@@ -1,6 +1,5 @@
 use crate::line;
-use dope::{timer, wake};
-use dope_manifold::io;
+use dope::{queue, timer, wake};
 use std::num;
 
 mod wait;
@@ -66,11 +65,11 @@ impl<H> Waits<H> {
 
     /// those who have room now hear how much more they may send
     #[cold]
-    pub(crate) fn feed<B>(
+    pub(crate) fn feed(
         &mut self,
         pile: &sark::Pile,
-        space: &mut io::Space<'_, B>,
-    ) -> Result<(), io::Stall<B>> {
+        space: &mut queue::Space<'_>,
+    ) -> Result<(), queue::Full> {
         for (stream, wait) in self.line.iter_mut() {
             if wait.is_short() {
                 return Ok(());

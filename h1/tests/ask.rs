@@ -12,9 +12,8 @@ impl Window {
     }
 
     fn sheet(&mut self) -> reply::Sheet<'_> {
-        use dope_manifold::io::{Apart, Space};
-        use sark::reply::Room as _;
-        Space::<Apart>::new(&mut self.0, &mut self.1).open(usize::MAX)
+        use dope::queue::Space;
+        Space::new(&mut self.0, &mut self.1).into()
     }
 
     fn text(&self) -> &str {

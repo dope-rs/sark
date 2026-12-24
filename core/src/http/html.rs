@@ -11,6 +11,11 @@ impl<T: tent::Template<Error: Into<crate::Error>>> reply::Body for Html<T> {
         let Ok(page) = self.0.write(out);
         page.map_err(Into::into)
     }
+
+    /// most pages have four figures
+    fn guess(&self) -> usize {
+        1000
+    }
 }
 
 impl<T: tent::Template<Error: Into<crate::Error>>> reply::Response for Html<T> {

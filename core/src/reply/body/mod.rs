@@ -26,9 +26,16 @@ pub trait Body<M = ()> {
         self.size().unwrap_or(Self::MOST)
     }
 
+    /// it is no shorter
     #[inline(always)]
     fn least(&self) -> usize {
         0
+    }
+
+    /// how long it will be, as near as anybody knows before it is written
+    #[inline(always)]
+    fn guess(&self) -> usize {
+        self.least()
     }
 
     #[inline(always)]

@@ -4,7 +4,8 @@ use dope_manifold::io;
 
 pub enum Stop {
     More(timer::Due),
-    Full(io::Why),
+    /// what is said back does not fit
+    Full,
     Over,
     Fault(client::Over),
 }
@@ -16,18 +17,17 @@ impl From<client::Over> for Stop {
 }
 
 impl Stop {
-    pub fn answer<'d, P: io::Io<'d>>(
+    /// what the turn waits for; `out` is where it was written to
+    pub fn pause<'w, L>(
         self,
-        io: P,
+        out: &mut impl io::Out<'w, L>,
         due: timer::Due,
-    ) -> Result<io::Answer<P>, client::Over> {
+    ) -> Result<io::Pause, client::Over> {
+        use dope_manifold::io::Step;
         Ok(match self {
-            Self::More(own) => io.read().by(due.min(own)),
-            Self::Full(why) => {
-                use dope_manifold::io::Stall;
-                io.again(Stall::new(why)).by(due)
-            }
-            Self::Over => io.close(),
+            Self::More(own) => Step::Read.by(due.min(own)),
+            Self::Full => out.tide().full().by(due),
+            Self::Over => Step::Close.into(),
             Self::Fault(why) => return Err(why),
         })
     }

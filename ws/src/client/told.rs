@@ -23,25 +23,31 @@ impl<'a> head::Fields<'a> for Told<'a> {
     }
 }
 
+/// reads the answer to the upgrade; what a peer says before it does not count
 pub(super) fn read(input: &mut io::Input<'_>, key: &upgrade::Key) -> Result<bool, client::Over> {
-    use crate::client::Fault;
-    use sark::Verb;
-    use sark_h1::ask::{Answer, Code};
-    let answer = Answer::read::<Told<'_>>(input.bytes(), Verb::Get).map_err(Fault::Wire)?;
-    let Some((answer, told)) = answer else {
-        return Ok(false);
-    };
-    match answer.code {
-        Code::Switch => {}
-        Code::Info(_) => return Err(Fault::Upgrade.into()),
-        Code::Status(status) => return Err(client::Over::Refused(status)),
+    loop {
+        use crate::client::Fault;
+        use sark::Verb;
+        use sark_h1::ask::{Answer, Code};
+        let answer = Answer::read::<Told<'_>>(input.bytes(), Verb::Get).map_err(Fault::Wire)?;
+        let Some((answer, told)) = answer else {
+            return Ok(false);
+        };
+        match answer.code {
+            Code::Switch => {}
+            Code::Info(_) => {
+                input.take(answer.size);
+                continue;
+            }
+            Code::Status(status) => return Err(client::Over::Refused(status)),
+        }
+        let is_ours = upgrade::is_ours(answer.upgrade);
+        let accept = told.accept.zip(key.accept());
+        let is_right = accept.is_some_and(|(text, ours)| ours == *text);
+        if answer.is_last || told.is_bad || !is_ours || !is_right {
+            return Err(Fault::Upgrade.into());
+        }
+        input.take(answer.size);
+        return Ok(true);
     }
-    let is_ours = upgrade::is_ours(answer.upgrade);
-    let accept = told.accept.zip(key.accept());
-    let is_right = accept.is_some_and(|(text, ours)| ours == *text);
-    if answer.is_last || told.is_bad || !is_ours || !is_right {
-        return Err(Fault::Upgrade.into());
-    }
-    input.take(answer.size);
-    Ok(true)
 }

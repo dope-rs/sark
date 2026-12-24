@@ -1,5 +1,5 @@
 use crate::talk;
-use dope::{timer, wake};
+use dope::timer;
 use dope_manifold::{io, keep, post};
 use dope_quic::{app, codec, stream};
 use dope_sys::socket::addr;
@@ -54,29 +54,25 @@ impl<'d, A: sark::App<'d>, T> Server<A, T> {
     }
 
     /// `left` bytes before the head are nobody's
-    fn ask<'r, R: io::Room<'r>>(
+    fn ask<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         work: keep::Work<'_, talk::Work<A::Held, A::Work>>,
         left: u64,
-        (input, room): (&mut io::Input<'_>, R),
-        (ended, now, wake): (bool, timer::Tick, wake::Wake<'d>),
+        wire: &mut io::Io<'w, 'd, O>,
     ) -> crate::Result<talk::Went> {
         use crate::{
             qpack::Block,
-            talk::{Ask, Behind, Site},
+            talk::{Ask, Site},
         };
-        use sark::{
-            pack::rows::{Section, Slate, Tally},
-            reply::Offer,
-        };
+        use sark::pack::rows::{Section, Slate, Tally};
         let near = match left {
-            0 => crate::Front::head(input),
+            0 => crate::Front::head(&mut wire.input),
             _ => None,
         };
         let block = match near {
             Some(block) => Ok(ops::ControlFlow::Continue(block)),
-            None => Self::section(left, input, ended),
+            None => Self::section(left, &mut wire.input, wire.seen.ended),
         };
         let mut site = Site::<A> {
             app: &mut host.app,
@@ -84,9 +80,8 @@ impl<'d, A: sark::App<'d>, T> Server<A, T> {
             spare: &mut host.spare,
             peer: &self.peer,
             work,
-            behind: Behind { input, ended },
-            now,
-            wake,
+            seen: &wire.seen,
+            input: &mut wire.input,
         };
         let block = match block {
             Ok(ops::ControlFlow::Continue(block)) => block,
@@ -96,90 +91,93 @@ impl<'d, A: sark::App<'d>, T> Server<A, T> {
                 }
                 return Ok(talk::Went::More);
             }
-            Err(fault) => return site.fault(room, fault, Offer::default()),
+            Err(fault) => return site.fault(&mut wire.out, fault, reply::Offer::default()),
         };
         let Slate { rows, text, query } = &mut **host.slate.get_or_insert_default();
         let mut tally = Tally::default();
         text.cut(0);
         Block::new(block)?.read(text, (rows, &mut tally), A::PATHS)?;
-        Ask::go(&mut site, room, &Section::new(rows, text, &tally), query)
+        let section = Section::new(rows, text, &tally);
+        Ask::go(&mut site, &mut wire.out, &section, query)
     }
 
-    /// a turn without a peer: only what was left goes on
-    fn left<I: dope_manifold::io::Io<'d, Peer = (), Load = reply::Load>>(
+    /// nobody hears any more: only what was left goes on
+    fn left(
         &mut self,
         host: &mut sark::Host<A::Host>,
         work: keep::Work<'_, talk::Work<A::Held, A::Work>>,
-        mut io: I,
-    ) -> io::Answer<I> {
+        seen: &io::Seen<'_, 'd>,
+    ) -> io::Pause {
         if let keep::Work::Kept((keep::Plain(state), work)) = work {
-            if let Some(left) = state.as_ref().and_then(crate::Talk::gone)
-                && let Some(due) = talk::Later::<A, I>::rest(host, work, &mut io, left)
-            {
-                return io.wait().by(due);
+            if let Some(left) = state.as_ref().and_then(crate::Talk::gone) {
+                use crate::Plan;
+                let pen = Plan::bare(reply::Offer::default(), &mut host.ink);
+                let due = left.turn::<A>((&mut host.app, work), *seen, pen);
+                if let Some(due) = due {
+                    return io::Step::Wait.by(due);
+                }
             }
             *state = None;
-            self.control.queue.ring(io.wake());
+            self.control.queue.ring(seen);
         }
-        io.close()
+        io::Step::Close.into()
     }
 
     /// a request that has been looked at before
-    fn again<I: dope_manifold::io::Io<'d, Peer = (), Load = reply::Load>>(
+    fn again<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         hold: &mut app::Hold,
         work: &mut talk::Work<A::Held, A::Work>,
-        mut io: I,
-    ) -> crate::Result<io::Answer<I>> {
-        let later = talk::Later::<A, _> {
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> crate::Result<io::Pause> {
+        use crate::talk::Later;
+        let later = Later::<A, O> {
             queue: &mut self.control.queue,
             peer: &self.peer,
             host,
             work,
             hold: &mut *hold,
-            io: &mut io,
+            wire: &mut *wire,
         };
-        let said = later.go();
-        self.control.queue.ring(io.wake());
-        self.settle(hold, work, said, io)
+        let told = later.go();
+        self.control.queue.ring(&wire.seen);
+        match told {
+            Ok(pause) => Ok(Self::settle(hold, work, pause, &wire.seen)),
+            Err(code) => self.fail(hold, code, &wire.seen),
+        }
     }
 
     /// a stream whose answer has begun reads nothing more of its request
-    fn settle<I: dope_manifold::io::Io<'d, Peer = ()>>(
-        &mut self,
+    fn settle(
         hold: &mut app::Hold,
         work: &talk::Work<A::Held, A::Work>,
-        said: crate::Result<io::Said<I::Brand>>,
-        io: I,
-    ) -> crate::Result<io::Answer<I>> {
-        let said = match said {
-            Ok(said) => said,
-            Err(code) => return self.fail(hold, code, io),
-        };
-        if !io.is_ended()
+        pause: io::Pause,
+        seen: &io::Seen<'_, 'd>,
+    ) -> io::Pause {
+        if !seen.ended
             && let Some(crate::Talk(talk::Stage::Open(stay, _))) = &work.0.0
             && stay.is_said()
         {
             hold.stop(crate::Code::Done.into());
         }
-        Ok(said.pass(io))
+        pause
     }
 
     /// what ends one stream and what ends the connection
-    fn fail<I: dope_manifold::io::Io<'d, Peer = ()>>(
+    fn fail(
         &mut self,
         hold: &mut app::Hold,
         code: crate::Code,
-        io: I,
-    ) -> crate::Result<io::Answer<I>> {
+        seen: &io::Seen<'_, 'd>,
+    ) -> crate::Result<io::Pause> {
         match code {
             crate::Code::Message | crate::Code::Short | crate::Code::Internal => {
                 use sark::Cost;
-                self.control.quota.charge(Cost::Broken, io.now())?;
+                self.control.quota.charge(Cost::Broken, seen.now)?;
                 hold.reset(code.into());
                 hold.stop(code.into());
-                Ok(io.close())
+                Ok(io::Step::Close.into())
             }
             code => Err(code),
         }
@@ -205,44 +203,44 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
         }
     }
 
-    fn turn<I: dope_manifold::io::Io<'d, Peer = (), Load = Self::Load>>(
+    /// a stream that is whole and one in pieces have one text, which lies inside of both
+    #[inline(always)]
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
             host,
             hold,
             mut work,
-            mut io,
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> crate::Result<io::Answer<I>> {
-        if const { I::GONE } {
-            return Ok(self.left(host, work, io));
+            io: wire,
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> crate::Result<io::Pause> {
+        use dope_manifold::io::Tide;
+        if wire.out.tide() == Tide::Shut {
+            return Ok(self.left(host, work, &wire.seen));
         }
         if hold.id.dir() == stream::Dir::Uni {
-            return self.control.turn(hold, io);
+            return self.control.turn(hold, wire);
         }
         let mut left = 0;
         if let keep::Work::Kept(work) = &mut work {
             match &work.0.0 {
                 Some(crate::Talk(talk::Stage::Open(..))) => {
-                    return self.again(host, hold, work, io);
+                    return self.again(host, hold, work, wire);
                 }
                 Some(crate::Talk(talk::Stage::Skip(count))) => left = *count,
                 None => {}
             }
             work.0.0 = None;
         }
-        let turn = (io.is_ended(), io.now(), io.wake());
-        let (mut input, room) = io.parts(());
-        let parts = (&mut input, room);
-        match self.ask(host, work.lend(), left, parts, turn) {
-            Ok(talk::Went::Over) => Ok(io.close()),
-            Ok(talk::Went::More) => Ok(io.read()),
-            Ok(talk::Went::Stays) => self.again(host, hold, work.keep(), io),
+        match self.ask(host, work.lend(), left, wire) {
+            Ok(talk::Went::Over) => Ok(io::Step::Close.into()),
+            Ok(talk::Went::More) => Ok(io::Step::Read.into()),
+            Ok(talk::Went::Stays) => self.again(host, hold, work.keep(), wire),
             Ok(talk::Went::Waits(due)) => {
-                let said = dope_manifold::io::Io::wait(&mut io).by(due).open();
-                self.settle(hold, work.keep(), Ok(said), io)
+                let pause = io::Step::Wait.by(due);
+                Ok(Self::settle(hold, work.keep(), pause, &wire.seen))
             }
-            Err(code) => self.fail(hold, code, io),
+            Err(code) => self.fail(hold, code, &wire.seen),
         }
     }
 
@@ -303,7 +301,7 @@ where
         &mut self,
         host: &mut Self::Host,
         conn: &mut app::Conn<'_, 'd, Self, I>,
-    ) -> Result<timer::Due, io::Stall<I::Brand>> {
+    ) -> Result<timer::Due, io::Step> {
         let crate::Control { hello, queue, .. } = &mut self.control;
         if hello.is_none() {
             *hello = conn.open(host, stream::Dir::Uni);

@@ -10,12 +10,12 @@ struct Heard<'x> {
 }
 
 /// a head that was heard this moment, on its way to its page
-pub(crate) struct Ask<'x, 't, 's, 'd, A: sark::App<'d>, T, B> {
-    wave: &'x mut crate::Wave<'t, 's, 'd, A, T, B>,
+pub(crate) struct Ask<'x, 't, 's, 'd, A: sark::App<'d>, T> {
+    wave: &'x mut crate::Wave<'t, 's, 'd, A, T>,
     heard: &'x mut Heard<'x>,
 }
 
-impl<'d, A, T, B> Ask<'_, '_, '_, 'd, A, T, B>
+impl<'d, A, T> Ask<'_, '_, '_, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,
@@ -23,7 +23,7 @@ where
 {
     #[inline(always)]
     pub(crate) fn hear(
-        wave: &mut crate::Wave<'_, '_, 'd, A, T, B>,
+        wave: &mut crate::Wave<'_, '_, 'd, A, T>,
         stream: line::Fresh,
         is_last: bool,
         (section, query): (&rows::Section<'_>, &mut rows::Pad),
@@ -92,7 +92,7 @@ where
     /// the page has all of its head, only its body may lack
     #[inline(always)]
     fn keeps<'a, P: sark::Page<'d, A>>(
-        wave: &mut crate::Wave<'_, '_, 'd, A, T, B>,
+        wave: &mut crate::Wave<'_, '_, 'd, A, T>,
         page: P,
         (asks, body): (<P::Asks<'a> as head::Fields<'a>>::Slots, &head::Notice<'_>),
         (fresh, asker): (line::Fresh, talk::Asker),
@@ -134,7 +134,7 @@ where
     #[cold]
     #[inline(never)]
     fn sour<'a, P: sark::Page<'d, A>>(
-        wave: &mut crate::Wave<'_, '_, 'd, A, T, B>,
+        wave: &mut crate::Wave<'_, '_, 'd, A, T>,
         page: P,
         (sound, asks): (rows::Sound<'_>, <P::Asks<'a> as head::Fields<'a>>::Slots),
         refusal: sark::Refusal,
@@ -219,7 +219,7 @@ where
     }
 }
 
-impl<'d, A, T, B> sark::Visit<'d, A> for Ask<'_, '_, '_, 'd, A, T, B>
+impl<'d, A, T> sark::Visit<'d, A> for Ask<'_, '_, '_, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,

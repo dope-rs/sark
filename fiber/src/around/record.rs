@@ -1,11 +1,11 @@
-use crate::around::call;
+use crate::around::{call, ids};
 use dope_manifold::log;
 use sark::{reply, request};
 use std::{marker, net, rc, time};
 
 /// what the log needs of a request that is over while its answer goes on
 pub struct Record<L: log::Log> {
-    id: u64,
+    id: ids::Id,
     start: time::Instant,
     verb: sark::Verb,
     /// path and query, and where the path ends
@@ -34,7 +34,7 @@ impl<L: log::Log> Record<L> {
         }
     }
 
-    pub(super) const fn id(&self) -> u64 {
+    pub(super) const fn id(&self) -> ids::Id {
         self.id
     }
 

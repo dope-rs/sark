@@ -39,22 +39,21 @@ impl Sip {
         self.most == 0
     }
 
-    pub(super) fn turn<'d, 'p, I: io::Io<'d, Peer = ()>, P: reply::Plan>(
+    pub(super) fn turn<'w>(
         &mut self,
-        io: &mut I,
-        pen: reply::Pen<'p, P>,
-    ) -> ops::ControlFlow<sark::Pause, reply::Sent> {
+        wire: &mut io::Io<'w, '_, impl io::Out<'w, reply::Load>>,
+        pen: reply::Pen<'_, impl reply::Plan>,
+    ) -> ops::ControlFlow<io::Pause, reply::Sent> {
         use dope::timer::Span;
-        use dope_manifold::io::Step;
+        use dope_manifold::io::{Seen, Step};
         use sark::Response as _;
-        let (now, ended) = (io.now(), io.is_ended());
-        let pause = |step, due| ops::ControlFlow::Break(sark::Pause { step, due });
+        let Seen { now, ended, .. } = wire.seen;
         if let Some(next) = self.next
             && !next.is_past(now)
         {
-            return pause(Step::Wait, next);
+            return ops::ControlFlow::Break(Step::Wait.by(next));
         }
-        let (mut input, mut space) = io.split(());
+        let input = &mut wire.input;
         self.saw = self.saw.max(input.bytes().len());
         let size = input.bytes().len().min(self.most);
         for (at, came) in (self.came..).zip(input.take(size).expect("bytes")) {
@@ -66,16 +65,16 @@ impl Sip {
             use std::mem::take;
             let next = now.after(Span::ms(take(&mut self.stay)));
             self.next = Some(next);
-            return pause(Step::Wait, next);
+            return ops::ControlFlow::Break(Step::Wait.by(next));
         }
         if ended && is_dry {
             let said = if self.peeks { self.saw } else { self.came };
-            let out = reply::Out::new(pen, &mut space);
+            let out = reply::Out::new(pen, wire.out.space());
             return ops::ControlFlow::Continue(said.to_string().send(out));
         }
         self.next = (size * self.rest as usize != 0).then(|| now.after(Span::ms(self.rest)));
-        let due = self.next.unwrap_or(timer::Due::NONE);
-        pause(if is_dry { Step::Read } else { Step::Wait }, due)
+        let step = if is_dry { Step::Read } else { Step::Wait };
+        ops::ControlFlow::Break(step.by(self.next.unwrap_or(timer::Due::NONE)))
     }
 }
 

@@ -1,5 +1,5 @@
 use o3::data::bytes::write;
-use sark::{head, reply};
+use sark::reply;
 
 /// how an answer is spelled on HTTP/1.1
 pub(crate) struct Plan<'a> {
@@ -11,6 +11,14 @@ pub(crate) struct Plan<'a> {
     pub(crate) link: Option<&'a sark::Link>,
 }
 
+const OK: &write::Fixed<32> = &write::Fixed::new(reply::Media::ONE);
+const CLOSE: &write::Fixed<32> = &write::Fixed::new(b"connection: close\r\n");
+const KEEP: &write::Fixed<32> = &write::Fixed::new(b"connection: keep-alive\r\n");
+const CHUNKS: &write::Fixed<32> = &write::Fixed::new(b"transfer-encoding: chunked\r\n");
+const END: &str = "\r\n";
+/// a head that ends with the length of its body
+const ENDS: &str = "\r\n\r\n";
+
 impl<'a> Plan<'a> {
     pub(crate) const fn new(date: &'a sark::Date, said: crate::Said) -> Self {
         Self {
@@ -20,20 +28,10 @@ impl<'a> Plan<'a> {
             link: None,
         }
     }
-}
 
-const OK: &write::Fixed<32> = &write::Fixed::new(reply::Media::ONE);
-const CLOSE: &write::Fixed<32> = &write::Fixed::new(b"connection: close\r\n");
-const KEEP: &write::Fixed<32> = &write::Fixed::new(b"connection: keep-alive\r\n");
-const CHUNKS: &write::Fixed<32> = &write::Fixed::new(b"transfer-encoding: chunked\r\n");
-const LENGTH: &write::Fixed<16> = &write::Fixed::new(b"content-length: ");
-const END: &write::Fixed<16> = &write::Fixed::new(b"\r\n");
-
-impl<'a> reply::Plan for Plan<'a> {
-    const WIRE: reply::Wire = reply::Wire::One;
-
+    /// all up to the length of a body, and that with its `end`
     #[inline(always)]
-    fn front(&self, lead: reply::Lead) -> impl write::Phrase + use<'a> {
+    fn head(&self, lead: reply::Lead, end: &'static str) -> impl write::Phrase + use<'a> {
         use o3::proof::decimal::Printer;
         use sark::Status;
         let status = lead.status;
@@ -43,12 +41,23 @@ impl<'a> reply::Plan for Plan<'a> {
             let line = (status.digits(), (" ", (status.reason(), "\r\ndate: ")));
             (None, Some(("HTTP/1.1 ", line)))
         };
-        let kind = lead.kind(Self::WIRE);
-        let known = match lead.size {
-            reply::Size::Known(size) => Some((LENGTH, (Printer::new(size), END))),
-            _ => None,
+        let (known, later) = match lead.size {
+            reply::Size::Known(size) => (Some((Printer::new(size), end)), None),
+            reply::Size::Later(places) => (None, Some((places.blank(), end))),
+            reply::Size::Open | reply::Size::None => (None, None),
         };
-        ((ok, other), (self.date.as_bytes(), (kind, known)))
+        let kind = (lead.kind(reply::Wire::One), (known, later));
+        ((ok, other), (self.date.as_bytes(), kind))
+    }
+}
+
+impl<'a> reply::Plan for Plan<'a> {
+    const WIRE: reply::Wire = reply::Wire::One;
+    const EXACT: bool = true;
+
+    #[inline(always)]
+    fn front(&self, lead: reply::Lead) -> impl write::Phrase + use<'a> {
+        self.head(lead, END)
     }
 
     #[inline(always)]
@@ -65,22 +74,24 @@ impl<'a> reply::Plan for Plan<'a> {
         self.echo?.take(bytes)
     }
 
+    #[inline(always)]
     fn usual(
         &self,
-        (media, coding): (&'static reply::Media, Option<head::Coding>),
+        lead: reply::Lead,
         line: Option<&'static reply::Line>,
     ) -> Option<(impl write::Phrase + use<'a>, impl write::Phrase + use<'a>)> {
-        line.is_none().then_some((media.one(coding), ""))
+        line.is_none().then_some((self.head(lead, ENDS), ""))
     }
 
     #[inline(always)]
-    fn close(&self, sheet: &mut reply::Sheet<'_>, at: usize) -> usize {
-        let size = sheet.size() - at;
-        let date = sheet.text().get_mut(reply::Media::ONE.len()..);
-        if let Some(date) = date.and_then(<[u8]>::first_chunk_mut) {
-            *date = *self.date.as_bytes();
+    fn close(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, at: usize) -> usize {
+        match lead.size {
+            reply::Size::Later(places) => {
+                let size = sheet.size() - at;
+                places.fill(sheet, at - ENDS.len(), size) + ENDS.len()
+            }
+            _ => at,
         }
-        at + sheet.number::<b' '>(at - b"\r\n\r\n".len(), size)
     }
 
     #[inline(always)]
@@ -91,8 +102,8 @@ impl<'a> reply::Plan for Plan<'a> {
 
     #[inline(always)]
     fn seal(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, seal: reply::Seal) {
-        if lead.size == reply::Size::Later {
-            sheet.number::<b' '>(seal.front - b"\r\n".len(), seal.size);
+        if let reply::Size::Later(places) = lead.size {
+            places.fill(sheet, seal.front - END.len(), seal.size);
         }
     }
 

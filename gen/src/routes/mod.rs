@@ -392,6 +392,7 @@ pub(super) fn expand(mut item: syn::ItemImpl) -> syn::Result<proc_macro2::TokenS
         ));
     }
     let visit = tree.write(&names, &calls);
+    let io = quote::quote!(#fiber::dope_manifold::io);
     let (decl, work, poll) = if jobs.cases.is_empty() {
         (quote::quote!(), quote::quote!(()), quote::quote!())
     } else {
@@ -406,14 +407,16 @@ pub(super) fn expand(mut item: syn::ItemImpl) -> syn::Result<proc_macro2::TokenS
                     <#job as #fiber::page::Job>::is_out(host, work)
                 }
 
-                fn poll<'p, I: #fiber::dope_manifold::io::Io<'d, Peer = ()>, P: #sark::reply::Plan>(
-                    host: &mut Self::Host, work: &mut Self::Work, io: &mut I, pen: #sark::reply::Pen<'p, P>,
+                fn poll<C: #sark::reply::Carrier>(
+                    host: &mut Self::Host, seat: #sark::Seat<'_, 'd, Self::Work>,
+                    out: #sark::reply::Out<'_, C>,
                 ) -> ::std::ops::ControlFlow<Option<#sark::Due>, #sark::reply::Sent> {
-                    <#job as #fiber::page::Job>::goes(host, work, io, pen)
+                    <#job as #fiber::page::Job>::goes(host, seat, out)
                 }
 
-                fn flow<'p, I: #fiber::dope_manifold::io::Io<'d, Peer = ()>, P: #sark::reply::Plan>(
-                    host: &mut Self::Host, work: &mut Self::Work, io: &mut I, pen: #sark::reply::Pen<'p, P>,
+                fn flow<'w, O: #io::Out<'w, #sark::reply::Load>, P: #sark::reply::Plan>(
+                    host: &mut Self::Host, work: &mut Self::Work,
+                    io: &mut #io::Io<'w, 'd, O>, pen: #sark::reply::Pen<'_, P>,
                 ) -> ::std::ops::ControlFlow<#sark::Pause, #sark::reply::Sent> {
                     <#job as #fiber::page::Job>::flow(host, work, io, pen)
                 }

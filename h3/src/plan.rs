@@ -1,6 +1,5 @@
 use o3::data::bytes::write;
 use sark::{
-    head,
     pack::{self, qpack},
     reply,
 };
@@ -74,9 +73,10 @@ impl<'a> reply::Plan for Plan<'a> {
                 let size = Printer::new(size);
                 Some(([0x54, size.width().get() as u8], size))
             }
-            reply::Size::Known(0) | reply::Size::Later | reply::Size::Open | reply::Size::None => {
-                None
-            }
+            reply::Size::Known(0)
+            | reply::Size::Later(_)
+            | reply::Size::Open
+            | reply::Size::None => None,
         };
         let zero = (lead.size == reply::Size::Known(0)).then_some(b"\xc4");
         ((ok, other), (self.date.as_bytes(), (kind, (known, zero))))
@@ -84,13 +84,14 @@ impl<'a> reply::Plan for Plan<'a> {
 
     fn usual(
         &self,
-        (media, coding): (&'static reply::Media, Option<head::Coding>),
+        lead: reply::Lead,
         line: Option<&'static reply::Line>,
     ) -> Option<(impl write::Phrase + use<'a>, impl write::Phrase + use<'a>)> {
-        line.is_none().then_some((media.three(coding), ""))
+        line.is_none()
+            .then_some((lead.media.three(lead.coding), ""))
     }
 
-    fn close(&self, sheet: &mut reply::Sheet<'_>, at: usize) -> usize {
+    fn close(&self, sheet: &mut reply::Sheet<'_>, _: reply::Lead, at: usize) -> usize {
         let size = sheet.size() - at;
         let few = reply::Sheet::few::<b'0'>(size);
         let Some(front) = sheet.text().get_mut(..at) else {
@@ -121,7 +122,7 @@ impl<'a> reply::Plan for Plan<'a> {
 
     fn seal(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, seal: reply::Seal) {
         let mut at = seal.at;
-        if lead.size == reply::Size::Later {
+        if matches!(lead.size, reply::Size::Later(_)) {
             at += number(sheet, seal.front, seal.size);
         }
         let has_data = matches!(seal.place, reply::Place::Near | reply::Place::Far);

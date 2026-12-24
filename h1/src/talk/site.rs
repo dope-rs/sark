@@ -1,19 +1,17 @@
 use crate::talk;
-use dope::{timer, wake};
+use dope::{queue, timer};
 use dope_manifold::{io, keep};
 use sark::{head, reply, request};
 use std::{marker, net, ops};
 
-/// what one turn lends to a message
-pub(crate) struct Site<'t, 'd, A: sark::App<'d>, T> {
+/// what one turn lends to a message: `'t` to write on, `'s` to look at
+pub(crate) struct Site<'t, 's, 'd, A: sark::App<'d>, T> {
     pub(crate) host: &'t mut sark::Host<A::Host>,
     pub(crate) own: keep::Work<'t, talk::Own<'d, A>>,
-    pub(crate) peer: &'t Option<net::SocketAddr>,
-    pub(crate) now: timer::Tick,
-    pub(crate) wake: wake::Wake<'d>,
+    pub(crate) peer: &'s Option<net::SocketAddr>,
+    pub(crate) seen: &'s io::Seen<'s, 'd>,
     pub(crate) due: timer::Due,
-    /// nothing more comes, the time is over or the peer has ended
-    pub(crate) is_dry: bool,
+    pub(crate) is_late: bool,
     /// what the answer has left to do, once its page is done
     pub(crate) owed: Option<talk::Owed>,
     pub(crate) pace: marker::PhantomData<T>,
@@ -32,42 +30,53 @@ pub(crate) enum Went {
     More,
 }
 
-impl<'t, 'd, A: sark::App<'d>, T> Site<'t, 'd, A, T> {
+impl<'t, 's, 'd, A: sark::App<'d>, T> Site<'t, 's, 'd, A, T> {
     #[inline(always)]
     pub(crate) fn new(
         (host, own): (
             &'t mut sark::Host<A::Host>,
             keep::Work<'t, talk::Own<'d, A>>,
         ),
-        peer: &'t Option<net::SocketAddr>,
-        wire: &impl io::Io<'d>,
+        peer: &'s Option<net::SocketAddr>,
+        seen: &'s io::Seen<'s, 'd>,
         is_late: bool,
     ) -> Self {
         Self {
             host,
             own,
             peer,
-            now: wire.now(),
-            wake: wire.wake(),
+            seen,
             due: timer::Due::NONE,
-            is_dry: is_late || wire.is_ended(),
+            is_late,
             owed: None,
             pace: marker::PhantomData,
         }
     }
+
+    /// nothing more comes: the time is over or the peer has ended
+    pub(crate) const fn is_dry(&self) -> bool {
+        self.is_late || self.seen.ended
+    }
 }
 
-impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
+impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
     pub(crate) fn stay(&mut self, state: crate::State<A::Held>) {
         let (place, _) = self.own.lend().keep();
         *place = Some(state);
     }
 
+    /// what its answer still owes is its state from here on
+    pub(crate) fn keep(mut self) {
+        if let Some(owed) = self.owed.take() {
+            self.stay(crate::State::Owes(owed));
+        }
+    }
+
     /// calls a page whose request has just come
     #[inline(never)]
-    pub(crate) fn page<P, B>(
+    pub(crate) fn page<P>(
         &mut self,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         page: P,
         front: &mut crate::Front<'_>,
     ) -> (Went, usize)
@@ -89,10 +98,12 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
         let is_asked = has_body && head.body.expect;
         let mut echo = None;
         let mut req = request::Request::new(head, request::Body::NONE, self.peer);
-        if let Err(refusal) = A::Around::admit::<P>(&mut self.host.app, &req, has_body, self.now) {
+        if let Err(refusal) =
+            A::Around::admit::<P>(&mut self.host.app, &req, has_body, self.seen.now)
+        {
             after.ends(is_asked);
             after.skip();
-            return (self.deny::<P, B>(space, &req, refusal, &after), rest.len());
+            return (self.deny::<P>(space, &req, refusal, &after), rest.len());
         }
         after.packs = shape.packs;
         if shape.terms || shape.packs {
@@ -132,7 +143,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
             req.body = request::Body::new(near);
         }
         let echo = echo.as_ref();
-        let went = match self.call::<P, B>(space, page, &req, asks, (&after, echo)) {
+        let went = match self.call::<P>(space, page, &req, asks, (&after, echo)) {
             ops::ControlFlow::Continue(sent) => {
                 if let Some(link) = link {
                     self.host.links.give(link);
@@ -160,9 +171,9 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
     }
 
     /// calls a page whose request has waited for its body
-    pub(crate) fn again<'a, P, B>(
+    pub(crate) fn again<'a, P>(
         &mut self,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         page: P,
         (req, asks): (
             &request::Request<'a>,
@@ -173,7 +184,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
     where
         P: sark::Page<'d, A>,
     {
-        match self.call::<P, B>(space, page, req, asks, (&after, None)) {
+        match self.call::<P>(space, page, req, asks, (&after, None)) {
             ops::ControlFlow::Continue(sent) => self.leave(sent, &after),
             ops::ControlFlow::Break(wait) => self.wait(wait, after),
         }
@@ -200,7 +211,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
             Some(_) => self.host.spare.body(most),
             None => Rc::new(Kept::new(front, most)),
         };
-        self.stay(crate::State::Comes(after, kept, held, self.now));
+        self.stay(crate::State::Comes(after, kept, held, self.seen.now));
     }
 
     /// what a message still owes when it has its answer
@@ -218,18 +229,18 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
     }
 
     #[cold]
-    pub(crate) fn stop<B>(
+    pub(crate) fn stop(
         &mut self,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         refusal: sark::Refusal,
     ) -> (Went, usize) {
         (self.refuse(space, refusal, crate::After::LAST), 0)
     }
 
     #[inline(always)]
-    fn call<'a, P, B>(
+    fn call<'a, P>(
         &mut self,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         page: P,
         req: &request::Request<'a>,
         asks: <P::Asks<'a> as head::Fields<'a>>::Slots,
@@ -245,8 +256,8 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
             let (_, work) = self.own.lend().keep();
             Some(Seat {
                 work,
-                now: self.now,
-                wake: self.wake,
+                now: self.seen.now,
+                wake: self.seen.wake(),
             })
         } else {
             None
@@ -254,13 +265,20 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
         let mut pen = after.pen(ink);
         pen.terms = P::SHAPE.terms(req.head);
         pen.carrier.echo = echo;
-        A::Around::call(page, app, seat, req, asks, reply::Out::new(pen, space))
+        A::Around::call(
+            page,
+            app,
+            seat,
+            req,
+            asks,
+            reply::Out::new(pen, space.lend()),
+        )
     }
 
     #[inline(never)]
-    fn deny<P, B>(
+    fn deny<P>(
         &mut self,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         req: &request::Request<'_>,
         refusal: sark::Refusal,
         after: &crate::After,
@@ -271,18 +289,18 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, 'd, A, T> {
         use sark::Around as _;
         let sark::Host { app, ink, .. } = &mut *self.host;
         let pen = after.pen(ink);
-        let sent = A::Around::refuse::<P, _>(app, req, refusal, reply::Out::new(pen, space));
+        let sent = A::Around::refuse::<P, _>(app, req, refusal, reply::Out::new(pen, space.lend()));
         self.leave(sent, after)
     }
 
-    pub(crate) fn refuse<B>(
+    pub(crate) fn refuse(
         &mut self,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         refusal: impl sark::Response,
         after: crate::After,
     ) -> Went {
         let pen = after.pen(&mut self.host.ink);
-        let sent = refusal.send(reply::Out::new(pen, space));
+        let sent = refusal.send(reply::Out::new(pen, space.lend()));
         self.leave(sent, &after)
     }
 }

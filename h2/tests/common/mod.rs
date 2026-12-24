@@ -337,17 +337,14 @@ impl<'d> sark::App<'d> for Hand {
         }
     }
 
-    fn poll<'p, I: io::Io<'d, Peer = ()>, P: reply::Plan>(
+    fn poll<C: reply::Carrier>(
         _: &mut Self::Host,
-        job: &mut Self::Work,
-        io: &mut I,
-        pen: reply::Pen<'p, P>,
+        seat: sark::Seat<'_, 'd, Self::Work>,
+        out: reply::Out<'_, C>,
     ) -> ops::ControlFlow<Option<sark::Due>, reply::Sent> {
-        let now = io.now();
-        let out = reply::Out::new(pen, io.space());
-        ops::ControlFlow::Continue(match &job.0 {
+        ops::ControlFlow::Continue(match &seat.work.0 {
             Job::Ready => "awake".send(out),
-            Job::Doze(due, size, fields) if due.is_past(now) => {
+            Job::Doze(due, size, fields) if due.is_past(seat.now) => {
                 (fields::Fields(*fields), vec![7u8; *size]).send(out)
             }
             Job::Doze(due, ..) => return ops::ControlFlow::Break(Some(*due)),
@@ -359,29 +356,27 @@ impl<'d> sark::App<'d> for Hand {
         })
     }
 
-    fn flow<'p, I: io::Io<'d, Peer = ()>, P: reply::Plan>(
+    fn flow<'w, O: io::Out<'w, reply::Load>, P: reply::Plan>(
         hand: &mut Self::Host,
         job: &mut Self::Work,
-        io: &mut I,
-        pen: reply::Pen<'p, P>,
+        wire: &mut io::Io<'w, 'd, O>,
+        pen: reply::Pen<'_, P>,
     ) -> ops::ControlFlow<sark::Pause, reply::Sent> {
         use dope_manifold::io::Step;
         use sark::reply::BLANK;
         let mut due = sark::Due::NONE;
         let step = match &mut job.0 {
             Job::Pour(is_slow, read) => {
-                let mut input = io.input();
                 let most = if *is_slow { hand.drip } else { usize::MAX };
-                let size = input.bytes().len().min(most);
-                assert!(input.take(size).is_some());
-                let is_left = !input.is_empty();
+                let size = wire.input.bytes().len().min(most);
+                assert!(wire.input.take(size).is_some());
                 *read += size;
                 hand.read += size;
-                if is_left {
-                    due = io.now().after(timer::Span::ms(2));
+                if !wire.input.is_empty() {
+                    due = wire.seen.now.after(timer::Span::ms(2));
                     Step::Wait
-                } else if io.is_ended() {
-                    let out = reply::Out::new(pen, io.space());
+                } else if wire.seen.ended {
+                    let out = reply::Out::new(pen, wire.out.space());
                     return ops::ControlFlow::Continue(out.write(read.to_string().as_str()));
                 } else {
                     Step::Read
@@ -393,8 +388,7 @@ impl<'d> sark::App<'d> for Hand {
                 Step::Wait
             }
             Job::Late(link, count) => {
-                let mut input = io.input();
-                if input.take(65536).is_some() {
+                if wire.input.take(65536).is_some() {
                     link.open(&BLANK, &fields::Fields(*count));
                     job.0 = Job::Send(false);
                     Step::Wait
@@ -403,38 +397,36 @@ impl<'d> sark::App<'d> for Hand {
                 }
             }
             Job::Disk => {
-                let mut space = io.space();
-                if let Err(stall) = space.put(b"12345") {
-                    Step::Again(stall.why())
+                if wire.out.space().put(b"12345").is_err() {
+                    wire.out.tide().full()
                 } else {
-                    let out = reply::Out::new(pen, &mut space);
+                    let out = reply::Out::new(pen, wire.out.space());
                     return ops::ControlFlow::Continue(out.blank());
                 }
             }
             Job::Wait | Job::Ready | Job::Never | Job::Doze(..) | Job::Body(_) => Step::Wait,
             Job::Send(lost) => {
                 assert!(pen.carrier.is_open());
-                let (mut input, mut space) = io.split(());
-                let n = input.bytes().len().min(space.left());
-                if !input.is_empty() && n == 0 {
-                    match space.put(b"x") {
-                        Err(full) => Step::Again(full.why()),
-                        Ok(_) => Step::Close,
+                let n = wire.input.bytes().len().min(wire.out.space().spare());
+                if !wire.input.is_empty() && n == 0 {
+                    match wire.out.space().put(b"x") {
+                        Err(_full) => wire.out.tide().full(),
+                        Ok(()) => Step::Close,
                     }
                 } else {
-                    assert!(space.put(input.take(n).expect("read")).is_ok());
-                    if !input.is_empty() {
-                        use dope_manifold::io::Why;
-                        Step::Again(Why::Room)
-                    } else if io.is_ended() {
+                    let read = wire.input.take(n).expect("read");
+                    assert!(wire.out.space().put(read).is_ok());
+                    if !wire.input.is_empty() {
+                        Step::Room
+                    } else if wire.seen.ended {
                         use sark::Status;
                         let status = if *lost {
                             Status::BAD_REQUEST
                         } else {
                             Status::OK
                         };
-                        let sent = reply::Out::new(pen, io.space()).status(status).blank();
-                        return ops::ControlFlow::Continue(sent);
+                        let out = reply::Out::new(pen, wire.out.space());
+                        return ops::ControlFlow::Continue(out.status(status).blank());
                     } else {
                         Step::Read
                     }

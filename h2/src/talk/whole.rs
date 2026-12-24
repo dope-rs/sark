@@ -5,8 +5,8 @@ use sark::{head, request};
 use std::rc;
 
 /// a request that has kept its arguments, with all of its body
-pub(super) struct Whole<'x, 't, 's, 'd, A: sark::App<'d>, T, B> {
-    pub(super) site: &'x mut talk::Site<'t, 's, 'd, A, T, B>,
+pub(super) struct Whole<'x, 't, 's, 'd, A: sark::App<'d>, T> {
+    pub(super) site: &'x mut talk::Site<'t, 's, 'd, A, T>,
     pub(super) asker: talk::Asker,
     /// how long it has waited
     pub(super) age: timer::Span,
@@ -16,19 +16,19 @@ pub(super) struct Whole<'x, 't, 's, 'd, A: sark::App<'d>, T, B> {
 }
 
 /// a request that has waited, and whom its answer goes to
-pub(super) struct Late<'x, 't, 's, 'd, A: sark::App<'d>, T, B> {
-    pub(super) site: &'x mut talk::Site<'t, 's, 'd, A, T, B>,
+pub(super) struct Late<'x, 't, 's, 'd, A: sark::App<'d>, T> {
+    pub(super) site: &'x mut talk::Site<'t, 's, 'd, A, T>,
     pub(super) asker: talk::Asker,
     pub(super) req: &'x request::Request<'x>,
 }
 
 /// a request that is refused once it has waited
-pub(super) struct Over<'x, 't, 's, 'd, A: sark::App<'d>, T, B> {
-    pub(super) late: Late<'x, 't, 's, 'd, A, T, B>,
+pub(super) struct Over<'x, 't, 's, 'd, A: sark::App<'d>, T> {
+    pub(super) late: Late<'x, 't, 's, 'd, A, T>,
     pub(super) refusal: sark::Refusal,
 }
 
-impl<'d, A, T, B> sark::Again<'d, A> for Whole<'_, '_, '_, 'd, A, T, B>
+impl<'d, A, T> sark::Again<'d, A> for Whole<'_, '_, '_, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,
@@ -73,7 +73,7 @@ where
     }
 }
 
-impl<'d, A, T, B> sark::Visit<'d, A> for Late<'_, '_, '_, 'd, A, T, B>
+impl<'d, A, T> sark::Visit<'d, A> for Late<'_, '_, '_, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,
@@ -95,7 +95,7 @@ where
     }
 }
 
-impl<'d, A, T, B> sark::Again<'d, A> for Over<'_, '_, '_, 'd, A, T, B>
+impl<'d, A, T> sark::Again<'d, A> for Over<'_, '_, '_, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,
@@ -109,7 +109,7 @@ where
     }
 }
 
-impl<'d, A, T, B> sark::Visit<'d, A> for Over<'_, '_, '_, 'd, A, T, B>
+impl<'d, A, T> sark::Visit<'d, A> for Over<'_, '_, '_, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,

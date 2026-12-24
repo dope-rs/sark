@@ -45,10 +45,10 @@ impl<'d> io::Protocol<'d> for Safe {
         Self(Inner::start(from, None))
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
+        turn: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         self.0.turn(io::Turn {
             hold: &mut (),
             work: turn.work,
@@ -178,7 +178,8 @@ impl<'d> Row<'d> {
             let site = (&mut self.hold, &mut self.host);
             let (work, talk, mut wire) = (&mut self.work, &mut self.talk, self.wire.lend());
             let said = self.message.run(work, talk, site, &mut wire);
-            said.map_err(|_fault| "a fault").expect("a turn").step()
+            let said = said.map_err(|_fault| "a fault").expect("a turn");
+            said.pause.step
         };
         let bytes = self.wire.send();
         self.take(&bytes);
@@ -189,7 +190,7 @@ impl<'d> Row<'d> {
     fn go(&mut self, ms: u64) -> io::Step {
         loop {
             let step = self.turn(ms);
-            if !matches!(step, io::Step::Again(_)) {
+            if !matches!(step, io::Step::Room | io::Step::Stuck | io::Step::Spent) {
                 return step;
             }
         }
@@ -312,10 +313,9 @@ fn alone() {
         "D1(16375) | D1(16375) | D1(6014).",
     ];
     for (at, said) in sends.iter().enumerate() {
-        use dope_manifold::io::Why;
         let step = match at {
             4 => io::Step::Rest,
-            _ => io::Step::Again(Why::Room),
+            _ => io::Step::Room,
         };
         assert_eq!(row.turn(0), step);
         assert_eq!(row.hear(), *said);

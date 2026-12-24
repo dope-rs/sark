@@ -39,6 +39,11 @@ macro_rules! values {
             ) -> crate::Result<()> {
                 out.json(&self, head)
             }
+
+            #[inline(always)]
+            fn least(&self) -> usize {
+                crate::Encode::least(self)
+            }
         }
 
         impl<$($given)*> crate::Response<$mark> for $t {

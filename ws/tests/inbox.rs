@@ -1,6 +1,6 @@
 pub mod common;
 
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::io;
 use dope_test::ws;
 use sark_ws::{inbox, role};
@@ -41,8 +41,8 @@ impl<R: common::Side> Peer<R> {
         use sark_ws::inbox::Stop;
         let from = self.start as usize;
         let mut end = 0;
-        let mut space = io::Space::<io::Apart>::new(out, &mut end);
-        let mut input = io::Input::new(&mut window[from..], &mut self.start);
+        let mut space = queue::Space::new(out, &mut end);
+        let mut input = io::Input::new(&mut window[from..], self.start);
         let heard = match self.inbox.next(&mut input, &mut space, self.now) {
             Ok(inbox::Next::More(_)) => Heard::More,
             Ok(inbox::Next::Whole) => self.inbox.take().map_or(Heard::More, Heard::Message),
@@ -58,10 +58,11 @@ impl<R: common::Side> Peer<R> {
                     }
                 }
             }
-            Err(Stop::Full(_)) => Heard::Full,
+            Err(Stop::Full) => Heard::Full,
             Err(Stop::Over(code)) => Heard::Over(code),
             Err(Stop::Fault(code)) => Heard::Fault(code),
         };
+        self.start = input.at();
         self.out.extend_from_slice(&out[..end as usize]);
         heard
     }
@@ -171,9 +172,9 @@ fn pauses() {
 fn kept() {
     let mut peer = plain(65536);
     let mut wire = *b"\x01\x01a\x80\x01b\x81\x01c";
-    let mut input = io::Input::new(&mut wire, &mut peer.start);
+    let mut input = io::Input::new(&mut wire, 0);
     let mut end = 0;
-    let mut space = io::Space::<io::Apart>::new(&mut [], &mut end);
+    let mut space = queue::Space::new(&mut [], &mut end);
     for _ in 0..3 {
         let next = peer.inbox.next(&mut input, &mut space, peer.now);
         assert!(matches!(next, Ok(inbox::Next::Whole)));

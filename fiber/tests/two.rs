@@ -264,7 +264,7 @@ fn behind() -> io::Result<()> {
         let id = first + 18;
         peer.0.write_all(&head(id, "?by=1", None, "text/plain"))?;
         assert_eq!(http2::Peer::status(&peer.take(1, 5, id)?)?, 415);
-        assert_eq!(peer.take(3, 0, id)?, [0; 4]);
+        peer.send(0, 1, id, b"[1]")?;
         let id = first + 20;
         peer.0.write_all(&head(id, "?by=1", None, json))?;
         peer.send(0, 0, id, &[b' '; 64])?;

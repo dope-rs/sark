@@ -1,6 +1,5 @@
 use crate::common;
 use dope::timer;
-use dope_manifold::io;
 use sark::{head, reply, request};
 use std::ops;
 
@@ -15,16 +14,15 @@ pub(crate) struct Hold {
 pub(super) struct Page(pub(super) u64);
 
 impl Hold {
-    pub(super) fn turn<'d, 'p, I: io::Io<'d, Peer = ()>, P: reply::Plan>(
+    pub(super) fn turn(
         self,
-        io: &mut I,
-        pen: reply::Pen<'p, P>,
+        now: timer::Tick,
+        out: reply::Out<'_, impl reply::Carrier>,
     ) -> ops::ControlFlow<Option<timer::Due>, reply::Sent> {
         use sark::Response as _;
-        if !self.until.is_past(io.now()) {
+        if !self.until.is_past(now) {
             return ops::ControlFlow::Break(Some(self.until));
         }
-        let out = reply::Out::new(pen, io.space());
         ops::ControlFlow::Continue(self.size.to_string().send(out))
     }
 }

@@ -1,5 +1,5 @@
 use crate::{client, frame, inbox, role, upgrade};
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::io;
 use std::num;
 
@@ -44,7 +44,7 @@ impl Socket {
         self.stage = Stage::Close(code);
     }
 
-    pub const fn say<'a>(&'a mut self, space: io::Space<'a, io::Apart>) -> client::Say<'a> {
+    pub const fn say<'a>(&'a mut self, space: queue::Space<'a>) -> client::Say<'a> {
         client::Say {
             keys: &mut self.inbox.pen,
             space,
@@ -65,10 +65,10 @@ impl Socket {
         }
     }
 
-    pub fn hear<'a, B>(
+    pub fn hear<'a>(
         &mut self,
         input: &mut io::Input<'a>,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         now: timer::Tick,
         landed: timer::Tick,
     ) -> Result<client::News<'a>, client::Stop> {
@@ -80,7 +80,7 @@ impl Socket {
                         Ok(news) => return news.map_err(client::Stop::More),
                         Err(code) => self.stage = Stage::Close(code),
                     },
-                    Err(Stop::Full(stall)) => return Err(client::Stop::Full(stall.why())),
+                    Err(Stop::Full) => return Err(client::Stop::Full),
                     Err(Stop::Over(code)) => self.stage = Stage::Over(code),
                     Err(Stop::Fault(code)) => self.stage = Stage::Close(code),
                 },
@@ -111,10 +111,10 @@ impl Socket {
     }
 
     #[cold]
-    fn end<B>(
+    fn end(
         &mut self,
         code: crate::Close,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
     ) -> Result<(), client::Stop> {
         use crate::role::Role as _;
         let sent = role::Client::write(
@@ -123,7 +123,7 @@ impl Socket {
             space,
             &code.bytes(),
         );
-        sent.map_err(|stall| client::Stop::Full(stall.why()))?;
+        sent.map_err(|_full| client::Stop::Full)?;
         self.stage = Stage::Over(Some(code));
         Ok(())
     }

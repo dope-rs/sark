@@ -1,5 +1,5 @@
 use crate::window;
-use dope_manifold::io;
+use dope::queue;
 
 /// the windows of all streams together
 pub(crate) struct Trunk {
@@ -30,17 +30,17 @@ impl Trunk {
     }
 
     /// that part came, and the peer may send as much again
-    pub(crate) fn came<B>(
+    pub(crate) fn came(
         &mut self,
         left: window::Grant,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
     ) -> Result<(), crate::Code> {
         self.grant = left;
         if let Some(more) = self.grant.lacks(crate::BUDGET.into(), 0, u64::MAX) {
             use crate::Frame;
             space
                 .put(&Frame::window(None, more))
-                .map_err(|_stall| crate::Code::Internal)?;
+                .map_err(|_full| crate::Code::Internal)?;
             self.grant.give(more);
         }
         Ok(())

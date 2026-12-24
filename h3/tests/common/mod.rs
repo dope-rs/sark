@@ -123,39 +123,31 @@ impl<'d> sark::App<'d> for Site {
         kept.hold.is_some()
     }
 
-    fn poll<'p, I: io::Io<'d, Peer = ()>, P: reply::Plan>(
+    fn poll<C: reply::Carrier>(
         _: &mut Host<'d>,
-        keep::Plain(kept): &mut Task,
-        io: &mut I,
-        pen: reply::Pen<'p, P>,
+        seat: sark::Seat<'_, 'd, Task>,
+        out: reply::Out<'_, C>,
     ) -> ops::ControlFlow<Option<timer::Due>, reply::Sent> {
-        kept.hold.expect("a page that waits").turn(io, pen)
+        let hold = seat.work.0.hold.expect("a page that waits");
+        hold.turn(seat.now, out)
     }
 
-    fn flow<'p, I: io::Io<'d, Peer = ()>, P: reply::Plan>(
+    fn flow<'w, O: io::Out<'w, reply::Load>, P: reply::Plan>(
         _: &mut Host<'d>,
         keep::Plain(kept): &mut Task,
-        io: &mut I,
-        pen: reply::Pen<'p, P>,
-    ) -> ops::ControlFlow<sark::Pause, reply::Sent> {
+        wire: &mut io::Io<'w, 'd, O>,
+        pen: reply::Pen<'_, P>,
+    ) -> ops::ControlFlow<io::Pause, reply::Sent> {
         use sark::Response as _;
         if !kept.sip.is_blank() {
-            return kept.sip.turn(io, pen);
+            return kept.sip.turn(wire, pen);
         }
-        let ended = io.is_ended();
-        let (mut input, mut space) = io.split(());
-        let word = match input.take(4) {
+        let word = match wire.input.take(4) {
             Some(word) => String::from_utf8_lossy(word).into_owned(),
-            None if ended => "short".into(),
-            None => {
-                use dope_manifold::io::Step;
-                return ops::ControlFlow::Break(sark::Pause {
-                    step: Step::Read,
-                    due: timer::Due::NONE,
-                });
-            }
+            None if wire.seen.ended => "short".into(),
+            None => return ops::ControlFlow::Break(io::Step::Read.into()),
         };
-        ops::ControlFlow::Continue(word.send(reply::Out::new(pen, &mut space)))
+        ops::ControlFlow::Continue(word.send(reply::Out::new(pen, wire.out.space())))
     }
 }
 
@@ -197,10 +189,7 @@ impl<'d, const READ: bool, const FLOW: bool> sark::Page<'d, Site> for Page<'_, R
     where
         'd: 'w,
     {
-        use sark::{
-            Response as _,
-            reply::{BLANK, Load},
-        };
+        use sark::{Response as _, reply::BLANK};
         host.log.calls += 1;
         assert_eq!(self.0, req.head.target.path);
         assert_eq!(req.link.is_some(), FLOW);
@@ -210,7 +199,7 @@ impl<'d, const READ: bool, const FLOW: bool> sark::Page<'d, Site> for Page<'_, R
         ops::ControlFlow::Continue(match self.0 {
             b"/x" => req.body.send(out),
             b"/ws" => sark::Refusal::Upgrade.send(out),
-            b"/big" => out.load(&BLANK, Load::Fixed(&[42; 50000])),
+            b"/big" => out.load(&BLANK, reply::Load::Fixed(&[42; 50000])),
             _ => "ok".send(out),
         })
     }
@@ -386,46 +375,45 @@ impl<'d> io::Protocol<'d> for Peer {
         ops::ControlFlow::Continue(())
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: dope_manifold::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
+        io::Turn {
+            host,
+            hold,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         use dope_quic::stream::Dir;
-        let dope_manifold::io::Turn {
-            host, hold, mut io, ..
-        } = turn;
         let host = &mut host.app;
         let id = hold.id;
-        let mut stall = None;
+        let mut full = None;
         if let Some(at) = host.parts.iter().position(|part| part.id == id) {
+            use dope_manifold::io::Text;
             let part = &mut host.parts[at];
             let is_cut = part.bytes.is_empty() && !part.fin;
-            while part.gone != part.bytes.len() && stall.is_none() {
-                match io.pour((), &part.bytes[part.gone..]) {
-                    Ok(count) => part.gone += count,
-                    Err(why) => stall = Some(why),
-                }
-            }
-            if stall.is_none() {
+            let text = Text::Bytes(&part.bytes, &mut part.gone);
+            full = wire.out.send(text).err();
+            if full.is_none() {
                 if part.fin {
-                    io.fin();
+                    wire.out.fin();
                 }
                 host.parts.remove(at);
             }
             if is_cut {
                 hold.reset(42u8.into());
-                return Ok(io.close());
+                return Ok(io::Step::Close.into());
             }
         }
         let (deaf, until) = host.deaf;
-        if deaf.contains(&id.into()) && !until.is_past(io.now()) {
-            return Ok(match stall {
-                Some(stall) => io.again(stall),
-                None => io.wait().by(until),
+        if deaf.contains(&id.into()) && !until.is_past(wire.seen.now) {
+            return Ok(match full {
+                Some(step) => step.into(),
+                None => io::Step::Wait.by(until),
             });
         }
-        let mut input = io.input();
-        let data = input.take(input.bytes().len()).expect("input");
+        let count = wire.input.bytes().len();
+        let data = wire.input.take(count).expect("input");
         if id.dir() == Dir::Uni {
             host.log.control.extend_from_slice(data);
         } else {
@@ -436,17 +424,14 @@ impl<'d> io::Protocol<'d> for Peer {
             }
             replies[at].extend_from_slice(data);
         }
-        if io.is_ended() {
-            let (id, now) = (id.into(), io.now());
+        if wire.seen.ended {
+            let (id, now) = (id.into(), wire.seen.now);
             let since = host.since.iter().find(|since| since.0 == id);
             let took = since.map_or(0, |since| now.since(since.1).get());
             host.log.ended.push((id, took));
-            return Ok(io.wait());
+            return Ok(io::Step::Wait.into());
         }
-        Ok(match stall {
-            Some(stall) => io.again(stall),
-            None => io.read(),
-        })
+        Ok(full.unwrap_or(io::Step::Read).into())
     }
 }
 
@@ -462,7 +447,7 @@ impl<'d> app::App<'d> for Peer {
         &mut self,
         host: &mut Self::Host,
         conn: &mut app::Conn<'_, 'd, Self, I>,
-    ) -> Result<timer::Due, io::Stall<I::Brand>> {
+    ) -> Result<timer::Due, io::Step> {
         host.app.wake = Some(conn.wake());
         let ids: Vec<_> = host.app.parts.iter().map(|part| part.id).collect();
         for id in ids {

@@ -1,8 +1,5 @@
 use crate::{hpack, shared};
-use dope_manifold::{
-    io::{self, Io as _},
-    keep,
-};
+use dope_manifold::{io, keep};
 use sark::{pack::rows, reply};
 use std::{convert, marker, net, ops};
 
@@ -69,38 +66,38 @@ where
 
     /// its peer is gone, some pages end by themselves what they have begun
     #[cold]
-    fn over<I: io::Io<'d, Peer = (), Load = reply::Load>>(
+    fn over<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         work: &mut shared::Streams<'d, A>,
-        wire: &mut I,
-    ) -> io::Said<I::Brand> {
-        let mut round = work.round(wire.now());
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> io::Pause {
+        let mut round = work.round(wire.seen.now);
         while let Some(row) = work.next(&mut round) {
             let at = row.at;
             let message = &mut *row.own;
-            let step = row
+            let said = row
                 .live
                 .turn::<T, _>(message, &mut self.shared, host, &mut *wire);
-            if !matches!(step, Ok(said) if said.step() == io::Step::Wait) {
+            if !matches!(said, Ok(said) if said.pause.step == io::Step::Wait) {
                 work.close(at, host);
             }
         }
         if work.each().next().is_none() {
-            return wire.close().open();
+            return io::Step::Close.into();
         }
-        let mut input = wire.input();
-        input.take(input.bytes().len());
-        wire.wait().by(work.due()).open()
+        let count = wire.input.bytes().len();
+        wire.input.take(count);
+        io::Step::Wait.by(work.due())
     }
 
     /// our hello, its preface and its settings; what is left then of the frames of this turn
     #[cold]
-    fn begin<I: io::Io<'d, Peer = (), Load = reply::Load>>(
+    fn begin<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
         both: &mut shared::Work<'d, A>,
-        wire: &mut I,
-    ) -> Result<ops::ControlFlow<io::Said<I::Brand>, u32>, crate::Fault> {
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<ops::ControlFlow<io::Pause, u32>, crate::Fault> {
         use crate::{
             Front, ROOM,
             frame::{
@@ -109,31 +106,34 @@ where
             },
         };
         if let shared::Phase::Start(met) = &mut self.shared.phase {
-            if let Err(stall) = wire.space().put(&HELLO) {
-                return Ok(ops::ControlFlow::Break(wire.again(stall).open()));
+            if wire.out.space().put(&HELLO).is_err() {
+                return Ok(ops::ControlFlow::Break(wire.out.tide().full().into()));
             }
             let met = met.take();
             self.shared.phase = met.map_or(shared::Phase::Preface, shared::Phase::Settings);
         }
         if matches!(self.shared.phase, shared::Phase::Preface) {
             use std::task::Poll;
-            self.shared.phase = match crate::Preface::take(&mut wire.input()) {
+            self.shared.phase = match crate::Preface::take(&mut wire.input) {
                 Poll::Ready(Some(met)) => shared::Phase::Settings(met),
-                Poll::Pending if !wire.is_ended() => {
-                    return Ok(ops::ControlFlow::Break(wire.read().open()));
+                Poll::Pending if !wire.seen.ended => {
+                    return Ok(ops::ControlFlow::Break(io::Step::Read.into()));
                 }
                 Poll::Pending | Poll::Ready(None) => return Err(crate::Fault::BAD),
             };
         }
-        if let Err(stall) = wire.spend().and_then(|()| wire.space().fits(ROOM)) {
-            return Ok(ops::ControlFlow::Break(wire.again(stall).open()));
+        if wire.units.spend().is_err() {
+            return Ok(ops::ControlFlow::Break(io::Step::Spent.into()));
         }
-        let (mut input, mut space) = wire.split(());
+        if wire.out.space().spare() < ROOM {
+            return Ok(ops::ControlFlow::Break(wire.out.tide().full().into()));
+        }
+        let input = &mut wire.input;
         let first = match Front::read(input.bytes())? {
             Some(front) => match front.kind() {
-                HEADERS => front.block(&mut input)?.and(Some(Control::Other)),
-                DATA => front.data(&mut input)?.and(Some(Control::Other)),
-                _ => match front.control(&mut input) {
+                HEADERS => front.block(input)?.and(Some(Control::Other)),
+                DATA => front.data(input)?.and(Some(Control::Other)),
+                _ => match front.control(input) {
                     Err(fault) if fault.stream.is_some() => return Err(crate::Fault::BAD),
                     control => control?,
                 },
@@ -144,29 +144,30 @@ where
             Some(Control::Settings(rows)) => {
                 // no stream stands yet whose window it could move
                 let _windows = self.shared.hear(rows)?;
-                let sent = space.put(&crate::Frame::ack());
-                sent.map_err(|_stall| crate::Fault::LOST)?;
+                let sent = wire.out.space().put(&crate::Frame::ack());
+                sent.map_err(|_full| crate::Fault::LOST)?;
                 self.shared.phase = shared::Phase::Open;
                 Ok(ops::ControlFlow::Continue(FRAMES - 1))
             }
             Some(_) => Err(crate::Fault::BAD),
             None => {
-                let is_empty = input.is_empty();
-                self.dry(both, wire, is_empty).map(ops::ControlFlow::Break)
+                let is_empty = wire.input.is_empty();
+                self.dry(both, &wire.seen, is_empty)
+                    .map(ops::ControlFlow::Break)
             }
         }
     }
 
     /// no whole frame is left to read, `is_bare` if no part of one is and no stream has a row
-    fn dry<I: io::Io<'d, Peer = (), Load = reply::Load>>(
-        &mut self,
+    fn dry(
+        &self,
         (rows, still): &mut shared::Work<'d, A>,
-        wire: &mut I,
+        seen: &io::Seen<'_, 'd>,
         is_bare: bool,
-    ) -> Result<io::Said<I::Brand>, crate::Fault> {
+    ) -> Result<io::Pause, crate::Fault> {
         let (mut waits, used) = still.parts();
         if waits.is_short {
-            waits.share(&self.shared.trunk.pile, wire.wake(), wire.now());
+            waits.share(&self.shared.trunk.pile, seen.wake(), seen.now);
         }
         let is_none = waits.line.is_empty();
         if is_none {
@@ -176,50 +177,50 @@ where
             *used = Use::Blank;
         }
         let idle = is_bare && is_none;
-        let answer = if wire.is_ended() && !idle {
+        Ok(if seen.ended && !idle {
             return Err(crate::Fault::end(crate::Code::Done));
-        } else if wire.is_ended() || idle && matches!(self.shared.phase, shared::Phase::Drain) {
-            wire.close()
+        } else if seen.ended || idle && matches!(self.shared.phase, shared::Phase::Drain) {
+            io::Step::Close.into()
         } else if idle && matches!(self.shared.phase, shared::Phase::Open) {
-            wire.rest()
+            io::Step::Rest.into()
         } else {
-            wire.read().by(rows.due().min(waits.due()))
-        };
-        Ok(answer.open())
+            io::Step::Read.by(rows.due().min(waits.due()))
+        })
     }
 
-    fn run<I: io::Io<'d, Peer = (), Load = reply::Load>>(
+    fn run<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         both: &mut shared::Work<'d, A>,
         slate: &mut rows::Slate,
-        wire: &mut I,
-    ) -> Result<io::Said<I::Brand>, crate::Fault> {
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<io::Pause, crate::Fault> {
         let mut left = match self.shared.phase {
             shared::Phase::Open | shared::Phase::Drain => 0,
             shared::Phase::End(code) => return Err(crate::Fault::end(code)),
             shared::Phase::Over => return Ok(self.over(host, &mut both.0, wire)),
             _ => match self.begin(&mut *both, wire)? {
                 ops::ControlFlow::Continue(left) => left,
-                ops::ControlFlow::Break(said) => return Ok(said),
+                ops::ControlFlow::Break(pause) => return Ok(pause),
             },
         };
         let (work, still) = &mut *both;
         let waits = still.pin().get_mut();
-        let now = wire.now();
+        let now = wire.seen.now;
         self.shared.encoder.at(host.ink.clock.stamp(now));
-        if waits.is_short
-            && let Err(stall) = waits.feed(&self.shared.trunk.pile, &mut wire.space())
-        {
-            return Ok(wire.again(stall).open());
+        if waits.is_short {
+            let fed = waits.feed(&self.shared.trunk.pile, &mut wire.out.space());
+            if fed.is_err() {
+                return Ok(wire.out.tide().full().into());
+            }
         }
         let mut round = work.round(now);
         loop {
             use crate::{State, shared::Part};
-            use dope_manifold::io::{Cause, Why};
+            use dope_manifold::io::Cause;
             if left == 0 {
-                if let Err(stall) = wire.spend() {
-                    return Ok(wire.again(stall).open());
+                if wire.units.spend().is_err() {
+                    return Ok(io::Step::Spent.into());
                 }
                 left = FRAMES;
             }
@@ -227,9 +228,9 @@ where
             let mut next = match self.shared.part.take() {
                 Some(Part::Head(at)) => work.at(at.into()),
                 Some(Part::Reset(frame)) => {
-                    if let Err(stall) = wire.space().put(&frame) {
+                    if wire.out.space().put(&frame).is_err() {
                         self.shared.part = Some(Part::Reset(frame));
-                        return Ok(wire.again(stall).open());
+                        return Ok(wire.out.tide().full().into());
                     }
                     continue;
                 }
@@ -237,32 +238,32 @@ where
             };
             if next.is_none() {
                 use crate::{Wave, talk::Site, wave::Halt};
-                let wake = wire.wake();
-                let (input, space) = wire.split(());
-                let site: Site<'_, '_, '_, A, T, _> = Site {
+                let site: Site<'_, '_, '_, A, T> = Site {
                     shared: &mut self.shared,
                     peer: &self.peer,
                     work: &mut *work,
                     host: &mut *host,
-                    space,
+                    space: wire.out.space(),
                     now,
-                    wake,
+                    wake: wire.seen.wake(),
                     seat: None,
                     pace: marker::PhantomData,
                 };
                 let mut wave = Wave {
                     site,
                     waits: &mut *waits,
-                    input,
+                    input: wire.input.lend(),
                     left,
                 };
                 let halt = wave.go(&mut self.decoder, slate);
                 left = wave.left;
+                let read = wave.input.at() - wire.input.at();
+                wire.input.take(read as usize);
                 next = match halt? {
                     Halt::Row(at) => work.at(at.into()),
                     Halt::Turn => None,
                     Halt::Dry(is_empty) if self.shared.roll.is_empty() => {
-                        return self.dry(both, wire, is_empty);
+                        return self.dry(both, &wire.seen, is_empty);
                     }
                     // all that has come lies there: each page that reads is asked once
                     Halt::Dry(_) if self.shared.is_fed => {
@@ -270,8 +271,8 @@ where
                         round = work.round(now);
                         work.next(&mut round)
                     }
-                    Halt::Dry(_) => return self.dry(both, wire, false),
-                    Halt::Full(stall) => return Ok(wire.again(stall).open()),
+                    Halt::Dry(_) => return self.dry(both, &wire.seen, false),
+                    Halt::Full => return Ok(wire.out.tide().full().into()),
                 };
             }
             let Some(row) = next else {
@@ -279,40 +280,39 @@ where
             };
             let at = row.at;
             let message = &mut *row.own;
-            let step = row
+            let said = row
                 .live
                 .turn::<T, _>(message, &mut self.shared, host, &mut *wire);
             let own = &message.own;
             let id = own.id;
-            let error = match step {
+            let error = match said {
                 Err(Cause::Protocol(code)) => Some(code),
                 Err(Cause::Late) => Some(crate::Code::Cancel),
                 Err(_) => return Err(crate::Fault::LOST),
-                Ok(said) => match said.step() {
+                Ok(said) => match said.pause.step {
                     io::Step::Close if matches!(own.state, State::Close) => {
                         (!own.come.is_last).then_some(crate::Code::Done)
                     }
                     io::Step::Close => Some(crate::Code::Cancel),
-                    io::Step::Again(Why::Never) => Some(crate::Code::Internal),
-                    io::Step::Again(why) => {
+                    io::Step::Stuck => Some(crate::Code::Internal),
+                    step @ (io::Step::Room | io::Step::Spent) => {
                         if own.is_ahead() {
                             self.shared.part = Some(Part::Head(at as u8));
                         }
-                        use dope_manifold::io::Stall;
-                        return Ok(wire.again(Stall::new(why)).open());
+                        return Ok(step.into());
                     }
-                    _ => continue,
+                    io::Step::Read | io::Step::Rest | io::Step::Wait => continue,
                 },
             };
             let sent = match error {
                 Some(_) if matches!(own.state, State::Left(_)) => Ok(()),
                 Some(code) if own.is_ahead() => return Err(crate::Fault::end(code)),
-                Some(code) => self.shared.cut(id, code, &mut wire.space(), now)?,
+                Some(code) => self.shared.cut(id, code, &mut wire.out.space(), now)?,
                 None => Ok(()),
             };
             self.shared.leave::<A>(id, work, host);
-            if let Err(stall) = sent {
-                return Ok(wire.again(stall).open());
+            if sent.is_err() {
+                return Ok(wire.out.tide().full().into());
             }
         }
     }
@@ -339,30 +339,30 @@ where
         Self::start(from, None)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = reply::Load>>(
+    fn turn<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
         io::Turn {
             hold,
             host,
             work,
-            io: mut wire,
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, convert::Infallible> {
+            io: wire,
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, convert::Infallible> {
         let work = work.keep();
         let mut slate = host.slate.take().unwrap_or_default();
-        let said = self.run(host, work, &mut slate, &mut wire);
+        let said = self.run(host, work, &mut slate, wire);
         host.slate = Some(slate);
         let code = match said {
-            Ok(said) => return Ok(said.pass(wire)),
+            Ok(pause) => return Ok(pause),
             Err(fault) => fault.code,
         };
         self.shared.phase = shared::Phase::End(code);
         let last = self.shared.roll.last;
-        let sent = wire.space().put(&crate::Frame::goaway(last, code));
+        let sent = wire.out.space().put(&crate::Frame::goaway(last, code));
         Ok(match sent {
-            Ok(()) if self.lost(hold, work, host).is_continue() => wire.wait().by(work.0.due()),
-            Ok(()) => wire.close(),
-            Err(stall) => wire.again(stall),
+            Ok(()) if self.lost(hold, work, host).is_continue() => io::Step::Wait.by(work.0.due()),
+            Ok(()) => io::Step::Close.into(),
+            Err(_full) => wire.out.tide().full().into(),
         })
     }
 

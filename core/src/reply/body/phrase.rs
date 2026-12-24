@@ -1,3 +1,4 @@
+use crate::reply;
 use o3::{data::bytes::write, proof::decimal};
 
 /// a value as plain text; a tuple of them is one text
@@ -5,6 +6,12 @@ pub trait Phrase {
     const MOST: usize = usize::MAX;
 
     fn text(&self) -> impl write::Phrase;
+
+    /// how long that text is
+    #[inline(always)]
+    fn size(&self) -> usize {
+        write::Phrase::size(&self.text())
+    }
 }
 
 impl Phrase for str {
@@ -39,6 +46,14 @@ macro_rules! numbers {
             fn text(&self) -> impl write::Phrase {
                 decimal::Printer::new(*self)
             }
+
+            #[inline(always)]
+            fn size(&self) -> usize {
+                match usize::try_from(*self) {
+                    Ok(number) => reply::Places::of(number).count(),
+                    Err(_) => decimal::Printer::new(*self).width().get(),
+                }
+            }
         }
     )*};
 }
@@ -57,6 +72,13 @@ macro_rules! tuples {
                 let text = $first.text();
                 $(let text = (text, $name.text());)*
                 text
+            }
+
+            #[inline(always)]
+            fn size(&self) -> usize {
+                #[expect(non_snake_case, reason = "one name for a type and its value")]
+                let ($first, $($name,)*) = self;
+                $first.size()$( + $name.size())*
             }
         }
     };

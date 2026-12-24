@@ -1,18 +1,17 @@
 use crate::talk;
-use dope::timer;
 use dope_manifold::io;
 use sark::reply;
 
 /// one poll of an upgraded connection, or nothing when its state says what follows
-pub(crate) fn turn<'d, A, I>(
+pub(crate) fn turn<'w, 'd, A, O>(
     state: &mut Option<crate::State<A::Held>>,
     host: &mut sark::Host<A::Host>,
     work: &mut A::Work,
-    io: &mut I,
+    wire: &mut io::Io<'w, 'd, O>,
 ) -> Option<sark::Pause>
 where
     A: sark::App<'d>,
-    I: io::Io<'d, Peer = (), Load = reply::Load>,
+    O: io::Out<'w, reply::Load>,
 {
     use sark::Way;
     use std::ops::ControlFlow;
@@ -22,9 +21,9 @@ where
     let sark::Host { app, ink, .. } = host;
     let mut pen = after.pen(ink);
     pen.carrier.link = Some(link);
-    match A::flow(app, work, io, pen) {
+    match A::flow(app, work, wire, pen) {
         ControlFlow::Break(pause) if link.way() == Way::Open => Some(patient(pause)),
-        ControlFlow::Break(pause) => rest(link, pause, io),
+        ControlFlow::Break(pause) => rest(link, pause, &mut wire.out),
         ControlFlow::Continue(sent) => {
             use std::mem::replace;
             let next = over(after, link, sent).map(crate::State::Owes);
@@ -37,30 +36,31 @@ where
 }
 
 const fn patient(pause: sark::Pause) -> sark::Pause {
-    if !pause.due.is_none() || matches!(pause.step, dope_manifold::io::Step::Again(_)) {
+    use dope::timer::Due;
+    use dope_manifold::io::Step;
+    let is_full = matches!(pause.step, Step::Room | Step::Stuck | Step::Spent);
+    if !pause.due.is_none() || is_full {
         return pause;
     }
     sark::Pause {
-        due: timer::Due::LAST,
+        due: Due::LAST,
         ..pause
     }
 }
 
 #[cold]
-fn rest<'d, I: io::Io<'d, Peer = (), Load = reply::Load>>(
+fn rest<'w, O: io::Out<'w, reply::Load>>(
     link: &sark::Link,
     pause: sark::Pause,
-    io: &mut I,
+    out: &mut O,
 ) -> Option<sark::Pause> {
+    use dope_manifold::io::Text;
     let Some(mut rest) = link.rest() else {
         return Some(pause);
     };
-    if let Err(stall) = io.carry((), &mut rest) {
+    if let Err(step) = out.send(Text::Load(&mut rest)) {
         link.keep(rest);
-        return Some(sark::Pause {
-            step: dope_manifold::io::Step::Again(stall.why()),
-            due: timer::Due::NONE,
-        });
+        return Some(step.into());
     }
     link.rest();
     None

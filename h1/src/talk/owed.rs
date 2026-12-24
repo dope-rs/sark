@@ -18,53 +18,46 @@ pub enum Owed {
 
 impl Owed {
     /// as far as it goes: what it waits for, or else the file that is left to send
-    pub(crate) fn turn<'d, I>(
+    pub(crate) fn turn<'w, O: io::Out<'w, reply::Load>>(
         &mut self,
-        wire: &mut I,
+        wire: &mut io::Io<'w, '_, O>,
         is_dry: bool,
-    ) -> ops::ControlFlow<io::Step, Option<talk::Flow>>
-    where
-        I: io::Io<'d, Peer = (), Load = reply::Load>,
-    {
+    ) -> ops::ControlFlow<io::Step, Option<talk::Flow>> {
         loop {
+            use dope_manifold::io::Text;
             let next = match self {
-                Self::Sends(rest, after, file) => match wire.carry((), rest) {
+                Self::Sends(rest, after, file) => match wire.out.send(Text::Load(rest)) {
                     Ok(()) => after.next(*file),
-                    Err(stall) => return ops::ControlFlow::Break(io::Step::Again(stall.why())),
+                    Err(step) => return ops::ControlFlow::Break(step),
                 },
                 Self::File(after, size) => {
                     return ops::ControlFlow::Continue(Some(talk::Flow::rest(*after, *size)));
                 }
                 Self::Echoes(after) => {
-                    while let crate::Body::Length(left) = after.left {
-                        match wire.echo((), left.get() as usize) {
-                            Ok(count) => {
-                                after.left = crate::Body::sized(left.get() - count as u64);
-                            }
-                            Err(stall) => {
-                                return ops::ControlFlow::Break(io::Step::Again(stall.why()));
-                            }
+                    if let crate::Body::Length(left) = after.left {
+                        let mut left = left.get() as usize;
+                        let sent = wire.out.send(Text::Came(&mut wire.input, &mut left));
+                        after.left = crate::Body::sized(left as u64);
+                        if let Err(step) = sent {
+                            return ops::ControlFlow::Break(step);
                         }
                     }
                     after.next(None)
                 }
-                Self::Skips(body, spare) => {
-                    let mut input = wire.input();
-                    match body.read(input.bytes()) {
-                        Ok((_, 0)) if !is_dry => {
-                            return ops::ControlFlow::Break(io::Step::Read);
-                        }
-                        Ok((_, used)) if used != 0 && used <= *spare => {
-                            input.take(used);
-                            *spare -= used;
-                            if body.has_body() {
-                                continue;
-                            }
-                            None
-                        }
-                        _ => return ops::ControlFlow::Break(io::Step::Close),
+                Self::Skips(body, spare) => match body.read(wire.input.bytes()) {
+                    Ok((_, 0)) if !is_dry => {
+                        return ops::ControlFlow::Break(io::Step::Read);
                     }
-                }
+                    Ok((_, used)) if used != 0 && used <= *spare => {
+                        wire.input.take(used);
+                        *spare -= used;
+                        if body.has_body() {
+                            continue;
+                        }
+                        None
+                    }
+                    _ => return ops::ControlFlow::Break(io::Step::Close),
+                },
                 Self::Close => return ops::ControlFlow::Break(io::Step::Close),
             };
             let Some(next) = next else {

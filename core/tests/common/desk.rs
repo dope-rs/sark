@@ -7,15 +7,20 @@ pub struct Wire;
 
 impl reply::Plan for Wire {
     const WIRE: reply::Wire = reply::Wire::One;
+    const EXACT: bool = true;
 
     fn front(&self, lead: reply::Lead) -> impl write::Phrase + use<> {
         use o3::proof::decimal::Printer;
+        use sark::head::Coding;
         let known = match lead.size {
             reply::Size::Known(size) => Some(Printer::new(size)),
             _ => None,
         };
-        let later = (lead.size == reply::Size::Later).then_some("     ");
-        let coding = lead.coding.map(head::Coding::name);
+        let later = match lead.size {
+            reply::Size::Later(places) => Some(places.blank()),
+            _ => None,
+        };
+        let coding = lead.coding.map(Coding::name);
         (
             (lead.status.digits(), ("|", (lead.media.name, "|"))),
             ((coding, "|"), ((known, later), "|")),
@@ -28,26 +33,25 @@ impl reply::Plan for Wire {
 
     fn usual(
         &self,
-        (media, coding): (&'static reply::Media, Option<head::Coding>),
+        lead: reply::Lead,
         line: Option<&'static reply::Line>,
     ) -> Option<(impl write::Phrase + use<>, impl write::Phrase + use<>)> {
-        use sark::Status;
-        let front = self.front(reply::Lead {
-            status: Status::OK,
-            media,
-            coding,
-            size: reply::Size::Later,
-        });
-        line.is_none().then_some(((front, "|"), ""))
+        line.is_none().then_some(((self.front(lead), "|"), ""))
     }
 
-    fn close(&self, sheet: &mut reply::Sheet<'_>, at: usize) -> usize {
-        at + sheet.number::<b' '>(at - 2, sheet.size() - at)
+    fn close(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, at: usize) -> usize {
+        match lead.size {
+            reply::Size::Later(places) => {
+                let size = sheet.size() - at;
+                places.fill(sheet, at - 2, size) + 2
+            }
+            _ => at,
+        }
     }
 
     fn seal(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, seal: reply::Seal) {
-        if lead.size == reply::Size::Later {
-            sheet.number::<b' '>(seal.front - 1, seal.size);
+        if let reply::Size::Later(places) = lead.size {
+            places.fill(sheet, seal.front - 1, seal.size);
         }
     }
 
@@ -79,11 +83,11 @@ impl Desk {
     }
 
     pub fn send<M>(&mut self, offer: reply::Offer, answer: impl reply::Response<M>) -> Vec<u8> {
-        use dope_manifold::io::{Apart, Space};
+        use dope::queue::Space;
         let pen = pen(offer, Some(&mut self.press));
         let mut end = 0;
-        let mut space = Space::<Apart>::new(&mut self.window, &mut end);
-        let sent = answer.send(reply::Out::new(pen, &mut space));
+        let space = Space::new(&mut self.window, &mut end);
+        let sent = answer.send(reply::Out::new(pen, space));
         let mut text = self.window[..end as usize].to_vec();
         if let Some(rest) = reply::More::from(sent).text {
             text.extend_from_slice(rest.as_ref());

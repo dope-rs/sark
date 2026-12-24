@@ -44,7 +44,7 @@ impl Offer {
         media: &'static reply::Media,
         size: usize,
     ) -> reply::Lead {
-        use crate::reply::Size;
+        use crate::reply::{Places, Size};
         reply::Lead {
             status,
             media,
@@ -53,7 +53,7 @@ impl Offer {
             } else {
                 None
             },
-            size: Size::Later,
+            size: Size::Later(Places::NONE),
         }
     }
 }

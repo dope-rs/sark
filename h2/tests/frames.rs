@@ -96,11 +96,16 @@ fn frames() -> io::Result<()> {
         (1, 12, 1, &[1], BAD),
         (1, 36, 1, &[0; 4], SIZE),
         (1, 44, 1, &[1, 0, 0, 0, 0, 0], BAD),
+        (1, 36, 1, &[0, 0, 0, 1, 7], BAD),
+        (1, 44, 1, &[0, 128, 0, 0, 1, 7], BAD),
         (1, 4, 1, b"head", Reply::End(9)),
         (2, 0, 0, &[0; 5], BAD),
         (2, 0, 1, &[0; 4], Reply::Cut(6)),
         (2, 0, 1, &[0; 6], Reply::Cut(6)),
         (2, 0, 1, &[0; 5], Reply::Live),
+        (2, 0, 1, &[0, 0, 0, 1, 7], BAD),
+        (2, 0, 1, &[128, 0, 0, 1, 7], BAD),
+        (2, 0, 1, &[0, 0, 1, 1, 7], Reply::Live),
         (3, 0, 0, &[0; 4], BAD),
         (3, 0, 1, &[0; 3], SIZE),
         (3, 0, 1, &[0; 5], SIZE),
@@ -153,7 +158,7 @@ fn join() -> io::Result<()> {
             text.push(b'\n');
         }
         let (start, rest) = block.split_at(2);
-        let first = [&[2, 128, 0, 0, 3, 7], start, &[0, 0]].concat();
+        let first = [&[2, 128, 0, 0, 0, 7], start, &[0, 0]].concat();
         for cut in 0..(9 + first.len() + rest.len() + 9 * usize::from(count)) {
             let mut wire = http2::Peer::frame(1, 41, id, &first);
             for (i, part) in rest.chunks(23).enumerate() {

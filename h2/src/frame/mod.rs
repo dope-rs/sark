@@ -20,6 +20,11 @@ pub(crate) struct Data<'a> {
     pub(crate) is_last: bool,
 }
 
+/// is it itself that a stream hangs on, by the five bytes of its weight: RFC 7540 5.3.1
+fn is_self(stream: num::NonZeroU32, [on @ .., _]: &[u8; 5]) -> bool {
+    u32::from_be_bytes(*on) & MASK == stream.get()
+}
+
 /// the frames that we write
 pub(crate) struct Frame;
 

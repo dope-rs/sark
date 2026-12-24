@@ -1,6 +1,6 @@
 use crate::rules;
 use dope_manifold::{io, worker};
-use sark::{Response as _, head, reply, request};
+use sark::{Response as _, head, json, reply, request};
 use std::{ops, rc};
 
 static KIND: reply::Media = reply::Media::new("text/html");
@@ -94,10 +94,28 @@ enum Say<const PACKS: bool> {
     Whole(&'static reply::Whole),
     Fill(usize),
     Load(usize),
+    Json(Blind),
     Empty(sark::Status),
 }
 
 struct Extra;
+
+/// a text of so many letters as JSON, which says that they are no fewer than `least`
+#[derive(Clone, Copy)]
+struct Blind {
+    size: usize,
+    least: usize,
+}
+
+impl sark::Encode for Blind {
+    fn encode(&self, out: &mut json::Writer<'_>) {
+        out.string(&"x".repeat(self.size - 2));
+    }
+
+    fn least(&self) -> usize {
+        self.least
+    }
+}
 
 pub(super) struct Told;
 
@@ -433,6 +451,7 @@ impl<const PACKS: bool> Show for Say<PACKS> {
             Self::Whole(text) => out.whole(text),
             Self::Fill(size) => "x".repeat(size).send(out),
             Self::Load(size) => out.load(&KIND, vec![b'y'; size].into()),
+            Self::Json(text) => out.json(&text),
             Self::Empty(status) => out.status(status).with(Extra).blank(),
         })
     }
@@ -480,6 +499,12 @@ impl<'d> sark::App<'d> for Shop {
             path => match size(path) {
                 Some((b"/fill/", size)) => Say::Fill(size),
                 Some((b"/load/", size)) => Say::Load(size),
+                Some((b"/zero/", size)) => Say::Json(Blind { size, least: 0 }),
+                Some((b"/true/", size)) => Say::Json(Blind { size, least: size }),
+                Some((b"/high/", size)) => Say::Json(Blind {
+                    size,
+                    least: 10 * size,
+                }),
                 _ => return visit.miss(sark::Refusal::Missing),
             },
         };
@@ -494,47 +519,40 @@ impl<'d> sark::App<'d> for Shop {
         }
     }
 
-    fn flow<'p, I: io::Io<'d, Peer = ()>, P: reply::Plan>(
+    fn flow<'w, O: io::Out<'w, reply::Load>, P: reply::Plan>(
         hold: &mut Hold,
         (): &mut (),
-        io: &mut I,
-        pen: reply::Pen<'p, P>,
+        wire: &mut io::Io<'w, 'd, O>,
+        pen: reply::Pen<'_, P>,
     ) -> ops::ControlFlow<sark::Pause, reply::Sent> {
-        use dope_manifold::io::{Step, Why};
-        let pause = |step| {
-            use dope::timer::Due;
-            ops::ControlFlow::Break(sark::Pause {
-                step,
-                due: Due::NONE,
-            })
-        };
+        use dope_manifold::io::Step;
+        let pause = |step: Step| ops::ControlFlow::Break(step.into());
         match hold {
             Hold::Reads(head, body, least) => {
-                let is_ended = io.is_ended();
-                let mut input = io.input();
-                let size = input.bytes().len();
-                if size >= *least || is_ended {
-                    body.extend_from_slice(input.bytes());
-                    input.take(size);
+                let size = wire.input.bytes().len();
+                if size >= *least || wire.seen.ended {
+                    body.extend_from_slice(wire.input.bytes());
+                    wire.input.take(size);
                 }
-                if !io.is_ended() {
+                if !wire.seen.ended {
                     return pause(Step::Read);
                 }
                 let text = format!("{head}{}", body.escape_ascii());
-                ops::ControlFlow::Continue(text.send(reply::Out::new(pen, io.space())))
+                ops::ControlFlow::Continue(text.send(reply::Out::new(pen, wire.out.space())))
             }
             Hold::Counts(Some(link)) => {
                 link.open(&KIND, &Extra);
                 *hold = Hold::Counts(None);
-                pause(Step::Again(Why::Room))
+                pause(Step::Room)
             }
             Hold::Counts(None) => {
-                let size = io.input().bytes().len();
+                let size = wire.input.bytes().len();
                 if size != 0 {
-                    assert!(io.space().put(format!("{size};").as_bytes()).is_ok());
-                    io.input().take(size);
+                    let said = format!("{size};");
+                    assert!(wire.out.space().put(said.as_bytes()).is_ok());
+                    wire.input.take(size);
                 }
-                if io.is_ended() {
+                if wire.seen.ended {
                     return ops::ControlFlow::Continue(reply::Sent::Near(0));
                 }
                 pause(Step::Read)
@@ -542,12 +560,12 @@ impl<'d> sark::App<'d> for Shop {
             Hold::Opens(link) => {
                 link.open(&KIND, &Extra);
                 *hold = Hold::Writes(PIECES);
-                pause(Step::Again(Why::Room))
+                pause(Step::Room)
             }
             Hold::Writes([piece, rest @ ..]) => {
-                assert!(io.space().put(piece.as_bytes()).is_ok());
+                assert!(wire.out.space().put(piece.as_bytes()).is_ok());
                 *hold = Hold::Writes(rest);
-                pause(Step::Again(Why::Room))
+                pause(Step::Room)
             }
             Hold::None | Hold::Writes([]) => ops::ControlFlow::Continue(reply::Sent::Near(0)),
         }

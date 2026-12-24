@@ -1,21 +1,21 @@
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::io;
 use sark::{head, request};
 use std::rc;
 
 /// a request whose body has come after its head, and how long that took
-struct Late<'t, 's, 'w, 'd, A: sark::App<'d>, B, T> {
-    site: &'t mut crate::Site<'s, 'd, A, T>,
-    space: &'t mut io::Space<'w, B>,
+struct Late<'t, 's, 'w, 'd, A: sark::App<'d>, T> {
+    site: &'t mut crate::Site<'s, 's, 'd, A, T>,
+    space: &'t mut queue::Space<'w>,
     kept: &'t rc::Rc<head::Kept>,
     after: crate::After,
     age: timer::Span,
 }
 
 /// the same for a page that holds what it asked: `near` is a body that came at once, and lies there still
-struct Whole<'t, 's, 'w, 'd, A: sark::App<'d>, B, T> {
-    site: &'t mut crate::Site<'s, 'd, A, T>,
-    space: &'t mut io::Space<'w, B>,
+struct Whole<'t, 's, 'w, 'd, A: sark::App<'d>, T> {
+    site: &'t mut crate::Site<'s, 's, 'd, A, T>,
+    space: &'t mut queue::Space<'w>,
     kept: &'t mut rc::Rc<head::Kept>,
     near: Option<&'t [u8]>,
     after: crate::After,
@@ -23,9 +23,9 @@ struct Whole<'t, 's, 'w, 'd, A: sark::App<'d>, B, T> {
 }
 
 /// calls the page whose body has come
-pub(crate) fn call<'d, A: sark::App<'d>, T: io::Pace, B>(
-    site: &mut crate::Site<'_, 'd, A, T>,
-    space: &mut io::Space<'_, B>,
+pub(crate) fn call<'s, 'd, A: sark::App<'d>, T: io::Pace>(
+    site: &mut crate::Site<'s, 's, 'd, A, T>,
+    space: &mut queue::Space<'_>,
     near: Option<&[u8]>,
 ) -> crate::Went {
     use crate::State;
@@ -33,7 +33,7 @@ pub(crate) fn call<'d, A: sark::App<'d>, T: io::Pace, B>(
     let Some(State::Comes(after, mut kept, held, since)) = state.take() else {
         return crate::Went::Over;
     };
-    let age = site.now.since(since);
+    let age = site.seen.now.since(since);
     let went = if let Some(held) = held {
         let whole = Whole {
             site: &mut *site,
@@ -58,7 +58,7 @@ pub(crate) fn call<'d, A: sark::App<'d>, T: io::Pace, B>(
     went
 }
 
-impl<'d, A: sark::App<'d>, B, T: io::Pace> sark::Visit<'d, A> for Late<'_, '_, '_, 'd, A, B, T> {
+impl<'d, A: sark::App<'d>, T: io::Pace> sark::Visit<'d, A> for Late<'_, '_, '_, 'd, A, T> {
     type Out = crate::Went;
 
     fn page<P: sark::Page<'d, A>>(self, page: P) -> crate::Went {
@@ -77,7 +77,7 @@ impl<'d, A: sark::App<'d>, B, T: io::Pace> sark::Visit<'d, A> for Late<'_, '_, '
     }
 }
 
-impl<'d, A: sark::App<'d>, B, T: io::Pace> sark::Again<'d, A> for Whole<'_, '_, '_, 'd, A, B, T> {
+impl<'d, A: sark::App<'d>, T: io::Pace> sark::Again<'d, A> for Whole<'_, '_, '_, 'd, A, T> {
     type Out = crate::Went;
 
     fn page<P: sark::Page<'d, A>>(self, page: P, held: P::Held) -> crate::Went {

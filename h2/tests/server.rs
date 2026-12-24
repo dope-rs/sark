@@ -170,6 +170,8 @@ fn over() -> io::Result<()> {
     peer.send(1, 4, 3, &[common::ECHO, b"\x0f\x0d\x06131073"].concat())?;
     assert!(peer.take(1, 4, 3)?.starts_with(b"\x08\x03413"));
     assert_eq!(peer.take(0, 1, 3)?, b"/echo");
+    // nothing of this body has come: its peer hears that nobody reads when it sends some
+    peer.send(0, 0, 3, b"x")?;
     assert_eq!(peer.take(3, 0, 3)?, [0; 4]);
     Ok(())
 }
@@ -319,8 +321,8 @@ fn early() -> io::Result<()> {
     let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
     peer.send(1, 4, 1, common::OK)?;
     peer.answer(1, b"ok")?;
-    assert_eq!(peer.take(3, 0, 1)?, [0; 4]);
     peer.send(0, 0, 1, b"abc")?;
+    assert_eq!(peer.take(3, 0, 1)?, [0; 4]);
     peer.send(1, 5, 1, b"\x41\x01a")?;
     peer.send(1, 5, 3, b"\x82\x86\xbe\x04\x03/ok")?;
     peer.answer(3, b"ok")
@@ -890,8 +892,7 @@ fn answered() -> io::Result<()> {
         let id = 2 * n + 1;
         peer.send(1, 4, id, common::OK)?;
         peer.answer(id, b"ok")?;
-        assert_eq!(peer.take(3, 0, id)?, [0; 4]);
         peer.send(0, 1, id, b"late")?;
     }
-    Ok(())
+    peer.ping()
 }

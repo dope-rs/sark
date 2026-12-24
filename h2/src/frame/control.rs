@@ -25,14 +25,19 @@ impl<'a> Control<'a> {
     ) -> Result<Self, crate::Fault> {
         use crate::frame::{
             flag::ACK,
+            is_self,
             kind::{GOAWAY, MORE, PING, PRIORITY, PROMISE, RESET, SETTINGS, WINDOW},
         };
         const BAD: crate::Fault = crate::Fault::BAD;
         const SIZE: crate::Fault = crate::Fault::SIZE;
         let is_ack = bits & ACK != 0;
         Ok(match kind {
-            PRIORITY if stream.is_none() => return Err(BAD),
-            PRIORITY if body.len() != 5 => return Err(crate::Fault { stream, ..SIZE }),
+            PRIORITY => match (stream, body.try_into()) {
+                (None, _) => return Err(BAD),
+                (_, Err(_width)) => return Err(crate::Fault { stream, ..SIZE }),
+                (Some(stream), Ok(weight)) if is_self(stream, weight) => return Err(BAD),
+                (Some(_), Ok(_)) => Self::Other,
+            },
             RESET => match stream {
                 Some(stream) if body.len() == 4 => Self::Reset(stream),
                 Some(_) => return Err(SIZE),

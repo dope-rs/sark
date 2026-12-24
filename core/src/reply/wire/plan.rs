@@ -1,4 +1,4 @@
-use crate::{head, reply};
+use crate::reply;
 use o3::data::bytes::write;
 
 /// how the bytes of an answer are spelled on its wire
@@ -15,7 +15,7 @@ pub trait Plan: Sized {
     #[inline(always)]
     fn usual(
         &self,
-        _: (&'static reply::Media, Option<head::Coding>),
+        _: reply::Lead,
         _: Option<&'static reply::Line>,
     ) -> Option<(
         impl write::Phrase + use<Self>,
@@ -29,8 +29,8 @@ pub trait Plan: Sized {
         None
     }
 
-    /// puts in what nobody knew when that front was compiled, and says where the body begins now
-    fn close(&self, _: &mut reply::Sheet<'_>, at: usize) -> usize {
+    /// puts in what nobody knew when that front was laid, and says where the body begins now
+    fn close(&self, _: &mut reply::Sheet<'_>, _: reply::Lead, at: usize) -> usize {
         at
     }
 

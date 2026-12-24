@@ -1,5 +1,5 @@
 use crate::{client, frame};
-use dope_manifold::io;
+use dope::queue;
 
 mod sealed;
 
@@ -10,12 +10,12 @@ pub trait Role: Sealed {
     const MASKED: bool;
     type Pen;
 
-    fn write<B>(
+    fn write(
         pen: &mut Self::Pen,
         kind: frame::Kind,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         body: &[u8],
-    ) -> Result<(), io::Stall<B>>;
+    ) -> Result<(), queue::Full>;
 }
 
 pub enum Server {}
@@ -25,12 +25,12 @@ impl Role for Server {
     const MASKED: bool = true;
     type Pen = ();
 
-    fn write<B>(
+    fn write(
         (): &mut (),
         kind: frame::Kind,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         body: &[u8],
-    ) -> Result<(), io::Stall<B>> {
+    ) -> Result<(), queue::Full> {
         kind.write(space, body)
     }
 }
@@ -39,12 +39,12 @@ impl Role for Client {
     const MASKED: bool = false;
     type Pen = client::Keys;
 
-    fn write<B>(
+    fn write(
         keys: &mut client::Keys,
         kind: frame::Kind,
-        space: &mut io::Space<'_, B>,
+        space: &mut queue::Space<'_>,
         body: &[u8],
-    ) -> Result<(), io::Stall<B>> {
+    ) -> Result<(), queue::Full> {
         let key = keys.mask();
         let (head, place) = kind.cut(space, &key, body.len())?;
         head[1] |= 128;

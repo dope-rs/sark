@@ -12,12 +12,17 @@ pub struct Lead {
 }
 
 impl Lead {
-    /// its type and its coding on this wire, and places for a length that comes later
+    /// its type and its coding on this wire, up to a length that stands behind them or comes later
+    #[inline(always)]
     pub fn kind(self, wire: reply::Wire) -> impl write::Phrase {
         let kind = self.media.kind(wire, self.coding);
-        let is_later = self.size == reply::Size::Later;
-        let whole = is_later.then_some(&kind.text);
-        (whole, (!is_later).then_some(kind.text.prefix(kind.size)))
+        let is_told = match self.size {
+            reply::Size::Later(_) => true,
+            reply::Size::Known(_) => matches!(wire, reply::Wire::One),
+            reply::Size::Open | reply::Size::None => false,
+        };
+        let whole = is_told.then_some(&kind.text);
+        (whole, (!is_told).then_some(kind.text.prefix(kind.size)))
     }
 
     pub(in crate::reply) const fn new(

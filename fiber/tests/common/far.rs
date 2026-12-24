@@ -47,20 +47,23 @@ impl<'d> io::Protocol<'d> for Link {
         Self::default()
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            host, hold, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
-        let mut input = io.input();
-        let bytes = input.take(input.bytes().len()).expect("all of it");
+            host,
+            hold,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
+        let count = wire.input.bytes().len();
+        let bytes = wire.input.take(count).expect("all of it");
         if hold.id.dir() == stream::Dir::Uni {
             use dope_quic::stream::Side;
             if hold.id.side() == Side::Client {
-                assert!(io.space().put(&[0, 4, 0]).is_ok());
+                assert!(wire.out.space().put(&[0, 4, 0]).is_ok());
             }
-            return Ok(io.rest());
+            return Ok(io::Step::Rest.into());
         }
         let talk = &mut host.talks[hold.id.index() as usize];
         talk.said.extend_from_slice(bytes);
@@ -68,22 +71,21 @@ impl<'d> io::Protocol<'d> for Link {
             const CANCELLED: u16 = 0x10c;
             hold.stop(CANCELLED.into());
             talk.end = Some(Err(CANCELLED.into()));
-            return Ok(io.close());
+            return Ok(io::Step::Close.into());
         }
-        while talk.at < talk.wire.len() {
-            match io.pour((), &talk.wire[talk.at..]) {
-                Ok(count) => talk.at += count,
-                Err(stall) => return Ok(io.again(stall)),
+        if talk.at < talk.wire.len() {
+            use dope_manifold::io::Text;
+            let text = Text::Bytes(&talk.wire, &mut talk.at);
+            if let Err(step) = wire.out.send(text) {
+                return Ok(step.into());
             }
-            if talk.at == talk.wire.len() {
-                io.fin();
-            }
+            wire.out.fin();
         }
-        if !io.is_ended() {
-            return Ok(io.read());
+        if !wire.seen.ended {
+            return Ok(io::Step::Read.into());
         }
         talk.end = Some(Ok(()));
-        Ok(io.close())
+        Ok(io::Step::Close.into())
     }
 }
 
@@ -99,7 +101,7 @@ impl<'d> app::App<'d> for Link {
         &mut self,
         host: &mut Host,
         conn: &mut app::Conn<'_, 'd, Self, I>,
-    ) -> Result<timer::Due, io::Stall<I::Brand>> {
+    ) -> Result<timer::Due, io::Step> {
         if !self.is_open {
             conn.open(host, stream::Dir::Uni).expect("control");
             self.is_open = true;

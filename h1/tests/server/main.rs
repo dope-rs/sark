@@ -9,6 +9,7 @@ use std::{thread, time};
 
 const PLAIN: &str = "content-type: text/plain; charset=utf-8\r\n";
 const HTML: &str = "content-type: text/html\r\n";
+const JSON: &str = "content-type: application/json\r\n";
 const EXTRA: &str = "x-count: 42\r\n";
 const CLOSE: &str = "connection: close\r\n";
 const KEEP: &str = "connection: keep-alive\r\n";
@@ -23,9 +24,12 @@ fn check(ask: &str, want: &str) {
     }
 }
 
+fn whole((kind, size): (&str, usize), link: &str, body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\n{kind}content-length: {size}\r\n{link}\r\n{body}")
+}
+
 fn text(body: &str, link: &str) -> String {
-    let size = body.len();
-    format!("HTTP/1.1 200 OK\r\n{PLAIN}content-length: {size:5}\r\n{link}\r\n{body}")
+    whole((PLAIN, body.len()), link, body)
 }
 
 fn empty(status: &str, link: &str) -> String {
@@ -91,35 +95,45 @@ fn answers() {
     }
 }
 
+/// one blank and the number, whatever was known of a body before it was written
+#[test]
+fn lengths() {
+    for size in [
+        0, 9, 10, 99, 100, 999, 1000, 9999, 10_000, 99_999, 100_000, 999_999, 1_000_000,
+    ] {
+        let fill = "x".repeat(size);
+        let json = format!("\"{}\"", "x".repeat(size.saturating_sub(2)));
+        for (page, (kind, body)) in [
+            ("fill", (PLAIN, &fill)),
+            ("true", (JSON, &json)),
+            ("zero", (JSON, &json)),
+            ("high", (JSON, &json)),
+        ] {
+            let size = body.len();
+            for (verb, rest, (link, body)) in [
+                ("GET", "1.1\r\nHost: a", ("", &**body)),
+                ("HEAD", "1.1\r\nHost: a", ("", "")),
+                ("GET", "1.0\r\nConnection: keep-alive", (KEEP, body)),
+                ("GET", "1.1\r\nHost: a\r\nConnection: close", (CLOSE, body)),
+            ] {
+                let ask = format!("{verb} /{page}/{size} HTTP/{rest}\r\n\r\n");
+                let want = whole((kind, size), link, body);
+                let many = if link == CLOSE { 1 } else { 3 };
+                let asks = ask.repeat(many);
+                let said = lane::Lane::new().run(asks.as_bytes(), &[asks.len()]);
+                assert!(said.text == want.repeat(many), "{ask}");
+                assert_eq!(said.is_shut, link == CLOSE, "{ask}");
+            }
+        }
+    }
+}
+
 /// every way in which an answer is spelled
 #[test]
 fn forms() {
-    for (size, digits) in [
-        (0, "    0"),
-        (9, "    9"),
-        (10, "   10"),
-        (999, "  999"),
-        (1000, " 1000"),
-        (99_999, "99999"),
-        (100_000, "100000"),
-        (12_345_678, "12345678"),
-    ] {
-        for (ask, link) in [
-            ("1.1\r\nHost: a", ""),
-            ("1.0\r\nConnection: keep-alive", KEEP),
-            ("1.1\r\nHost: a\r\nConnection: close", CLOSE),
-        ] {
-            let ask = format!("GET /fill/{size} HTTP/{ask}\r\n\r\n");
-            let said = lane::Lane::new().run(ask.as_bytes(), &[ask.len()]);
-            let head = format!("HTTP/1.1 200 OK\r\n{PLAIN}content-length: {digits}\r\n{link}\r\n");
-            assert!(said.text == head + &"x".repeat(size), "{ask}");
-            assert_eq!(said.is_shut, link == CLOSE, "{ask}");
-        }
-    }
-    let whole = format!("HTTP/1.1 200 OK\r\n{PLAIN}content-length: 2\r\n\r\nok");
     let load = "y".repeat(9000);
     for (ask, want) in [
-        ("GET /whole HTTP/1.1\r\nHost: a", &*whole),
+        ("GET /whole HTTP/1.1\r\nHost: a", &*text("ok", "")),
         (
             "HEAD /whole HTTP/1.1\r\nHost: a",
             text("ok", "").trim_end_matches("ok"),
@@ -135,7 +149,7 @@ fn forms() {
         (
             "GET /vary HTTP/1.1\r\nHost: a",
             &format!(
-                "HTTP/1.1 200 OK\r\n{PLAIN}vary: accept-encoding\r\ncontent-length:     2\r\n\r\nab"
+                "HTTP/1.1 200 OK\r\n{PLAIN}vary: accept-encoding\r\ncontent-length: 2\r\n\r\nab"
             ),
         ),
         (

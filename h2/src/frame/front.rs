@@ -1,6 +1,6 @@
 use crate::frame::{self, flag};
 use dope_manifold::io;
-use std::{num, ops};
+use std::num;
 
 /// the nine bytes in front of a frame that a peer sends
 #[derive(Clone, Copy)]
@@ -78,9 +78,8 @@ impl Front {
     /// what stands behind it, once all of that is here
     #[inline(always)]
     pub(crate) fn body<'a>(self, input: &mut io::Input<'a>) -> Option<&'a [u8]> {
-        input
-            .take(crate::Frame::HEAD + self.size())?
-            .get(crate::Frame::HEAD..)
+        let bytes: &'a [u8] = input.take(crate::Frame::HEAD + self.size())?;
+        bytes.get(crate::Frame::HEAD..)
     }
 
     /// what it says of the connection or of a stream
@@ -104,7 +103,7 @@ impl Front {
             return Ok(None);
         };
         if self.bits() & flag::PADDED != 0 {
-            body = &body[self.pads(body)?];
+            body = self.text(flag::PADDED, body)?;
         }
         Ok(Some(frame::Data {
             body,
@@ -119,36 +118,34 @@ impl Front {
         self,
         input: &mut io::Input<'a>,
     ) -> Result<Option<&'a [u8]>, crate::Fault> {
-        let Some(block) = self.body(input) else {
+        let Some(mut block) = self.body(input) else {
             return Ok(None);
         };
-        if self.bits() & (flag::PADDED | flag::WEIGHED) != 0 {
-            return Ok(Some(&block[self.pads(block)?]));
+        const BOTH: u8 = flag::PADDED | flag::WEIGHED;
+        if self.bits() & BOTH != 0 {
+            block = self.text(BOTH, block)?;
         }
         Ok(Some(block))
     }
 
-    /// where its text lies between its weight and its padding
-    fn pads(self, body: &[u8]) -> Result<ops::Range<usize>, crate::Fault> {
-        use crate::frame::kind::HEADERS;
-        if self.stream.is_none() {
-            return Err(crate::Fault::BAD);
-        }
-        let mut start = 0;
+    /// what lies between its weight and its padding, `most` says which of them its kind may have
+    fn text(self, most: u8, mut text: &[u8]) -> Result<&[u8], crate::Fault> {
+        let stream = self.stream.ok_or(crate::Fault::BAD)?;
+        let bits = self.bits() & most;
         let mut pad = 0;
-        if self.bits() & flag::PADDED != 0 {
-            start = 1;
-            pad = usize::from(*body.first().ok_or(crate::Fault::SIZE)?);
+        if bits & flag::PADDED != 0 {
+            let (size, rest) = text.split_first().ok_or(crate::Fault::SIZE)?;
+            (pad, text) = (usize::from(*size), rest);
         }
-        if self.kind() == HEADERS && self.bits() & flag::WEIGHED != 0 {
-            start += 5;
-            if start > body.len() {
-                return Err(crate::Fault::SIZE);
+        if bits & flag::WEIGHED != 0 {
+            use crate::frame::is_self;
+            let (weight, rest) = text.split_first_chunk().ok_or(crate::Fault::SIZE)?;
+            if is_self(stream, weight) {
+                return Err(crate::Fault::BAD);
             }
+            text = rest;
         }
-        if start + pad > body.len() {
-            return Err(crate::Fault::BAD);
-        }
-        Ok(start..body.len() - pad)
+        let size = text.len().checked_sub(pad).ok_or(crate::Fault::BAD)?;
+        Ok(&text[..size])
     }
 }

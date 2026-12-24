@@ -15,22 +15,24 @@ impl Gone {
         A::is_out(host, work).then(|| Self(Tick::now().after(T::WAIT)))
     }
 
-    pub fn turn<'d, A, I>(
+    pub fn turn<'d, A: crate::App<'d>>(
         self,
         (host, work): (&mut A::Host, &mut A::Work),
-        io: &I,
+        seen: io::Seen<'_, 'd>,
         pen: reply::Pen<'_, impl reply::Plan>,
-    ) -> Option<timer::Due>
-    where
-        A: crate::App<'d>,
-        I: io::Io<'d>,
-    {
-        use crate::reply::Load;
+    ) -> Option<timer::Due> {
+        use crate::{Seat, reply::Out};
+        use dope::queue::Space;
         use std::ops::ControlFlow;
-        let now = io.now();
-        let mut wire = dope_manifold::io::Gone::<Load>::new(now, io.wake());
-        match A::poll(host, work, &mut wire, pen) {
-            ControlFlow::Break(Some(due)) if !self.0.is_past(now) => Some(self.0.min(due)),
+        let mut end = 0;
+        let out = Out::new(pen, Space::new(&mut [], &mut end));
+        let seat = Seat {
+            work,
+            now: seen.now,
+            wake: seen.wake(),
+        };
+        match A::poll(host, seat, out) {
+            ControlFlow::Break(Some(due)) if !self.0.is_past(seen.now) => Some(self.0.min(due)),
             _ => None,
         }
     }

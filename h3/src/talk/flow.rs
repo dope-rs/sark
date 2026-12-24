@@ -4,18 +4,18 @@ use dope_quic::app;
 use sark::{Response as _, reply};
 use std::{ops, rc};
 
-enum Wire {
+enum Form {
     Shut(rc::Rc<sark::Link>),
     Pieces,
     File(u64),
 }
 
 /// the turn ends, or the stream goes on with something else
-type Next<B, H> = ops::ControlFlow<io::Said<B>, Option<talk::State<H>>>;
+type Next<H> = ops::ControlFlow<io::Pause, Option<talk::State<H>>>;
 
 /// a page that reads its request and writes its answer in pieces
 pub(crate) struct Flow {
-    wire: Wire,
+    form: Form,
     body: talk::Body,
     /// so much of the body has been read
     read: u64,
@@ -30,7 +30,7 @@ impl Flow {
         offer: reply::Offer,
     ) -> Box<Self> {
         Box::new(Self {
-            wire: Wire::Shut(link),
+            form: Form::Shut(link),
             body,
             read: 0,
             room: sark::Room::Free,
@@ -40,7 +40,7 @@ impl Flow {
 
     pub(crate) fn file(size: u64) -> Box<Self> {
         Box::new(Self {
-            wire: Wire::File(size),
+            form: Form::File(size),
             body: talk::Body::new(None, 0),
             read: 0,
             room: sark::Room::Free,
@@ -50,52 +50,54 @@ impl Flow {
 
     fn pen<'a>(&self, ink: &'a mut reply::Ink) -> reply::Pen<'a, crate::Plan<'a>> {
         let mut pen = crate::Plan::pen(self.offer, ink);
-        pen.carrier.is_open = !matches!(self.wire, Wire::Shut(_));
+        pen.carrier.is_open = !matches!(self.form, Form::Shut(_));
         pen
     }
 
-    pub(crate) fn turn<'d, A, I>(
+    pub(crate) fn turn<'w, 'd, A, O>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         work: &mut A::Work,
-        io: &mut I,
+        wire: &mut io::Io<'w, 'd, O>,
         (pile, hold): (&sark::Pile, &mut app::Hold),
-    ) -> crate::Result<Next<I::Brand, A::Held>>
+    ) -> crate::Result<Next<A::Held>>
     where
         A: sark::App<'d>,
-        I: dope_manifold::io::Io<'d, Peer = (), Load = reply::Load>,
+        O: io::Out<'w, reply::Load>,
     {
-        let ended = io.is_ended();
+        let ended = wire.seen.ended;
         loop {
             use dope_manifold::io::Step;
-            let joined = match self.wire {
-                Wire::File(_) => Ok(true),
-                _ => self.body.join(&mut io.input(), ended),
+            let joined = match self.form {
+                Form::File(_) => Ok(true),
+                _ => self.body.join(&mut wire.input, ended),
             };
             let is_last = match joined {
-                Err(fault) if self.body.text.is_empty() => return self.refuse(host, io, fault),
+                Err(fault) if self.body.text.is_empty() => {
+                    return self.refuse(host, &mut wire.out, fault);
+                }
                 joined => joined.unwrap_or(false),
             };
             let pen = self.pen(&mut host.ink);
-            let step = match self.wire {
-                Wire::Pieces => self.poll::<A, I, 3>(&mut host.app, work, io, is_last, pen),
-                _ => self.poll::<A, I, 0>(&mut host.app, work, io, is_last, pen),
+            let step = match self.form {
+                Form::Pieces => self.poll::<A, O, 3>(&mut host.app, work, wire, is_last, pen),
+                _ => self.poll::<A, O, 0>(&mut host.app, work, wire, is_last, pen),
             }?;
-            let sark::Pause { step, due } = match step {
+            let io::Pause { step, due } = match step {
                 ops::ControlFlow::Break(pause) => pause,
-                ops::ControlFlow::Continue(_) if matches!(self.wire, Wire::File(1..)) => {
+                ops::ControlFlow::Continue(_) if matches!(self.form, Form::File(1..)) => {
                     return Err(crate::Code::Internal);
                 }
                 ops::ControlFlow::Continue(sent) => {
                     return talk::State::follow(sent).map(ops::ControlFlow::Continue);
                 }
             };
-            if let Wire::Shut(link) = &self.wire
+            if let Form::Shut(link) = &self.form
                 && let Some(opening) = link.take()
             {
                 use sark::reply::Opened;
                 let pen = self.pen(&mut host.ink);
-                match opening.send(reply::Out::new(pen, io.parts(()).1)) {
+                match opening.send(reply::Out::new(pen, &mut wire.out)) {
                     Opened::Flows(sent) => {
                         let next = talk::State::follow(sent)?;
                         if next.is_some() {
@@ -106,18 +108,22 @@ impl Flow {
                         return talk::State::follow(sent).map(ops::ControlFlow::Continue);
                     }
                 }
-                self.wire = Wire::Pieces;
+                self.form = Form::Pieces;
                 continue;
             }
             if step == Step::Read {
                 if let Err(fault) = joined {
-                    return self.refuse(host, io, fault);
+                    return self.refuse(host, &mut wire.out, fault);
                 }
-                self.body.text.close(&mut io.input());
+                self.body.text.close(&mut wire.input);
             }
             hold.window = self.window(pile, ended);
-            let answer = dope_manifold::io::Io::say(&mut *io, step).by(due);
-            return Ok(ops::ControlFlow::Break(answer.open()));
+            let step = match step {
+                // the page is at rest, a frame of its body is not
+                Step::Rest if !wire.input.is_empty() => Step::Read,
+                step => step,
+            };
+            return Ok(ops::ControlFlow::Break(step.by(due)));
         }
     }
 
@@ -135,44 +141,53 @@ impl Flow {
         self.body.window(&self.room)
     }
 
-    fn refuse<'d, H, K, I: dope_manifold::io::Io<'d, Peer = ()>>(
+    fn refuse<'w, H, K>(
         &self,
         host: &mut sark::Host<H>,
-        io: &mut I,
+        out: &mut impl io::Out<'w, reply::Load>,
         fault: talk::Fault,
-    ) -> crate::Result<Next<I::Brand, K>> {
+    ) -> crate::Result<Next<K>> {
         let refusal = fault.refusal()?;
-        if !matches!(self.wire, Wire::Shut(_)) {
+        if !matches!(self.form, Form::Shut(_)) {
             return Err(crate::Code::Internal);
         }
         let pen = self.pen(&mut host.ink);
-        let sent = refusal.send(reply::Out::new(pen, io.parts(()).1));
+        let sent = refusal.send(reply::Out::new(pen, out));
         Ok(ops::ControlFlow::Continue(talk::State::follow(sent)?))
     }
 
-    fn poll<'d, A, I, const HEAD: usize>(
+    fn poll<'w, 'd, A, O, const HEAD: usize>(
         &mut self,
         app: &mut A::Host,
         work: &mut A::Work,
-        io: &mut I,
+        wire: &mut io::Io<'w, 'd, O>,
         is_last: bool,
         pen: reply::Pen<'_, crate::Plan<'_>>,
-    ) -> crate::Result<ops::ControlFlow<sark::Pause, reply::Sent>>
+    ) -> crate::Result<ops::ControlFlow<io::Pause, reply::Sent>>
     where
         A: sark::App<'d>,
-        I: dope_manifold::io::Io<'d, Peer = (), Load = reply::Load>,
+        O: io::Out<'w, reply::Load>,
     {
-        use dope_manifold::io::{Frame, Io as _};
-        let most = match self.wire {
-            Wire::File(left) => left.min(usize::MAX as u64) as usize,
+        use dope_manifold::io::{Frame, Seen};
+        let most = match self.form {
+            Form::File(left) => left.min(usize::MAX as u64) as usize,
             _ => usize::MAX,
         };
-        let mut frame = Frame::<HEAD, 0>::new(self.body.text.len(), most, is_last);
-        let mut inner = frame.io(io, ()).ok_or(crate::Code::Internal)?;
+        let from = wire.input.at();
+        let text = wire.input.front(self.body.text.len());
+        let mut inner = io::Io {
+            seen: Seen {
+                ended: is_last,
+                ..wire.seen
+            },
+            units: &mut *wire.units,
+            input: text.ok_or(crate::Code::Internal)?,
+            out: Frame::<O, HEAD, 0>::new(&mut wire.out, most),
+        };
         let step = A::flow(app, work, &mut inner, pen);
-        let read = inner.taken() as usize;
-        if let Some((head, bytes, [])) = frame.seal(io, ()) {
-            if let Wire::File(left) = &mut self.wire {
+        let read = (inner.input.at() - from) as usize;
+        if let Some((head, bytes, [])) = inner.out.seal() {
+            if let Form::File(left) = &mut self.form {
                 *left -= bytes.len() as u64;
             }
             if let [kind, size @ ..] = &mut head[..] {
@@ -182,7 +197,7 @@ impl Flow {
                 size.copy_from_slice(&wide.ok_or(crate::Code::Internal)?);
             }
         }
-        self.body.leave(&mut io.input(), read);
+        self.body.leave(&mut wire.input, read);
         self.read += read as u64;
         Ok(step)
     }
