@@ -90,7 +90,6 @@ pub(super) fn derive(item: syn::DeriveInput) -> syn::Result<proc_macro2::TokenSt
         }
     }
     let ids: Vec<_> = parts.iter().map(|part| &part.id).collect();
-    // Read resources used only to build state so rustc sees the fields as used.
     let kept = ids.iter().filter(|id| {
         use crate::is_in;
         let name = id.to_string();
@@ -137,11 +136,11 @@ pub(super) fn derive(item: syn::DeriveInput) -> syn::Result<proc_macro2::TokenSt
             let tag = word.as_str();
             let is_http = matches!(
                 tag,
-                "access" | "rate" | "cors" | "uncached" | "body" | "coding"
+                "access" | "worker_rate" | "cors" | "uncached" | "body" | "coding"
             );
             if is_http != http {
                 return Err(meta.error(if http {
-                    "expected access, rate, cors, uncached, body or coding in #[http]"
+                    "expected access, worker_rate, cors, uncached, body or coding in #[http]"
                 } else {
                     "expected this option in #[http] instead of #[server]"
                 }));
@@ -221,13 +220,13 @@ pub(super) fn derive(item: syn::DeriveInput) -> syn::Result<proc_macro2::TokenSt
                     use syn::LitBool;
                     logs = value.parse::<LitBool>()?.value;
                 }
-                "rate" => {
+                "worker_rate" => {
                     let expr = value.parse::<syn::Expr>()?;
                     options.extend(quote::quote! {
-                        const RATE: Option<#fiber::around::Rate> = Some({
-                            use #fiber::around::Rate::*;
-                            #expr
-                        });
+                        const RATE: Option<#run::Rate> = {
+                            const RATE: #run::Rate = #expr;
+                            Some(RATE)
+                        };
                     });
                 }
                 "cors" => {

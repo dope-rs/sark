@@ -1,5 +1,6 @@
 use crate::ws;
 use dope_fiber::ask;
+use dope_manifold::io;
 use sark_ws::{frame, inbox, role};
 use std::task;
 
@@ -37,13 +38,13 @@ impl<'s> Receiver<'s> {
             }
             Way::Shut => return task::Poll::Ready(Ok(None)),
         }
-        let now = turn.now();
         loop {
             use sark_ws::{
                 frame::Kind,
                 inbox::{Next, Stop},
             };
-            let place = match self.inbox.next(&mut turn.io.input, &mut turn.io.space, now) {
+            let io = &mut turn.io;
+            let place = match self.inbox.next(&mut io.input, &mut io.space, turn.seen) {
                 Ok(Next::Front(front)) if front.kind == Kind::Pong => {
                     turn.io.input.take(front.count());
                     continue;
@@ -67,7 +68,9 @@ impl<'s> Receiver<'s> {
                     self.link.shut();
                     return task::Poll::Ready(Ok(None));
                 }
-                Err(Stop::Fault(code)) => return task::Poll::Ready(Err(self.fault(code))),
+                Err(Stop::Fault(code)) => {
+                    return task::Poll::Ready(Err(self.fault(code, turn.seen)));
+                }
             };
             return task::Poll::Ready(Ok(Some(place)));
         }
@@ -78,10 +81,11 @@ impl<'s> Receiver<'s> {
         &self,
         front: frame::Front<role::Server>,
         bytes: &'l mut [u8],
+        seen: &io::Seen<'_, '_>,
     ) -> sark::Result<Option<ws::Message<'l>>> {
         match front.read(bytes) {
             Ok(message) => Ok(Some(message)),
-            Err(code) => Err(self.fault(code)),
+            Err(code) => Err(self.fault(code, seen)),
         }
     }
 
@@ -93,7 +97,7 @@ impl<'s> Receiver<'s> {
     ) -> sark::Result<Option<ws::Message<'l>>> {
         match place {
             ws::Place::Front(front) => match turn.io.lend(front.count(), loan) {
-                Some(bytes) => self.read(front, bytes),
+                Some(bytes) => self.read(front, bytes, turn.seen),
                 None => Ok(None),
             },
             ws::Place::Own => Ok(self.inbox.take()),
@@ -101,9 +105,12 @@ impl<'s> Receiver<'s> {
     }
 
     #[cold]
-    fn fault(&self, code: sark_ws::Close) -> sark::Error {
+    fn fault(&self, code: sark_ws::Close, seen: &io::Seen<'_, '_>) -> sark::Error {
         use crate::ws::Sender;
-        Sender::new(self.link).end(code, "");
-        sark::Status::BAD_REQUEST.cause(code)
+        let told = Sender::new(self.link).end((code, ""), seen);
+        match told {
+            Ok(()) => sark::Status::BAD_REQUEST.cause(code),
+            Err(none) => none.into(),
+        }
     }
 }

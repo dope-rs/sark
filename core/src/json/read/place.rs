@@ -12,6 +12,8 @@ pub(in crate::json) struct Place<'a> {
     pub(super) ahead: string::Ahead<'a>,
     pub(in crate::json) at: usize,
     pub(in crate::json) room: usize,
+    /// how much memory its lists and maps may still take
+    pub(in crate::json) left: usize,
 }
 
 impl<'a> Place<'a> {
@@ -22,7 +24,27 @@ impl<'a> Place<'a> {
             ahead: string::Ahead::new(text),
             at: 0,
             room: DEPTH,
+            left: usize::MAX,
         }
+    }
+
+    /// memory for a value that is kept with others of its kind
+    pub(in crate::json) fn pay(&mut self, size: usize) -> Result<(), json::Error> {
+        let none = json::Error::new((self.at, request::Invalid::Room));
+        self.left = self.left.checked_sub(size).ok_or(none)?;
+        Ok(())
+    }
+
+    /// the letters of a number
+    pub(in crate::json) fn digits(&mut self) -> Result<&'a str, json::Error> {
+        use crate::json::read::numeral::Numeral;
+        use std::str::from_utf8;
+        self.blanks();
+        let start = self.at;
+        let (_, end) = Numeral::find(self.text(), start)?;
+        self.at = end;
+        let broken = json::Error::new((end, request::Invalid::Utf8));
+        from_utf8(&self.text()[start..end]).map_err(|_utf8| broken)
     }
 
     #[inline]

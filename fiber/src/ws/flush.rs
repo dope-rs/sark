@@ -1,3 +1,4 @@
+use dope_manifold::io;
 use sark::reply;
 use std::{pin, task};
 
@@ -8,13 +9,17 @@ impl<'a> Flush<'a> {
     pub(super) const DONE: Self = Self(Ok(None));
 
     #[inline(always)]
-    pub(super) fn new(link: &'a sark::Link, said: sark::Result<Option<reply::Load>>) -> Self {
+    pub(super) fn new(
+        link: &'a sark::Link,
+        said: sark::Result<Option<reply::Owed>>,
+        seen: &io::Seen<'_, '_>,
+    ) -> Self {
         Self(match said {
             Ok(None) => Ok(None),
-            Ok(Some(rest)) => {
-                link.hold(rest);
-                Ok(Some(link))
-            }
+            Ok(Some(rest)) => match link.hold(rest, seen) {
+                Ok(()) => Ok(Some(link)),
+                Err(none) => Err(none.into()),
+            },
             Err(why) => Err(why),
         })
     }

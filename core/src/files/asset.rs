@@ -110,8 +110,19 @@ impl Asset {
         }
     }
 
+    /// what it holds of memory beside its texts, which count for themselves
     pub(super) fn weight(&self) -> usize {
         self.forms.iter().map(shown::Shown::weight).sum()
+    }
+
+    /// is one of its texts on its way to somebody
+    pub(super) fn is_out(&self) -> bool {
+        self.forms.iter().any(|shown| shown.form.is_out())
+    }
+
+    /// had one of its texts no place in memory
+    pub(super) fn is_short(&self) -> bool {
+        self.forms.iter().any(|shown| shown.form.is_short())
     }
 }
 

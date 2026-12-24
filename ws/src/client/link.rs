@@ -87,7 +87,6 @@ impl<'d, H: client::Hear<'d, I>, I> io::Protocol<'d> for Link<'d, H, I> {
     ) -> Result<io::Pause, client::Over> {
         use dope_manifold::io::Step;
         let now = wire.seen.now;
-        let landed = wire.seen.landed.unwrap_or(now);
         let work = work.keep();
         let Some(live) = &mut self.live else {
             use crate::client::Ask;
@@ -124,7 +123,7 @@ impl<'d, H: client::Hear<'d, I>, I> io::Protocol<'d> for Link<'d, H, I> {
             } else {
                 use crate::client::News;
                 let mut space = wire.out.space();
-                let news = match live.socket.hear(&mut wire.input, &mut space, now, landed) {
+                let news = match live.socket.hear(&mut wire.input, &mut space, &wire.seen) {
                     Ok(news) => news,
                     Err(stop) => return stop.pause(&mut wire.out, live.due),
                 };

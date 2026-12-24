@@ -19,6 +19,7 @@ pub use coding::Coding;
 pub use fields::{Fields, held::Held, later::Later, own::Own, reads::Reads, slot::Slot};
 pub use host::Host;
 pub use kept::Kept;
+pub(crate) use kept::Letters;
 pub use known::Known;
 pub use lines::Lines;
 pub use list::List;

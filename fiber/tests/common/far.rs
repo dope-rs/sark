@@ -204,7 +204,7 @@ impl<'r, 'd> Far<'r, 'd> {
                 targets: vec![target],
                 retry: Retry::new(timer::Span::ms(20), timer::Span::ms(5_000)),
             }),
-            memory: 64 << 20,
+            purse: None,
         }
     }
 

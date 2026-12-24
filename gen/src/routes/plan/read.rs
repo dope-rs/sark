@@ -103,7 +103,7 @@ impl Read<'_> {
             }
             ("json", _) => {
                 error = quote::quote!(#sark::Refusal::from(cause));
-                quote::quote!(#sark::json::Reader::parse(__req.body.get()))
+                quote::quote!(__req.json())
             }
             ("form", _) => {
                 error = quote::quote!(#sark::Refusal::Wrong(cause));

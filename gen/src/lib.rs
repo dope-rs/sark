@@ -248,8 +248,9 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// #[http(
 ///     // the longest body in bytes, for pages without a `limit` of their own; left out: 1 MiB
 ///     body = 16 << 10,
-///     // how often one address may ask one worker, also `PerSec` and `PerHour`; left out: as often as it likes
-///     rate = PerMin(60),
+///     // how often one address may ask one worker: eight workers let through up to eight times that; left out: no limit
+///     // one count for the whole server belongs into Redis, see the example `limit`
+///     worker_rate = run::Rate::new(60, time::Duration::from_mins(1)),
 ///     // the origin whose pages may read the answers, or `*`; left out: none
 ///     cors = "https://town.example",
 ///     // all answers say `cache-control: private, no-store`; left out: they do not

@@ -152,7 +152,7 @@ fn streams() -> io::Result<()> {
     ask(&mut peer, "/broken")?;
     let mut text = String::new();
     peer.read_to_string(&mut text)?;
-    assert!(text.ends_with("\r\n\r\n0004\r\nhalf\r\n"), "{text}");
+    assert!(text.ends_with("\r\n\r\n4\r\nhalf\r\n"), "{text}");
     let mut old = SITE.dial()?;
     write!(old, "GET /stream/2 HTTP/1.0\r\n\r\n")?;
     let answer = http::Answer::last(old)?;
@@ -248,7 +248,7 @@ fn asked() -> io::Result<()> {
     assert!(front.starts_with("HTTP/1.1 200 "), "{front}");
     peer.write_all(b"second")?;
     let rest = http::Head::until(&mut peer, "\r\n0\r\n\r\n")?;
-    assert_eq!(rest, "0006\r\nsecond\r\n0\r\n\r\n");
+    assert_eq!(rest, "6\r\nsecond\r\n0\r\n\r\n");
     for path in ["POST /closed", "GET /stream/1"] {
         write!(peer, "{path} {head}")?;
         let answer = http::Answer::last(peer)?;

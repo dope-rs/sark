@@ -117,7 +117,7 @@ pub(in crate::json) fn write(
         impl #head #root::request::Argument<'__json> for #target #tail {
             const BODY: ::std::option::Option<#root::request::Media> = Some(#root::request::Media::Json);
             fn take(__req: &#root::request::Request<'__json>, _: ()) -> ::std::result::Result<Self, #root::Refusal> {
-                #root::json::Reader::parse(__req.body.get()).map_err(#root::Refusal::from)
+                __req.json().map_err(#root::Refusal::from)
             }
         }
     })

@@ -16,6 +16,8 @@ pub enum Invalid {
     Utf8,
     Depth,
     End,
+    /// there is no memory for what it says
+    Room,
 }
 
 impl Invalid {
@@ -43,6 +45,7 @@ impl fmt::Display for Invalid {
             Self::Utf8 => "this is no UTF-8",
             Self::Depth => "it is nested too deep",
             Self::End => "the text ends too early",
+            Self::Room => "there is no memory for all of it",
         })
     }
 }

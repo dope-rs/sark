@@ -1,4 +1,5 @@
 use crate::ws;
+use dope_manifold::io;
 
 /// what is said to the peer, from any place of the handler
 #[derive(Clone, Copy)]
@@ -11,16 +12,15 @@ impl<'s> Sender<'s> {
 
     #[inline(always)]
     pub fn send<M, T: ws::Say<M>>(&self, value: T) -> ws::Flush<'s> {
-        let link = self.0;
-        match link.way() {
-            sark::Way::Open => {
-                use dope_fiber::Turn;
-                let sent = Turn::space(|space| ws::Flush::new(link, value.say(Some(space))));
-                sent.unwrap_or_else(|| ws::Flush::fail(sark::Status::CONFLICT))
-            }
-            sark::Way::Busy => ws::Flush::new(link, value.say(None)),
-            sark::Way::Shut => ws::Flush::fail(sark::Status::GONE),
+        let (link, way) = (self.0, self.0.way());
+        if way == sark::Way::Shut {
+            return ws::Flush::fail(sark::Status::GONE);
         }
+        let sent = dope_fiber::Turn::space(|space, seen| {
+            let space = (way == sark::Way::Open).then_some(space);
+            ws::Flush::new(link, value.say((space, seen)), seen)
+        });
+        sent.unwrap_or_else(|| ws::Flush::fail(sark::Status::CONFLICT))
     }
 
     pub fn close(&self, code: u16, reason: &str) -> ws::Flush<'s> {
@@ -33,13 +33,24 @@ impl<'s> Sender<'s> {
         if self.0.way() == sark::Way::Shut {
             return ws::Flush::fail(sark::Status::GONE);
         }
-        self.end(code, reason);
-        ws::Flush::DONE
+        match dope_fiber::Turn::space(|_space, seen| self.end((code, reason), seen)) {
+            Some(Ok(())) => ws::Flush::DONE,
+            Some(Err(none)) => ws::Flush::fail(none.status()),
+            None => ws::Flush::fail(sark::Status::CONFLICT),
+        }
     }
 
-    pub(super) fn end(&self, code: sark_ws::Close, reason: &str) {
+    /// says why it ends, and nothing behind that; without a place for the words it ends all the same
+    pub(super) fn end(
+        &self,
+        (code, reason): (sark_ws::Close, &str),
+        seen: &io::Seen<'_, '_>,
+    ) -> Result<(), sark::Refusal> {
+        use sark::reply::Load;
         let head = code.frame(reason.len());
-        self.0.hold([&head, reason.as_bytes()].concat().into());
+        let words = Load::from([&head, reason.as_bytes()].concat()).owe(seen);
+        let told = words.and_then(|words| self.0.hold(words, seen));
         self.0.shut();
+        told
     }
 }

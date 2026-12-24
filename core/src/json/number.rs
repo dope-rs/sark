@@ -16,7 +16,7 @@ impl<'a> Number<'a> {
 
 impl<'a> crate::Decode<'a> for Number<'a> {
     fn decode(from: &mut json::Reader<'a>) -> Result<Self, json::Error> {
-        from.digits().map(Self)
+        from.place.digits().map(Self)
     }
 }
 

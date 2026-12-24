@@ -20,13 +20,13 @@ impl Site {
     }
 }
 
-/// eight places are shared by all streams beside the first of each connection
+/// on every stream of eight connections a page waits, and none is refused while there is memory for them
 #[test]
 fn few() -> io::Result<()> {
     use crate::common::Door;
     let door = Door::open(Site::run);
     let mut peers = Vec::new();
-    for n in 0..8 {
+    for _ in 0..8 {
         use dope_test::http2::Peer;
         let mut peer = Peer::dial(door.0)?;
         peer.get(1, "/")?;
@@ -34,10 +34,7 @@ fn few() -> io::Result<()> {
         for id in (3..=201).step_by(2) {
             peer.get(id, "/held")?;
         }
-        let first = if n == 0 { 21 } else { 5 };
-        for id in (first..=201).step_by(2) {
-            assert_eq!(peer.take(3, 0, id)?, 7u32.to_be_bytes());
-        }
+        // the next that comes is the answer to this
         peer.ping()?;
         peers.push(peer);
     }

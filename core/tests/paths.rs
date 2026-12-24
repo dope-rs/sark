@@ -360,6 +360,8 @@ where
         let said = [true, false].map(|is_coded| {
             pad.cut(0);
             let mut tally = rows::Tally::default();
+            use dope_manifold::io::Seen;
+            use dope_test::{Clock, Turn};
             use sark::Spare;
             let mut open = block.open(&mut tally);
             open.add(&rows::Statics::TWO[1]);
@@ -390,8 +392,11 @@ where
             }
             head = sound.letters(&mut query).expect("a sound code");
             taken.push(show::<T>(&head, sound.read::<T>(head.target.query)));
-            let spare = &mut Spare::default();
-            let kept = sound.keep::<T>(spare, &head, 0, false);
+            let turn = Turn::new();
+            let pass = turn.pass(Clock::tick(0));
+            let spare = &mut Spare::new(0);
+            let kept = sound.keep::<T>(spare, (&head, b""), (0, false), &Seen::from(&pass));
+            let kept = kept.expect("room");
             taken.push(show::<T>(&head, kept.head().read::<T>()));
             taken.dedup();
             (most, taken)

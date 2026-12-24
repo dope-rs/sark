@@ -1,4 +1,5 @@
 use crate::flow;
+use dope_manifold::conn;
 use sark::{
     head,
     request::{self, multipart},
@@ -6,7 +7,11 @@ use sark::{
 use std::{pin, task};
 
 /// a form that is read part by part
-pub struct Multipart(multipart::Multipart);
+pub struct Multipart {
+    pub(super) form: multipart::Multipart,
+    /// for the last part that was read whole, which its page may still have
+    pub(super) loan: Option<conn::Loan>,
+}
 
 impl<'a> head::Fields<'a> for Multipart {
     const NAMES: head::List = head::List::of(&["content-type"]);
@@ -25,7 +30,7 @@ impl<'a> request::Argument<'a> for Multipart {
 
     fn take(_: &request::Request<'a>, slot: Self::Slots) -> Result<Self, sark::Refusal> {
         match slot {
-            head::Slot::Good(form) => Ok(Self(form)),
+            head::Slot::Good(form) => Ok(Self { form, loan: None }),
             head::Slot::Wrong(request::Invalid::Twice) => Err(sark::Refusal::Bad),
             _ => Err(sark::Refusal::Media),
         }
@@ -36,7 +41,8 @@ impl Multipart {
     pub fn next_field(
         &mut self,
     ) -> impl dope_fiber::Op<Output = sark::Result<Option<crate::Field<'_>>>> {
-        Ask(Some(&mut self.0))
+        self.loan = None;
+        Ask(Some(self))
     }
 }
 
@@ -49,7 +55,7 @@ fn wait<T>(turn: &mut dope_fiber::Turn<'_>) -> task::Poll<sark::Result<T>> {
     task::Poll::Pending
 }
 
-struct Ask<'a>(Option<&'a mut multipart::Multipart>);
+struct Ask<'a>(Option<&'a mut Multipart>);
 
 impl<'a> dope_fiber::Op for Ask<'a> {
     type Output = sark::Result<Option<crate::Field<'a>>>;
@@ -60,7 +66,7 @@ impl<'a> dope_fiber::Op for Ask<'a> {
     ) -> task::Poll<Self::Output> {
         while let Some(form) = self.0.as_mut() {
             use sark::{Status, request::multipart::Next};
-            let next = form.next(turn.io.input.bytes());
+            let next = form.form.next(turn.io.input.bytes());
             let size = match next.map_err(|cause| Status::BAD_REQUEST.cause(cause))? {
                 Next::More => return wait(turn),
                 Next::End => break,

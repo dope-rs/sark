@@ -196,18 +196,6 @@ impl<'a> View<'a> {
         Some(same.last().map_or((first, false), |last| (last, true)))
     }
 
-    /// where an item begins, or how many there are
-    fn item(self, open: usize, index: usize) -> Result<usize, usize> {
-        let mut count = 0;
-        for at in Walk::new(self, open) {
-            if count == index {
-                return Ok(at);
-            }
-            count += 1;
-        }
-        Err(count)
-    }
-
     pub(super) fn get(self, at: usize, path: &str) -> Option<json::Value<'a>> {
         match self.spot(at, path).ok()?.aim {
             Aim::Value(_, at) => Some(self.value(at)),
@@ -236,8 +224,9 @@ impl<'a> View<'a> {
                 Kind::List if step.name == "-" => return Err((step.path, Why::Missing)),
                 Kind::List => {
                     let index = doc::steps::index(&step.name).ok_or((step.path, Why::Index))?;
-                    let item = self.item(open, index);
-                    from = item.map_err(|len| (step.path, Why::Behind(len)))?;
+                    let items = Walk::new(self, open);
+                    let item = items.clone().nth(index);
+                    from = item.ok_or_else(|| (step.path, Why::Behind(items.count())))?;
                     at = from;
                 }
                 Kind::Object => match self.member(open, &step.name) {

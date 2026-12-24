@@ -8,7 +8,8 @@ mod sealed;
 
 pub use fault::Fault;
 
-const ROOM: usize = 1 << 20;
+/// the text that it keeps for the next
+const TEXT: usize = 1 << 20;
 
 /// what makes the answers of a worker smaller, and reads a body that came in gzip
 pub struct Press {
@@ -24,6 +25,9 @@ pub(crate) enum Packed<'p> {
 }
 
 impl Press {
+    /// what it keeps of memory: a text, and its tables
+    pub const ROOM: usize = 2 * TEXT;
+
     /// `None` when memory is short, or when gzip knows no such level: -1 to 12
     pub fn new(level: i32) -> Option<Self> {
         Some(Self {
@@ -67,7 +71,7 @@ impl Press {
         use std::mem::take;
         let mut text = take(&mut self.text);
         text.clear();
-        text.shrink_to(ROOM);
+        text.shrink_to(TEXT);
         text.into()
     }
 

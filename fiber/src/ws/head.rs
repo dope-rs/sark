@@ -26,7 +26,7 @@ impl<'a> reply::Plan for Head<'a> {
     }
 
     #[inline(always)]
-    fn gap(&self, _: reply::Place) -> impl write::Phrase + use<'a> {
+    fn gap(&self, _: reply::Place, _: u64) -> impl write::Phrase + use<'a> {
         ""
     }
 

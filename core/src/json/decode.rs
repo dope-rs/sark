@@ -96,7 +96,7 @@ impl<'a> Decode<'a> for f64 {
 
 impl Decode<'_> for f32 {
     fn decode(from: &mut json::Reader<'_>) -> Result<Self, json::Error> {
-        let value = from.digits()?.parse().ok();
+        let value = from.place.digits()?.parse().ok();
         value
             .filter(|value: &f32| value.is_finite())
             .ok_or_else(|| from.fail(request::Invalid::Range))
@@ -202,7 +202,17 @@ macro_rules! nested {
                 loop {
                     match list.item() {
                         Ok(Some(value)) => match value.read() {
-                            Ok(item) => items.push(item),
+                            Ok(item) => {
+                                if items.len() == items.capacity() {
+                                    use crate::json::read::grown;
+                                    let (left, had) = (value.place.left, items.len());
+                                    let Some(left) = grown::<T>(left, had) else {
+                                        return Err(value.fail(request::Invalid::Room));
+                                    };
+                                    value.place.left = left;
+                                }
+                                items.push(item);
+                            }
                             Err(error) => return Err(error),
                         },
                         Ok(None) => return Ok(items),

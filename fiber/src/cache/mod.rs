@@ -2,7 +2,7 @@ use crate::load;
 use dope::timer;
 use dope_fiber::{ask::part, resource::store};
 use sark::reply;
-use std::{cell, hash, marker, rc};
+use std::{cell, hash, marker};
 
 pub(super) mod entry;
 mod maybe;
@@ -18,8 +18,7 @@ pub(crate) use same::Same;
 /// so much of the room in which texts are written stays with a cache
 const ROOM: usize = 4 << 10;
 
-type Text = rc::Rc<Vec<u8>>;
-type Loads<K> = load::Loads<K, Option<Text>>;
+type Loads<K> = load::Loads<K, Option<reply::Load>>;
 type Good<'l, L> = <L as part::Try>::Good<'l>;
 /// an entry, or an `Option` of one where the load may find none
 type Found<'l, L, M, T = entry::Entry> = <Good<'l, L> as Maybe<M>>::Of<T>;
@@ -40,7 +39,10 @@ pub struct Cache<K, V, S: store::Behind<K> = Own> {
     value: marker::PhantomData<fn() -> V>,
 }
 
-fn entry<F: Maybe<M>, M>(text: Option<Text>, is_fresh: bool) -> sark::Result<F::Of<entry::Entry>> {
+fn entry<F: Maybe<M>, M>(
+    text: Option<reply::Load>,
+    is_fresh: bool,
+) -> sark::Result<F::Of<entry::Entry>> {
     let media = <F::Value as reply::Body<F::Kind>>::MEDIA;
     F::of(text.map(|text| entry::Entry::new(text, media, is_fresh)))
 }
@@ -60,6 +62,7 @@ impl<K, V, S: store::Behind<K>> Cache<K, V, S> {
 }
 
 impl<K, V> Cache<K, V> {
+    /// `bytes`: at the most, in each worker, out of the eighth of its memory that is the program's own
     pub fn new(bytes: usize, life: std::time::Duration) -> Self {
         Self::with((), bytes, life)
     }
@@ -114,8 +117,9 @@ impl<K: Eq + hash::Hash, V, S: store::Behind<K>> Cache<K, V, S> {
 }
 
 impl<K: Clone + Eq + hash::Hash, V, S: store::Behind<K>> Cache<K, V, S> {
-    fn keep(&self, key: &Key<K>, text: &Text, from: timer::Tick, left: timer::Span) {
+    fn keep(&self, key: &Key<K>, text: &reply::Load, from: timer::Tick, left: timer::Span) {
         if S::is_heard(&self.side)
+            && let reply::Load::Shelf(text) = text
             && let Some(rest) = left.get().checked_sub(1)
         {
             let end = from.after(timer::Span::ms(rest));
@@ -124,8 +128,17 @@ impl<K: Clone + Eq + hash::Hash, V, S: store::Behind<K>> Cache<K, V, S> {
         }
     }
 
+    /// among the texts of this cache, or in a place of the row that asks if there is none
+    fn shelve(&self, text: Vec<u8>) -> sark::Result<reply::Load> {
+        let text = self.rows.borrow_mut().shelve(text);
+        use dope_fiber::Turn;
+        let owed = Turn::space(|_space, seen| text.clone().owe(seen));
+        owed.transpose()?;
+        Ok(text)
+    }
+
     /// what is lent is written while the loan lasts, and stays in a text of its own size
-    fn text<F: Maybe<M>, M>(&self, found: F) -> sark::Result<Option<Text>> {
+    fn text<F: Maybe<M>, M>(&self, found: F) -> sark::Result<Option<reply::Load>> {
         use sark::reply::{Body as _, Sheet};
         let Some(value) = found.value() else {
             return Ok(None);
@@ -133,11 +146,11 @@ impl<K: Clone + Eq + hash::Hash, V, S: store::Behind<K>> Cache<K, V, S> {
         let mut sheet = Sheet::from(self.room.take());
         value.write(&mut sheet, "")?;
         let mut room = Vec::from(sheet);
-        let text = rc::Rc::new(room.clone());
+        let text = self.shelve(room.clone());
         room.clear();
         room.shrink_to(ROOM);
         self.room.set(room);
-        Ok(Some(text))
+        text.map(Some)
     }
 
     /// an entry of the worker, of the store behind it, or else of `load`; an `Option` of one if that may find none
@@ -154,7 +167,8 @@ impl<K: Clone + Eq + hash::Hash, V, S: store::Behind<K>> Cache<K, V, S> {
             let now = Now.await;
             self.hear();
             if let Some(text) = self.rows.borrow().find(&key, now) {
-                return entry::<Good<'s, L>, M>(Some(text.clone()), false);
+                let text = reply::Load::Shelf(text.clone());
+                return entry::<Good<'s, L>, M>(Some(text), false);
             }
             match self.loads.join(key) {
                 Ok(lead) => break (lead, now),
@@ -168,11 +182,13 @@ impl<K: Clone + Eq + hash::Hash, V, S: store::Behind<K>> Cache<K, V, S> {
         };
         let mark = match S::read(&self.side, &lead.key.own).await {
             Read::Found(bytes, left) => {
-                let text = rc::Rc::new(bytes);
-                if lead.is_on() {
-                    self.keep(&lead.key, &text, now, left.min(self.life));
+                let text = self.shelve(bytes);
+                if let Ok(text) = &text
+                    && lead.is_on()
+                {
+                    self.keep(&lead.key, text, now, left.min(self.life));
                 }
-                return entry::<Good<'s, L>, M>(lead.tell(Ok(Some(text)))?, false);
+                return entry::<Good<'s, L>, M>(lead.tell(text.map(Some))?, false);
             }
             Read::Vacant(mark) => Some(mark),
             Read::Away => {
@@ -194,7 +210,7 @@ impl<K: Clone + Eq + hash::Hash, V, S: store::Behind<K>> Cache<K, V, S> {
         };
         let text = lead.tell(text)?;
         if let (Some(mark), Some(text)) = (mark, &text) {
-            S::fill(&self.side, mark, text, self.life).await;
+            S::fill(&self.side, mark, text.as_ref(), self.life).await;
         }
         entry::<Good<'s, L>, M>(text, true)
     }

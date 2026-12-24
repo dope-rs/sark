@@ -39,8 +39,8 @@ impl Due {
 }
 
 impl Drop for Due {
+    /// nobody has the name any more but this one and the set
     fn drop(&mut self) {
-        // nobody has the name any more but this one and the set
         if rc::Rc::strong_count(&self.name) == 2 && self.is_on() {
             self.dues.borrow_mut().remove(&self.name);
         }

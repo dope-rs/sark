@@ -27,7 +27,7 @@ impl<'a, 's> part::Try for Read<'a, 's> {
             use sark_ws::inbox::Near;
             match receiver.inbox.near(&turn.io.input) {
                 Near::Front(front) if let Some(bytes) = turn.io.lend(front.count(), loan) => {
-                    return task::Poll::Ready(receiver.read(front, bytes));
+                    return task::Poll::Ready(receiver.read(front, bytes, turn.seen));
                 }
                 Near::Dry if !turn.io.ended => {
                     turn.io.read();

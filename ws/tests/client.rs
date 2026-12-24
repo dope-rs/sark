@@ -849,8 +849,8 @@ fn parts() {
 #[test]
 fn joined() -> Result<(), sark_ws::Close> {
     use dope::queue::Space;
-    use dope_manifold::io::Input;
-    use dope_test::Clock;
+    use dope_manifold::io::{Input, Seen};
+    use dope_test::{Clock, Turn};
     use sark_ws::{
         inbox::{Inbox, Next},
         role::Server,
@@ -866,8 +866,9 @@ fn joined() -> Result<(), sark_ws::Close> {
     let mut out = [0; 2];
     let mut none = 0;
     let mut space = Space::new(&mut out, &mut none);
-    let now = Clock::tick(0);
-    let next = own.next(&mut input, &mut space, now);
+    let turn = Turn::poor();
+    let pass = turn.pass(Clock::tick(0));
+    let next = own.next(&mut input, &mut space, &Seen::from(&pass));
     assert!(matches!(next, Ok(Next::Whole)));
     assert_eq!(own.take(), Some(sark_ws::Message::Text(text.into())));
     Ok(())

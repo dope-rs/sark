@@ -1,5 +1,5 @@
 use crate::run::{self, every, quic};
-use dope::{queue, socket, wake};
+use dope::{limit, queue, socket, wake};
 use dope_fiber::resource;
 use dope_manifold::{conn, worker};
 use o3::proof::region;
@@ -34,6 +34,8 @@ pub(super) struct Work<'run, S: run::Server, const N: usize> {
     tls: Option<Tls<S::Log>>,
     rows: num::NonZeroU32,
     files: num::NonZeroU32,
+    /// its part of the memory
+    cut: limit::Purse,
 }
 
 impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
@@ -67,20 +69,32 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
         let more = <S::Pools as resource::Resource>::rows(S::configs(inputs), process.count())
             .map_err(run::Error::resource)?;
         Faults::of::<S::Pools, S::Log>(S::configs(inputs)).map_err(run::Error::resource)?;
-        let table = Table::claim(doors as u32 + N as u32 + 1 + more, peers - N as u32)
+        let has_tls = ports.iter().any(|door| !door.alpn().is_empty());
+        let cut = {
+            let workers = num::NonZeroU32::try_from(process.count());
+            let workers = workers.unwrap_or(num::NonZeroU32::MAX);
+            let wanted = num::NonZeroU32::MIN.saturating_add(peers - 1);
+            limit::Purse::claim(workers, wanted, run::Site::<S, N>::need(has_tls))
+        };
+        let seats = cut.seats.max(N as u32);
+        let table = Table::claim(doors as u32 + N as u32 + 1 + more, seats - N as u32)
             .map_err(|cause| run::Error::new("cannot get the file descriptors", cause))?;
         let rows = num::NonZeroU32::MIN.saturating_add(table.more + N as u32 - 1);
-        if table.more < table.all {
+        if rows.get() < peers {
             use dope_manifold::log::Log as _;
+            use std::fmt::from_fn;
+            let why = from_fn(|f| match table.more < table.all {
+                true => write!(f, "this process may have {} descriptors", table.places),
+                false => f.write_str("there is no memory for more"),
+            });
             S::Log::warn(format_args!(
-                "{rows} connections for each worker, not {peers}: this process may have {} descriptors",
-                table.places
+                "{rows} connections for each worker, not {peers}: {why}"
             ));
         }
         let count = process.count().get();
         let mut tls = Vec::new();
         let mut key = None;
-        if ports.iter().any(|door| !door.alpn().is_empty()) {
+        if has_tls {
             let pair = S::cert(inputs).ok_or_else(bare)?;
             for _ in 0..count {
                 let certs = dope_tls::Certs::open([pair.clone()]).map_err(run::Error::tls)?;
@@ -112,7 +126,7 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
                     let unix = socket::Unix::try_from(path.as_path())
                         .map_err(|cause| run::Error::door(&name, cause))?;
                     let file = unix
-                        .open(Backlog::MAX, &Set::EMPTY)
+                        .open(Backlog::of(cut.line), &Set::EMPTY)
                         .map_err(|cause| run::Error::door(&name, cause))?;
                     paths.push(unix);
                     for files in &mut crews {
@@ -146,8 +160,9 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
                 }
             }
         }
+        let line = cut.line.get() / (tcp.len() as u32).max(1);
         let door = socket::Door {
-            depth: Backlog::MAX,
+            depth: Backlog::of(num::NonZeroU32::MIN.saturating_add(line.saturating_sub(1))),
             options: &Set::serve(<S::Policy as run::Policy>::ALIVE),
         };
         let open = door
@@ -173,6 +188,7 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
             tls: tls.next(),
             rows,
             files: table.places,
+            cut,
         });
         process
             .run(jobs, ready)
@@ -200,6 +216,7 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> dope_runtime::Job for Work<'_
             dope_fiber::Lease::take()
                 .ok_or_else(|| run::Error::worker("a program runs on this thread already"))?,
             <S::Pools as resource::Resource>::Store::default(),
+            None,
             None,
         );
         let plan = Plan {
@@ -229,6 +246,7 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
         wake::Bell,
         dope_fiber::Lease,
         <S::Pools as resource::Resource>::Store,
+        Option<conn::Purse>,
         Option<S>,
     );
     type Bed<'d>
@@ -250,7 +268,7 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
         self,
         ring: &mut queue::Ring<'d>,
         region: region::Sprout<'d, ()>,
-        ((rooms, mail), bell, lease, store, app): &'d mut Self::Store,
+        ((rooms, mail), bell, lease, store, purse, app): &'d mut Self::Store,
         (((bed, tray), line), (parts, place)): &'d mut Self::Bed<'d>,
     ) -> Self::Out
     where
@@ -264,10 +282,14 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
             worker::Worker,
         };
         use dope_tls::Server;
-        use sark::{Clock, press::Press};
+        use sark::{Clock, Spare, press::Press};
         use std::os::fd::AsFd as _;
         let Work {
-            inputs, doors, tls, ..
+            inputs,
+            doors,
+            tls,
+            cut,
+            ..
         } = self.work;
         let (mut base, mut quic) = (None, None);
         if let Some(tls) = tls {
@@ -302,7 +324,8 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
         let gate = Gate::open(lease);
         let seed = Seed::new()
             .map_err(|cause| run::Error::new("the kernel gives no random bytes", cause))?;
-        let site = Site::new::<S::Pools>(self.seat.share, &gate, &seed, region);
+        let purse = &*purse.insert(conn::Purse::new(cut, &seed));
+        let site = Site::new::<S::Pools>((self.seat.share, Some(purse)), &gate, &seed, region);
         let own = <S::Pools as resource::Resource>::open(S::configs(inputs), site, store, parts)
             .map_err(run::Error::resource)?;
         let disk = resource::Resource::disk(&own.handle);
@@ -310,8 +333,6 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
             run::Error::new("the server's state was refused", format_args!("{cause:#}"))
         })?;
         let app = app.insert(state);
-        let (_, count) = self.seat.share.into();
-        let workers = num::NonZeroU32::try_from(count).unwrap_or(num::NonZeroU32::MAX);
         let level = const {
             let level = <S::Policy as run::Policy>::LEVEL;
             assert!(
@@ -320,23 +341,26 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
             );
             level
         };
+        let _coder = purse.buy(Press::ROOM as u64);
         let mut host = sark::Host::new(
             crate::Host::new(
                 app,
                 (crate::host::Base::<S>::new(gate, own.part), disk),
                 ports,
-                S::PEERS,
+                (cut.seats, purse),
                 &seed,
             ),
             Press::new(level).ok_or_else(|| run::Error::worker("no memory to pack its answers"))?,
             Clock::new(ring.now()),
+            purse.buy(Spare::ROOM as u64) as usize,
         );
         let rows = rooms
-            .mount(bed, ring, Listen::new(places, (), workers), &mut host)
+            .mount(bed, ring, Listen::new(places, (), purse), &mut host)
             .map_err(run::Error::rows)?;
         let posts = match quic {
             Some((tls, quic)) => {
-                Some(quic.mount::<S, N>(tls, (mail, tray), ring, slots.at(tcp), &mut host)?)
+                let slot = (slots.at(tcp), purse);
+                Some(quic.mount::<S, N>(tls, (mail, tray), ring, slot, &mut host)?)
             }
             None => None,
         };

@@ -368,8 +368,9 @@ fn turn(dice: &mut dope_test::Dice, mut array: json::Array<'_>, items: &mut Vec<
             }
             3 => {
                 let other = dice.roll(9);
-                array.swap(count, other);
-                if count.max(other) < items.len() {
+                let is_there = count.max(other) < items.len();
+                assert_eq!(array.swap(count, other).is_ok(), is_there);
+                if is_there {
                     items.swap(count, other);
                 }
             }
@@ -484,6 +485,20 @@ fn errors() {
         assert_eq!(cause(doc.remove(path)), remove.unwrap_or(set), "{path}");
         assert_eq!(common::Text::write(&doc), text, "{path}");
     }
+}
+
+/// a place that is not there is said by its own path
+#[test]
+fn places() {
+    let mut doc = read("[1,2,3]");
+    let mut array = doc.array("").expect("list");
+    assert_eq!(
+        cause(array.swap(3, 0)),
+        r#""/3" is behind the end of a list of 3"#
+    );
+    array.swap(2, 0).expect("both are there");
+    drop(array);
+    assert_eq!(common::Text::write(&doc), "[3,2,1]");
 }
 
 /// a value that is refused or is no JSON
@@ -641,10 +656,10 @@ fn wild() {
                     if let Some(mut array) = doc.array(&path) {
                         let far = dice.pick(&[0, 1, 2, usize::MAX - 1, usize::MAX]);
                         array.rotate_left(far);
-                        array.swap(far, 0);
+                        array.swap(far, 0).unwrap_or_default();
                         array.reverse();
                         array.rotate_right(far);
-                        array.swap(1, far);
+                        array.swap(1, far).unwrap_or_default();
                         array.truncate(far);
                     }
                 }

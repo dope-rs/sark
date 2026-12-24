@@ -1,17 +1,12 @@
 pub mod common;
 
+use common::desk;
 use dope_test::alloc;
 use sark::files;
 use std::{fs, path, rc};
 
 #[global_allocator]
 static MEMORY: alloc::Tracker = alloc::Tracker;
-
-fn asset(text: &str) -> rc::Rc<files::Asset> {
-    use sark::files::Form;
-    let form = Form::from(text.as_bytes().to_vec());
-    files::Asset::new("a.txt", 0, form, [None, None]).into()
-}
 
 struct Site {
     dir: dope_test::Dir,
@@ -34,7 +29,7 @@ impl Site {
 
     fn open(dir: dope_test::Dir, root: &str) -> Self {
         let root = dir.join(root);
-        let shelf = files::Shelf::open(&root).expect("shelf");
+        let shelf = files::Shelf::open(&root, files::Shelf::ROOM).expect("shelf");
         Self {
             dir,
             root,
@@ -56,11 +51,19 @@ impl Site {
         assert!(self.shelf.is_dir(name.as_bytes()), "{name}");
     }
 
+    /// of a text that has its room there
+    fn asset(&mut self, text: &str) -> rc::Rc<files::Asset> {
+        let mut form = self.shelf.room(text.len()).expect("room");
+        form.fill(text.as_bytes());
+        files::Asset::new("a.txt", 0, form.into(), [None, None]).into()
+    }
+
     fn load(&mut self, name: &str) {
         use std::fs::read_to_string;
         let due = self.shelf.due(name.as_bytes()).expect("told of");
         let text = read_to_string(self.path(name)).expect("read");
-        self.shelf.keep(&due, &asset(&text));
+        let asset = self.asset(&text);
+        self.shelf.keep(&due, &asset);
     }
 
     fn write(&mut self, name: &str, text: &str) {
@@ -70,13 +73,12 @@ impl Site {
     }
 
     fn find(&mut self, name: &str) -> Option<String> {
-        use crate::common::desk::Desk;
         use dope_test::Clock;
         use sark::head::Head;
         self.now += 1;
         let now = Clock::up(1000 * self.now);
         let found = self.shelf.find(name.as_bytes(), now)?;
-        let sent = Desk::asset(&found, &Head::NONE);
+        let sent = desk::Desk::asset(&found, &Head::NONE);
         let mut parts = sent.as_ref().splitn(6, |byte| *byte == b'|');
         assert_eq!(parts.next(), Some(b"200".as_slice()));
         let body = parts.nth(4).expect("body");
@@ -118,7 +120,8 @@ fn late() {
     assert!(due == again, "one load for all who ask");
     fs::write(site.path("a"), "new").expect("new");
     assert_eq!(site.find("a"), None);
-    site.shelf.keep(&due, &asset("old"));
+    let old = site.asset("old");
+    site.shelf.keep(&due, &old);
     assert_eq!(site.find("a"), None);
     site.load("a");
     assert_eq!(site.find("a").as_deref(), Some("new"));
@@ -138,7 +141,8 @@ fn fled() {
     let usage = span.finish();
     let held = usage.bytes - usage.released;
     assert!(held < 4096, "{held} {usage:?}");
-    site.shelf.keep(&one, &asset("one"));
+    let asset = site.asset("one");
+    site.shelf.keep(&one, &asset);
     assert_eq!(site.find("a").as_deref(), Some("one"));
 }
 
@@ -157,7 +161,8 @@ fn moved() {
         site.shelf.due(b"css/dark/a").is_none(),
         "nobody tells of it"
     );
-    site.shelf.keep(&due, &asset("old"));
+    let old = site.asset("old");
+    site.shelf.keep(&due, &old);
     assert_eq!(site.find("css/dark/b"), None);
     assert_eq!(site.find("css.txt").as_deref(), Some("beside"));
     site.enter("css");
@@ -197,7 +202,8 @@ fn release() {
     let due = site.shelf.due(b"b").expect("told of");
     symlink("two", site.dir.join("live")).expect("laid anew");
     assert_eq!(site.find("a"), None);
-    site.shelf.keep(&due, &asset("of the last release"));
+    let old = site.asset("of the last release");
+    site.shelf.keep(&due, &old);
     assert_eq!(site.find("b"), None);
     site.enter("");
     site.load("a");
@@ -208,6 +214,8 @@ fn release() {
 fn bounded() {
     let mut site = Site::new("bounded");
     let text = "x".repeat(1 << 20);
+    // what a turn is told has memory of its own
+    desk::Desk::seen();
     let span = alloc::Span::begin();
     for at in 0..100 {
         site.write(&format!("f{at}"), &text);
@@ -230,7 +238,8 @@ fn crowded() {
     }
     for at in 0..30_000 {
         let due = site.shelf.due(format!("css/dark/{at}").as_bytes());
-        site.shelf.keep(&due.expect("told of"), &asset("once"));
+        let once = site.asset("once");
+        site.shelf.keep(&due.expect("told of"), &once);
         if at % 1000 == 0 {
             for name in &often {
                 assert!(site.find(name).is_some(), "{name} at {at}");
@@ -247,7 +256,8 @@ fn small() {
     for at in 0..40_000 {
         let name = format!("css/{at}");
         let due = site.shelf.due(name.as_bytes()).expect("told of");
-        site.shelf.keep(&due, &asset("x"));
+        let small = site.asset("x");
+        site.shelf.keep(&due, &small);
         if at % 8 == 0 {
             site.find("none");
         }

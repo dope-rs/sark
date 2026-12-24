@@ -6,6 +6,8 @@ use std::{borrow, collections};
 
 /// what a member has beside its name and its value
 const SIGNS: usize = "\"\":".len();
+/// so many places the first member of a `BTreeMap` takes at once
+const NODE: usize = 11;
 
 /// an object whose names are data, in the order in which it is written
 ///
@@ -32,7 +34,13 @@ macro_rules! nested {
                     if !seen.insert(name.clone()) {
                         return Err(value.fail(request::Invalid::Twice));
                     }
-                    pairs.push((K::from(name), value.read()?));
+                    let pair = (K::from(name), value.read()?);
+                    if pairs.len() == pairs.capacity() {
+                        use crate::json::read::grown;
+                        let left = grown::<(K, V)>(value.place.left, pairs.len());
+                        value.place.left = left.ok_or(value.fail(request::Invalid::Room))?;
+                    }
+                    pairs.push(pair);
                 }
                 Ok(Self(pairs))
             }
@@ -46,11 +54,16 @@ macro_rules! nested {
             fn decode(from: &mut json::Reader<'a>) -> Result<Self, json::Error> {
                 let mut pairs = Self::new();
                 let mut object = from.object()?;
+                let mut first = NODE * size_of::<(K, V)>() + 64;
                 while let Some((name, value)) = object.named()? {
                     use collections::btree_map::Entry;
                     let Entry::Vacant(place) = pairs.entry(K::from(name)) else {
                         return Err(value.fail(request::Invalid::Twice));
                     };
+                    use crate::json::read::weight;
+                    use std::mem::take;
+                    let more = weight::<(K, V)>() + 2 * size_of::<(K, V)>();
+                    value.place.pay(take(&mut first) + more)?;
                     place.insert(value.read()?);
                 }
                 Ok(pairs)

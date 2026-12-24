@@ -148,9 +148,9 @@ fn waits() -> io::Result<()> {
     )?;
     let head = Head::read(&mut peer)?;
     assert_eq!(head.field("transfer-encoding"), Some("chunked"));
-    let mut text = [0; 16];
+    let mut text = [0; 13];
     peer.read_exact(&mut text)?;
-    assert_eq!(&text, b"0003\r\n7 5\r\n0\r\n\r\n");
+    assert_eq!(&text, b"3\r\n7 5\r\n0\r\n\r\n");
     Ok(())
 }
 

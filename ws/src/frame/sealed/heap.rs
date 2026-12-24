@@ -1,40 +1,49 @@
 use crate::frame;
+use dope_manifold::{conn, io};
 
+/// the body of a message, as far as it has come
 #[derive(Default)]
 pub(crate) struct Heap {
-    data: Vec<u8>,
+    data: conn::Kept,
     high: u64,
 }
 
 impl Heap {
-    pub(crate) const fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.data.len()
     }
 
-    pub(crate) fn push(&mut self, bytes: &[u8], mask: &mut frame::Mask, most: usize) {
-        const PAGE: usize = 64 << 10;
-        let from = self.data.len();
-        let need = from + bytes.len();
-        if need > self.data.capacity() {
-            let double = 2 * self.data.capacity();
-            let room = need.max(double.max(PAGE).min(most));
-            self.data.reserve_exact(room - from);
-        }
-        self.data.resize(need, 0);
-        self.high |= mask.copy(bytes, &mut self.data[from..]);
+    /// it will be `most` bytes long, or less
+    pub(crate) fn until(&mut self, most: usize) {
+        use std::mem::take;
+        self.data = take(&mut self.data).until(most);
     }
 
-    pub(crate) fn bytes(self) -> Vec<u8> {
-        self.data
+    pub(crate) fn push<'w>(
+        &mut self,
+        (seen, input): (&io::Seen<'_, '_>, &io::Input<'w>),
+        bytes: &'w mut [u8],
+        mask: &mut frame::Mask,
+    ) {
+        self.high |= mask.strip(bytes);
+        self.data.push(seen, input, bytes);
     }
 
-    pub(crate) fn text(self) -> Result<String, crate::Close> {
+    /// they are its reader's own from here on; what is owed for them
+    pub(crate) fn bytes(self) -> (Vec<u8>, Option<conn::Loan>) {
+        self.data.into()
+    }
+
+    pub(crate) fn text(self) -> Result<(String, Option<conn::Loan>), crate::Close> {
         use crate::frame::sealed::HIGH;
-        if self.high & HIGH == 0 {
+        let high = self.high;
+        let (data, loan) = self.bytes();
+        let text = if high & HIGH == 0 {
             // SAFETY: high ors every byte of the data
-            Ok(unsafe { String::from_utf8_unchecked(self.data) })
+            unsafe { String::from_utf8_unchecked(data) }
         } else {
-            Ok(String::from_utf8(self.data)?)
-        }
+            String::from_utf8(data)?
+        };
+        Ok((text, loan))
     }
 }

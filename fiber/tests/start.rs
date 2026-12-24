@@ -494,7 +494,7 @@ fn says() -> io::Result<()> {
         "  INFO [0] visit 1",
         "  INFO [0] visit 2",
         "  INFO [0] visit 3",
-        "  WARN [0] all 3 connections are taken, a new one waits until one is free",
+        "  WARN [0] all 3 connections are taken, one ends for each that comes",
         "  INFO [0] visit 4",
     ];
     assert_eq!(lines, want, "{text}");
@@ -502,25 +502,23 @@ fn says() -> io::Result<()> {
     Ok(())
 }
 
-/// three connections are all it takes, the fourth waits until one is free
+/// three connections are all it takes: the fourth comes in, and one that is at rest goes for it
 fn counter(addr: &str) -> io::Result<()> {
     let mut held = Vec::new();
     for byte in b'1'..=b'4' {
         use std::io::Write as _;
         let mut peer = net::TcpStream::connect(addr)?;
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")?;
-        if byte == b'4' {
-            use std::io::ErrorKind;
-            peer.set_read_timeout(Some(time::Duration::from_millis(100)))?;
-            let waits = peer.peek(&mut [0]).map_err(|cause| cause.kind());
-            let is_still = matches!(waits, Err(ErrorKind::WouldBlock | ErrorKind::TimedOut));
-            assert!(is_still, "{waits:?}");
-            drop(held.pop().expect("one row"));
-        }
         peer.set_read_timeout(Some(WAIT))?;
         http::Answer::read(&mut peer, false)?.check(200, &[byte]);
         held.push(peer);
     }
+    let ends = held.iter().filter_map(|peer| {
+        peer.set_read_timeout(Some(time::Duration::from_millis(100)))
+            .ok()?;
+        peer.peek(&mut [0]).ok()
+    });
+    assert_eq!(ends.collect::<Vec<_>>(), [0], "one of them has ended");
     Ok(())
 }
 

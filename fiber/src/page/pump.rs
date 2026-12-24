@@ -14,7 +14,7 @@ enum State {
     Goes(disk::Copying, u64),
 }
 
-/// opens what an answer waits for
+/// opens what an answer waits for, once more if a folder on its way is renamed at that moment
 struct Opens;
 
 impl place::Make for Opens {
@@ -40,7 +40,6 @@ impl place::Make for Opens {
             let file = disk.open(&far.root, far.path.clone(), far.how);
             match file.wait(fiber).await {
                 Ok(file) => return later.open(file),
-                // a link that goes up while something is renamed somewhere
                 Err(Fault::File(Open::Failed(Error::EAGAIN))) => {}
                 Err(fault) => return Err(missing(fault)),
             }

@@ -4,7 +4,7 @@ use sark::files;
 use sark_fiber::run;
 use std::{
     io::{self, Write as _},
-    net, num, path, thread,
+    net, num, path, thread, time,
 };
 
 const APP: &str = "http://localhost:8081";
@@ -80,7 +80,7 @@ impl Told {
     ],
     workers = inputs.workers,
 )]
-#[http(rate = PerMin(20))]
+#[http(worker_rate = run::Rate::new(20, time::Duration::from_mins(1)))]
 struct Slow;
 
 #[sark::routes]
@@ -216,7 +216,7 @@ fn streams(child: &dope_test::Server) -> io::Result<()> {
             return Ok(());
         }
         assert!(said.is_empty() && start.elapsed().as_secs() < 5, "{said:?}");
-        thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(time::Duration::from_millis(10));
     }
 }
 
@@ -300,18 +300,21 @@ fn paced(child: &dope_test::Server, other: net::SocketAddr) -> io::Result<()> {
     }
     let mut six = net::TcpStream::connect(other)?;
     http::Answer::ask(&mut six, "GET /", "")?.check(200, b"hello");
-    thread::sleep(std::time::Duration::from_millis(3050));
+    thread::sleep(time::Duration::from_millis(3050));
     let mut peer = child.dial()?;
     http::Answer::ask(&mut peer, "GET /", "")?.check(200, b"hello");
     http::Answer::ask(&mut peer, "GET /", "")?.check(429, b"");
     Ok(())
 }
 
+/// two workers that count for themselves; both listen once the first peer has its answers
 fn apart(child: &dope_test::Server) -> io::Result<()> {
     let mut count = 0;
-    for mut peer in dials(child, 24)? {
-        while http::Answer::ask(&mut peer, "GET /", "")?.status == 200 {
-            count += 1;
+    for crowd in [1, 24] {
+        for mut peer in dials(child, crowd)? {
+            while http::Answer::ask(&mut peer, "GET /", "")?.status == 200 {
+                count += 1;
+            }
         }
     }
     assert!((40..=44).contains(&count), "{count}");

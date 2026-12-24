@@ -1,5 +1,6 @@
 use crate::flow;
 use dope_fiber::ask;
+use dope_manifold::conn;
 use sark::{head, request};
 use std::task;
 
@@ -26,16 +27,13 @@ impl Upload {
     pub async fn whole(
         most: usize,
         fiber: &mut dope_fiber::Frame,
-    ) -> Result<Vec<u8>, sark::Refusal> {
-        let mut bytes = Vec::new();
-        let mut upload = Self(());
-        while let Some(chunk) = upload.chunk().await.map_err(|_error| sark::Refusal::Bad)? {
-            if chunk.len() > most - bytes.len() {
-                return Err(sark::Refusal::Large);
-            }
-            bytes.extend_from_slice(chunk);
+    ) -> Result<conn::Kept, sark::Refusal> {
+        use crate::flow::whole::Whole;
+        match Whole::new(&mut Self(()), most).await {
+            Ok(Some(body)) => Ok(body),
+            Ok(None) => Err(sark::Refusal::Large),
+            Err(_error) => Err(sark::Refusal::Bad),
         }
-        Ok(bytes)
     }
 
     pub fn chunk(&mut self) -> ask::Asked<flow::Chunk<'_, Self>> {

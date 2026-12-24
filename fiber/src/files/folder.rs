@@ -45,7 +45,8 @@ impl resource::Resource for Folder {
         store: &'d mut Self::Store,
         bed: &'d mut Self::Bed<'d>,
     ) -> io::Result<resource::Opened<'d, Self, I>> {
-        let mut shelf = files::Shelf::open(root).map_err(|cause| {
+        let room = site.buy(files::Shelf::ROOM as u64) as usize;
+        let mut shelf = files::Shelf::open(root, room).map_err(|cause| {
             let text = format!("Cannot open {} ({cause}).", root.display());
             io::Error::new(cause.kind(), text)
         })?;
@@ -283,7 +284,12 @@ impl Folder {
         };
         use sark::files::Facts;
         while let Some(facts) = Facts::of(&file)? {
-            if !facts.is_near() {
+            let size = facts.size as usize;
+            let room = match facts.is_near() {
+                true => self.shelf.borrow_mut().room(size),
+                false => None,
+            };
+            let Some(mut text) = room else {
                 let Some(name) = path.ended(end) else {
                     return Ok(None);
                 };
@@ -292,18 +298,18 @@ impl Folder {
                 let body = Body::Far(Far::new(root.clone(), name, how, facts.size));
                 let tag = facts.tag();
                 return Ok(Some((files::Form { tag, body }, facts.changed)));
-            }
-            let size = facts.size as usize;
-            let mut text = Vec::with_capacity(size);
-            while text.len() != size {
-                let most = (size - text.len()) as u32;
-                let bytes = self.disk.read(&file, text.len() as u64, most).await?;
+            };
+            let mut at = 0;
+            while at != size {
+                let most = (size - at) as u32;
+                let bytes = self.disk.read(&file, at as u64, most).await?;
                 if bytes.is_empty() {
                     break;
                 }
-                text.extend_from_slice(bytes);
+                text.fill(bytes);
+                at += bytes.len();
             }
-            if text.len() == size {
+            if at == size {
                 return Ok(Some((text.into(), facts.changed)));
             }
         }

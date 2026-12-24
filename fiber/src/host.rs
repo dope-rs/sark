@@ -1,10 +1,10 @@
 use crate::{around, disk, run};
-use dope::{random, timer, wake};
+use dope::random;
 use dope_fiber::{ask, resource};
-use dope_manifold::{desk, keep, worker};
+use dope_manifold::{conn, desk, io, keep, worker};
 use dope_quic::stream;
 
-type Stream<'d, A> = keep::Slot<<A as sark::App<'d>>::Work, sark_h2::Talk<A>>;
+pub(crate) type Stream<'d, A> = keep::Slot<<A as sark::App<'d>>::Work, sark_h2::Talk<A>>;
 type Streams<'d, A> = (
     keep::Streams<'d, sark_h2::Talk<A>, sark_h2::Talk<A>, { sark_h2::STREAMS }>,
     keep::Still<sark_h2::Waits<<A as sark::App<'d>>::Held>>,
@@ -17,8 +17,8 @@ type Quic<'d, A> = keep::Slot<
     stream::Flow,
 >;
 
-/// when a turn is, who wakes its page, and what of a wire is lent to it
-pub(crate) type Wire<'t, 'd> = ((timer::Tick, wake::Wake<'d>), dope_fiber::Lent<'t>);
+/// what a turn is told, and what of a wire is lent to it
+pub(crate) type Wire<'t, 'd> = (&'t io::Seen<'t, 'd>, dope_fiber::Lent<'t>);
 
 pub(crate) type Base<'d, A> =
     resource::Host<'d, <A as run::Server>::Pools, <A as run::Server>::Log>;
@@ -45,20 +45,19 @@ impl<'d, A: run::Server> Host<'d, A> {
         app: &'d A,
         (base, disk): (Base<'d, A>, Option<disk::Disk>),
         doors: Vec<run::Port<'d>>,
-        peers: u32,
+        (peers, purse): (u32, &conn::Purse),
         seed: &random::Seed,
     ) -> Self {
         use dope_fiber::ask::Asks as _;
-        use sark_h3::STREAMS;
         Self {
             app,
             table: A::Asks::table(&base),
             base,
             disk,
             stocks: Stocks {
-                stream: keep::Stock::new(peers),
-                streams: keep::Stock::new(0),
-                quic: keep::Stock::new(peers.max(STREAMS as u32)),
+                stream: spare(purse),
+                streams: keep::Stock::new(peers as usize),
+                quic: spare(purse),
             },
             doors,
             pace: around::Pace::new::<A>(seed),
@@ -79,10 +78,10 @@ impl<'d, A: run::Server> Host<'d, A> {
     pub(crate) fn turn<'t>(
         &'t mut self,
         (asks, used): (&'t mut A::Asks<'d>, &'t mut keep::Use),
-        (time, lent): Wire<'t, 'd>,
+        (seen, lent): Wire<'t, 'd>,
     ) -> dope_fiber::Turn<'t> {
         use dope_fiber::Gated as _;
-        dope_fiber::Turn::new(time, lent, self.base.gate(), (&self.table, asks), used)
+        dope_fiber::Turn::new(seen, lent, self.base.gate(), (&self.table, asks), used)
     }
 
     #[inline(always)]
@@ -90,6 +89,13 @@ impl<'d, A: run::Server> Host<'d, A> {
         use dope_fiber::ask::Asks as _;
         asks.back(&mut self.base);
     }
+}
+
+/// places of streams for reuse, bought before the doors open
+fn spare<W, X>(purse: &conn::Purse) -> keep::Stock<keep::Slot<W, X>> {
+    const MOST: usize = 1024;
+    let size = keep::Slot::<W, X>::SIZE as u64;
+    keep::Stock::new((purse.buy(MOST as u64 * size) / size) as usize)
 }
 
 impl<A: run::Server> worker::Host for Host<'_, A> {

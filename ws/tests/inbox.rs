@@ -10,6 +10,7 @@ struct Peer<R: role::Role> {
     start: u32,
     out: Vec<u8>,
     now: timer::Tick,
+    turn: dope_test::Turn,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -30,6 +31,8 @@ impl<R: common::Side> Peer<R> {
             start: 0,
             out: Vec::new(),
             now: dope_test::Clock::tick(0),
+            // what a peer has sent is kept, also where nothing is left to lend
+            turn: dope_test::Turn::poor(),
         }
     }
 
@@ -43,7 +46,11 @@ impl<R: common::Side> Peer<R> {
         let mut end = 0;
         let mut space = queue::Space::new(out, &mut end);
         let mut input = io::Input::new(&mut window[from..], self.start);
-        let heard = match self.inbox.next(&mut input, &mut space, self.now) {
+        let pass = self.turn.pass(self.now);
+        let heard = match self
+            .inbox
+            .next(&mut input, &mut space, &io::Seen::from(&pass))
+        {
             Ok(inbox::Next::More(_)) => Heard::More,
             Ok(inbox::Next::Whole) => self.inbox.take().map_or(Heard::More, Heard::Message),
             Ok(inbox::Next::Front(front)) => {
@@ -175,17 +182,47 @@ fn kept() {
     let mut input = io::Input::new(&mut wire, 0);
     let mut end = 0;
     let mut space = queue::Space::new(&mut [], &mut end);
+    let turn = dope_test::Turn::new();
+    let pass = turn.pass(peer.now);
+    let seen = io::Seen::from(&pass);
     for _ in 0..3 {
-        let next = peer.inbox.next(&mut input, &mut space, peer.now);
+        let next = peer.inbox.next(&mut input, &mut space, &seen);
         assert!(matches!(next, Ok(inbox::Next::Whole)));
     }
     let message = peer.inbox.take().expect("message");
     assert_eq!(message.text(), Some("ab"));
     assert_eq!(peer.inbox.take(), None);
     for _ in 0..3 {
-        let next = peer.inbox.next(&mut input, &mut space, peer.now);
+        let next = peer.inbox.next(&mut input, &mut space, &seen);
         assert!(matches!(next, Ok(inbox::Next::Front(_))));
     }
+}
+
+/// a message that has come in parts is owed as long as its reader may wait with it
+#[test]
+fn owed() {
+    use sark_ws::inbox::Near;
+    const SIZE: usize = 700_000;
+    let turn = dope_test::Turn::lends(1 << 20);
+    let mut peer = Peer::<role::Client>::new(1 << 20, 1 << 14);
+    let pass = turn.pass(peer.now);
+    let seen = io::Seen::from(&pass);
+    let has_room = || seen.lend(500_000).is_some();
+    assert!(has_room());
+    let mut end = 0;
+    let mut space = queue::Space::new(&mut [], &mut end);
+    let mut wire = [&[2, 127][..], &(SIZE as u64).to_be_bytes(), &[7; SIZE]].concat();
+    wire.extend(*b"\x80\x00\x82\x01a");
+    let mut input = io::Input::new(&mut wire, 0);
+    let next = peer.inbox.next(&mut input, &mut space, &seen);
+    assert!(matches!(next, Ok(inbox::Next::Whole)));
+    let message = peer.inbox.take().expect("message");
+    assert_eq!(message.bytes().len(), SIZE);
+    assert!(!has_room(), "its reader waits with it");
+    assert!(matches!(peer.inbox.near(&input), Near::More));
+    let next = peer.inbox.next(&mut input, &mut space, &seen);
+    assert!(matches!(next, Ok(inbox::Next::Front(_))));
+    assert!(has_room(), "he has asked for the next one");
 }
 
 #[test]

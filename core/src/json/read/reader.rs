@@ -17,10 +17,21 @@ pub struct Reader<'a> {
 impl<'a> Reader<'a> {
     #[inline]
     pub fn parse<T: crate::Decode<'a, M>, M>(text: &'a [u8]) -> Result<T, json::Error> {
+        let mut left = usize::MAX;
+        Self::within(text, &mut left)
+    }
+
+    /// `left`: how much memory its lists and maps may take; what they have taken is gone from it
+    pub(crate) fn within<T: crate::Decode<'a, M>, M>(
+        text: &'a [u8],
+        left: &mut usize,
+    ) -> Result<T, json::Error> {
         let mut from = Self {
             place: json::read::place::Place::new(text),
         };
+        from.place.left = *left;
         let mut value = T::decode(&mut from);
+        *left = from.place.left;
         if value.is_err() || from.place.at != text.len() {
             settle(text, from.place.at, &mut value);
         }
@@ -36,12 +47,6 @@ impl<'a> Reader<'a> {
         let value = T::decode(&mut from);
         *self = from;
         value
-    }
-
-    /// a value that may be missing but is never `null`
-    #[inline(always)]
-    pub fn some<T: crate::Decode<'a, M>, M>(&mut self) -> Result<Option<T>, json::Error> {
-        self.read().map(Some)
     }
 
     #[inline]
@@ -125,15 +130,6 @@ impl<'a> Reader<'a> {
         let (value, at) = wide(self.place.text(), self.place.at)?;
         self.place.at = at;
         Ok(value)
-    }
-
-    pub(in crate::json) fn digits(&mut self) -> Result<&'a str, json::Error> {
-        use std::str::from_utf8;
-        self.place.blanks();
-        let start = self.place.at;
-        let (_, end) = numeral::Numeral::find(self.place.text(), start)?;
-        self.place.at = end;
-        from_utf8(&self.place.text()[start..end]).map_err(|_utf8| self.fail(request::Invalid::Utf8))
     }
 
     #[inline(always)]

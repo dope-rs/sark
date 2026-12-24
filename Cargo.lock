@@ -190,6 +190,7 @@ name = "dope-quic"
 version = "0.82.0"
 dependencies = [
  "dope",
+ "dope-fiber",
  "dope-manifold",
  "dope-sys",
  "dope-tls",
@@ -680,6 +681,8 @@ dependencies = [
  "sark",
  "sark-fiber",
  "sark-h1",
+ "sark-h2",
+ "sark-ws",
 ]
 
 [[package]]
@@ -723,6 +726,7 @@ dependencies = [
  "clap",
  "dope",
  "dope-fiber",
+ "dope-manifold",
  "dope-test",
  "o3",
  "prost",

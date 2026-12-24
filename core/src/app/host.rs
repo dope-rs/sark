@@ -10,13 +10,14 @@ pub struct Host<H> {
 }
 
 impl<H> Host<H> {
-    pub fn new(app: H, press: press::Press, clock: crate::Clock) -> Self {
+    /// `room`: how much memory the places of bodies may keep for the next, bought before the doors open
+    pub fn new(app: H, press: press::Press, clock: crate::Clock, room: usize) -> Self {
         Self {
             app,
             ink: reply::Ink { press, clock },
             slate: None,
-            spare: crate::Spare::default(),
-            links: crate::Spare::default(),
+            spare: crate::Spare::new(room),
+            links: crate::Spare::new(0),
         }
     }
 }

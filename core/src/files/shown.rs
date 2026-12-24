@@ -81,9 +81,9 @@ impl Shown {
         }
     }
 
-    /// what it holds of memory: its text, if that lies here, and its heads
+    /// what its heads hold of memory
     pub(super) fn weight(&self) -> usize {
-        self.form.weight() + self.whole.weight() + self.known.weight()
+        self.whole.weight() + self.known.weight()
     }
 
     /// all of the file
@@ -94,7 +94,7 @@ impl Shown {
     ) -> reply::Sent {
         use crate::{files::Body, reply::Load};
         match &self.form.body {
-            Body::Here(text) => out.with(&self.whole).page().file(Load::Own(text.clone())),
+            Body::Here(text) => out.with(&self.whole).page().file(Load::Shelf(text.clone())),
             Body::Far(far) => self.far((far, asset), out),
         }
     }

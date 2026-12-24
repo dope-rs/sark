@@ -3,7 +3,7 @@ use crate::{
     page::{self, outs},
     run,
 };
-use dope::{timer, wake};
+use dope::timer;
 use dope_manifold::{io, keep};
 use sark::reply;
 use std::{ops, pin, task};
@@ -20,12 +20,12 @@ pub trait Job: page::Polls + Default {
         self: pin::Pin<&mut Self>,
         used: &mut keep::Use,
         sent: reply::Sent,
-        (disk, wake): (Option<disk::Disk>, wake::Wake<'_>),
+        (disk, seen): (Option<disk::Disk>, &io::Seen<'_, '_>),
     ) -> task::Poll<reply::Sent> {
         if sent.is_far()
             && let Some(disk) = disk
         {
-            return self.stay(used, sent, (disk, wake));
+            return self.stay(used, sent, (disk, seen));
         }
         *used = keep::Use::Blank;
         task::Poll::Ready(sent)
@@ -37,13 +37,13 @@ pub trait Job: page::Polls + Default {
         mut self: pin::Pin<&mut Self>,
         used: &mut keep::Use,
         sent: reply::Sent,
-        (disk, wake): (disk::Disk, wake::Wake<'_>),
+        (disk, seen): (disk::Disk, &io::Seen<'_, '_>),
     ) -> task::Poll<reply::Sent> {
         *used = keep::Use::Live;
         match sent.later() {
             Ok(later) => {
                 self.set(Self::pump(page::Pump::open(disk, later)));
-                wake.wake();
+                seen.wake().wake();
                 task::Poll::Pending
             }
             Err(sent) => {
@@ -59,11 +59,11 @@ pub trait Job: page::Polls + Default {
     fn again<'d, A: run::Server, E: outs::Outs>(
         host: &mut crate::Host<'d, A>,
         ((still, asks), access): &mut Work<'d, A, Self>,
-        (time, lent): host::Wire<'_, 'd>,
+        (seen, mut lent): host::Wire<'_, 'd>,
         ends: E,
     ) -> (task::Poll<reply::Sent>, u32, sark::Pause) {
         let (mut job, used) = still.parts();
-        let mut turn = host.turn((&mut *asks, &mut *used), (time, lent));
+        let mut turn = host.turn((&mut *asks, &mut *used), (seen, lent.again()));
         let step = if const { A::AROUND } {
             use crate::around::Along;
             let ends = Along::<A, _>::new(ends, access);
@@ -77,7 +77,7 @@ pub trait Job: page::Polls + Default {
         let task::Poll::Ready(sent) = step else {
             return (step, at, pause);
         };
-        match job.over(used, sent, (host.disk(), time.1)) {
+        match job.over(used, sent, (host.disk(), seen)) {
             task::Poll::Pending => (task::Poll::Pending, at, io::Step::Wait.into()),
             step => (step, at, pause),
         }
@@ -92,7 +92,7 @@ pub trait Job: page::Polls + Default {
     ) -> ops::ControlFlow<Option<timer::Due>, reply::Sent> {
         let mut end = 0;
         let lent = dope_fiber::Lent::alone(&mut end);
-        let wire = ((seat.now, seat.wake), lent);
+        let wire = (seat.seen, lent);
         let (step, _, pause) = Self::again(host, seat.work, wire, out);
         match step {
             task::Poll::Ready(sent) => ops::ControlFlow::Continue(sent),
@@ -113,13 +113,12 @@ pub trait Job: page::Polls + Default {
     ) -> ops::ControlFlow<sark::Pause, reply::Sent>
     where
         A: run::Server,
-        O: io::Out<'w, reply::Load>,
+        O: io::Out<'w, reply::Owed>,
         P: reply::Plan,
     {
         use crate::page::outs::Wire;
-        let time = (wire.seen.now, wire.seen.wake());
         let lent = dope_fiber::Lent::on(wire);
-        let (step, at, pause) = Self::again(host, work, (time, lent), Wire(pen));
+        let (step, at, pause) = Self::again(host, work, lent, Wire(pen));
         wire.input.take((at - wire.input.at()) as usize);
         match step {
             task::Poll::Ready(sent) => ops::ControlFlow::Continue(sent),

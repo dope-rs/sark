@@ -17,14 +17,12 @@ mod lines;
 mod miss;
 mod origin;
 mod pace;
-mod rate;
 mod record;
 
 pub use access::Access;
 pub(crate) use ids::Ids;
 pub use origin::Origin;
 pub(crate) use pace::Pace;
-pub use rate::Rate;
 pub use record::Record;
 
 /// what the layers keep beside the work of a page
@@ -75,7 +73,7 @@ where
         let out = out.along(lines::Lines::<S>::on(C::WIRE, id), &note);
         let sent = P::refuse(host, request, refusal, out);
         if let Some(call) = call {
-            call.sent::<S::Log>(note.get(), &sent);
+            call.sent::<S::Log>(note.get(), &sent, None);
         }
         sent
     }
@@ -98,12 +96,13 @@ where
             link.also(lines::Lines::<S>::text(link.wire, id));
         }
         let mut seat: Option<sark::Seat<'w, 'd, _>> = seat.into();
+        let seen = seat.as_ref().map(|seat| seat.seen);
         let again = seat.as_mut().map(sark::Seat::again);
         let out = out.along(lines::Lines::<S>::on(C::WIRE, id), &note);
         let step = page.call(host, again, request, asks, out);
         let record = call.and_then(|call| match &step {
-            ops::ControlFlow::Continue(sent) => call.sent(note.get(), sent),
-            ops::ControlFlow::Break(_) => Some(Record::new(&call, None)),
+            ops::ControlFlow::Continue(sent) => call.sent(note.get(), sent, seen),
+            ops::ControlFlow::Break(_) => Some(Record::new(&call, None, seen)),
         });
         if record.is_some()
             && let Some(slot) = seat.and_then(|seat| seat.work.aside().slot())

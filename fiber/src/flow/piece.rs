@@ -1,4 +1,5 @@
 use dope::queue;
+use dope_manifold::io;
 use o3::data::bytes::{self, write};
 use sark::reply;
 use std::{cell, task};
@@ -14,7 +15,7 @@ impl<'a> reply::Plan for Bare<'a> {
     }
 
     #[inline(always)]
-    fn gap(&self, _: reply::Place) -> impl write::Phrase + use<'a> {
+    fn gap(&self, _: reply::Place, _: u64) -> impl write::Phrase + use<'a> {
         ""
     }
 
@@ -24,9 +25,12 @@ impl<'a> reply::Plan for Bare<'a> {
     }
 }
 
+/// the free bytes of a window, if there are any, and who is answered
+pub(crate) type Where<'a, 's> = (Option<&'a mut queue::Space<'s>>, &'a io::Seen<'a, 'a>);
+
 /// what of an answer has found no room yet
 #[derive(Default)]
-pub(crate) struct Piece(Option<bytes::Rest<reply::Load>>);
+pub(crate) struct Piece(Option<bytes::Rest<reply::Owed>>);
 
 impl Piece {
     #[inline(always)]
@@ -34,14 +38,15 @@ impl Piece {
         value: impl sark::Response<M>,
         carrier: impl reply::Plan,
         lead: &cell::Cell<Option<reply::Lead>>,
-        mut space: Option<&mut queue::Space<'_>>,
-    ) -> sark::Result<Option<reply::Load>> {
+        (mut space, seen): Where<'_, '_>,
+    ) -> sark::Result<Option<reply::Owed>> {
         use sark::reply::{More, Offer, Out, Pen};
         let pen = Pen {
             terms: None,
             press: None,
             carrier,
             offer: Offer::default(),
+            seen,
         };
         let mut end = 0;
         let own = space
@@ -53,6 +58,10 @@ impl Piece {
             && lead.status.is_error()
         {
             return Err(more.error.unwrap_or_else(|| lead.status.into()));
+        }
+        if more.is_lost {
+            use sark::Refusal;
+            return Err(more.error.unwrap_or_else(|| Refusal::Busy.into()));
         }
         if more.then.is_some() {
             use sark::Status;
@@ -67,11 +76,11 @@ impl Piece {
 
     pub(crate) fn write<M>(
         value: impl sark::Response<M>,
-        space: Option<&mut queue::Space<'_>>,
+        place: Where<'_, '_>,
     ) -> sark::Result<(Self, &'static reply::Media)> {
         use sark::reply::BLANK;
         let lead = cell::Cell::new(None);
-        let rest = Self::lay(value, Bare(&lead), &lead, space)?;
+        let rest = Self::lay(value, Bare(&lead), &lead, place)?;
         let media = lead.get().map_or(&BLANK, |lead| lead.media);
         Ok((Self(rest.map(Into::into)), media))
     }

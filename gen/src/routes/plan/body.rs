@@ -145,11 +145,13 @@ impl Body {
                     Ok(bytes) => bytes,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-                #sark::request::Body::new(&__bytes)
+                #sark::request::Body::new(__bytes.as_ref())
             } else {
                 __req.body
             };
-            let __req = &#sark::request::Request { body: __body, ..*__req };
+            let __req = &#sark::request::Request {
+                body: __body, room: __req.room.clone(), ..*__req
+            };
         }
     }
 }

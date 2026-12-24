@@ -32,7 +32,7 @@ where
 
     fn land<R: ring::raw::Kernel>(
         &mut self,
-        batch: &mut queue::Batch<'_, 'd, queue::Two, R>,
+        batch: &mut queue::Batch<'_, 'd, queue::Three, R>,
         now: timer::Tick,
         host: &mut Self::Host,
         bell: &'d wake::Bell,

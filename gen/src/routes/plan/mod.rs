@@ -21,6 +21,8 @@ pub(super) struct Code {
     pub(super) late: proc_macro2::TokenStream,
     pub(super) types: proc_macro2::TokenStream,
     pub(super) values: proc_macro2::TokenStream,
+    /// the types that are read when the page runs
+    pub(super) held: proc_macro2::TokenStream,
     pub(super) own: Option<proc_macro2::TokenStream>,
 }
 
@@ -179,6 +181,7 @@ impl<'a> Plan<'a> {
                 self.code.values.extend(quote::quote!(#var,));
                 self.code.early.extend(bind);
             } else {
+                self.code.held.extend(quote::quote!(#ty,));
                 late.extend(bind);
             }
         }

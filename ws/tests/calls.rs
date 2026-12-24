@@ -190,10 +190,9 @@ impl<'d, H: desk::Lend<'d, Calls, I>, I> io::Protocol<'d> for Lane<'d, H, I> {
             let due = wire.seen.now.after(timer::Span::ms(1000));
             return Ok(Step::Read.by(due));
         };
-        let now = wire.seen.now;
         let stop = loop {
             use sark_ws::client::News;
-            match socket.hear(&mut wire.input, &mut wire.out.space(), now, now) {
+            match socket.hear(&mut wire.input, &mut wire.out.space(), &wire.seen) {
                 Ok(News::Open) => hold.clean(desk),
                 Ok(News::Message { message, .. }) => {
                     let [tag, text @ ..] = message.bytes() else {

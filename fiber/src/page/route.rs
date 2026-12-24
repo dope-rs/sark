@@ -1,7 +1,7 @@
 use crate::run;
-use dope::{timer, wake};
+use dope::timer;
 use dope_fiber::place;
-use dope_manifold::keep;
+use dope_manifold::{io, keep};
 use sark::reply;
 use std::{ops, pin};
 
@@ -17,7 +17,7 @@ pub trait Route: place::Make + Sized {
         (slot, input): (pin::Pin<&mut place::Cell<'d, Self, N>>, Self::Input),
         host: &mut crate::Host<'d, A>,
         (asks, used): (&mut A::Asks<'d>, &mut keep::Use),
-        time: (timer::Tick, wake::Wake<'d>),
+        seen: &io::Seen<'_, 'd>,
         out: reply::Out<'o, C>,
     ) -> ops::ControlFlow<timer::Due, reply::Sent>
     where
@@ -30,7 +30,7 @@ pub trait Route: place::Make + Sized {
         use std::task::Poll;
         let mut end = 0;
         let lent = Lent::alone(&mut end);
-        let mut turn = host.turn((&mut *asks, &mut *used), (time, lent));
+        let mut turn = host.turn((&mut *asks, &mut *used), (seen, lent));
         let step = slot.first(input, &mut turn, End(out));
         let pause = turn.rest();
         host.back(asks);

@@ -85,7 +85,7 @@ impl<'a> dope_fiber::Op for Open<'a> {
         let mut sheet = Sheet::from(turn.io.space.lend());
         sheet.run(accept.head(name, &link.switch()));
         if let Some(head) = sheet.finish() {
-            link.hold(head);
+            link.hold(head.owe(turn.seen)?, turn.seen)?;
         }
         link.end(DONE, LOST);
         task::Poll::Ready(Ok((ws::Sender::new(link), ws::Receiver::new(link))))

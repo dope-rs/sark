@@ -2,6 +2,7 @@
 
 pub mod common;
 
+use crate::common::desk;
 use dope::timer;
 use sark::files;
 use std::{fs, os::fd, rc};
@@ -68,19 +69,19 @@ fn homes(path: &str) -> Vec<&str> {
 }
 
 fn asset(forms: &Forms) -> Option<rc::Rc<files::Asset>> {
-    use sark::files::Form;
-    let [plain, gzip, brotli] = forms.clone().map(|form| form.map(Form::from));
+    let [plain, gzip, brotli] = forms
+        .each_ref()
+        .map(|form| form.as_deref().map(desk::Desk::form));
     Some(files::Asset::new("x", 0, plain?, [gzip, brotli]).into())
 }
 
 /// what each kind of client gets
 fn said(asset: &rc::Rc<files::Asset>) -> [Vec<u8>; 3] {
     ["", "gzip", "gzip, br"].map(|accept| {
-        use crate::common::desk::Desk;
         use sark::head::Head;
         let mut head = Head::NONE;
         head.accept = head.accept.with(accept.as_bytes());
-        Desk::asset(asset, &head).as_ref().to_vec()
+        desk::Desk::asset(asset, &head).as_ref().to_vec()
     })
 }
 
@@ -221,7 +222,7 @@ fn step(shelf: &mut files::Shelf, load: &mut Load, now: timer::Tick) -> Option<S
 
 fn run(seed: u64, kind: Kind) {
     let mut world = World::new("tree", seed, kind);
-    let mut shelf = files::Shelf::open(&world.root()).expect("shelf");
+    let mut shelf = files::Shelf::open(&world.root(), files::Shelf::ROOM).expect("shelf");
     let mut loads = Vec::<Load>::new();
     let mut hits = 0;
     for pass in 0..2000 {

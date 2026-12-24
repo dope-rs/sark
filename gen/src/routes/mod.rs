@@ -191,7 +191,7 @@ impl Names {
         let flows = plan.body.flows(waits, plan.facts.guarded);
         let pipes = plan.body.pipes();
         let mut asks = quote::quote!(false);
-        let start = if waits {
+        let [seat, start] = if waits {
             if let Some(ty) = &page.reply.still
                 && plan.rpc.is_none()
             {
@@ -206,7 +206,8 @@ impl Names {
                 }
                 None => quote::quote!(#sark::Response::send(#run, __out)),
             };
-            quote::quote!(::std::ops::ControlFlow::Continue(#sent.told::<#log>(#text)))
+            let sent = quote::quote!(::std::ops::ControlFlow::Continue(#sent.told::<#log>(#text)));
+            [proc_macro2::TokenStream::new(), sent]
         };
         let mut body = plan.body.kind(sark);
         let mut packs = quote::quote!(#server::PACKS);
@@ -293,6 +294,7 @@ impl Names {
                 let __app = __host.app;
                 let #id #bind = self;
                 #open
+                #seat
                 #args
                 #start
             }
@@ -414,7 +416,7 @@ pub(super) fn expand(mut item: syn::ItemImpl) -> syn::Result<proc_macro2::TokenS
                     <#job as #fiber::page::Job>::goes(host, seat, out)
                 }
 
-                fn flow<'w, O: #io::Out<'w, #sark::reply::Load>, P: #sark::reply::Plan>(
+                fn flow<'w, O: #io::Out<'w, #sark::reply::Owed>, P: #sark::reply::Plan>(
                     host: &mut Self::Host, work: &mut Self::Work,
                     io: &mut #io::Io<'w, 'd, O>, pen: #sark::reply::Pen<'_, P>,
                 ) -> ::std::ops::ControlFlow<#sark::Pause, #sark::reply::Sent> {

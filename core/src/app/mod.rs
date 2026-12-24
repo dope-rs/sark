@@ -44,7 +44,7 @@ pub trait App<'d>: Sized {
     }
 
     /// a page that reads or writes as it goes
-    fn flow<'w, O: io::Out<'w, reply::Load>, P: reply::Plan>(
+    fn flow<'w, O: io::Out<'w, reply::Owed>, P: reply::Plan>(
         _: &mut Self::Host,
         _: &mut Self::Work,
         _: &mut io::Io<'w, 'd, O>,

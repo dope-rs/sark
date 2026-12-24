@@ -1,4 +1,4 @@
-use crate::flow;
+use crate::flow::piece;
 use o3::data::bytes::write;
 use sark::{head, reply, request};
 use std::{marker, pin, task};
@@ -42,7 +42,7 @@ impl Events {
         Send {
             events: self,
             data: Some(data),
-            piece: flow::Piece::default(),
+            piece: piece::Piece::default(),
             kind: marker::PhantomData,
         }
     }
@@ -51,7 +51,7 @@ impl Events {
 struct Send<'a, T, M> {
     events: &'a mut Events,
     data: Option<T>,
-    piece: flow::Piece,
+    piece: piece::Piece,
     kind: marker::PhantomData<fn(M)>,
 }
 
@@ -72,14 +72,15 @@ impl<M, T: sark::Response<M>> dope_fiber::Op for Send<'_, T, M> {
             return task::Poll::Pending;
         }
         if let Some(data) = this.data.take() {
-            let (data, _) = flow::Piece::write(data, None)?;
-            (this.piece, _) = flow::Piece::write(Event(data), Some(&mut turn.io.space))?;
+            let (data, _) = piece::Piece::write(data, (None, turn.seen))?;
+            let place = (Some(&mut turn.io.space), turn.seen);
+            (this.piece, _) = piece::Piece::write(Event(data), place)?;
         }
         this.piece.pour(turn).map(Ok)
     }
 }
 
-struct Event(flow::Piece);
+struct Event(piece::Piece);
 
 impl reply::Body for Event {
     const MEDIA: &'static reply::Media = &MEDIA;

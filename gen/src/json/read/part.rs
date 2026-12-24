@@ -153,9 +153,14 @@ impl Part<'_> {
         from: &proc_macro2::TokenStream,
         way: &str,
     ) -> proc_macro2::TokenStream {
-        use quote::format_ident;
-        let way = format_ident!("{}", if field.null { way } else { "some" });
         let (root, key, ty) = (self.root, &field.name, field.ty);
+        let read = if field.null {
+            use quote::format_ident;
+            let way = format_ident!("{way}");
+            quote::quote!(#from.#way())
+        } else {
+            quote::quote!(#from.read().map(::std::option::Option::Some))
+        };
         let limit = field.bytes().map(|n| {
             quote::quote! {
                 if __item.len() > #n {
@@ -164,7 +169,7 @@ impl Part<'_> {
             }
         });
         quote::quote! {{
-            let __read: ::std::result::Result<#ty, #root::json::Error> = #from.#way();
+            let __read: ::std::result::Result<#ty, #root::json::Error> = #read;
             match __read {
                 Ok(__item) => {
                     #limit

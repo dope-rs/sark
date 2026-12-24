@@ -14,6 +14,24 @@ impl Mask {
         self.0 as u64 | (self.0 as u64) << 32
     }
 
+    /// where it lies; the bits of all its letters in one word
+    pub(crate) fn strip(&mut self, bytes: &mut [u8]) -> u64 {
+        let key = self.wide();
+        *self = self.after(bytes.len());
+        let mut high = 0;
+        let (words, tail) = bytes.as_chunks_mut();
+        for word in words {
+            let bare = u64::from_le_bytes(*word) ^ key;
+            high |= bare;
+            *word = bare.to_le_bytes();
+        }
+        for (byte, key) in tail.iter_mut().zip(key.to_le_bytes()) {
+            *byte ^= key;
+            high |= u64::from(*byte);
+        }
+        high
+    }
+
     pub(crate) fn copy(&mut self, from: &[u8], to: &mut [u8]) -> u64 {
         let key = self.wide();
         *self = self.after(from.len());

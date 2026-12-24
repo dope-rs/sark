@@ -14,7 +14,7 @@ pub struct Link {
     pub read: timer::Span,
     way: cell::Cell<crate::Way>,
     front: Front,
-    rest: cell::Cell<Option<bytes::Rest<reply::Load>>>,
+    rest: cell::Cell<Option<bytes::Rest<reply::Owed>>>,
     last: cell::Cell<[&'static [u8]; 2]>,
 }
 
@@ -80,14 +80,25 @@ impl Link {
         self.way.get()
     }
 
-    pub fn hold(&self, more: reply::Load) {
-        self.keep(more.join(self.rest.take()).into());
+    /// what found no room on the wire goes out behind what is left; `Err`: it has no place here either
+    pub fn hold(&self, more: reply::Owed, seen: &io::Seen<'_, '_>) -> Result<(), crate::Refusal> {
+        let owed = match self.rest.take() {
+            None => more,
+            Some(rest) => {
+                use crate::reply::Load;
+                let both = Load::from([rest.as_ref(), more.as_ref()].concat());
+                both.owe(seen)
+                    .inspect_err(|_none| self.rest.set(Some(rest)))?
+            }
+        };
+        self.keep(owed.into());
         if self.way.get() == crate::Way::Open {
             self.way.set(crate::Way::Busy);
         }
+        Ok(())
     }
 
-    pub fn rest(&self) -> Option<bytes::Rest<reply::Load>> {
+    pub fn rest(&self) -> Option<bytes::Rest<reply::Owed>> {
         let rest = self.rest.take();
         if rest.is_none() && self.way.get() == crate::Way::Busy {
             self.way.set(crate::Way::Open);
@@ -95,7 +106,7 @@ impl Link {
         rest
     }
 
-    pub fn keep(&self, rest: bytes::Rest<reply::Load>) {
+    pub fn keep(&self, rest: bytes::Rest<reply::Owed>) {
         self.rest.set(Some(rest));
     }
 

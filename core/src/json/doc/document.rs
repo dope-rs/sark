@@ -388,11 +388,24 @@ impl From<json::Value<'_>> for Document {
     }
 }
 
+/// what a document takes that is read out of this text: rows for each sign, lists for some, a pad around them
+fn cost(text: &[u8]) -> usize {
+    let signs = text.iter().filter(|byte| b",:[]{}".contains(byte));
+    512 + text.len() + signs.count() * 4 * size_of::<doc::row::Row>()
+}
+
 impl crate::Decode<'_> for Document {
     fn decode(input: &mut json::Reader<'_>) -> Result<Self, json::Error> {
         let mut text = input.place.text();
         if text.len() > u32::MAX as usize {
             return Err(input.fail(request::Invalid::Long));
+        }
+        let mut size = 0;
+        if input.place.left != usize::MAX {
+            size = cost(&text[input.place.at..]);
+            if size > input.place.left {
+                return Err(input.fail(request::Invalid::Room));
+            }
         }
         use o3::data::bytes::json::DEPTH;
         let read = if input.place.room != DEPTH || input.place.at != 0 {
@@ -412,6 +425,7 @@ impl crate::Decode<'_> for Document {
             return Err(input.fail(request::Invalid::Long));
         };
         input.place.at += len;
+        input.place.pay(size)?;
         Ok(doc)
     }
 }
@@ -463,6 +477,6 @@ impl<'a> request::Argument<'a> for Document {
     const BODY: Option<request::Media> = Some(request::Media::Json);
 
     fn take(req: &request::Request<'a>, (): ()) -> Result<Self, crate::Refusal> {
-        json::Reader::parse(req.body.get()).map_err(crate::Refusal::from)
+        req.json().map_err(crate::Refusal::from)
     }
 }

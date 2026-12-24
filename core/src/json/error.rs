@@ -54,6 +54,9 @@ impl error::Error for Error {}
 impl From<Error> for crate::Refusal {
     fn from(error: Error) -> Self {
         use crate::request::Wrong;
+        if error.cause == request::Invalid::Room {
+            return Self::Busy;
+        }
         Self::Wrong(Wrong {
             name: if error.cause.is_broken() {
                 "body"

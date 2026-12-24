@@ -1,6 +1,6 @@
 use crate::routes;
 
-// H2C and H2_C must name distinct routes.
+/// `H2C` and `H2_C` stay two names
 fn title(name: &str) -> String {
     let mut result = String::new();
     for word in name.split('_') {

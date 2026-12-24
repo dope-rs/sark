@@ -26,11 +26,7 @@ impl Gone {
         use std::ops::ControlFlow;
         let mut end = 0;
         let out = Out::new(pen, Space::new(&mut [], &mut end));
-        let seat = Seat {
-            work,
-            now: seen.now,
-            wake: seen.wake(),
-        };
+        let seat = Seat { work, seen: &seen };
         match A::poll(host, seat, out) {
             ControlFlow::Break(Some(due)) if !self.0.is_past(seen.now) => Some(self.0.min(due)),
             _ => None,

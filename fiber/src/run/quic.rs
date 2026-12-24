@@ -1,20 +1,24 @@
 use crate::run::{self, work};
 use dope::queue;
-use dope_manifold::post;
+use dope_manifold::{conn, post};
 use dope_quic::endpoint;
 use dope_tls::{rustls::pki_types, zeroize};
 use std::{net, num, os::fd, path};
 
-/// sends of one worker that fly at once
-const SENDS: usize = 1024;
+/// datagrams of one worker that land at once
+const LANDS: usize = 1024;
+/// pages for those that go out
+const PAGES: u32 = 4096;
+/// all of these pages, and the buffer of the socket
+const ROOM: u64 = (LANDS as u64 + PAGES as u64) * (2 << 10) + (8 << 20);
 
 /// with one stream of our own beside those of the peer
 type Server<'d, S> =
     endpoint::Endpoint<'d, sark_h3::Server<S, run::Limits<S>>, { sark_h3::STREAMS + 1 }, 16384>;
 pub(super) type Ports<'d, S, const N: usize> =
-    post::Posts<'d, Server<'d, S>, work::After<'d, S, N>, SENDS>;
+    post::Posts<'d, Server<'d, S>, work::After<'d, S, N>, LANDS>;
 pub(super) type Bed<'d, S, const N: usize> = post::Bed<'d, work::After<'d, S, N>>;
-pub(super) type Rooms = Option<post::Rooms<SENDS>>;
+pub(super) type Rooms = Option<post::Rooms<LANDS>>;
 
 /// the socket of one worker for HTTP/3
 pub(super) struct Quic {
@@ -65,7 +69,7 @@ impl Quic {
         tls: dope_tls::Door,
         (rooms, bed): (&'d mut Rooms, &'d mut Bed<'d, S, N>),
         ring: &mut queue::Ring<'d>,
-        slot: queue::Slot<'d>,
+        (slot, purse): (queue::Slot<'d>, &'d conn::Purse),
         host: &mut sark::Host<crate::Host<'d, S>>,
     ) -> Result<Ports<'d, S, N>, run::Error> {
         use dope::random::Seed;
@@ -80,13 +84,14 @@ impl Quic {
         );
         let reset = Reset::new(self.key.secret_der(), &name)
             .map_err(|cause| run::Error::new("cannot start QUIC", Start::Crypto(cause)))?;
+        let pages = u64::from(PAGES) * purse.buy(ROOM) / ROOM;
         let server = Server::<S>::new(Plan {
             seed: Seed::new()
                 .map_err(|cause| run::Error::new("the kernel gives no random bytes", cause))?,
             worker: self.worker,
             serve: Some(Serve { tls, reset }),
             dial: None,
-            memory: 64 << 20,
+            purse: Some(purse),
         })
         .map_err(|cause| run::Error::new("cannot start QUIC", cause))?;
         ring.install(slot, self.file.as_fd())
@@ -95,7 +100,7 @@ impl Quic {
             use std::num::NonZeroU8;
             NonZeroU8::MIN.saturating_add(127)
         };
-        let mail = post::Rooms::new::<Server<S>>(4096, sends).map_err(|cause| {
+        let mail = post::Rooms::new::<Server<S>>(pages as u32, sends).map_err(|cause| {
             run::Error::new("the kernel has no memory for the datagrams", cause)
         })?;
         rooms

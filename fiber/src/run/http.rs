@@ -26,7 +26,7 @@ impl<'d, S: run::Server> dope_tls::Secure<'d, dope_tls::Server<'d>> for Http<S> 
 impl<S> Http<S> {
     /// the first bytes say which of the two it is, and that one has the turn
     #[cold]
-    fn begin<'w, 'd, O: io::Out<'w, reply::Load>>(
+    fn begin<'w, 'd, O: io::Out<'w, reply::Owed>>(
         &mut self,
         from: io::Origin<'_>,
         turn: io::Turn<'_, 'w, 'd, Self, O>,
@@ -56,7 +56,7 @@ impl<'d, S: run::Server> io::Protocol<'d> for Http<S> {
         <One<S> as io::Protocol<'d>>::Work,
         keep::Lazy<<Two<S> as io::Protocol<'d>>::Work>,
     );
-    type Load = reply::Load;
+    type Load = reply::Owed;
     type Error = convert::Infallible;
 
     const RX: usize = most(One::<S>::RX, Two::<S>::RX);

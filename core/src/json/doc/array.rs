@@ -1,7 +1,7 @@
-use crate::json::doc;
+use crate::json::{self, doc};
 use std::cell;
 
-/// a list in a [`Document`](crate::json::Document) whose items change their places or go; no number is too large
+/// a list in a [`Document`](json::Document) whose items change their places or go
 ///
 /// ```
 /// use sark::json;
@@ -10,7 +10,7 @@ use std::cell;
 /// if let Some(mut items) = page.array("/items") {
 ///     items.reverse();
 ///     items.rotate_left(1);
-///     items.swap(0, 3);
+///     items.swap(0, 3)?;
 ///     items.truncate(4);
 /// }
 /// assert_eq!(json::Writer::text(&page)?, r#"{"items":[1,3,2,4]}"#);
@@ -57,19 +57,23 @@ impl<'a> Array<'a> {
         }
     }
 
-    /// two items change their places; nothing happens if one of them is not there
-    pub fn swap(&mut self, a: usize, b: usize) {
-        self.settle();
-        if a.max(b) < self.len() {
-            self.rows.swap(a, b);
-            for at in [a, b] {
-                let sign = if at == 0 { b'[' } else { b',' };
-                self.rows[at] = self.rows[at].signed(sign);
-            }
+    /// two items change their places; an error says which of them is not there
+    pub fn swap(&mut self, a: usize, b: usize) -> Result<(), json::Misfit> {
+        let (last, len) = (a.max(b), self.len());
+        if last >= len {
+            use crate::json::doc::misfit::Why;
+            return Err((&*format!("/{last}"), Why::Behind(len)).into());
         }
+        self.settle();
+        self.rows.swap(a, b);
+        for at in [a, b] {
+            let sign = if at == 0 { b'[' } else { b',' };
+            self.rows[at] = self.rows[at].signed(sign);
+        }
+        Ok(())
     }
 
-    /// only the first `len` items stay
+    /// as `Vec::truncate`: only the first `len` items stay, and a list that is no longer stays whole
     pub fn truncate(&mut self, len: usize) {
         use std::mem::take;
         if len >= self.len() {

@@ -11,6 +11,9 @@ use std::{
     net, rc, sync, thread,
 };
 
+/// all that the server takes at once
+const PEERS: u32 = 104;
+
 struct Inputs {
     door: net::SocketAddr,
     root: std::path::PathBuf,
@@ -24,7 +27,7 @@ impl run::Policy for Quick {
 }
 
 #[derive(sark::Server)]
-#[server(inputs = Inputs, policy = Quick, workers = 1, peers = 104,
+#[server(inputs = Inputs, policy = Quick, workers = 1, peers = PEERS,
          h3 = inputs.door, h1 = inputs.door,
          cert = inputs.root.join("cert"), key = inputs.root.join("key"))]
 struct Site {
@@ -468,25 +471,24 @@ fn streams() -> io::Result<()> {
     Ok(())
 }
 
-/// connections that were left do so too
+/// connections that were left do so too; in a full house one that has rested for a second goes for the next
 #[test]
 fn places() -> io::Result<()> {
+    use std::io::Read as _;
     let mut watch = Watch::new()?;
     let held = pipe("places")?;
-    let mut left = 0;
-    let waits = loop {
+    for left in 1..PEERS {
         let peer = ask("POST /hold/places")?;
-        if !watch.is_soon([left + 1, left + 1]) {
-            break peer;
-        }
+        watch.until([left, left]);
         cut(peer);
-        left += 1;
-        assert!(left < 104, "more left behind than the server has places");
-    };
-    assert!(left > 90, "{left}");
+    }
+    watch.stays([PEERS - 1; 2], "a page that was left lost its place");
+    thread::sleep(std::time::Duration::from_millis(1_100));
+    let _last = ask("POST /hold/places")?;
+    assert_eq!(watch.peer.read(&mut [0])?, 0, "who has rested goes first");
     let _open = held.free()?;
-    watch.until([left + 1, 0]);
-    drop(waits);
+    watch.peer = SITE.door.dial()?;
+    watch.until([PEERS, 0]);
     Ok(())
 }
 

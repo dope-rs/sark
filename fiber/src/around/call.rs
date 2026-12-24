@@ -1,5 +1,5 @@
 use crate::around::{self, ids};
-use dope_manifold::log;
+use dope_manifold::{io, log};
 use sark::{reply, request};
 use std::{net, time};
 
@@ -28,9 +28,10 @@ impl<'r> Call<'r> {
         self,
         note: Option<reply::Note>,
         sent: &reply::Sent,
+        seen: Option<&io::Seen<'_, '_>>,
     ) -> Option<around::Record<L>> {
         if sent.is_far() {
-            return Some(around::Record::new(&self, note));
+            return Some(around::Record::new(&self, note, seen));
         }
         use crate::around::line::Line;
         let line = Line {

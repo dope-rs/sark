@@ -14,7 +14,9 @@ fn read<R: common::Side>(wire: &mut [u8]) -> Result<(Option<Front>, usize), sark
     let mut window = [0; 256];
     let mut space = queue::Space::new(&mut window, &mut end);
     let mut input = io::Input::new(wire, 0);
-    let front = match own.next(&mut input, &mut space, dope_test::Clock::tick(0)) {
+    let turn = dope_test::Turn::new();
+    let pass = turn.pass(dope_test::Clock::tick(0));
+    let front = match own.next(&mut input, &mut space, &io::Seen::from(&pass)) {
         Ok(inbox::Next::More(_)) => None,
         Err(Stop::Fault(code)) => return Err(code),
         Ok(inbox::Next::Whole) | Err(_) => return Err(sark_ws::Close::POLICY),
@@ -82,7 +84,9 @@ fn front<R: common::Side>(wire: &mut [u8]) -> frame::Front<R> {
     let mut space = queue::Space::new(&mut [], &mut end);
     let mut input = io::Input::new(wire, 0);
     let mut own = inbox::Inbox::<R>::new(R::pen(), 1 << 14, 1 << 14, timer::Span::NEVER);
-    match own.next(&mut input, &mut space, dope_test::Clock::tick(0)) {
+    let turn = dope_test::Turn::new();
+    let pass = turn.pass(dope_test::Clock::tick(0));
+    match own.next(&mut input, &mut space, &io::Seen::from(&pass)) {
         Ok(inbox::Next::Front(front)) => front,
         _ => panic!("a whole frame"),
     }

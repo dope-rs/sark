@@ -4,7 +4,7 @@ use crate::reply;
 #[derive(Default)]
 pub struct More {
     pub near: usize,
-    pub text: Option<reply::Load>,
+    pub text: Option<reply::Owed>,
     pub head: usize,
     pub then: Option<reply::Then>,
     pub is_lost: bool,
@@ -19,10 +19,18 @@ impl From<reply::Sent> for More {
                 ..Self::default()
             },
             reply::Sent::Text(text) => Self {
-                text: Some(reply::Load::Own(text)),
+                text: Some(text.into()),
                 ..Self::default()
             },
             reply::Sent::More(more) => *more,
+            reply::Sent::Busy => {
+                use crate::Refusal;
+                Self {
+                    is_lost: true,
+                    error: Some(Refusal::Busy.into()),
+                    ..Self::default()
+                }
+            }
         }
     }
 }
@@ -32,14 +40,15 @@ impl More {
         self.text.is_some() || self.then.is_some() || self.is_lost
     }
 
+    /// nothing is said but what is out, and a text
+    pub(in crate::reply) const fn is_bare(&self) -> bool {
+        self.head == 0 && self.then.is_none() && !self.is_lost && self.error.is_none()
+    }
+
     pub(in crate::reply) const fn is_far(&self) -> bool {
         matches!(
             self.then,
             Some(reply::Then::File(_) | reply::Then::Later(_))
         )
-    }
-
-    pub(in crate::reply) fn push(&mut self, load: reply::Load) {
-        self.text = Some(load.join(self.text.take()));
     }
 }

@@ -4,7 +4,7 @@ use sark::request::multipart;
 
 /// one part of a form
 pub struct Field<'a> {
-    pub(super) form: &'a mut multipart::Multipart,
+    pub(super) form: &'a mut crate::Multipart,
     pub(super) part: multipart::Part,
 }
 
@@ -22,15 +22,16 @@ impl Field<'_> {
     }
 
     pub fn chunk(&mut self) -> ask::Asked<flow::Chunk<'_, multipart::Multipart>> {
-        flow::Chunk(self.form).into()
+        flow::Chunk(&mut self.form.form).into()
     }
 
     #[dope_fiber::fiber]
-    pub async fn bytes(mut self) -> sark::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = self.chunk().await? {
-            bytes.extend_from_slice(chunk);
-        }
+    pub async fn bytes(self) -> sark::Result<Vec<u8>> {
+        use crate::flow::whole::Whole;
+        use sark::Status;
+        let whole = Whole::new(&mut self.form.form, usize::MAX).await?;
+        let (bytes, loan) = whole.ok_or(Status::CONTENT_TOO_LARGE)?.into();
+        self.form.loan = loan;
         Ok(bytes)
     }
 
