@@ -413,10 +413,10 @@ fn window() {
                 tail: &name[..len],
             };
             for size in (0..=want.len()).chain([want.len() + 16, bytes.len()]) {
-                use dope_manifold::io::{Apart, Space};
+                use dope::queue::Space;
                 let mut end = 0;
-                let mut space = Space::<Apart>::new(&mut bytes[..size], &mut end);
-                let mut out = sark::json::Writer::new((&mut space).into());
+                let space = Space::new(&mut bytes[..size], &mut end);
+                let mut out = sark::json::Writer::new(space.into());
                 sark::Encode::encode(&line, &mut out);
                 let (mut sheet, result) = out.finish();
                 result.expect("write");

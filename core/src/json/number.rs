@@ -5,6 +5,10 @@ use crate::json;
 pub struct Number<'a>(&'a str);
 
 impl<'a> Number<'a> {
+    pub(super) const fn new(letters: &'a str) -> Self {
+        Self(letters)
+    }
+
     pub const fn as_str(&self) -> &'a str {
         self.0
     }

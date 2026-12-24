@@ -1,4 +1,4 @@
-//! JSON read into types and written out of them, with no tree in between
+//! JSON read into types and written out of them, with no tree in between; a [`Document`] is for what has no type
 
 mod decode;
 pub mod derive;
@@ -16,7 +16,12 @@ mod writer;
 mod zone;
 
 pub use decode::Decode;
-pub use doc::{array::Array, document::Document};
+pub use doc::{
+    array::Array,
+    document::Document,
+    misfit::Misfit,
+    value::{Fields, Items, Value},
+};
 pub use encode::Encode;
 pub use error::Error;
 pub use number::Number;

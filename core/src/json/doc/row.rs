@@ -10,6 +10,11 @@ const CODED: u32 = 1 << 31;
 
 impl Row {
     pub(super) const BLANK: Self = Self { from: 0, size: 0 };
+    /// an item that was cut off
+    pub(super) const VOID: Self = Self {
+        from: 0,
+        size: Self::MOST,
+    };
     pub(super) const MOST: u32 = (1 << SIGN) - 1;
 
     #[inline(always)]
@@ -28,6 +33,10 @@ impl Row {
         (self.size & Self::MOST) as usize
     }
 
+    pub(super) const fn is_void(self) -> bool {
+        self.len() == Self::MOST as usize
+    }
+
     #[inline(always)]
     pub(super) const fn sign(self) -> u8 {
         ((self.size & !CODED) >> SIGN) as u8
@@ -36,6 +45,22 @@ impl Row {
     #[inline(always)]
     pub(super) const fn is_coded(self) -> bool {
         self.size & CODED != 0
+    }
+
+    /// a text between quotes
+    pub(super) fn string(text: &str) -> Self {
+        let is_coded = text
+            .bytes()
+            .any(|byte| matches!(byte, ..b' ' | b'"' | b'\\'));
+        Self::BLANK.signed(b':').coded(text.len() + 2, is_coded)
+    }
+
+    /// the same letters, which stand elsewhere now
+    pub(super) const fn at(self, from: usize) -> Self {
+        Self {
+            from: from as u32,
+            ..self
+        }
     }
 
     pub(super) fn coded(self, len: usize, is_coded: bool) -> Self {

@@ -1,4 +1,5 @@
-use crate::json::doc::{self, tape};
+use crate::json::doc::{self, tape, view};
+use std::ops;
 
 const BRACES: u128 = !(1 << b'[' | 1 << b']' | 1 << b'{' | 1 << b'}');
 const WORDS: u128 = !(1 << b'n' | 1 << b'f' | 1 << b't');
@@ -22,10 +23,18 @@ pub(super) struct List {
 /// a document as rows; the items of a list that holds other lists stand behind them, a flat list needs none
 pub(super) struct Chart {
     pub(super) rows: Vec<doc::row::Row>,
+    /// so many of the rows are the text itself
+    pub(super) count: usize,
     pub(super) lists: Vec<List>,
     pub(super) flat: usize,
-    /// so many letters at least, without blanks and with its escapes read
+    /// so many letters at least, without blanks and with its escapes read; none behind a list that was cut
     pub(super) size: usize,
+}
+
+impl List {
+    pub(super) const fn items(&self) -> ops::Range<usize> {
+        self.first as usize..(self.first + self.count) as usize
+    }
 }
 
 struct Lanes<'a> {
@@ -146,6 +155,132 @@ fn brackets<const CAP: usize>(
 }
 
 impl Chart {
+    /// rows that stand as they are written, with no list charted
+    pub(super) fn loose(rows: Vec<doc::row::Row>) -> Self {
+        let size = rows.iter().map(|row| row.len() + 1).sum::<usize>();
+        Self {
+            count: rows.len(),
+            rows,
+            lists: Vec::new(),
+            flat: 0,
+            size: size.saturating_sub(1),
+        }
+    }
+
+    pub(super) fn view<'a>(&'a self, text: &'a str) -> view::View<'a> {
+        view::View {
+            text,
+            rows: &self.rows,
+            lists: &self.lists[self.flat..],
+        }
+    }
+
+    /// the rows of the items of the list with this bracket
+    pub(super) fn items(&self, open: usize) -> Option<ops::Range<usize>> {
+        let (flat, deep) = self.lists.split_at(self.flat);
+        [flat, deep].into_iter().find_map(|lists| {
+            let list = lists.binary_search_by_key(&open, |list| list.open as usize);
+            Some(lists[list.ok()?].items())
+        })
+    }
+
+    /// is each list where it says; not behind a change, nor behind a list that was cut off
+    pub(super) fn is_charted(&self) -> bool {
+        self.rows.len() != self.count && !self.is_cut()
+    }
+
+    /// has one of its lists been cut off since it was charted
+    pub(super) const fn is_cut(&self) -> bool {
+        self.size == 0
+    }
+
+    /// its rows as they are written, so that they can be changed
+    pub(super) fn loosen(&mut self) {
+        if self.rows.len() == self.count {
+            return;
+        }
+        let mut rows = vec![self.rows[0]];
+        if self.count != 1 {
+            self.view("").order(1, &mut rows);
+        }
+        *self = Self::loose(rows);
+    }
+
+    /// takes the item or the member away that begins at `from`, and its value at `at`
+    pub(super) fn cut(&mut self, from: usize, at: usize) {
+        let end = self.view("").end(at);
+        let sign = self.rows[from].sign();
+        let next = self.rows[end].sign();
+        if sign == b',' {
+            self.rows.drain(from..end);
+        } else if next == b',' {
+            self.rows[end] = self.rows[end].signed(sign);
+            self.rows.drain(from..end);
+        } else {
+            self.rows[from] = doc::row::Row::BLANK.signed(sign);
+            self.rows.drain(from + 1..end);
+        }
+        self.count = self.rows.len();
+    }
+
+    /// of the members with this name in the object with this bracket only the last one stays
+    pub(super) fn single(&mut self, text: &str, open: usize, name: &str) {
+        use crate::json::doc::view::Walk;
+        let view = self.view(text);
+        let mut gone = Walk::new(view, open)
+            .filter(|at| view.string(*at) == name)
+            .map(|at| at..view.end(at + 1))
+            .collect::<Vec<_>>();
+        gone.pop();
+        let mut rows = Vec::with_capacity(self.rows.len());
+        let mut from = 0;
+        for span in gone {
+            rows.extend_from_slice(&self.rows[from..span.start]);
+            from = span.end;
+        }
+        rows.extend_from_slice(&self.rows[from..]);
+        rows[open] = rows[open].signed(b'{');
+        self.count = rows.len();
+        self.rows = rows;
+    }
+
+    /// so many brackets may still stand open around it
+    pub(super) fn room(&self) -> usize {
+        use o3::data::bytes::json::DEPTH;
+        let (mut depth, mut most) = (0_usize, 0);
+        for row in &self.rows[..self.count] {
+            match row.sign() {
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+            most = most.max(depth);
+        }
+        DEPTH.saturating_sub(most)
+    }
+
+    /// charts the lists of such rows
+    pub(super) fn charted(self) -> Option<Self> {
+        let mut shut = vec![0; self.rows.len()];
+        let (mut picks, mut opens, mut open) = (Vec::new(), Vec::new(), Vec::new());
+        for (at, row) in (0..).zip(&self.rows) {
+            match row.sign() {
+                sign @ (b'[' | b'{') => {
+                    if sign == b'[' {
+                        opens.push(picks.len() as u32);
+                    }
+                    open.push(at);
+                }
+                b']' | b'}' => *shut.get_mut(open.pop()? as usize)? = at,
+                _ => continue,
+            }
+            picks.push(at);
+        }
+        let mut chart = self.sort(&picks, &opens, &shut)?;
+        chart.rows.extend([doc::row::Row::BLANK; doc::tape::SPARE]);
+        chart.inner(&shut)
+    }
+
     fn sort(mut self, picks: &[u32], opens: &[u32], shut: &[u32]) -> Option<Self> {
         self.lists.resize(opens.len(), List::default());
         for (n, &at) in opens.iter().enumerate() {
@@ -168,7 +303,7 @@ impl Chart {
         Some(self)
     }
 
-    fn items(mut self, shut: &[u32]) -> Option<Self> {
+    fn inner(mut self, shut: &[u32]) -> Option<Self> {
         let (_, deep) = self.lists.split_at_mut_checked(self.flat)?;
         let mut inner = 0;
         for at in 0..deep.len() {
@@ -187,7 +322,7 @@ impl Chart {
                     end = *shut.get(row as usize + 1)?;
                 }
                 let size = end - row + 1;
-                if size > doc::row::Row::MOST {
+                if size >= doc::row::Row::MOST {
                     return None;
                 }
                 self.rows.push(doc::row::Row::new(row, size, sign));
@@ -220,6 +355,7 @@ impl Chart {
         }
         let mut chart = Self {
             rows,
+            count,
             lists: Vec::new(),
             flat: 0,
             size,
@@ -231,12 +367,9 @@ impl Chart {
             if first[0] | 32 != b'{' || shut[1] as usize != count - 1 {
                 return None;
             }
-            chart = chart.sort(picks, &opens[..n], shut)?.items(shut)?;
+            chart = chart.sort(picks, &opens[..n], shut)?.inner(shut)?;
         }
-        use crate::json::doc::{
-            digits::is_valid,
-            tape::{FRONT, SPARE},
-        };
+        use crate::json::doc::{digits::is_valid, tape::FRONT};
         let text = &tape.bytes[FRONT..];
         let size = picks::<CAP, WORDS, 4>(first, count, list);
         for &row in &list[..size] {
@@ -248,6 +381,6 @@ impl Chart {
             }
         }
         let size = picks::<CAP, NUMBERS, 14>(first, count, list);
-        is_valid(text, &chart.rows[..count + SPARE], &list[..size]).then_some(chart)
+        is_valid(text, &chart.rows[..count + doc::tape::SPARE], &list[..size]).then_some(chart)
     }
 }

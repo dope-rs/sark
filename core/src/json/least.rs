@@ -1,6 +1,6 @@
 /// a list of so many items is no shorter, if each of them has at least so many bytes
 pub(super) fn list(count: usize, item: usize) -> usize {
-    count.saturating_mul(1 + item).saturating_add(1).max(2)
+    count.saturating_mul(1 + item) | 1
 }
 
 /// the same for these items, which are asked themselves until it is enough to be coded
