@@ -39,10 +39,15 @@ impl<'a, 'w> Lines<'a, 'w> {
     }
 
     #[inline(always)]
-    pub fn field(&mut self, field: &'static reply::Field, value: &(impl reply::Value + ?Sized)) {
+    pub fn field<V: reply::Value + ?Sized>(&mut self, field: &'static reply::Field, value: &V) {
         let name = field.on(self.wire);
         if !name.is_empty() && !value.is_absent() {
+            let at = self.out.size();
             self.out.run(name);
+            if V::SECRET {
+                let first = &mut self.out.text()[at];
+                *first = self.wire.never(*first);
+            }
             self.value(value);
         }
     }
@@ -52,8 +57,9 @@ impl<'a, 'w> Lines<'a, 'w> {
         self.text(&lines[self.wire as usize]);
     }
 
+    /// the value of a field whose name stands there
     #[inline(always)]
-    fn value(&mut self, value: &(impl reply::Value + ?Sized)) {
+    pub fn value(&mut self, value: &(impl reply::Value + ?Sized)) {
         let is_one = self.wire == reply::Wire::One;
         if !is_one {
             self.out.run([0]);

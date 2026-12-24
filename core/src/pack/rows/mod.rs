@@ -28,7 +28,7 @@ pub use pad::Pad;
 pub use part::Part;
 pub(crate) use place::{Field, Place};
 pub use put::Put;
-pub use section::Section;
+pub use section::{Section, answer::Answer};
 pub use slate::Slate;
 pub(crate) use sort::Sort;
 pub use sound::Sound;
@@ -65,6 +65,11 @@ impl Rows {
         let Count { seen, rows, .. } = tally.count;
         let front = (seen & Section::FRONT).count_ones() as usize;
         self.lines.get(front..rows).unwrap_or_default()
+    }
+
+    /// those behind the status of an answer
+    pub(super) fn behind(&self, tally: &Tally<'_>) -> &[Field] {
+        self.lines.get(1..tally.count.rows).unwrap_or_default()
     }
 
     /// puts a path that was taken by its code into its place, with what its letters weigh

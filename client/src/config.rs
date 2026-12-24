@@ -6,8 +6,9 @@ pub struct Config {
     pub(crate) origin: crate::Origin,
     pub ca: Option<path::PathBuf>,
     pub tls: Option<dope_tls::Client>,
+    /// of all workers together; `None`: each worker has 64 over HTTP/1.1, 2 over HTTP/2, the second to take over
     pub max_connections: Option<num::NonZeroU32>,
-    /// how long a connection may lie idle, if its peer names no time
+    /// how long a connection may lie idle, if its peer names no time; `Duration::MAX`: for ever
     pub idle: time::Duration,
 }
 

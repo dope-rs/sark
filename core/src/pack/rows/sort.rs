@@ -16,6 +16,8 @@ pub(crate) enum Sort {
     Host,
     Length,
     Media,
+    /// of an answer, no request may have it
+    Status,
     Coding,
     Expect,
     Wants,
@@ -47,12 +49,12 @@ impl Sort {
         Self::Host,
         Self::Length,
         Self::Media,
+        Self::Status,
         Self::Coding,
         Self::Expect,
         Self::Wants,
         Self::Te,
         Self::Plain,
-        Self::Bad,
         Self::Bad,
         Self::Bad,
     ];
@@ -67,6 +69,7 @@ impl Sort {
             Self::Verb | Self::Scheme | Self::Peer | Self::Path | Self::Protocol => {
                 rows::Entry::FRONT
             }
+            Self::Status => rows::Entry::FRONT | rows::Entry::ODD,
             Self::Host | Self::Length | Self::Media | Self::Te | Self::Plain => rows::Entry::LINE,
             Self::Coding => rows::Entry::LINE | rows::Entry::CODING | rows::Entry::AGAIN,
             Self::Expect => rows::Entry::LINE | rows::Entry::EXPECT,
@@ -83,6 +86,7 @@ impl Sort {
             b":authority" => Self::Peer,
             b":path" => Self::Path,
             b":protocol" => Self::Protocol,
+            b":status" => Self::Status,
             [] | [b':', ..] => Self::Bad,
             _ => match Known::find(name) {
                 Some(Known::Host) => Self::Host,

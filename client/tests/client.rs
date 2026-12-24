@@ -1,6 +1,8 @@
 mod common;
 
 use common::signed;
+use dope::native;
+use dope_manifold::log;
 use sark::press;
 use sark_fiber::run;
 use std::{io, net, path};
@@ -24,6 +26,8 @@ enum Role {
     Sign,
     Idle,
     Site,
+    /// the same over TLS, for both versions of HTTP
+    Twin,
     Gate,
 }
 
@@ -61,6 +65,67 @@ impl Site {
     #[get("/first/large")]
     fn large() -> String {
         "\0".repeat((16 << 20) + 1)
+    }
+
+    #[post("/first/echo", limit = 4 << 20)]
+    fn echo(#[body] body: String) -> String {
+        body
+    }
+}
+
+/// asks over HTTP/2, so many at once on one connection
+struct Many;
+
+#[dope_fiber::fiber]
+async fn echo(client: sark_client::Client<sark_client::H2>, size: usize) {
+    let body: String = (0..size)
+        .map(|at| char::from(b'a' + (at % 23) as u8))
+        .collect();
+    let answer = client.post("/echo").body(body.as_bytes()).await;
+    let answer = answer.expect("an echo");
+    assert_eq!(answer.attempts, 1);
+    assert!(answer.body == body.as_bytes(), "{size} bytes");
+}
+
+#[dope_fiber::service]
+impl Many {
+    async fn serve(&mut self, client: sark_client::Client<sark_client::H2>) {
+        for _ in 0..3 {
+            use dope_fiber::several::Group;
+            use std::pin::pin;
+            let mut group = pin!(Group::<_, 16>::default());
+            for at in 0..16 {
+                let place = group.as_mut().vacant().expect("sixteen at once");
+                place.insert(echo(client, [1, 100, 5_000, 100_000, 1 << 20][at % 5]));
+            }
+            while let Some(()) = group.as_mut().next().await {}
+        }
+        let item = client.get("/item").await.expect("item");
+        assert_eq!(
+            (item.status, item.body),
+            (sark::Status::OK, b"order".as_slice())
+        );
+        let head = client.head("/item").await.expect("head");
+        assert_eq!((head.status, head.body), (sark::Status::OK, b"".as_slice()));
+        assert_eq!(head.header("content-length"), Some("5"));
+        let none = client.get("/none").await.expect("an answer");
+        assert!(none.error_for_status().is_err());
+        let bomb = client.get("/large").await.err().expect("bomb");
+        assert_eq!(
+            bomb.miss,
+            sark_client::Miss::Open(sark_client::Fault::Gzip(press::Fault::Long))
+        );
+    }
+}
+
+/// asks where nobody speaks HTTP/2
+struct Alien;
+
+#[dope_fiber::service]
+impl Alien {
+    async fn serve(&mut self, client: sark_client::Client<sark_client::H2>) -> String {
+        let error = client.get("/item").await.err();
+        error.expect("no HTTP/2").to_string()
     }
 }
 
@@ -105,6 +170,31 @@ fn servers() -> io::Result<()> {
     ];
     let gate = dope_test::Server::new(&gate)?;
     Answer::ask(&mut gate.dial()?, "GET /", "")?.check(200, b"orderpaid");
+    two(&dir, (left.addr, right.addr))
+}
+
+/// the same pages over HTTP/2, in the clear and over TLS
+fn two(dir: &path::Path, (plain, old): (net::SocketAddr, net::SocketAddr)) -> io::Result<()> {
+    use dope_fiber::Service as _;
+    let [cert, key] = ["cert", "key"].map(|name| dir.join(name).display().to_string());
+    let twin = dope_test::Server::new(&["--role", "twin", "--cert", &cert, "--key", &key])?;
+    let config = |origin: String| -> sark_client::Config {
+        let mut config: sark_client::Config = origin.parse().expect("origin");
+        config.ca = Some(cert.clone().into());
+        config
+    };
+    for origin in [
+        format!("http://{plain}/first"),
+        format!("https://{}/first", twin.addr),
+    ] {
+        Many.run::<native::Engine, log::Stderr, 16>(&config(origin))
+            .expect("over HTTP/2");
+    }
+    let old = config(format!("https://{old}/first"));
+    let why = Alien
+        .run::<native::Engine, log::Stderr, 1>(&old)
+        .expect("refused");
+    assert!(why.contains("no application protocol in common"), "{why}");
     Ok(())
 }
 
@@ -172,7 +262,6 @@ impl Cases {
             ask::Asked,
             several::{Either, TryJoin},
         };
-        use sark::Status;
         let answer = client
             .post("/pay")
             .header("token", "ab\r\ncd")
@@ -181,7 +270,7 @@ impl Cases {
             .timeout(std::time::Duration::from_secs(2))
             .await
             .expect("pay");
-        assert_eq!(answer.status, Status::CREATED);
+        assert_eq!(answer.status, sark::Status::CREATED);
         assert_eq!(answer.header("retry-after"), Some("2"));
         let receipt: u32 = answer.json().expect("receipt");
         assert_eq!(receipt, 123);
@@ -565,13 +654,12 @@ fn serve(door: net::SocketAddr) -> io::Result<()> {
 }
 
 fn calls() -> io::Result<()> {
-    use dope::native::Engine;
     use dope_fiber::Service as _;
-    use dope_manifold::log::Stderr;
     use std::num::NonZeroU32;
     let bank = dope_test::Server::new(&["--role", "sign"])?;
     let origin = format!("http://{}/v1", bank.addr).parse().expect("bank");
-    Once.run::<Engine, Stderr, 1>(&origin).expect("signed");
+    Once.run::<native::Engine, log::Stderr, 1>(&origin)
+        .expect("signed");
     let config = |addr: net::SocketAddr, path: &str| -> sark_client::Config {
         format!("http://{addr}{path}").parse().expect("origin")
     };
@@ -603,6 +691,10 @@ fn main() {
                     sark::Listener::Http(door)
                 });
                 Site::run(args).expect("site");
+            }
+            Some(Role::Twin) => {
+                args.listen.push(sark::Listener::Https(door));
+                Site::run(args).expect("twin");
             }
             Some(Role::Sign) => sign(door).expect("sign"),
             Some(Role::Idle) => idle(door).expect("idle"),

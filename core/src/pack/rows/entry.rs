@@ -13,10 +13,10 @@ const FLAGS: u32 = 50;
 const KIND: u32 = 60;
 
 const _: () = {
-    let last = Entry::once(rows::Sort::Media);
+    let last = Entry::once(rows::Sort::Status);
     let count = (Entry::ONCE / last) as usize;
     assert!(
-        last == 1 << 7 && count * Entry::LEAST > Entry::MOST,
+        last == 1 << 8 && count * Entry::LEAST > Entry::MOST,
         "so many fields of one kind that they leave their lane are more than a head may say"
     );
     assert!(
@@ -64,7 +64,7 @@ impl Entry {
     pub(super) const SILENT: u64 = 1 << 59;
 
     pub(super) const fn once(sort: rows::Sort) -> u64 {
-        1 << sort as u8 & 0xff
+        1 << sort as u8 & 0x1ff
     }
 
     pub(super) const fn sum(marks: u64) -> usize {

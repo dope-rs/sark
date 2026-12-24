@@ -1,61 +1,63 @@
 use dope_fiber::{ask, resource};
 use std::{num, rc};
 
-#[derive(Clone, Copy)]
-pub struct Client(pub(crate) ask::Handle<crate::Pool<rc::Rc<crate::Query>>>);
+type Pool<W> = crate::Pool<rc::Rc<crate::Query<W>>, W>;
 
-impl From<ask::Handle<crate::Pool<rc::Rc<crate::Query>>>> for Client {
-    fn from(handle: ask::Handle<crate::Pool<rc::Rc<crate::Query>>>) -> Self {
+/// asks one origin: over HTTP/1.1, or over HTTP/2 as `Client<H2>`
+#[derive(Clone, Copy)]
+pub struct Client<W: crate::Wire = crate::H1>(pub(crate) ask::Handle<Pool<W>>);
+
+impl<W: crate::Wire> From<ask::Handle<Pool<W>>> for Client<W> {
+    fn from(handle: ask::Handle<Pool<W>>) -> Self {
         Self(handle)
     }
 }
 
-impl resource::Remote for Client {
+impl<W: crate::Wire> resource::Remote for Client<W> {
     type Config = crate::Config;
     type Error = crate::Start;
-    type Pool = crate::Pool<rc::Rc<crate::Query>>;
-    type Link<'d, H, I> = crate::Lane<'d, rc::Rc<crate::Query>, H, I>;
-    const EACH: num::NonZeroU32 = num::NonZeroU32::MIN.saturating_add(63);
+    type Pool = Pool<W>;
+    type Link<'d, H, I> = W::Lane<'d, rc::Rc<crate::Query<W>>, H, I>;
+    const EACH: num::NonZeroU32 = W::EACH;
 
     fn most(config: &crate::Config) -> Option<num::NonZeroU32> {
         config.max_connections
     }
 
     fn open(config: &crate::Config) -> Result<resource::Address<Self::Pool>, Self::Error> {
-        let (mut own, peer) = config
-            .origin
-            .open(config.ca.as_deref(), config.tls.clone())?;
+        let (ca, tls) = (config.ca.as_deref(), config.tls.clone());
+        let (mut own, peer) = config.origin.meet::<W>(ca, tls)?;
         own.idle = config.idle.into();
         Ok(resource::Address { peer, own })
     }
 }
 
-impl Client {
-    pub fn request(self, verb: sark::Verb, path: &str) -> crate::Call {
+impl<W: crate::Wire> Client<W> {
+    pub fn request(self, verb: sark::Verb, path: &str) -> crate::Call<W> {
         crate::Call::new(self, verb, path)
     }
 
-    pub fn get(self, path: &str) -> crate::Call {
+    pub fn get(self, path: &str) -> crate::Call<W> {
         self.request(sark::Verb::Get, path)
     }
 
-    pub fn post(self, path: &str) -> crate::Call {
+    pub fn post(self, path: &str) -> crate::Call<W> {
         self.request(sark::Verb::Post, path)
     }
 
-    pub fn put(self, path: &str) -> crate::Call {
+    pub fn put(self, path: &str) -> crate::Call<W> {
         self.request(sark::Verb::Put, path)
     }
 
-    pub fn patch(self, path: &str) -> crate::Call {
+    pub fn patch(self, path: &str) -> crate::Call<W> {
         self.request(sark::Verb::Patch, path)
     }
 
-    pub fn delete(self, path: &str) -> crate::Call {
+    pub fn delete(self, path: &str) -> crate::Call<W> {
         self.request(sark::Verb::Delete, path)
     }
 
-    pub fn head(self, path: &str) -> crate::Call {
+    pub fn head(self, path: &str) -> crate::Call<W> {
         self.request(sark::Verb::Head, path)
     }
 

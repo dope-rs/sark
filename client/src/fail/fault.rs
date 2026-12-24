@@ -16,6 +16,10 @@ pub enum Fault {
     Link(desk::Miss),
     Dns(dope_dns::Fault),
     Tls(dope_tls::Fault),
+    /// it speaks no HTTP/2
+    Alpn,
+    /// it gave this request up, and says why
+    Reset(sark_h2::Code),
     Late,
     Status(sark::Status),
 }
@@ -44,6 +48,8 @@ impl fmt::Display for Fault {
             Self::Link(why) => return why.fmt(f),
             Self::Dns(why) => return why.fmt(f),
             Self::Tls(why) => return why.fmt(f),
+            Self::Alpn => "the peer does not speak HTTP/2",
+            Self::Reset(why) => return write!(f, "the peer gave it up, {why}"),
             Self::Late => "the request timed out",
             Self::Status(status) => return write!(f, "the answer was {status}"),
         })

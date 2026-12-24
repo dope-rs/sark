@@ -18,6 +18,10 @@ impl Head {
         })
     }
 
+    pub fn path(&self) -> &[u8] {
+        self.parts().0
+    }
+
     pub fn field(&mut self, field: &'static ask::Field) {
         self.text.extend_from_slice(field.0.as_bytes());
     }

@@ -3,28 +3,26 @@ use dope_fiber::ask::{self, part};
 use sark::reply;
 use std::{pin, rc, task};
 
-type Pool = crate::Pool<rc::Rc<crate::Query>>;
-type Asked = ask::Asked<ask::Ask<Pool, crate::Act, ask::Any>>;
-
-const JSON: &crate::Field = &crate::Field::new("content-type", reply::JSON.name);
+type Pool<W> = crate::Pool<rc::Rc<crate::Query<W>>, W>;
+type Asked<W> = ask::Asked<ask::Ask<Pool<W>, crate::Act, ask::Any>>;
 
 /// one request, asked when it is awaited
 #[must_use]
-pub struct Call {
-    client: crate::Client,
-    query: Result<rc::Rc<crate::Query>, crate::Error>,
+pub struct Call<W: crate::Wire = crate::H1> {
+    client: crate::Client<W>,
+    query: Result<rc::Rc<crate::Query<W>>, crate::Error>,
     timeout: timer::Span,
-    trip: Option<Trip>,
+    trip: Option<Trip<W>>,
 }
 
-struct Trip {
-    asked: Asked,
+struct Trip<W: crate::Wire> {
+    asked: Asked<W>,
     first: Option<crate::Miss>,
     end: timer::Due,
 }
 
-impl Trip {
-    fn new(client: crate::Client, query: &rc::Rc<crate::Query>, end: timer::Due) -> Self {
+impl<W: crate::Wire> Trip<W> {
+    fn new(client: crate::Client<W>, query: &rc::Rc<crate::Query<W>>, end: timer::Due) -> Self {
         Self {
             asked: go(client, query, end),
             first: None,
@@ -37,13 +35,18 @@ impl Trip {
     }
 }
 
-fn go(client: crate::Client, query: &rc::Rc<crate::Query>, end: timer::Due) -> Asked {
-    let act = query.head.verb.into();
+fn go<W: crate::Wire>(
+    client: crate::Client<W>,
+    query: &rc::Rc<crate::Query<W>>,
+    end: timer::Due,
+) -> Asked<W> {
+    use crate::Spell as _;
+    let act = query.head.verb().into();
     client.0.ask(query.clone(), act).timeout_at(end)
 }
 
-impl Call {
-    pub(crate) fn new(client: crate::Client, verb: sark::Verb, path: &str) -> Self {
+impl<W: crate::Wire> Call<W> {
+    pub(crate) fn new(client: crate::Client<W>, verb: sark::Verb, path: &str) -> Self {
         let query = crate::Query::new(verb, path);
         Self {
             client,
@@ -57,6 +60,7 @@ impl Call {
 
     pub fn header(mut self, name: &str, value: impl reply::Value) -> Self {
         if let Ok(query) = &mut self.query {
+            use crate::Spell as _;
             use sark::head::Known;
             let query = rc::Rc::make_mut(query);
             query.gzip &= !Known::Coding.is_named(name.as_bytes()) || value.is_absent();
@@ -76,9 +80,10 @@ impl Call {
 
     pub fn json<M>(mut self, value: &(impl sark::Encode<M> + ?Sized)) -> Self {
         if let Ok(query) = &mut self.query {
+            use crate::Spell as _;
             use sark::{json::Writer, reply::Sheet};
             let query = rc::Rc::make_mut(query);
-            query.head.field(JSON);
+            query.head.json();
             let mut out = Writer::new(Sheet::default());
             value.encode(&mut out);
             let (bytes, result) = out.finish();
@@ -118,9 +123,9 @@ impl Call {
     }
 }
 
-impl part::Try for Call {
+impl<W: crate::Wire> part::Try for Call<W> {
     type Kind = part::Lends;
-    type Part = (ask::Seat<Pool>, u8, crate::Client);
+    type Part = (ask::Seat<Pool<W>>, u8, crate::Client<W>);
     type Good<'l> = crate::Answer<'l>;
     type Owned = crate::Kept;
     type Bad = crate::Error;
@@ -147,7 +152,8 @@ impl part::Try for Call {
                 Ok(seat) => return task::Poll::Ready(Ok((seat, trip.attempts(), client))),
                 Err(error) => error,
             };
-            let verb = query.head.verb;
+            use crate::Spell as _;
+            let verb = query.head.verb();
             let sent = query.sent.take();
             if sent.is_some() && error.miss == crate::Miss::Unsent(crate::Fault::Late) {
                 error.miss = crate::Miss::Open(crate::Fault::Late);
@@ -200,8 +206,9 @@ impl part::Try for Call {
             && let Ok(query) = &self.query
             && query.sent.get().is_some()
         {
+            use crate::Spell as _;
             let error = crate::Error {
-                verb: Some(query.head.verb),
+                verb: Some(query.head.verb()),
                 ..crate::Miss::Open(crate::Fault::Late).into()
             };
             return dope_fiber::time::Late::Told(self.client.error(turn, error));
@@ -215,7 +222,7 @@ impl part::Try for Call {
     }
 }
 
-impl dope_fiber::Await for Call {
+impl<W: crate::Wire> dope_fiber::Await for Call<W> {
     type Output<'l> = Result<crate::Answer<'l>, crate::Error>;
 
     fn look<'l>(

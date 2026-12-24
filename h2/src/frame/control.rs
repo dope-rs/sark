@@ -3,11 +3,13 @@ use std::num;
 /// a frame that speaks of the connection or of a stream, and brings nothing for a page
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Control<'a> {
-    Reset(num::NonZeroU32),
+    /// the stream, and why
+    Reset(num::NonZeroU32, u32),
     Settings(&'a [[u8; 6]]),
     Ack,
     Ping([u8; 8]),
-    Goaway,
+    /// the last stream that is answered, and why
+    Goaway(u32, u32),
     Window {
         stream: Option<num::NonZeroU32>,
         more: num::NonZeroU32,
@@ -15,6 +17,8 @@ pub(crate) enum Control<'a> {
     /// nobody asks what it says
     Other,
 }
+
+const _: () = assert!(size_of::<Control<'_>>() == 24);
 
 impl<'a> Control<'a> {
     #[inline(never)]
@@ -24,6 +28,7 @@ impl<'a> Control<'a> {
         body: &'a [u8],
     ) -> Result<Self, crate::Fault> {
         use crate::frame::{
+            MASK,
             flag::ACK,
             is_self,
             kind::{GOAWAY, MORE, PING, PRIORITY, PROMISE, RESET, SETTINGS, WINDOW},
@@ -38,10 +43,10 @@ impl<'a> Control<'a> {
                 (Some(stream), Ok(weight)) if is_self(stream, weight) => return Err(BAD),
                 (Some(_), Ok(_)) => Self::Other,
             },
-            RESET => match stream {
-                Some(stream) if body.len() == 4 => Self::Reset(stream),
-                Some(_) => return Err(SIZE),
-                None => return Err(BAD),
+            RESET => match (stream, body.try_into()) {
+                (Some(stream), Ok(code)) => Self::Reset(stream, u32::from_be_bytes(code)),
+                (Some(_), Err(_width)) => return Err(SIZE),
+                (None, _) => return Err(BAD),
             },
             SETTINGS | PING | GOAWAY if stream.is_some() => return Err(BAD),
             SETTINGS => match body.as_chunks() {
@@ -55,10 +60,12 @@ impl<'a> Control<'a> {
                 Ok(data) => Self::Ping(data),
                 Err(_width) => return Err(SIZE),
             },
-            GOAWAY if body.len() < 8 => return Err(SIZE),
-            GOAWAY => Self::Goaway,
+            GOAWAY => {
+                let (&[a, b, c, d, e, f, g, h], _text) = body.split_first_chunk().ok_or(SIZE)?;
+                let last = u32::from_be_bytes([a, b, c, d]) & MASK;
+                Self::Goaway(last, u32::from_be_bytes([e, f, g, h]))
+            }
             WINDOW => {
-                use crate::frame::MASK;
                 let n = u32::from_be_bytes(body.try_into().map_err(|_width| SIZE)?) & MASK;
                 Self::Window {
                     stream,

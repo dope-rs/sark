@@ -5,7 +5,7 @@ use std::task;
 pub struct Preface(());
 
 impl Preface {
-    const TEXT: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    pub(crate) const TEXT: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
     /// none if the peer speaks something else
     pub fn take(input: &mut io::Input<'_>) -> task::Poll<Option<Self>> {

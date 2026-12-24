@@ -31,10 +31,10 @@ pub(super) enum Then {
 }
 
 #[derive(Default)]
-struct Told {
+pub(crate) struct Told {
     idle: Option<timer::Span>,
     /// whether gzip is its one coding
-    gzip: Option<bool>,
+    pub(crate) gzip: Option<bool>,
 }
 
 impl<'a> head::Fields<'a> for Told {
@@ -67,13 +67,6 @@ fn timeout(value: &[u8]) -> Option<timer::Span> {
         }
     }
     None
-}
-
-/// a line that is true of the packed body alone
-fn is_packed(line: &[u8]) -> bool {
-    use sark::head::Lines;
-    Lines::new(line)
-        .any(|(name, _value)| name.is_named("content-encoding") || name.is_named("content-length"))
 }
 
 impl Read {
@@ -191,22 +184,12 @@ impl Read {
         }
         let idle = idle.filter(|_wait| !ended && used == bytes.len());
         let kept = if info.gzip {
-            use sark::press::Press;
             let text = if self.kept.is_empty() {
                 &bytes[..size]
             } else {
                 &self.kept[..]
             };
-            let (lines, body) = text.split_at_checked(head).ok_or(sark::Refusal::Bad)?;
-            let mut plain = Press::unpack(body, self.limit).map_err(crate::Fault::Gzip)?;
-            let size = plain.len();
-            plain.reserve_exact(fields);
-            for line in lines[..fields].split_inclusive(|&byte| byte == b'\n') {
-                if !is_packed(line) {
-                    plain.extend_from_slice(line);
-                }
-            }
-            info.fields = (plain.len() - size) as u16;
+            let plain = info.plain(text, self.limit)?;
             input.take(used).ok_or(sark::Refusal::Bad)?;
             Some(plain)
         } else if !self.kept.is_empty() {

@@ -9,7 +9,7 @@ impl From<sark::Verb> for Act {
     }
 }
 
-impl<Q: crate::Request> ask::Shape<crate::Pool<Q>> for Act {
+impl<Q: crate::Request<W>, W: crate::Wire> ask::Shape<crate::Pool<Q, W>> for Act {
     type Up = ask::Bare;
     type View<'l> = crate::Answer<'l>;
     type Owned = crate::Kept;

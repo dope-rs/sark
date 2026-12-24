@@ -1,5 +1,6 @@
-//! HTTP/2, RFC 9113: the server of one connection, from its frames to the pages of a program
+//! HTTP/2, RFC 9113: one connection from its frames to the pages of a program, and the same from the side that asks
 
+mod ask;
 mod code;
 mod fault;
 mod frame;
@@ -28,6 +29,7 @@ pub(crate) use waits::{Held, Parts, Wait};
 pub(crate) use wave::Wave;
 pub(crate) use window::{Cap, Come, Size};
 
+pub use ask::{base::Base, block::Block, client::Client, cut::Cut, event::Event};
 pub use code::Code;
 pub use preface::Preface;
 pub use server::Server;

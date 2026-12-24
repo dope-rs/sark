@@ -51,6 +51,12 @@ impl<T> Line<T> {
         Some((at, &self.0.get(at)?.1))
     }
 
+    /// which stream stands there, and what it has
+    pub(crate) fn at(&mut self, at: usize) -> Option<(num::NonZeroU32, &mut T)> {
+        let (stream, own) = self.0.get_mut(at)?;
+        Some((*stream, own))
+    }
+
     pub(crate) fn get_mut(&mut self, at: usize) -> Option<&mut T> {
         Some(&mut self.0.get_mut(at)?.1)
     }

@@ -20,6 +20,13 @@ pub(crate) struct Settings {
 
 const _: () = assert!(Settings::INITIAL.least() == Settings::INITIAL.near);
 
+/// how many streams the peer takes at once, if it says so
+pub(crate) fn most(rows: &[[u8; 6]]) -> Option<u32> {
+    let mut rows = rows.iter().rev();
+    let &[.., a, b, c, d] = rows.find(|row| row[..2] == STREAMS.to_be_bytes())?;
+    Some(u32::from_be_bytes([a, b, c, d]))
+}
+
 impl Settings {
     pub(crate) const INITIAL: Self = Self {
         table: rows::Entry::TABLE as u32,
@@ -28,6 +35,27 @@ impl Settings {
         near: 16384,
         is_heard: false,
     };
+
+    /// what a side says first: its `rows`, and behind them a window for all streams together
+    pub(crate) const fn hello(rows: &[(u16, u32)], out: &mut [u8]) {
+        use crate::{BUDGET, Frame, frame::kind::SETTINGS};
+        use std::num::NonZeroU32;
+        let (head, rest) = out.split_at_mut(Frame::HEAD);
+        let size = 6 * rows.len();
+        head.copy_from_slice(&Frame::head(SETTINGS, 0, 0, size as u32));
+        let (body, more) = rest.split_at_mut(size);
+        let mut at = 0;
+        while at < rows.len() {
+            let (id, value) = rows[at];
+            let (name, rest) = body.split_at_mut(6 * at).1.split_at_mut(2);
+            name.copy_from_slice(&id.to_be_bytes());
+            rest.split_at_mut(4).0.copy_from_slice(&value.to_be_bytes());
+            at += 1;
+        }
+        if let Some(size) = NonZeroU32::new(BUDGET - Self::INITIAL.window as u32) {
+            more.copy_from_slice(&Frame::window(None, size));
+        }
+    }
 
     pub(crate) const fn near(&self) -> usize {
         self.near as usize

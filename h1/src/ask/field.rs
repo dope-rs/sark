@@ -22,9 +22,22 @@ impl Field {
         let name = head::Name::new(name).as_str();
         Self(Wire::One.line(name, value.as_bytes()))
     }
+
+    /// a name that a request may bring: a token, and none that belongs to the connection
+    pub fn judge(name: &str) -> Result<&[u8], ask::Wrong> {
+        use o3::data::bytes::scan::Class;
+        let name = name.as_bytes();
+        if name.is_empty()
+            || !Class::<{ head::Name::TOKEN }, true>::cut(name).1.is_empty()
+            || is_ours(name)
+        {
+            return Err(ask::Wrong::Field);
+        }
+        Ok(name)
+    }
 }
 
-pub(super) const fn is_ours(name: &[u8]) -> bool {
+const fn is_ours(name: &[u8]) -> bool {
     use sark::head::Known;
     if let Some(start) = name.first_chunk::<14>()
         && start.eq_ignore_ascii_case(b"sec-websocket-")
@@ -40,18 +53,10 @@ pub(super) fn line(
     name: &str,
     value: impl reply::Value,
 ) -> Result<(), ask::Wrong> {
-    use o3::data::bytes::scan::Class;
     if value.is_absent() {
         return Ok(());
     }
-    let name = name.as_bytes();
-    if name.is_empty()
-        || !Class::<{ head::Name::TOKEN }, true>::cut(name).1.is_empty()
-        || is_ours(name)
-    {
-        return Err(ask::Wrong::Field);
-    }
-    sheet.run((name, ": "));
+    sheet.run((Field::judge(name)?, ": "));
     sheet.value(&value);
     sheet.run("\r\n");
     Ok(())

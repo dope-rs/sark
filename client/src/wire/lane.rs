@@ -8,7 +8,7 @@ use std::{marker, ops, rc};
 pub struct Lane<'d, Q: crate::Request, H, I> {
     origin: rc::Rc<crate::Origin>,
     asked: Option<(desk::Tag<'d, crate::Pool<Q>>, wire::read::Read)>,
-    load: Option<bytes::Rest<reply::Load>>,
+    load: Option<bytes::Rest<reply::Owed>>,
     /// it has answered before
     is_used: bool,
     due: timer::Due,
@@ -16,7 +16,7 @@ pub struct Lane<'d, Q: crate::Request, H, I> {
 }
 
 impl<'d, Q: crate::Request, H, I> Lane<'d, Q, H, I> {
-    fn go<'w>(&mut self, out: &mut impl io::Out<'w, reply::Load>) -> io::Pause {
+    fn go<'w>(&mut self, out: &mut impl io::Out<'w, reply::Owed>) -> io::Pause {
         if let Some(rest) = &mut self.load {
             use dope_manifold::io::Text;
             if let Err(step) = out.send(Text::Load(rest)) {
@@ -56,14 +56,7 @@ impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> desk::Carry
     for Lane<'d, Q, H, I>
 {
     fn blame(cause: io::Cause<&crate::Fault>) -> crate::Miss {
-        use sark::Refusal;
-        match cause {
-            io::Cause::Native(code) => dope_manifold::desk::Miss::Refused(code).into(),
-            io::Cause::Late => crate::Miss::Unsent(crate::Fault::Late),
-            io::Cause::Protocol(why) => crate::Miss::Unsent(*why),
-            io::Cause::Full => crate::Miss::Unsent(Refusal::Head.into()),
-            _ => dope_manifold::desk::Miss::Lost.into(),
-        }
+        cause.into()
     }
 }
 
@@ -73,7 +66,7 @@ impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> io::Protoco
     type Host = H;
     type Hold = desk::Lane<'d, crate::Pool<Q>>;
     type Work = ();
-    type Load = reply::Load;
+    type Load = reply::Owed;
     type Error = crate::Fault;
     const RX: usize = read::WINDOW;
     const TX: usize = read::WINDOW;
@@ -93,7 +86,7 @@ impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> io::Protoco
         }
     }
 
-    fn turn<'w, O: io::Out<'w, reply::Load>>(
+    fn turn<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         io::Turn {
             hold,
@@ -116,7 +109,8 @@ impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> io::Protoco
                 use crate::wire::read::Then;
                 match read.feed(order, &mut peer.input, ended, idle)? {
                     Then::More if ended => {
-                        return Err(crate::Fault::Link(dope_manifold::desk::Miss::Lost));
+                        use dope_manifold::desk::Miss;
+                        return Err(crate::Fault::Link(Miss::Lost));
                     }
                     Then::More => return Ok(self.go(&mut peer.out)),
                     Then::Whole { info, kept, idle } => {
@@ -163,7 +157,10 @@ impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> io::Protoco
             query.sent(self.is_used);
             let read = wire::read::Read::new(whole.verb, query.limit(), whole.gzip);
             self.due = timer::Due::NONE;
-            self.load = whole.load.cloned().map(Into::into);
+            self.load = match whole.load.cloned() {
+                Some(load) => Some(load.owe(&peer.seen)?.into()),
+                None => None,
+            };
             self.asked = Some((pull.mark(usize::MAX).0, read));
             return Ok(self.go(&mut peer.out));
         }

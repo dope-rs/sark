@@ -1,5 +1,7 @@
 use crate::{head, pack::rows};
 
+pub(super) mod answer;
+
 /// a block that was read to its end
 #[derive(Clone, Copy, Debug)]
 pub struct Section<'a> {
@@ -46,7 +48,7 @@ impl<'a> Section<'a> {
     }
 
     pub const fn trailers(&self) -> Result<(), rows::Fault> {
-        const NONE: u64 = FRONT | all([rows::Sort::Host, rows::Sort::Length]);
+        const NONE: u64 = FRONT | all([rows::Sort::Status, rows::Sort::Host, rows::Sort::Length]);
         if self.tally.count.is_bad() || self.tally.count.has_flag(NONE) {
             Err(rows::Fault::Bad)
         } else if self.tally.size() > head::LIMIT {
@@ -71,6 +73,20 @@ impl<'a> Section<'a> {
             self.odd()?;
         }
         Ok(rows::Sound(self))
+    }
+
+    /// the head of an answer: its status in front of the lines, and nothing that only a request says
+    pub fn answer(&'a self) -> Result<rows::Answer<'a>, rows::Fault> {
+        const STATUS: u64 = all([rows::Sort::Status]);
+        let count = &self.tally.count;
+        if count.is_bad() || count.seen & (FRONT | STATUS) != STATUS {
+            Err(rows::Fault::Bad)
+        } else if count.size() > head::LIMIT {
+            Err(rows::Fault::Long)
+        } else {
+            use crate::pack::rows::section::answer::Answer;
+            Ok(Answer(self))
+        }
     }
 
     /// a code that is none ends its connection, also where nobody wants the letters
@@ -110,7 +126,7 @@ impl<'a> Section<'a> {
     #[inline(never)]
     fn odd(&self) -> Result<(), rows::Fault> {
         let tally = self.tally;
-        if tally.count.is_bad() {
+        if tally.count.is_bad() || tally.count.has_sort(rows::Sort::Status) {
             return Err(rows::Fault::Bad);
         }
         if tally.size() > head::LIMIT {

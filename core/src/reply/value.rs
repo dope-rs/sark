@@ -3,6 +3,9 @@ use std::borrow;
 
 /// the value of a header; an absent one leaves out its whole line
 pub trait Value {
+    /// no table of a wire keeps it
+    const SECRET: bool = false;
+
     fn write(&self, out: &mut reply::Sheet<'_>);
 
     fn is_absent(&self) -> bool {
@@ -35,6 +38,8 @@ impl Value for borrow::Cow<'_, str> {
 }
 
 impl<V: Value + ?Sized> Value for &V {
+    const SECRET: bool = V::SECRET;
+
     fn write(&self, out: &mut reply::Sheet<'_>) {
         (**self).write(out);
     }
@@ -45,6 +50,8 @@ impl<V: Value + ?Sized> Value for &V {
 }
 
 impl<V: Value> Value for Option<V> {
+    const SECRET: bool = V::SECRET;
+
     fn write(&self, out: &mut reply::Sheet<'_>) {
         if let Some(value) = self {
             value.write(out);

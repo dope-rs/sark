@@ -53,6 +53,7 @@ impl Fact {
             (rows::Sort::Coding, b"gzip, deflate") => Self::with(sort, 0, head::Accept::GZIP.0),
             (rows::Sort::Coding, b"gzip, deflate, br") => Self::with(sort, 0, head::Accept::BOTH.0),
             (rows::Sort::Scheme, [_, ..]) => Self::right(sort),
+            (rows::Sort::Status, _) => Self::status(value),
             (rows::Sort::Media | rows::Sort::Wants | rows::Sort::Plain, _) => Self::right(sort),
             _ => Self::bad(sort),
         }
@@ -108,6 +109,7 @@ impl Fact {
                 Self::with(sort, 0, head::Accept::ANY.with(value).0)
             }
             rows::Sort::Scheme if is_name() => Self::right(sort),
+            rows::Sort::Status => Self::status(value),
             rows::Sort::Protocol if is_token() => Self::right(sort),
             rows::Sort::Peer | rows::Sort::Host if Host::parse(value).is_some() => {
                 Self::right(sort)
@@ -127,6 +129,17 @@ impl Fact {
         let sort = rows::Sort::Length;
         let length = Parsing::<u64, Signless, Liberal, Entire>::parse(value);
         length.map_or(Self::bad(sort), |length| Self::with(sort, 0, length))
+    }
+
+    const fn status(value: &[u8]) -> Self {
+        let sort = rows::Sort::Status;
+        match value {
+            [a @ b'1'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9'] => {
+                let code = 100 * (*a - b'0') as u64 + 10 * (*b - b'0') as u64 + (*c - b'0') as u64;
+                Self::with(sort, 0, code)
+            }
+            _ => Self::bad(sort),
+        }
     }
 
     fn target(value: &[u8]) -> Self {

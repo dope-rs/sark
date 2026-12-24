@@ -350,7 +350,9 @@ fn known() {
 
 #[test]
 fn lines() {
-    use sark::{Refusal, Spare, head::Kept};
+    use dope_manifold::io::Seen;
+    use dope_test::{Clock, Turn};
+    use sark::{Refusal, Spare};
     let mut read = Read::new();
     let mut fields = GET.to_vec();
     for name in [
@@ -401,18 +403,26 @@ fn lines() {
     assert_eq!(result.target.query, b"x");
     assert_eq!(result.body.length, Some(3));
     assert_eq!(result.body.media, Some(b"text".as_slice()));
-    let mut spare = Spare::default();
-    let kept = sound.whole(&mut spare, &result, b"abc").expect("whole");
+    let turn = Turn::new();
+    let pass = turn.pass(Clock::tick(0));
+    let seen = Seen::from(&pass);
+    let mut spare = Spare::new(0);
+    let kept = sound.whole(&mut spare, &result, b"abc", &seen);
+    let kept = kept.expect("whole");
     let copy = kept.head();
     assert_eq!((copy.lines.count(), kept.body()), (6, b"abc".as_slice()));
     assert_eq!(copy.target, result.target);
     assert_eq!((copy.verb, copy.host), (result.verb, result.host));
     assert_eq!(copy.body.media, result.body.media);
     assert!(copy.text.ends_with(b"x:\n"));
-    let some = sound.keep::<()>(&mut spare, &result, 2, false);
-    assert!(some.head().lines.is_empty());
-    let mut some = Kept::clone(&some);
-    assert_eq!(some.push(b"abc"), Err(Refusal::Large));
+    let some = sound.keep::<()>(&mut spare, (&result, b""), (2, false), &seen);
+    assert!(some.expect("room").head().lines.is_empty());
+    let long = sound.keep::<()>(&mut spare, (&result, b"abc"), (2, false), &seen);
+    assert_eq!(long.err(), Some(Refusal::Large));
+    let poor = Turn::poor();
+    let pass = poor.pass(Clock::tick(0));
+    let none = sound.whole(&mut spare, &result, &[7; 1025], &Seen::from(&pass));
+    assert_eq!(none.err(), Some(Refusal::Busy));
     fields.remove(3);
     assert_eq!(
         read.head(&fields)
@@ -435,13 +445,57 @@ fn lines() {
 
 #[test]
 fn late() {
-    use sark::head::LIMIT;
     let mut read = Read::new();
     let mut fields = GET.to_vec();
     fields.insert(3, (b"x", b"y"));
     assert_eq!(read.head(&fields).err(), Some(rows::Fault::Bad));
-    let long = vec![b'a'; LIMIT];
+    let long = vec![b'a'; head::LIMIT];
     let mut fields = GET.to_vec();
     fields.push((b"x", &long));
     assert_eq!(read.head(&fields).err(), Some(rows::Fault::Long));
+}
+
+/// the head of an answer: its status once and in front, and nothing that only a request says
+#[test]
+fn answer() {
+    const OK: (&[u8], &[u8]) = (b":status", b"200");
+    let mut read = Read::new();
+    let good = [OK, (b"content-length", b"3"), (b"x", b"y"), (b"x", b"")];
+    let section = read.section(&good);
+    let answer = section.answer().expect("an answer");
+    assert_eq!((answer.status(), answer.length()), (200, Some(3)));
+    assert_eq!(answer.lines().collect::<Vec<_>>(), good[1..]);
+    let section = read.section(&[(b":status", b"103")]);
+    let answer = section.answer().expect("one that another follows");
+    assert_eq!((answer.status(), answer.length()), (103, None));
+    let long = vec![b'a'; head::LIMIT];
+    for (bad, why) in [
+        (vec![], rows::Fault::Bad),
+        (vec![(b"x".as_slice(), b"y".as_slice())], rows::Fault::Bad),
+        (vec![(b"x", b"y"), OK], rows::Fault::Bad),
+        (vec![OK, OK], rows::Fault::Bad),
+        (vec![OK, GET[2]], rows::Fault::Bad),
+        (vec![OK, (b":protocol", b"websocket")], rows::Fault::Bad),
+        (vec![OK, (b"connection", b"close")], rows::Fault::Bad),
+        (vec![OK, (b"X", b"y")], rows::Fault::Bad),
+        (vec![OK, (b"x", b"y\n")], rows::Fault::Bad),
+        (
+            vec![OK, (b"content-length", b"3"), (b"content-length", b"4")],
+            rows::Fault::Bad,
+        ),
+        (vec![(b":status", b"")], rows::Fault::Bad),
+        (vec![(b":status", b"20")], rows::Fault::Bad),
+        (vec![(b":status", b"2000")], rows::Fault::Bad),
+        (vec![(b":status", b"099")], rows::Fault::Bad),
+        (vec![(b":status", b"2x0")], rows::Fault::Bad),
+        (vec![OK, (b"x", &long)], rows::Fault::Long),
+    ] {
+        let section = read.section(&bad);
+        assert_eq!(section.answer().err(), Some(why), "{bad:?}");
+    }
+    assert!(
+        read.section(&[OK]).trailers().is_err(),
+        "none behind a body"
+    );
+    assert!(read.section(&[OK]).sound().is_err(), "none in a request");
 }

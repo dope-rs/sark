@@ -6,37 +6,21 @@ use std::{convert, marker, net, ops};
 /// so many frames are read before others have their turn
 const FRAMES: u32 = 16;
 
-/// what we say first: our settings, and a window for all streams together
+/// what we say first
 const HELLO: [u8; 46] = {
     use crate::{
-        BUDGET, GRANT, Settings,
-        frame::kind::SETTINGS,
+        GRANT, Settings,
         settings::{self, LIST, PUSH, WINDOW},
     };
     use sark::head::LIMIT;
-    use std::num::NonZeroU32;
-    let mut hello = [0; 46];
-    let (head, rest) = hello.split_at_mut(crate::Frame::HEAD);
-    head.copy_from_slice(&crate::Frame::head(SETTINGS, 0, 0, 24));
-    let (body, more) = rest.split_at_mut(24);
     let rows = [
         (PUSH, 0),
         (settings::STREAMS, crate::STREAMS as u32),
         (WINDOW, GRANT),
         (LIST, LIMIT as u32),
     ];
-    let mut at = 0;
-    while at < rows.len() {
-        let (id, value) = rows[at];
-        let (name, rest) = body.split_at_mut(6 * at).1.split_at_mut(2);
-        name.copy_from_slice(&id.to_be_bytes());
-        rest.split_at_mut(4).0.copy_from_slice(&value.to_be_bytes());
-        at += 1;
-    }
-    let size = BUDGET - Settings::INITIAL.window as u32;
-    if let Some(size) = NonZeroU32::new(size) {
-        more.copy_from_slice(&crate::Frame::window(None, size));
-    }
+    let mut hello = [0; 46];
+    Settings::hello(&rows, &mut hello);
     hello
 };
 
@@ -66,7 +50,7 @@ where
 
     /// its peer is gone, some pages end by themselves what they have begun
     #[cold]
-    fn over<'w, O: io::Out<'w, reply::Load>>(
+    fn over<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         work: &mut shared::Streams<'d, A>,
@@ -93,7 +77,7 @@ where
 
     /// our hello, its preface and its settings; what is left then of the frames of this turn
     #[cold]
-    fn begin<'w, O: io::Out<'w, reply::Load>>(
+    fn begin<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         both: &mut shared::Work<'d, A>,
         wire: &mut io::Io<'w, 'd, O>,
@@ -188,7 +172,7 @@ where
         })
     }
 
-    fn run<'w, O: io::Out<'w, reply::Load>>(
+    fn run<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         both: &mut shared::Work<'d, A>,
@@ -244,20 +228,19 @@ where
                     work: &mut *work,
                     host: &mut *host,
                     space: wire.out.space(),
-                    now,
-                    wake: wire.seen.wake(),
+                    input: wire.input.lend(),
+                    seen: &wire.seen,
                     seat: None,
                     pace: marker::PhantomData,
                 };
                 let mut wave = Wave {
                     site,
                     waits: &mut *waits,
-                    input: wire.input.lend(),
                     left,
                 };
                 let halt = wave.go(&mut self.decoder, slate);
                 left = wave.left;
-                let read = wave.input.at() - wire.input.at();
+                let read = wave.site.input.at() - wire.input.at();
                 wire.input.take(read as usize);
                 next = match halt? {
                     Halt::Row(at) => work.at(at.into()),
@@ -272,6 +255,7 @@ where
                         work.next(&mut round)
                     }
                     Halt::Dry(_) => return self.dry(both, &wire.seen, false),
+                    Halt::Full if wire.out.widen(&wire.seen).is_ok() => None,
                     Halt::Full => return Ok(wire.out.tide().full().into()),
                 };
             }
@@ -327,7 +311,7 @@ where
     type Host = sark::Host<A::Host>;
     type Hold = ();
     type Work = shared::Work<'d, A>;
-    type Load = reply::Load;
+    type Load = reply::Owed;
     type Error = convert::Infallible;
 
     const RX: usize = crate::Frame::MOST;
@@ -339,7 +323,7 @@ where
         Self::start(from, None)
     }
 
-    fn turn<'w, O: io::Out<'w, reply::Load>>(
+    fn turn<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         io::Turn {
             hold,
