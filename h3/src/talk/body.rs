@@ -83,10 +83,10 @@ impl Body {
         Pile::FREE.saturating_add(share).min(u32::MAX.into()) as u32
     }
 
-    /// the first `count` bytes of the text are read
-    pub(crate) fn leave(&mut self, input: &mut io::Input<'_>, count: usize) {
+    /// the first `count` bytes of the text, which are read now
+    pub(crate) fn leave<'w>(&mut self, input: &mut io::Input<'w>, count: usize) -> &'w mut [u8] {
         self.most -= count;
-        self.text.leave(input, count);
+        self.text.leave(input, count)
     }
 
     /// the next piece of a frame, or the front of the next one, until nothing more has come

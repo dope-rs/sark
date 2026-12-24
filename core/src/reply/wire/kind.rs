@@ -4,15 +4,15 @@ use o3::data::bytes::write;
 /// the lines that tell of a media type and a coding, for one wire
 #[derive(Clone, Copy, Debug)]
 pub struct Kind {
+    /// on HTTP/1.1 with the name of a length behind them
     pub text: write::Fixed<192>,
     pub lines: u8,
     pub weight: u16,
+    /// so much of the text without it
     pub size: usize,
 }
 
 impl Kind {
-    pub(in crate::reply) const WIDTH: usize = 5;
-
     pub(super) const fn new(wire: reply::Wire, media: &str, coding: Option<head::Coding>) -> Self {
         use crate::reply::wire::weight;
         let mut text = match wire {
@@ -39,12 +39,9 @@ impl Kind {
             total += weight(key, value);
         }
         let size = text.len();
-        let length = wire.name::<32>("content-length");
-        text = match wire {
-            reply::Wire::One => text.join(&length),
-            reply::Wire::Two => text,
-            reply::Wire::Three => text.join(&length).and(&[Self::WIDTH as u8]).and(b"00000"),
-        };
+        if matches!(wire, reply::Wire::One) {
+            text = text.join(&wire.name::<32>("content-length"));
+        }
         Self {
             text,
             lines,

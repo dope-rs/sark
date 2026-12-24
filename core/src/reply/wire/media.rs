@@ -1,5 +1,4 @@
 use crate::{head, reply};
-use o3::data::bytes::write;
 
 /// a media type with the lines of a head that tell of it, made when it is compiled
 #[derive(Debug)]
@@ -7,7 +6,6 @@ pub struct Media {
     pub name: &'static str,
     pub(in crate::reply) packs: bool,
     kinds: [[reply::Kind; 4]; 3],
-    three: [write::Fixed<256>; 4],
 }
 
 impl Media {
@@ -28,38 +26,16 @@ impl Media {
                 all(reply::Wire::Two, name),
                 all(reply::Wire::Three, name),
             ],
-            three: {
-                let [none, plain, gzip, brotli] = all(reply::Wire::Three, name);
-                [three(&none), three(&plain), three(&gzip), three(&brotli)]
-            },
         }
     }
 
     /// a 200 up to its date on HTTP/1.1
     pub const ONE: &'static [u8; 23] = b"HTTP/1.1 200 OK\r\ndate: ";
-    /// a 200 up to its date on HTTP/3, the length of HEADERS blank
-    pub const THREE: &'static [u8; 10] = b"\x01\x80\0\0\0\0\0\xd9\x56\x1d";
-
-    /// all that stands before the body of a 200 on HTTP/3, its date and its lengths blank
-    pub const fn three(&self, coding: Option<head::Coding>) -> &write::Fixed<256> {
-        &self.three[place(coding)]
-    }
 
     #[inline(always)]
     pub const fn kind(&self, wire: reply::Wire, coding: Option<head::Coding>) -> &reply::Kind {
         &self.kinds[wire as usize][place(coding)]
     }
-}
-
-const BLANK: [u8; 29] = [b' '; 29];
-
-const fn three(kind: &reply::Kind) -> write::Fixed<256> {
-    let (_, lines) = Media::THREE.split_at(5);
-    let size = lines.len() + BLANK.len() + kind.text.len();
-    let [high, low] = (size as u16).to_be_bytes();
-    let front = write::Fixed::new(&[1, 0x80, 0, high, low]).and(lines);
-    let front = front.and(&BLANK).join(&kind.text);
-    front.and(b"\0\xc0\0\0\0\0\0\0\0")
 }
 
 const fn place(coding: Option<head::Coding>) -> usize {

@@ -70,7 +70,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
         answer: impl sark::Response,
         offer: reply::Offer,
     ) -> crate::Result<Went> {
-        let pen = crate::Plan::bare(offer, &mut *self.ink);
+        let pen = crate::Plan::bare(offer, &mut *self.ink, self.seen);
         let sent = answer.send(reply::Out::new(pen, room));
         self.after(sent)
     }
@@ -93,7 +93,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
         offer: reply::Offer,
     ) -> crate::Result<Went> {
         use sark::Around as _;
-        let pen = crate::Plan::bare(offer, &mut *self.ink);
+        let pen = crate::Plan::bare(offer, &mut *self.ink, self.seen);
         let out = reply::Out::new(pen, room);
         let sent = A::Around::refuse::<P, _>(self.app, req, refusal, out);
         self.after(sent)
@@ -125,33 +125,45 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
         req: &request::Request<'a>,
         asks: <P::Asks<'a> as sark::head::Fields<'a>>::Slots,
         offer: reply::Offer,
-    ) -> ops::ControlFlow<sark::Wait, crate::Result<Went>> {
+    ) -> ops::ControlFlow<sark::Wait, reply::Sent> {
         use sark::Around as _;
-        let mut pen = crate::Plan::pen(offer, &mut *self.ink);
+        let mut pen = crate::Plan::pen(offer, &mut *self.ink, self.seen);
         pen.terms = P::SHAPE.terms(req.head);
         let mut seat = None;
         if P::WAITS {
             use sark::Seat;
             seat = Some(Seat {
                 work: &mut self.work.lend().keep().1,
-                now: self.seen.now,
-                wake: self.seen.wake(),
+                seen: self.seen,
             });
         }
         let out = reply::Out::new(pen, room);
-        let sent = A::Around::call(page, self.app, seat, req, asks, out)?;
-        ops::ControlFlow::Continue(self.after(sent))
+        A::Around::call(page, self.app, seat, req, asks, out)
+    }
+
+    /// what of an answer goes out later, or that there was no place for it
+    fn said(
+        &mut self,
+        out: &mut impl io::Out<'w, reply::Owed>,
+        sent: reply::Sent,
+        offer: reply::Offer,
+    ) -> crate::Result<Went> {
+        match sent {
+            reply::Sent::Busy => self.tell(out.space(), sark::Refusal::Busy, offer),
+            sent => self.after(sent),
+        }
     }
 
     /// the page reads the body itself
     pub(super) fn flow<'a, P: sark::Page<'d, A>>(
         &mut self,
-        mut space: queue::Space<'_>,
+        out: &mut impl io::Out<'w, reply::Owed>,
         page: P,
         (mut req, link): (request::Request<'a>, &'a mut Option<rc::Rc<sark::Link>>),
         asks: <P::Asks<'a> as sark::head::Fields<'a>>::Slots,
         offer: reply::Offer,
     ) -> crate::Result<Went> {
+        let mut space = out.space();
         if self.is_urged(req.head) {
             urge(&mut space)?;
         }
@@ -161,7 +173,8 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
         )));
         req.link = Some(link);
         match self.call(space, page, &req, asks, offer) {
-            ops::ControlFlow::Continue(told) => told,
+            ops::ControlFlow::Continue(reply::Sent::Near(_)) => Ok(Went::Over),
+            ops::ControlFlow::Continue(sent) => self.said(out, sent, offer),
             ops::ControlFlow::Break(_) => {
                 use crate::talk::Flow;
                 let body = talk::Body::new(req.head.body.length, P::SHAPE.most);
@@ -171,16 +184,17 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
         }
     }
 
-    pub(super) fn run<'a, 'r, P: sark::Page<'d, A>>(
+    pub(super) fn run<'a, P: sark::Page<'d, A>>(
         &mut self,
-        room: impl reply::Room<'r>,
+        out: &mut impl io::Out<'w, reply::Owed>,
         page: P,
         req: &request::Request<'a>,
         asks: <P::Asks<'a> as sark::head::Fields<'a>>::Slots,
         offer: reply::Offer,
     ) -> crate::Result<Went> {
-        match self.call(room, page, req, asks, offer) {
-            ops::ControlFlow::Continue(told) => told,
+        match self.call(&mut *out, page, req, asks, offer) {
+            ops::ControlFlow::Continue(reply::Sent::Near(_)) => Ok(Went::Over),
+            ops::ControlFlow::Continue(sent) => self.said(out, sent, offer),
             ops::ControlFlow::Break(sark::Wait { due, kept }) => {
                 use crate::talk::Run;
                 let stay = talk::State::Runs(Run { offer, kept });
@@ -198,7 +212,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
     /// what the page asks beside its first lines, or how the request ends without it
     pub(super) fn more<'a, P: sark::Page<'d, A>>(
         &mut self,
-        out: &mut impl io::Out<'w, reply::Load>,
+        out: &mut impl io::Out<'w, reply::Owed>,
         page: P,
         (sound, bare): (rows::Sound<'a>, &request::Request<'_>),
         asks: &mut Option<<P::Asks<'a> as sark::head::Fields<'a>>::Slots>,
@@ -229,9 +243,14 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
                     .take()
                     .and_then(<P::Asks<'a> as sark::head::Fields<'a>>::hold)
                     .and_then(|held| page.hold(held));
+                let most = (shape.most, is_whole);
                 let kept = match held {
-                    Some(_) => spare.body(shape.most),
-                    None => sound.keep::<P::Asks<'_>>(spare, head, shape.most, is_whole),
+                    Some(_) => Ok(spare.body(shape.most)),
+                    None => sound.keep::<P::Asks<'_>>(spare, (head, b""), most, self.seen),
+                };
+                let kept = match kept {
+                    Ok(kept) => kept,
+                    Err(refusal) => return Err(self.tell(out.space(), refusal, offer)),
                 };
                 let gather = Box::new(Gather {
                     held,
@@ -258,7 +277,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
             return Err(self.refuse::<P>(out, bare, refusal, offer));
         }
         let kept = is_whole
-            .then(|| sound.whole(self.spare, head, data))
+            .then(|| sound.whole(self.spare, head, data, self.seen))
             .transpose();
         match kept {
             Ok(kept) => Ok(More { kept, data }),

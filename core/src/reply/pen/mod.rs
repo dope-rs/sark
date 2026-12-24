@@ -1,4 +1,5 @@
 use crate::{head, press, reply};
+use dope_manifold::io;
 use std::cell;
 
 pub(super) mod along;
@@ -15,6 +16,8 @@ pub struct Pen<'a, C> {
     pub press: Option<&'a mut press::Press>,
     pub carrier: C,
     pub offer: reply::Offer,
+    /// who is answered, and what may be lent to him
+    pub seen: &'a io::Seen<'a, 'a>,
 }
 
 impl<'a, C> Pen<'a, C> {
@@ -24,6 +27,7 @@ impl<'a, C> Pen<'a, C> {
             press: self.press,
             carrier: reply::Way::new(self.carrier, room),
             offer: self.offer,
+            seen: self.seen,
         }
     }
 
@@ -42,6 +46,7 @@ impl<'a, C> Pen<'a, C> {
                 note,
             },
             offer: self.offer,
+            seen: self.seen,
         }
     }
 }
@@ -56,6 +61,7 @@ impl<'a, C: reply::Carrier> Pen<'a, C> {
             press: self.press,
             carrier: plan,
             offer: self.offer,
+            seen: self.seen,
         };
         (pen, room)
     }

@@ -48,8 +48,12 @@ impl Flow {
         })
     }
 
-    fn pen<'a>(&self, ink: &'a mut reply::Ink) -> reply::Pen<'a, crate::Plan<'a>> {
-        let mut pen = crate::Plan::pen(self.offer, ink);
+    fn pen<'a>(
+        &self,
+        ink: &'a mut reply::Ink,
+        seen: &'a io::Seen<'a, 'a>,
+    ) -> reply::Pen<'a, crate::Plan<'a>> {
+        let mut pen = crate::Plan::pen(self.offer, ink, seen);
         pen.carrier.is_open = !matches!(self.form, Form::Shut(_));
         pen
     }
@@ -63,7 +67,7 @@ impl Flow {
     ) -> crate::Result<Next<A::Held>>
     where
         A: sark::App<'d>,
-        O: io::Out<'w, reply::Load>,
+        O: io::Out<'w, reply::Owed>,
     {
         let ended = wire.seen.ended;
         loop {
@@ -74,19 +78,22 @@ impl Flow {
             };
             let is_last = match joined {
                 Err(fault) if self.body.text.is_empty() => {
-                    return self.refuse(host, &mut wire.out, fault);
+                    return self.refuse(host, wire, fault);
                 }
                 joined => joined.unwrap_or(false),
             };
-            let pen = self.pen(&mut host.ink);
             let step = match self.form {
-                Form::Pieces => self.poll::<A, O, 3>(&mut host.app, work, wire, is_last, pen),
-                _ => self.poll::<A, O, 0>(&mut host.app, work, wire, is_last, pen),
+                Form::Pieces => self.poll::<A, O, 3>(host, work, wire, is_last),
+                _ => self.poll::<A, O, 0>(host, work, wire, is_last),
             }?;
             let io::Pause { step, due } = match step {
                 ops::ControlFlow::Break(pause) => pause,
                 ops::ControlFlow::Continue(_) if matches!(self.form, Form::File(1..)) => {
                     return Err(crate::Code::Internal);
+                }
+                ops::ControlFlow::Continue(reply::Sent::Busy) => {
+                    use sark::Refusal;
+                    return self.refuse(host, wire, Refusal::Busy.into());
                 }
                 ops::ControlFlow::Continue(sent) => {
                     return talk::State::follow(sent).map(ops::ControlFlow::Continue);
@@ -96,7 +103,7 @@ impl Flow {
                 && let Some(opening) = link.take()
             {
                 use sark::reply::Opened;
-                let pen = self.pen(&mut host.ink);
+                let pen = self.pen(&mut host.ink, &wire.seen);
                 match opening.send(reply::Out::new(pen, &mut wire.out)) {
                     Opened::Flows(sent) => {
                         let next = talk::State::follow(sent)?;
@@ -113,7 +120,7 @@ impl Flow {
             }
             if step == Step::Read {
                 if let Err(fault) = joined {
-                    return self.refuse(host, &mut wire.out, fault);
+                    return self.refuse(host, wire, fault);
                 }
                 self.body.text.close(&mut wire.input);
             }
@@ -144,49 +151,55 @@ impl Flow {
     fn refuse<'w, H, K>(
         &self,
         host: &mut sark::Host<H>,
-        out: &mut impl io::Out<'w, reply::Load>,
+        wire: &mut io::Io<'w, '_, impl io::Out<'w, reply::Owed>>,
         fault: talk::Fault,
     ) -> crate::Result<Next<K>> {
         let refusal = fault.refusal()?;
         if !matches!(self.form, Form::Shut(_)) {
             return Err(crate::Code::Internal);
         }
-        let pen = self.pen(&mut host.ink);
-        let sent = refusal.send(reply::Out::new(pen, out));
+        let pen = self.pen(&mut host.ink, &wire.seen);
+        let sent = refusal.send(reply::Out::new(pen, &mut wire.out));
         Ok(ops::ControlFlow::Continue(talk::State::follow(sent)?))
     }
 
     fn poll<'w, 'd, A, O, const HEAD: usize>(
         &mut self,
-        app: &mut A::Host,
+        host: &mut sark::Host<A::Host>,
         work: &mut A::Work,
         wire: &mut io::Io<'w, 'd, O>,
         is_last: bool,
-        pen: reply::Pen<'_, crate::Plan<'_>>,
     ) -> crate::Result<ops::ControlFlow<io::Pause, reply::Sent>>
     where
         A: sark::App<'d>,
-        O: io::Out<'w, reply::Load>,
+        O: io::Out<'w, reply::Owed>,
     {
-        use dope_manifold::io::{Frame, Seen};
+        use dope_manifold::io::Frame;
         let most = match self.form {
             Form::File(left) => left.min(usize::MAX as u64) as usize,
             _ => usize::MAX,
         };
         let from = wire.input.at();
         let text = wire.input.front(self.body.text.len());
+        let seen = io::Seen {
+            ended: is_last,
+            ..wire.seen
+        };
         let mut inner = io::Io {
-            seen: Seen {
-                ended: is_last,
-                ..wire.seen
-            },
+            seen,
             units: &mut *wire.units,
             input: text.ok_or(crate::Code::Internal)?,
             out: Frame::<O, HEAD, 0>::new(&mut wire.out, most),
         };
-        let step = A::flow(app, work, &mut inner, pen);
+        let pen = self.pen(&mut host.ink, &seen);
+        let step = A::flow(&mut host.app, work, &mut inner, pen);
         let read = (inner.input.at() - from) as usize;
-        if let Some((head, bytes, [])) = inner.out.seal() {
+        let size = inner.out.size();
+        if HEAD != 0 && (1..0x40).contains(&size) {
+            // its length takes one byte, not two
+            let put = inner.out.close(&[0, size as u8], &[]);
+            put.map_err(|_full| crate::Code::Internal)?;
+        } else if let Some((head, bytes, [])) = inner.out.seal() {
             if let Form::File(left) = &mut self.form {
                 *left -= bytes.len() as u64;
             }

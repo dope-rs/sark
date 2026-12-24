@@ -14,6 +14,8 @@ pub enum Code {
     Id = 0x108,
     Settings = 0x109,
     Missing = 0x10a,
+    /// nothing of it was done, there was no room: safe to ask again
+    Reject = 0x10b,
     Cancel = 0x10c,
     Short = 0x10d,
     Message = 0x10e,

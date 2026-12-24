@@ -73,7 +73,7 @@ impl Control {
         Ok(self.quota.charge(sark::Cost::Reset, now)?)
     }
 
-    pub(crate) fn turn<'w, O: io::Out<'w, reply::Load>>(
+    pub(crate) fn turn<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         stream: &mut app::Hold,
         wire: &mut io::Io<'w, '_, O>,

@@ -14,7 +14,7 @@ pub(crate) struct Ask<'x, 't, 'w, 'd, A: sark::App<'d>, O> {
 impl<'x, 't, 'w, 'd, A, O> Ask<'x, 't, 'w, 'd, A, O>
 where
     A: sark::App<'d>,
-    O: io::Out<'w, reply::Load>,
+    O: io::Out<'w, reply::Owed>,
 {
     /// `query` takes the letters of a query for a page that wants to see them
     pub(crate) fn go(
@@ -57,7 +57,7 @@ where
 impl<'w, 'd, A, O> sark::Visit<'d, A> for Ask<'_, '_, 'w, 'd, A, O>
 where
     A: sark::App<'d>,
-    O: io::Out<'w, reply::Load>,
+    O: io::Out<'w, reply::Owed>,
 {
     type Out = crate::Result<talk::Went>;
 
@@ -130,7 +130,7 @@ where
         let asks = asks.unwrap_or_else(|| sound.read::<P::Asks<'_>>(head.target.query));
         let told = if const { P::SHAPE.flows } {
             link = None;
-            site.flow(out.space(), page, (req, &mut link), asks, offer)
+            site.flow(out, page, (req, &mut link), asks, offer)
         } else {
             site.run(out, page, &req, asks, offer)
         };

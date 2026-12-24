@@ -17,7 +17,7 @@ pub(crate) struct Later<'t, 'w, 'd, A: sark::App<'d>, O> {
 
 type Next = ops::ControlFlow<io::Pause>;
 
-impl<'w, 'd, A: sark::App<'d>, O: io::Out<'w, reply::Load>> Later<'_, 'w, 'd, A, O> {
+impl<'w, 'd, A: sark::App<'d>, O: io::Out<'w, reply::Owed>> Later<'_, 'w, 'd, A, O> {
     /// until nothing stays, or until something has to come first
     pub(crate) fn go(mut self) -> crate::Result<io::Pause> {
         use crate::talk::Stage;
@@ -47,21 +47,27 @@ impl<'w, 'd, A: sark::App<'d>, O: io::Out<'w, reply::Load>> Later<'_, 'w, 'd, A,
             talk::State::Comes(gather) => self.gather(gather)?,
             talk::State::Runs(run) => {
                 use crate::Plan;
-                use sark::{Seat, reply::Out};
-                let mut pen = Plan::pen(run.offer, &mut host.ink);
-                pen.terms = run.kept.as_ref().and_then(|kept| kept.terms());
-                let seat = Seat {
-                    work,
-                    now: wire.seen.now,
-                    wake: wire.seen.wake(),
+                use sark::{
+                    Seat,
+                    reply::{Out, Sent},
                 };
-                match A::poll(&mut host.app, seat, Out::new(pen, &mut wire.out)) {
-                    ops::ControlFlow::Continue(sent) => self.next(talk::State::follow(sent)?),
+                let seen = &wire.seen;
+                let mut pen = Plan::pen(run.offer, &mut host.ink, seen);
+                pen.terms = run.kept.as_ref().and_then(|kept| kept.terms());
+                let seat = Seat { work, seen };
+                let sent = match A::poll(&mut host.app, seat, Out::new(pen, &mut wire.out)) {
+                    ops::ControlFlow::Continue(Sent::Busy) => {
+                        use sark::{Refusal, Response as _};
+                        let pen = Plan::bare(run.offer, &mut host.ink, seen);
+                        Refusal::Busy.send(Out::new(pen, wire.out.space()))
+                    }
+                    ops::ControlFlow::Continue(sent) => sent,
                     ops::ControlFlow::Break(due) => {
                         let due = due.unwrap_or(timer::Due::NONE);
-                        self.stay(talk::State::Runs(run), io::Step::Wait.by(due))
+                        return Ok(self.stay(talk::State::Runs(run), io::Step::Wait.by(due)));
                     }
-                }
+                };
+                self.next(talk::State::follow(sent)?)
             }
             talk::State::Holds(held) => {
                 let (stay, share) = *held;
@@ -121,14 +127,13 @@ impl<'w, 'd, A: sark::App<'d>, O: io::Out<'w, reply::Load>> Later<'_, 'w, 'd, A,
         }
         let refusal = match gather.body.join(&mut wire.input, ended) {
             Ok(is_last) => {
-                use std::rc::Rc;
+                use sark::head::Kept;
                 let size = gather.body.text.len();
-                let kept = Rc::make_mut(&mut gather.kept);
-                match kept.push(&wire.input.bytes()[..size]) {
+                let part = gather.body.leave(&mut wire.input, size);
+                match Kept::push(&mut gather.kept, (&wire.seen, &wire.input), part) {
                     Err(refusal) => Ok(Some(refusal)),
-                    Ok(_) if is_last => Ok(gather.refusal),
-                    Ok(_) => {
-                        gather.body.leave(&mut wire.input, size);
+                    Ok(()) if is_last => Ok(gather.refusal),
+                    Ok(()) => {
                         hold.window = gather.body.window(&gather.room);
                         return Ok(self.stay(talk::State::Comes(gather), io::Step::Read.into()));
                     }

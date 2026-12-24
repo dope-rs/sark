@@ -1,11 +1,12 @@
-use dope::{queue, timer, wake};
-use dope_manifold::{io, keep, post, worker};
+use dope::{limit, queue, random, timer, wake};
+use dope_manifold::{conn, io, keep, post, worker};
 use dope_quic::{app, codec, endpoint, stream};
 use dope_sys::socket::addr;
 use o3::proof::region;
 use sark::{head, reply, request};
-use std::{borrow, cell, ops};
+use std::{borrow, cell, num, ops};
 
+mod form;
 mod hold;
 mod log;
 pub(crate) mod sip;
@@ -19,6 +20,19 @@ type Server<'d> = endpoint::Endpoint<'d, Http, { sark_h3::STREAMS + 1 }, 2>;
 type Client<'d> = endpoint::Endpoint<'d, Peer, 100, 1>;
 type First<'d> = post::Posts<'d, Server<'d>, worker::Zero, 64>;
 type Next<'d> = worker::After<worker::Zero, First<'d>>;
+
+/// what the guests of a play may fill
+const PURSE: limit::Purse = limit::Purse {
+    seats: 0,
+    line: num::NonZeroU32::MIN,
+    tails: 0,
+    windows: 0,
+    pool: 64 << 20,
+    workers: num::NonZeroU32::MIN,
+};
+
+/// `content-type: application/json`, a row of the static table
+pub(crate) const JSON: &[u8] = b"\xee";
 
 thread_local! {
     static ROUTES: cell::Cell<u32> = const { cell::Cell::new(0) };
@@ -65,11 +79,12 @@ impl worker::Host for Host<'_> {
 struct Kept {
     sip: sip::Sip,
     hold: Option<Hold>,
+    drips: form::Drips,
 }
 
 struct Site;
 
-const JSON: Option<request::Media> = Some(request::Media::Json);
+const MEDIA: Option<request::Media> = Some(request::Media::Json);
 
 #[derive(Clone, Copy)]
 struct Page<'a, const READ: bool, const FLOW: bool>(&'a [u8]);
@@ -106,9 +121,21 @@ impl<'d> sark::App<'d> for Site {
             [b'/', b's', b'i', b'p', b'/', rest @ ..] => {
                 visit.page(sip::Sip::read(rest).expect("numbers"))
             }
-            [b'/', b'h', b'o', b'l', b'd', b'/', span @ ..] => {
-                let span = str::from_utf8(span).expect("figures").parse();
-                visit.page(hold::Page(span.expect("a number")))
+            [b'/', b'f', b'o', b'r', b'm', b'/', rest @ ..] => {
+                use crate::common::form::Form;
+                visit.page(Form::read(rest).expect("numbers"))
+            }
+            [b'/', b'f', b'i', b'l', b'e', b'/', size @ ..] => {
+                use crate::common::form::File;
+                let size = str::from_utf8(size).expect("figures").parse();
+                visit.page(File(size.expect("a number")))
+            }
+            [b'/', b'd', b'r', b'i', b'p', b'/', sizes @ ..] => {
+                use crate::common::form::Drip;
+                visit.page(Drip(sizes))
+            }
+            [b'/', b'h', b'o', b'l', b'd', b'/', rest @ ..] => {
+                visit.page(hold::Page::read(rest).expect("numbers"))
             }
             _ if verb == sark::Verb::Connect => visit.miss(sark::Refusal::Missing),
             _ => visit.page(Page::<true, false>(path)),
@@ -129,10 +156,10 @@ impl<'d> sark::App<'d> for Site {
         out: reply::Out<'_, C>,
     ) -> ops::ControlFlow<Option<timer::Due>, reply::Sent> {
         let hold = seat.work.0.hold.expect("a page that waits");
-        hold.turn(seat.now, out)
+        hold.turn(seat.seen.now, out)
     }
 
-    fn flow<'w, O: io::Out<'w, reply::Load>, P: reply::Plan>(
+    fn flow<'w, O: io::Out<'w, reply::Owed>, P: reply::Plan>(
         _: &mut Host<'d>,
         keep::Plain(kept): &mut Task,
         wire: &mut io::Io<'w, 'd, O>,
@@ -141,6 +168,9 @@ impl<'d> sark::App<'d> for Site {
         use sark::Response as _;
         if !kept.sip.is_blank() {
             return kept.sip.turn(wire, pen);
+        }
+        if !kept.drips.is_blank() {
+            return kept.drips.turn(wire, pen);
         }
         let word = match wire.input.take(4) {
             Some(word) => String::from_utf8_lossy(word).into_owned(),
@@ -154,7 +184,7 @@ impl<'d> sark::App<'d> for Site {
 impl<'d, const READ: bool, const FLOW: bool> sark::Page<'d, Site> for Page<'_, READ, FLOW> {
     const ROUTE: &'static str = "/";
     const SHAPE: sark::Shape = sark::Shape {
-        body: if READ { JSON } else { None },
+        body: if READ { MEDIA } else { None },
         most: 12,
         flows: FLOW,
         ..sark::Shape::BLANK
@@ -189,7 +219,10 @@ impl<'d, const READ: bool, const FLOW: bool> sark::Page<'d, Site> for Page<'_, R
     where
         'd: 'w,
     {
-        use sark::{Response as _, reply::BLANK};
+        use sark::{
+            Response as _,
+            reply::{BLANK, Load},
+        };
         host.log.calls += 1;
         assert_eq!(self.0, req.head.target.path);
         assert_eq!(req.link.is_some(), FLOW);
@@ -199,7 +232,7 @@ impl<'d, const READ: bool, const FLOW: bool> sark::Page<'d, Site> for Page<'_, R
         ops::ControlFlow::Continue(match self.0 {
             b"/x" => req.body.send(out),
             b"/ws" => sark::Refusal::Upgrade.send(out),
-            b"/big" => out.load(&BLANK, reply::Load::Fixed(&[42; 50000])),
+            b"/big" => out.load(&BLANK, Load::Fixed(&[42; 50000])),
             _ => "ok".send(out),
         })
     }
@@ -311,7 +344,7 @@ struct Pile<const MOST: usize, const ECHO: bool>;
 impl<'d, const MOST: usize, const ECHO: bool> sark::Page<'d, Site> for Pile<MOST, ECHO> {
     const ROUTE: &'static str = "/pile";
     const SHAPE: sark::Shape = sark::Shape {
-        body: JSON,
+        body: MEDIA,
         most: MOST,
         ..sark::Shape::BLANK
     };
@@ -495,7 +528,13 @@ impl<'d> app::App<'d> for Peer {
         end: app::Closed<Self::Error>,
     ) -> ops::ControlFlow<()> {
         let is_said = matches!(end, app::Closed::Peer { app: true, .. });
-        assert!(is_said, "{end:?}");
+        let log = &host.app.log;
+        let routes = ROUTES.get();
+        assert!(
+            is_said,
+            "{end:?}, {routes} asked, {:?} {:?}",
+            log.resets, log.ended
+        );
         if let app::Closed::Peer { code, .. } = end {
             host.app.log.closed = Some(code.get());
         }
@@ -514,40 +553,59 @@ struct Run {
 /// a step is a stream, its bytes and whether they are its last; no bytes that are not its last reset it
 pub(crate) type Said<'a> = (u16, &'a [u8], bool);
 
+/// a HEADERS frame of a request
+pub(crate) fn ask(verb: &str, path: &str, fields: &[u8]) -> Vec<u8> {
+    use dope_test::http3::Frame;
+    let verbs = ["CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "POST"];
+    let row = verbs.iter().position(|known| *known == verb);
+    Frame::head(15 + row.expect("verb") as u8, path, fields)
+}
+
 /// each step when all of the one before it has gone
 pub(crate) fn play(steps: &[Said<'_>]) -> Log {
     let rounds: Vec<_> = steps.chunks(1).collect();
-    run(&rounds, None, &[])
+    run(&rounds, (None, &[]), PURSE.pool)
 }
 
 /// the steps of a round at once, the next round when nothing moves any more
 pub(crate) fn crowd(rounds: &[&[Said<'_>]]) -> Log {
-    run(rounds, Some(0), &[])
+    run(rounds, (Some(0), &[]), PURSE.pool)
 }
 
-/// the same with so many milliseconds behind each round
+/// the same over a server that has so much to lend
+pub(crate) fn poor(pool: u64, rounds: &[&[Said<'_>]]) -> Log {
+    run(rounds, (Some(0), &[]), pool)
+}
+
+/// as `crowd`, with so many milliseconds behind each round
 pub(crate) fn paced(pace: u64, rounds: &[&[Said<'_>]]) -> Log {
-    run(rounds, Some(pace), &[])
+    run(rounds, (Some(pace), &[]), PURSE.pool)
 }
 
 /// all steps at once, and the answers of these streams are not read for twenty seconds
 pub(crate) fn deaf(streams: &'static [u64], steps: &[Said<'_>]) -> Log {
-    run(&[steps], Some(25_000), streams)
+    run(&[steps], (Some(25_000), streams), PURSE.pool)
 }
 
-fn run(rounds: &[&[Said<'_>]], pace: Option<u64>, deaf: &'static [u64]) -> Log {
+fn run(rounds: &[&[Said<'_>]], (pace, deaf): (Option<u64>, &'static [u64]), pool: u64) -> Log {
     use dope_sys::ring::{Depth, Plan};
-    use std::num::{NonZeroU8, NonZeroU32};
-    let sends = NonZeroU8::new(32).expect("sends");
+    let sends = const {
+        use std::num::NonZeroU8;
+        NonZeroU8::new(32).expect("sends")
+    };
     let mut store = (
         post::Rooms::new::<Server>(64, sends).expect("server"),
         post::Rooms::new::<Client>(64, sends).expect("client"),
         wake::Bell::new().expect("bell"),
+        conn::Purse::new(
+            limit::Purse { pool, ..PURSE },
+            &random::Seed::from_bytes([7; 16]),
+        ),
     );
     let plan = Plan {
         entries: Depth::fixed::<32>(),
         returns: Depth::fixed::<256>(),
-        files: NonZeroU32::new(4).expect("files"),
+        files: num::NonZeroU32::new(4).expect("files"),
     };
     let run = Run {
         net: dope_test::play::Net::new(),
@@ -566,7 +624,7 @@ fn run(rounds: &[&[Said<'_>]], pace: Option<u64>, deaf: &'static [u64]) -> Log {
 }
 
 impl queue::Start<dope_test::play::Engine> for Run {
-    type Store = (post::Rooms<64>, post::Rooms<64>, wake::Bell);
+    type Store = (post::Rooms<64>, post::Rooms<64>, wake::Bell, conn::Purse);
     type Bed<'d> = (post::Bed<'d, worker::Zero>, post::Bed<'d, Next<'d>>);
     type Out = Log;
 
@@ -574,13 +632,13 @@ impl queue::Start<dope_test::play::Engine> for Run {
         self,
         ring: &mut queue::Ring<'d, dope_test::play::Engine>,
         _: region::Sprout<'d, ()>,
-        (one, two, bell): &'d mut Self::Store,
+        (one, two, bell, purse): &'d mut Self::Store,
         (a, b): &'d mut Self::Bed<'d>,
     ) -> Log
     where
         Self: 'd,
     {
-        use dope::{random::Seed, wake::At};
+        use dope::wake::At;
         use dope_manifold::{chore::Idle, desk::Retry, worker::Wide};
         use dope_quic::endpoint::{Dial, Plan, Reset, Serve, Target};
         use dope_test::Cert;
@@ -607,18 +665,18 @@ impl queue::Start<dope_test::play::Engine> for Run {
         let ends =
             [1, 2].map(|port| addr::Internet::from(&SocketAddr::from(([127, 0, 0, 1], port))));
         let base = Plan {
-            seed: Seed::from_bytes([1; 16]),
+            seed: random::Seed::from_bytes([1; 16]),
             worker: endpoint::Worker::ONE,
             serve: Some(Serve {
                 tls: tls.into(),
                 reset: Reset::new(b"test", "localhost").expect("reset"),
             }),
             dial: None,
-            memory: 64 << 20,
+            purse: Some(purse),
         };
         let server = Server::new(base).expect("server");
         let client = Client::new(Plan {
-            seed: Seed::from_bytes([2; 16]),
+            seed: random::Seed::from_bytes([2; 16]),
             worker: endpoint::Worker::ONE,
             serve: None,
             dial: Some(Dial {
@@ -631,7 +689,7 @@ impl queue::Start<dope_test::play::Engine> for Run {
                 }],
                 retry: Retry::new(timer::Span::ms(200), timer::Span::ms(5000)),
             }),
-            memory: 1 << 20,
+            purse: None,
         })
         .expect("client");
         let mut now = dope_test::Clock::tick(0);
@@ -647,6 +705,7 @@ impl queue::Start<dope_test::play::Engine> for Run {
             },
             Press::new(1).expect("press"),
             sark::Clock::new(now),
+            1 << 20,
         );
         let slots = ring.files(2).expect("slots");
         let server = one

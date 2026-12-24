@@ -8,7 +8,7 @@ pub trait Room<'r> {
     fn open(self, most: usize) -> reply::Sheet<'r>;
 }
 
-impl<'r, 'w, O: io::Out<'w, reply::Load>> Room<'r> for &'r mut O {
+impl<'r, 'w, O: io::Out<'w, reply::Owed>> Room<'r> for &'r mut O {
     fn open(self, most: usize) -> reply::Sheet<'r> {
         self.near(most).into()
     }

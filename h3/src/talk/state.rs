@@ -32,8 +32,8 @@ pub(crate) enum State<H> {
     /// what stays of a request, and with it the right of its body to lie here
     Holds(Box<(Self, sark::Share)>),
     Flows(Box<talk::Flow>),
-    Sends(bytes::Rest<reply::Load>),
-    Both(Box<(bytes::Rest<reply::Load>, Self)>),
+    Sends(bytes::Rest<reply::Owed>),
+    Both(Box<(bytes::Rest<reply::Owed>, Self)>),
     Left(sark::Gone),
 }
 
@@ -51,13 +51,17 @@ impl<H> State<H> {
         use sark::reply::Then;
         let more = match sent {
             reply::Sent::Near(_) => return Ok(None),
-            reply::Sent::Text(text) => return Ok(Some(Self::Sends(reply::Load::Own(text).into()))),
+            reply::Sent::Text(text) => {
+                let text = reply::Owed::from(text);
+                return Ok(Some(Self::Sends(text.into())));
+            }
+            reply::Sent::Busy => return Err(Code::Reject),
             reply::Sent::More(more) if more.is_lost => return Err(Code::Internal),
             reply::Sent::More(more) => *more,
         };
         let then = match more.then {
             Some(Then::File(rest)) => Some(Self::Flows(talk::Flow::file(rest.size()))),
-            Some(Then::Lines(lines)) => Some(Self::Sends(reply::Load::from(lines).into())),
+            Some(Then::Lines(lines)) => Some(Self::Sends(lines.into())),
             Some(Then::Later(_)) => return Err(Code::Internal),
             None => None,
         };

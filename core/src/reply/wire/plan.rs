@@ -5,21 +5,37 @@ use o3::data::bytes::write;
 pub trait Plan: Sized {
     const WIRE: reply::Wire;
     const EXACT: bool = false;
+    /// does it say in front of a head how long that is
+    const FRAMES: bool = false;
     const LONG: usize = usize::MAX;
+
+    /// what stands in front of a head that is so long as far as anybody knows
+    #[inline(always)]
+    fn begin(&self, _: usize) -> impl write::Phrase + use<Self> {
+        ""
+    }
 
     fn front(&self, lead: reply::Lead) -> impl write::Phrase + use<Self>;
 
-    fn gap(&self, place: reply::Place) -> impl write::Phrase + use<Self>;
+    /// between a head and a body, which is so long as far as anybody knows
+    fn gap(&self, place: reply::Place, size: u64) -> impl write::Phrase + use<Self>;
+
+    /// says how long the head on this sheet is, before its body is laid; where the front of it ends now
+    #[inline(always)]
+    fn frame(&self, _: &mut reply::Sheet<'_>, _: (reply::Place, u64), front: usize) -> usize {
+        front
+    }
 
     /// the front of an answer, and behind its body nothing or this one line
     #[inline(always)]
-    fn usual(
+    fn usual<'s>(
         &self,
         _: reply::Lead,
         _: Option<&'static reply::Line>,
+        _: &'s mut [reply::Few; 3],
     ) -> Option<(
-        impl write::Phrase + use<Self>,
-        impl write::Phrase + use<Self>,
+        impl write::Phrase + use<'s, Self>,
+        impl write::Phrase + use<'s, Self>,
     )> {
         None::<(&'static str, &'static str)>
     }

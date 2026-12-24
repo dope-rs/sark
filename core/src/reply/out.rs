@@ -129,7 +129,7 @@ impl<'a, C: reply::Carrier, H: reply::Headers, T: reply::Headers> Out<'a, C, H, 
             lines: lines.into(),
             file: None,
         };
-        reply::Sent::Near(0).then(Some(Then::Later(later)))
+        reply::Sent::Near(0).then(Then::Later(later))
     }
 
     pub(crate) fn open(self, media: &'static reply::Media) -> reply::Opened {

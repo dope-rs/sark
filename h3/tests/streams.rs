@@ -1,17 +1,9 @@
+mod answers;
 mod common;
 
 use dope_test::http3;
-use sark::pack::qpack;
 
 const GET: &[u8] = b"\x01\x08\0\0\xd1\xd7\xc1\x50\x01a";
-/// `content-type: application/json`, a row of the static table
-const JSON: &[u8] = b"\xee";
-
-fn ask(verb: &str, path: &str, fields: &[u8]) -> Vec<u8> {
-    let verbs = ["CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "POST"];
-    let row = verbs.iter().position(|known| *known == verb);
-    http3::Frame::head(15 + row.expect("verb") as u8, path, fields)
-}
 
 #[test]
 fn whole() {
@@ -39,7 +31,7 @@ fn both() {
 
 #[test]
 fn gathered() {
-    let head = ask("POST", "/x", JSON);
+    let head = common::ask("POST", "/x", common::JSON);
     let wire = [&head[..], b"\0\x03abc"].concat();
     let log = common::play(&[(0, &wire, true)]);
     assert_eq!(log.reply(0, 200), b"abc");
@@ -180,7 +172,7 @@ fn urgent() {
         wire.extend([0x80, 0x0f, 0x07, 0, 5, 0, b'u', b'=', b'1', b',']);
         wire.extend([33, 0, 13, 1, 9]);
     }
-    let post = ask("POST", "/x", JSON);
+    let post = common::ask("POST", "/x", common::JSON);
     let grease = [33, 0].repeat(300);
     let body = [&grease, &post, &[0; 600][..], &grease].concat();
     let log = common::play(&[(2, &wire, false), (0, &body, true), (4, GET, true)]);
@@ -313,7 +305,8 @@ fn statics() {
         (":authority", "a"),
     ];
     let ways = [0, 1, 2].map(|way| {
-        let heads = qpack::ROWS.iter().enumerate().map(|(at, (name, value))| {
+        use sark::pack::qpack::ROWS;
+        let heads = ROWS.iter().enumerate().map(|(at, (name, value))| {
             let [name, text] = [name, value].map(|text| str::from_utf8(text).expect("letters"));
             let row = match way {
                 0 => http3::Frame::field(name, text),
@@ -344,43 +337,6 @@ fn statics() {
     assert_eq!(ways[0], ways[2]);
 }
 
-/// a status is said by its row of the static table, and in figures where it has none
-#[test]
-fn status() {
-    let rows = qpack::ROWS.iter().enumerate();
-    let rows = rows.filter(|(_, (name, code))| *name == b":status" && code[0] != b'1');
-    let rows = rows.map(|(at, (_, code))| {
-        let at = at as u8;
-        let line = if at < 63 {
-            vec![0xc0 | at]
-        } else {
-            vec![0xff, at - 63]
-        };
-        (str::from_utf8(code).expect("figures"), line)
-    });
-    let mut cases: Vec<_> = rows.collect();
-    assert_eq!(cases.len(), 12);
-    for code in [
-        "201", "301", "307", "401", "405", "410", "426", "429", "502", "599",
-    ] {
-        cases.push((code, [b"\x5f\x0a\x03", code.as_bytes()].concat()));
-    }
-    let heads = cases.iter();
-    let heads = heads.map(|(code, _)| ask("GET", &format!("/as/{code}"), b""));
-    let heads: Vec<_> = heads.collect();
-    let steps = heads.iter().enumerate();
-    let steps: Vec<_> = steps
-        .map(|(at, head)| (4 * at as u16, &head[..], true))
-        .collect();
-    let log = common::play(&steps);
-    for ((code, line), reply) in cases.iter().zip(&log.replies) {
-        let front = reply.get(5..).unwrap_or_default();
-        let want = [&[0, 0], &line[..], b"\x56\x1d"].concat();
-        assert!(front.starts_with(&want), "{code}: {front:?}");
-    }
-    assert_eq!(log.replies.len(), cases.len());
-}
-
 /// whatever a section holds, its stream or its connection has an end
 #[test]
 fn hostile() {
@@ -398,7 +354,7 @@ fn hostile() {
 #[test]
 fn tunnel() {
     let plain = b"\x01\x06\0\0\xcf\x50\x01a";
-    let long = ask(
+    let long = common::ask(
         "CONNECT",
         "/x",
         &http3::Frame::field(":protocol", "websocket"),
@@ -423,8 +379,8 @@ fn limits() {
         (4, &[&head[..], b"13"].concat(), false),
         (8, b"\x01\x09\0\0\xd4\xd7\xc1\x50\x01a\xee", false),
         (8, b"\0\x0d1234567890123", true),
-        (12, &ask("POST", "/flow", JSON), false),
-        (16, &ask("GET", "/miss", b""), false),
+        (12, &common::ask("POST", "/flow", common::JSON), false),
+        (16, &common::ask("GET", "/miss", b""), false),
     ]);
     log.reply(0, 415);
     log.reply(4, 413);
@@ -437,8 +393,8 @@ fn limits() {
 
 #[test]
 fn refused() {
-    let head = ask("POST", "/own", JSON);
-    let long = ask("POST", "/own", b"\xee\x54\x0213");
+    let head = common::ask("POST", "/own", common::JSON);
+    let long = common::ask("POST", "/own", b"\xee\x54\x0213");
     let body = b"\0\x0d1234567890123";
     let log = common::play(&[
         (0, &long, false),
@@ -457,7 +413,7 @@ fn refused() {
 
 #[test]
 fn cuts() {
-    let head = ask("POST", "/four", JSON);
+    let head = common::ask("POST", "/four", common::JSON);
     for (body, want) in [
         (&b"\0\x04abcd"[..], b"abcd"),
         (b"\0\x01a\0\x01b\0\x01c\0\x01d", b"abcd"),
@@ -489,7 +445,7 @@ fn cuts() {
 
 #[test]
 fn unread() {
-    let head = ask("POST", "/skip", b"\x54\x013");
+    let head = common::ask("POST", "/skip", b"\x54\x013");
     let log = common::play(&[
         (0, &[&head[..], b"\0\x02ab"].concat(), true),
         (4, &[&head[..], b"\0\x03abc\x01\x03\0\0\xc1"].concat(), true),
@@ -509,7 +465,7 @@ fn unread() {
 
 #[test]
 fn trailers() {
-    let head = ask("POST", "/x", b"\xee\x54\x013");
+    let head = common::ask("POST", "/x", b"\xee\x54\x013");
     for end in [
         &b"\0\x02ab"[..],
         b"\0\x04abcd",
@@ -539,10 +495,10 @@ fn trailers() {
 #[test]
 fn responses() {
     let log = common::play(&[
-        (0, &ask("HEAD", "/", b""), true),
-        (4, &ask("GET", "/ws", b""), true),
-        (8, &ask("OPTIONS", "*", b""), true),
-        (12, &ask("GET", "/big", b""), true),
+        (0, &common::ask("HEAD", "/", b""), true),
+        (4, &common::ask("GET", "/ws", b""), true),
+        (8, &common::ask("OPTIONS", "*", b""), true),
+        (12, &common::ask("GET", "/big", b""), true),
     ]);
     assert!(log.reply(0, 200).is_empty());
     log.reply(4, 400);
@@ -552,13 +508,13 @@ fn responses() {
 
 #[test]
 fn silent() {
-    let body = ask("HEAD", "/x", JSON);
+    let body = common::ask("HEAD", "/x", common::JSON);
     let log = common::play(&[
-        (0, &ask("HEAD", "/miss", b""), true),
-        (4, &ask("HEAD", "/x", b"\xee\x54\x0213"), false),
+        (0, &common::ask("HEAD", "/miss", b""), true),
+        (4, &common::ask("HEAD", "/x", b"\xee\x54\x0213"), false),
         (8, &body, false),
         (8, b"\0\x0d1234567890123", true),
-        (12, &ask("HEAD", "/", b""), false),
+        (12, &common::ask("HEAD", "/", b""), false),
         (16, &body, false),
         (16, b"\0\x03abc", true),
     ]);
@@ -570,7 +526,7 @@ fn silent() {
 #[test]
 fn expect() {
     let expect = http3::Frame::field("expect", "100-continue");
-    let head = ask("POST", "/x", &[JSON, &expect].concat());
+    let head = common::ask("POST", "/x", &[common::JSON, &expect].concat());
     let log = common::play(&[(0, &head, false), (0, b"\0\x02{}", true)]);
     assert_eq!(log.reply(0, 200), b"{}");
     assert!(log.replies[0].starts_with(&[1, 4, 0, 0, 255, 0]));
@@ -624,7 +580,7 @@ fn control() {
 
 #[test]
 fn bytes() {
-    let post = ask("POST", "/x", b"\xee\x54\x013");
+    let post = common::ask("POST", "/x", b"\xee\x54\x013");
     for body in [
         &b"\0\x03abc"[..],
         b"\0\x02ab",
@@ -652,7 +608,7 @@ fn bytes() {
 #[test]
 fn piles() {
     use crate::common::Said;
-    let head = [&ask("POST", "/pile", JSON)[..], b"\0\x03a"].concat();
+    let head = [&common::ask("POST", "/pile", common::JSON)[..], b"\0\x03a"].concat();
     let long = post("/pile", 70_000, false);
     let rounds: [&[Said<'_>]; 4] = [
         &[(0, &head, false), (4, &head, false)],
@@ -675,12 +631,16 @@ fn piles() {
 /// a POST whose body has so many bytes, and whether its head says so
 fn post(path: &str, size: usize, is_told: bool) -> Vec<u8> {
     use crate::common::sip::byte;
-    let mut fields = JSON.to_vec();
+    let mut fields = common::JSON.to_vec();
     if is_told {
         fields.extend(http3::Frame::field("content-length", &size.to_string()));
     }
     let body: Vec<_> = (0..size).map(byte).collect();
-    [ask("POST", path, &fields), http3::Frame::wire(0, &body)].concat()
+    [
+        common::ask("POST", path, &fields),
+        http3::Frame::wire(0, &body),
+    ]
+    .concat()
 }
 
 /// whole requests on streams one behind the other

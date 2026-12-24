@@ -25,8 +25,9 @@ impl Line {
         }
     }
 
+    /// name and value as this wire wants them
     #[inline(always)]
-    pub(super) const fn on(&self, wire: reply::Wire) -> &write::Fixed<64> {
+    pub const fn on(&self, wire: reply::Wire) -> &write::Fixed<64> {
         &self.lines[wire as usize]
     }
 }

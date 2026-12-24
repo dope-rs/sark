@@ -3,15 +3,31 @@ use dope::timer;
 use sark::{head, reply, request};
 use std::ops;
 
-/// keeps its body for so long, whether its peer stays or goes, and says how long it was
+/// keeps its body for so long, whether its peer stays or goes, and says how long it was, with so many blanks behind it
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Hold {
     size: usize,
     until: timer::Due,
+    most: usize,
 }
 
+/// so many milliseconds, and how many blanks
 #[derive(Clone, Copy)]
-pub(super) struct Page(pub(super) u64);
+pub(super) struct Page {
+    span: u64,
+    most: usize,
+}
+
+impl Page {
+    /// of `900` or `900/2000000`
+    pub(super) fn read(path: &[u8]) -> Option<Self> {
+        let mut parts = str::from_utf8(path).ok()?.split('/');
+        Some(Self {
+            span: parts.next()?.parse().ok()?,
+            most: parts.next().map_or(Ok(0), str::parse).ok()?,
+        })
+    }
+}
 
 impl Hold {
     pub(super) fn turn(
@@ -23,7 +39,8 @@ impl Hold {
         if !self.until.is_past(now) {
             return ops::ControlFlow::Break(Some(self.until));
         }
-        ops::ControlFlow::Continue(self.size.to_string().send(out))
+        let said = self.size.to_string() + &" ".repeat(self.most);
+        ops::ControlFlow::Continue(said.send(out))
     }
 }
 
@@ -52,10 +69,11 @@ impl<'d> sark::Page<'d, common::Site> for Page {
     {
         use dope::timer::Span;
         let seat = seat.into().expect("a seat");
-        let due = seat.now.after(Span::ms(self.0));
+        let due = seat.seen.now.after(Span::ms(self.span));
         seat.work.0.hold = Some(Hold {
             size: req.body.len(),
             until: due,
+            most: self.most,
         });
         ops::ControlFlow::Break(sark::Wait { due, kept: None })
     }

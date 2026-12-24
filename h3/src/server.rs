@@ -54,7 +54,7 @@ impl<'d, A: sark::App<'d>, T> Server<A, T> {
     }
 
     /// `left` bytes before the head are nobody's
-    fn ask<'w, O: io::Out<'w, reply::Load>>(
+    fn ask<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         work: keep::Work<'_, talk::Work<A::Held, A::Work>>,
@@ -111,7 +111,7 @@ impl<'d, A: sark::App<'d>, T> Server<A, T> {
         if let keep::Work::Kept((keep::Plain(state), work)) = work {
             if let Some(left) = state.as_ref().and_then(crate::Talk::gone) {
                 use crate::Plan;
-                let pen = Plan::bare(reply::Offer::default(), &mut host.ink);
+                let pen = Plan::bare(reply::Offer::default(), &mut host.ink, seen);
                 let due = left.turn::<A>((&mut host.app, work), *seen, pen);
                 if let Some(due) = due {
                     return io::Step::Wait.by(due);
@@ -124,7 +124,7 @@ impl<'d, A: sark::App<'d>, T> Server<A, T> {
     }
 
     /// a request that has been looked at before
-    fn again<'w, O: io::Out<'w, reply::Load>>(
+    fn again<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         host: &mut sark::Host<A::Host>,
         hold: &mut app::Hold,
@@ -172,9 +172,14 @@ impl<'d, A: sark::App<'d>, T> Server<A, T> {
         seen: &io::Seen<'_, 'd>,
     ) -> crate::Result<io::Pause> {
         match code {
-            crate::Code::Message | crate::Code::Short | crate::Code::Internal => {
-                use sark::Cost;
-                self.control.quota.charge(Cost::Broken, seen.now)?;
+            crate::Code::Message
+            | crate::Code::Short
+            | crate::Code::Internal
+            | crate::Code::Reject => {
+                if code != crate::Code::Reject {
+                    use sark::Cost;
+                    self.control.quota.charge(Cost::Broken, seen.now)?;
+                }
                 hold.reset(code.into());
                 hold.stop(code.into());
                 Ok(io::Step::Close.into())
@@ -188,7 +193,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
     type Host = sark::Host<A::Host>;
     type Hold = app::Hold;
     type Work = talk::Work<A::Held, A::Work>;
-    type Load = reply::Load;
+    type Load = reply::Owed;
     type Error = crate::Code;
     const RX: usize = crate::Front::WINDOW;
     const TX: usize = crate::Front::WINDOW;
@@ -338,6 +343,7 @@ where
             io::Cause::Done => crate::Code::Done.into(),
             io::Cause::Protocol(code) => (*code).into(),
             io::Cause::Late => crate::Code::Cancel.into(),
+            io::Cause::Spare => crate::Code::Reject.into(),
             _ => crate::Code::Internal.into(),
         }
     }

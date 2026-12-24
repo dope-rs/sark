@@ -36,7 +36,13 @@ impl<'a, C: reply::Carrier, L: write::Phrase + Copy> reply::Carrier for Along<'a
 impl<'a, C: reply::Plan, L: write::Phrase + Copy> reply::Plan for Along<'a, C, L> {
     const WIRE: reply::Wire = C::WIRE;
     const EXACT: bool = C::EXACT;
+    const FRAMES: bool = C::FRAMES;
     const LONG: usize = C::LONG;
+
+    #[inline(always)]
+    fn begin(&self, size: usize) -> impl write::Phrase + use<'a, C, L> {
+        self.carrier.begin(size + self.lines.size())
+    }
 
     #[inline(always)]
     fn front(&self, lead: reply::Lead) -> impl write::Phrase + use<'a, C, L> {
@@ -44,8 +50,18 @@ impl<'a, C: reply::Plan, L: write::Phrase + Copy> reply::Plan for Along<'a, C, L
     }
 
     #[inline(always)]
-    fn gap(&self, place: reply::Place) -> impl write::Phrase + use<'a, C, L> {
-        (self.lines, self.carrier.gap(place))
+    fn gap(&self, place: reply::Place, size: u64) -> impl write::Phrase + use<'a, C, L> {
+        (self.lines, self.carrier.gap(place, size))
+    }
+
+    #[inline(always)]
+    fn frame(
+        &self,
+        sheet: &mut reply::Sheet<'_>,
+        body: (reply::Place, u64),
+        front: usize,
+    ) -> usize {
+        self.carrier.frame(sheet, body, front)
     }
 
     #[inline(always)]
@@ -58,7 +74,8 @@ impl<'a, C: reply::Plan, L: write::Phrase + Copy> reply::Plan for Along<'a, C, L
                 reply::Place::Open => None,
             },
         }));
-        self.carrier.seal(sheet, lead, seal);
+        let gap = seal.gap - self.lines.size();
+        self.carrier.seal(sheet, lead, reply::Seal { gap, ..seal });
     }
 
     fn echo(&self, bytes: &[u8]) -> Option<u64> {

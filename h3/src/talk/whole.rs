@@ -14,7 +14,7 @@ pub(crate) struct Whole<'x, 't, 'w, 'd, A: sark::App<'d>, O> {
 impl<'x, 'w, 'd, A, O> Whole<'x, '_, 'w, 'd, A, O>
 where
     A: sark::App<'d>,
-    O: io::Out<'w, reply::Load>,
+    O: io::Out<'w, reply::Owed>,
 {
     /// the page that waited, by what it kept or by its path
     pub(crate) fn go(self, held: Option<A::Held>, kept: &head::Kept) -> crate::Result<talk::Went> {
@@ -41,7 +41,7 @@ where
 impl<'w, 'd, A, O> sark::Visit<'d, A> for Whole<'_, '_, 'w, 'd, A, O>
 where
     A: sark::App<'d>,
-    O: io::Out<'w, reply::Load>,
+    O: io::Out<'w, reply::Owed>,
 {
     type Out = crate::Result<talk::Went>;
 
@@ -61,7 +61,7 @@ where
 impl<'w, 'd, A, O> sark::Again<'d, A> for Whole<'_, '_, 'w, 'd, A, O>
 where
     A: sark::App<'d>,
-    O: io::Out<'w, reply::Load>,
+    O: io::Out<'w, reply::Owed>,
 {
     type Out = crate::Result<talk::Went>;
 

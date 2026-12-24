@@ -1,6 +1,7 @@
 use crate::pack::{hpack, qpack};
 use o3::data::bytes::write;
 
+pub(super) mod few;
 pub(super) mod field;
 pub(super) mod kind;
 pub(super) mod lead;
@@ -39,6 +40,15 @@ impl Wire {
                 Some(at) => number(4, 0x50, at),
                 None => number(3, 0x20, short(text)).and(text),
             },
+        }
+    }
+
+    /// the first byte of a field that no table may keep, nor one behind the next hop
+    pub const fn never(self, first: u8) -> u8 {
+        match self {
+            Self::One => first,
+            Self::Three if first & 0x40 != 0 => first | 0x20,
+            Self::Two | Self::Three => first | 0x10,
         }
     }
 

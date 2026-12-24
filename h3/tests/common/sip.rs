@@ -41,7 +41,7 @@ impl Sip {
 
     pub(super) fn turn<'w>(
         &mut self,
-        wire: &mut io::Io<'w, '_, impl io::Out<'w, reply::Load>>,
+        wire: &mut io::Io<'w, '_, impl io::Out<'w, reply::Owed>>,
         pen: reply::Pen<'_, impl reply::Plan>,
     ) -> ops::ControlFlow<io::Pause, reply::Sent> {
         use dope::timer::Span;
