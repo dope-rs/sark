@@ -2,7 +2,7 @@ use crate::reply;
 
 /// writes fields of a head as its wire wants them
 pub struct Lines<'a, 'w> {
-    wire: reply::Wire,
+    pub(crate) wire: reply::Wire,
     out: &'a mut reply::Sheet<'w>,
     aside: Option<&'a mut Option<&'static reply::Line>>,
 }

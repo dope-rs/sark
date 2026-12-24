@@ -4,6 +4,7 @@ use crate::{
 };
 use o3::data::bytes::write::{self, Phrase as _};
 
+/// room for a line behind a body, and for a length that has more figures than were laid for it
 const ENDS: usize = 32;
 
 const NEAR: u64 = 4 << 10;
@@ -77,19 +78,26 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
     }
 
     pub(super) fn blank(self) -> reply::Sent {
+        use crate::reply::BLANK;
         let size = if self.status.is_bare() {
             reply::Size::None
         } else {
             reply::Size::Known(0)
         };
-        self.bare(&reply::BLANK, size)
+        self.bare(&BLANK, size)
     }
 
     pub(crate) fn bare(self, media: &'static reply::Media, size: reply::Size) -> reply::Sent {
+        let lead = reply::Lead::new(self.status, media, size);
+        self.told(lead)
+    }
+
+    /// a head that nothing follows
+    pub(crate) fn told(self, lead: reply::Lead) -> reply::Sent {
         if self.pen.carrier.is_open() {
             return self.over();
         }
-        let lead = reply::Lead::new(self.status, media, size);
+        let lead = lead.status(self.status);
         self.ahead(lead, (reply::Place::None, 0), None)
     }
 
@@ -134,15 +142,15 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
         self.bring(lead, load)
     }
 
-    pub(crate) fn file(self, load: reply::Load) -> reply::Sent {
+    pub(crate) fn file(self, lead: reply::Lead, load: reply::Load) -> reply::Sent {
         if self.pen.carrier.is_open() {
             return self.over();
         }
-        let lead = reply::Lead::new(self.status, &reply::BLANK, reply::Size::None);
+        let lead = lead.status(self.status);
         self.bring(lead, load)
     }
 
-    pub(crate) fn goes(self, rest: files::Rest) -> reply::Sent {
+    pub(crate) fn goes(self, lead: reply::Lead, rest: files::Rest) -> reply::Sent {
         if self.pen.carrier.is_open() {
             return self.over();
         }
@@ -153,7 +161,7 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
         } else {
             reply::Place::None
         };
-        let lead = reply::Lead::new(self.status, &reply::BLANK, reply::Size::None);
+        let lead = lead.status(self.status);
         let sent = self.ahead(lead, (place, size), None);
         if is_far {
             use crate::reply::Then;
@@ -213,16 +221,14 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
     ) -> reply::Sent {
         let is_quiet = self.pen.offer.is_silent;
         let (plan, seen) = (self.pen.carrier, self.pen.seen);
-        let front = front::<C::Plan, H>(&plan, lead);
         let gap = plan.gap(place, size);
         let blank = gap.size();
         let most = if const { H::NONE && T::NONE } {
-            front.most() + gap.most()
+            gap.most()
         } else {
             usize::MAX
         };
-        let mut sheet = C::open(self.room, most);
-        sheet.run(front);
+        let mut sheet = reply::front::begin::<C, H>(self.room, (&plan, lead), most);
         let start = sheet.size();
         let mut lines = reply::Lines::new(C::WIRE, &mut sheet);
         self.headers.write(&mut lines);
@@ -268,7 +274,9 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
     ) -> reply::Sent {
         let plan = &self.pen.carrier;
         let start = front.size();
-        let most = body.most().saturating_add(front.most() + end.most());
+        let room = if const { T::NONE } { ends(lead) } else { ENDS };
+        let ends = front.most() + end.most() + room;
+        let most = body.most().saturating_add(ends);
         let mut sheet = C::open(self.room, most);
         if let Err(error) = body.write(&mut sheet, front) {
             return fail(error, self.pen);
@@ -277,9 +285,9 @@ impl<C: reply::Carrier, H: reply::Headers, T: reply::Headers> Page<'_, C, H, T> 
             reply::Size::Known(size) => (sheet.size() - size as usize, size as usize),
             _ => (start, sheet.size() - start),
         };
-        let is_apart = plan.most().is_some_and(|most| {
-            sheet.is_own() || size > most || const { !T::NONE } && sheet.spare() < ENDS
-        });
+        let is_apart = plan
+            .most()
+            .is_some_and(|most| sheet.is_own() || size > most || sheet.spare() < room);
         if is_apart {
             let gap = plan.gap(reply::Place::Near, lead.size.guess()).size();
             let seal = reply::Seal {
@@ -366,15 +374,13 @@ fn sized<P: reply::Plan, T: reply::Headers, B: reply::Body<M>, M>(
     lead
 }
 
-/// the front of a head, and what its wire says before it; the lines of a page are taken for some 64 bytes
+/// what a length may take more than was laid for it, if only the body tells it
 #[inline(always)]
-fn front<P: reply::Plan, H: reply::Headers>(
-    plan: &P,
-    lead: reply::Lead,
-) -> impl write::Phrase + use<P, H> {
-    let front = plan.front(lead);
-    let lines = if const { H::NONE } { 0 } else { 64 };
-    (plan.begin(front.size() + lines), front)
+const fn ends(lead: reply::Lead) -> usize {
+    match lead.size {
+        reply::Size::Later(_) => ENDS,
+        _ => 0,
+    }
 }
 
 /// a head of any kind, and the body behind it
@@ -394,7 +400,6 @@ fn lay<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body<M
     } else {
         reply::Place::Near
     };
-    let front = front::<C::Plan, H>(plan, lead);
     let guess = lead.size.near(&body);
     let gap = plan.gap(place, guess);
     let blank = gap.size();
@@ -406,18 +411,24 @@ fn lay<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body<M
         place,
         is_last: is_quiet || const { T::NONE },
     };
+    let room = ends(lead);
     let most = if const { H::NONE && T::NONE } {
-        body.most().saturating_add(front.most() + gap.most())
+        body.most().saturating_add(gap.most() + room)
     } else {
         usize::MAX
     };
-    let mut sheet = C::open(page.room, most);
-    let laid = if const { H::NONE && !<C::Plan as reply::Plan>::FRAMES } {
+    let mut sheet;
+    let laid = if const {
+        H::NONE && !<C::Plan as reply::Plan>::FRAMES && !<C::Plan as reply::Plan>::LINES
+    } {
+        use crate::reply::front::front;
+        let front = front::<C::Plan, H>(plan, lead);
+        sheet = C::open(page.room, most.saturating_add(front.most()));
         seal.front = front.size();
         seal.at += seal.front;
         body.write(&mut sheet, (front, gap))
     } else {
-        sheet.run(front);
+        sheet = reply::front::begin::<C, H>(page.room, (plan, lead), most);
         seal.front = sheet.size();
         let mut lines = reply::Lines::new(C::WIRE, &mut sheet);
         page.headers.write(&mut lines);
@@ -443,9 +454,10 @@ fn lay<C: reply::Carrier, H: reply::Headers, T: reply::Headers, B: reply::Body<M
         return reply::Sent::done(sheet, (head, 0), page.pen.seen);
     }
     let long = <C::Plan as reply::Plan>::LONG;
-    let is_apart = plan
-        .most()
-        .is_some_and(|most| sheet.is_own() || seal.size > most || seal.at - blank > long);
+    let is_apart = plan.most().is_some_and(|most| {
+        let is_tight = sheet.is_own() || sheet.spare() < room;
+        is_tight || seal.size > most || seal.at - blank > long
+    });
     if is_quiet || is_apart {
         let seen = page.pen.seen;
         return apart::apart((page.pen.carrier, lead, seal), sheet, &page.trailers, seen);

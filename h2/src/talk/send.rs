@@ -66,6 +66,7 @@ impl Send {
             use crate::frame::kind::MORE;
             (MORE, 0, 0, None)
         } else if self.is_tail {
+            encoder.open();
             (HEADERS, LAST, 0, encoder.update())
         } else if header.len() <= most {
             space.put(header).map_err(|_full| io::Step::Stuck)?;

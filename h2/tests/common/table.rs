@@ -51,6 +51,10 @@ impl Default for Table {
 }
 
 impl Table {
+    pub fn count(&self) -> usize {
+        self.rows.len()
+    }
+
     fn trim(&mut self) {
         while self.size > self.limit {
             let (name, value) = self.rows.pop_back().expect("a row");

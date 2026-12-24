@@ -1,8 +1,6 @@
+use crate::hpack;
 use o3::data::bytes::write;
-use sark::{
-    pack::{self, hpack},
-    reply,
-};
+use sark::{head, pack, reply};
 use std::num;
 
 /// how an answer is written in HTTP/2
@@ -17,80 +15,205 @@ pub(crate) struct Plan<'a> {
 }
 
 const HEAD: usize = crate::Frame::HEAD;
-/// `content-length` in the fixed table, in front of a value that goes into no other
-const NAME: [u8; 2] = [15, 13];
+/// the places of four names in the fixed table
+const LENGTH: u8 = 28;
+const DATE: u8 = 33;
+const TAG: u8 = 34;
+const CHANGED: u8 = 44;
+
+/// a part of a file may be asked for
+static UNIT: reply::Line = reply::Line::new(head::Name::new("accept-ranges"), "bytes");
 
 /// the places of the statuses in the fixed table
-static PLACES: pack::Places = pack::Places::new(&hpack::ROWS);
+static PLACES: pack::Places = {
+    use sark::pack::hpack::ROWS;
+    pack::Places::new(&ROWS)
+};
+
+/// a constant line in the way that it goes
+#[inline(always)]
+fn say(sheet: &mut reply::Sheet<'_>, way: hpack::Way, line: &'static reply::Line) {
+    match way {
+        hpack::Way::Row(row) => sheet.run([row]),
+        hpack::Way::Keep => sheet.run(&line.keep),
+        hpack::Way::Plain => sheet.run(line.on(reply::Wire::Two)),
+    }
+}
 
 /// a line `content-length`
 #[inline(always)]
-fn length(size: reply::Size) -> Option<impl write::Phrase> {
-    Some((NAME, pack::Length::new(size)?.text()))
+fn told(way: hpack::Way, length: pack::Length) -> impl write::Phrase {
+    (way.front(LENGTH), (!way.is_row()).then(|| length.text()))
 }
 
-/// what was guessed of a size becomes what it is, by the end of its figures; where that is now
-#[inline(always)]
-fn settle(sheet: &mut reply::Sheet<'_>, lead: reply::Lead, (end, size): (usize, usize)) -> usize {
-    match pack::Length::new(lead.size) {
-        Some(length) => length.settle(sheet, end, size),
-        None => end,
+/// a length goes in another form than was laid for it, and all behind it moves; where it ends now
+#[cold]
+#[inline(never)]
+fn shift(
+    sheet: &mut reply::Sheet<'_>,
+    (laid, places): (hpack::Way, reply::Places),
+    way: hpack::Way,
+    (end, size): (usize, usize),
+) -> usize {
+    use o3::data::bytes::write::Phrase as _;
+    use std::mem::take;
+    let (had, was) = (told(laid, pack::Length::Guess(places)).size(), sheet.size());
+    let line = told(way, pack::Length::Known(size as u64));
+    *sheet = take(sheet).put((end - had, end), line);
+    end + sheet.size() - was
+}
+
+impl Plan<'_> {
+    /// the lines of a head by their rows, if each has one: those that most often have none are asked first
+    #[inline(always)]
+    fn rows(&self, lead: reply::Lead) -> Option<[hpack::Rows; 2]> {
+        let held = &self.encoder.far.held;
+        held.date.get().row()?;
+        let mut back = hpack::Rows::NONE;
+        let mark = match lead.mark {
+            Some(mark) => Some((held.tag(mark.tag).ok()?, held.time(mark.changed).ok()?)),
+            None => None,
+        };
+        match (lead.size, self.encoder.last.get()) {
+            (reply::Size::Known(size), _) => back = back.and(held.size(size).ok()?),
+            (reply::Size::Later(_), hpack::Way::Row(row)) => back = back.and(row),
+            (reply::Size::Later(_), _) => return None,
+            (reply::Size::Open | reply::Size::None, _) => {}
+        }
+        if let Some((tag, time)) = mark {
+            back = back.and(tag).and(time).and(held.line(&UNIT)?);
+        }
+        let status = 0x81 + PLACES.find(lead.status)?;
+        Some([held.usual(status, lead.two())?, back])
+    }
+
+    /// what was laid for a length that only its body tells becomes what it is, up to `end`; where that is now
+    #[inline(always)]
+    fn settle(
+        &self,
+        sheet: &mut reply::Sheet<'_>,
+        lead: reply::Lead,
+        (end, size): (usize, usize),
+    ) -> usize {
+        let Some(length @ pack::Length::Guess(places)) = pack::Length::new(lead.size) else {
+            return end;
+        };
+        let laid = self.encoder.last.get();
+        let way = self.encoder.length(size as u64);
+        self.encoder.last.set(way);
+        match (laid, way) {
+            (hpack::Way::Row(_), hpack::Way::Row(row)) => {
+                sheet.text()[end - 1] = row;
+                end
+            }
+            (hpack::Way::Keep, hpack::Way::Keep) | (hpack::Way::Plain, hpack::Way::Plain) => {
+                length.settle(sheet, end, size)
+            }
+            _ => shift(sheet, (laid, places), way, (end, size)),
+        }
     }
 }
 
 impl<'a> reply::Plan for Plan<'a> {
     const WIRE: reply::Wire = reply::Wire::Two;
     const EXACT: bool = true;
+    const LINES: bool = true;
     const LONG: usize = HEAD + crate::Settings::INITIAL.frame as usize;
 
-    #[inline(always)]
-    fn front(&self, lead: reply::Lead) -> impl write::Phrase + use<'a> {
-        let kind = lead.media.kind(reply::Wire::Two, lead.coding);
-        let known = self.encoder.knows(kind);
-        let index = PLACES.find(lead.status).map(|at| [0x81 + at]);
-        let digits = index.is_none().then(|| (b"\x08\x03", lead.status.digits()));
-        let fresh = known.is_none().then(|| {
-            (
-                kind.text.prefix(kind.size),
-                (b"\x61\x1d", self.date.as_bytes()),
-            )
-        });
-        (
-            ([0; HEAD], self.encoder.update()),
-            ((index, digits), ((known, fresh), length(lead.size))),
-        )
+    /// each asks the table in the order of the block, for one that enters moves all before it
+    fn lines(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead) {
+        let encoder = self.encoder;
+        encoder.open();
+        if let Some([front, back]) = self.rows(lead) {
+            sheet.run(([0; HEAD], (front.block(), back.block())));
+            return;
+        }
+        sheet.run(([0; HEAD], encoder.update()));
+        match PLACES.find(lead.status) {
+            Some(at) => sheet.run([0x81 + at]),
+            None => sheet.run((b"\x08\x03", lead.status.digits())),
+        }
+        for line in lead.two().iter().flatten() {
+            say(sheet, encoder.line(line), line);
+        }
+        match encoder.date() {
+            hpack::Way::Row(row) => sheet.run([row]),
+            way => sheet.run((way.front(DATE), ([29], self.date.as_bytes()))),
+        }
+        match pack::Length::new(lead.size) {
+            Some(length @ pack::Length::Known(size)) => {
+                sheet.run(told(encoder.length(size), length));
+            }
+            Some(length) => sheet.run(told(encoder.last.get(), length)),
+            None => {}
+        }
+        if let Some(mark) = lead.mark {
+            match encoder.tag(mark.tag) {
+                hpack::Way::Row(row) => sheet.run([row]),
+                way => sheet.run((way.front(TAG), ([18], mark.tag.spell()))),
+            }
+            match encoder.changed(mark.changed) {
+                hpack::Way::Row(row) => sheet.run([row]),
+                way => {
+                    let date = sark::Date::new(mark.changed);
+                    sheet.run((way.front(CHANGED), ([29], *date.as_bytes())));
+                }
+            }
+            say(sheet, encoder.line(&UNIT), &UNIT);
+        }
     }
 
+    /// nothing is said before a line behind the body, as nowhere on HTTP/2; the table hears of a length last
     #[inline(always)]
     fn usual<'s>(
         &self,
         lead: reply::Lead,
         line: Option<&'static reply::Line>,
-        [few, ..]: &'s mut [reply::Few; 3],
+        [rows, figures, _]: &'s mut [reply::Few; 3],
     ) -> Option<(
         impl write::Phrase + use<'a, 's>,
         impl write::Phrase + use<'a, 's>,
     )> {
-        use o3::data::bytes::write::Phrase as _;
-        let kind = lead.media.kind(Self::WIRE, lead.coding);
-        let rows = self.encoder.usual(kind)?;
-        let (mut block, mut length) = (rows.size(), None);
-        if !matches!(lead.size, reply::Size::None) {
-            let (word, count) = pack::Length::word(lead.size)?;
-            block += NAME.len() + count;
-            length = Some((NAME, few.lay((word, count))));
+        self.encoder.open();
+        let held = &self.encoder.far.held;
+        let mut head = held.usual(0x88, lead.two())?;
+        let mut text = ([0; 8], 0);
+        if line.is_none() {
+            let row = match lead.size {
+                reply::Size::Known(size) => held.size(size).map(hpack::Way::Row),
+                _ => Ok(self.encoder.last.get()),
+            };
+            let way = match row {
+                Ok(way) if way.is_row() => way,
+                way => {
+                    // before the table hears of it: a longer one is said by `front`
+                    let (word, count) = pack::Length::word::<99_999>(lead.size)?;
+                    let way = way.unwrap_or_else(|place| self.encoder.tell(place));
+                    text = match way.front(LENGTH).1 {
+                        Some([name]) => {
+                            let word = u64::from_le_bytes(word) << 8 | u64::from(name);
+                            (word.to_le_bytes(), 1 + count)
+                        }
+                        None => (word, count),
+                    };
+                    way
+                }
+            };
+            head = head.and(way.front(LENGTH).0[0]);
         }
         let (id, size) = (self.stream.get(), lead.size.guess() as usize);
-        let head = crate::Frame::lines(id, block, false);
+        let (word, count) = head.text();
+        let head = crate::Frame::lines(id, count + text.1, false);
         let data = crate::Frame::data(id, size, line.is_none());
         let end = match line {
             Some(line) => {
-                let index = [self.encoder.ends(line)?];
-                Some((crate::Frame::lines(id, 1, true), index))
+                let row = [self.encoder.ends(line)?];
+                Some((crate::Frame::lines(id, 1, true), row))
             }
             None => None,
         };
-        Some(((head, (rows, (length, data))), end))
+        let block = (rows.lay((word, count)), figures.lay(text));
+        Some(((head, (block, data)), end))
     }
 
     /// a body whose size nobody could tell has one now
@@ -100,7 +223,7 @@ impl<'a> reply::Plan for Plan<'a> {
             return at;
         }
         let (size, had) = (sheet.size() - at, at - HEAD);
-        let end = settle(sheet, lead, (had, size));
+        let end = self.settle(sheet, lead, (had, size));
         let text = sheet.text();
         if end != had {
             text[2] = (end - HEAD) as u8;
@@ -119,7 +242,7 @@ impl<'a> reply::Plan for Plan<'a> {
     #[inline(always)]
     fn seal(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead, seal: reply::Seal) {
         let id = self.stream.get();
-        let front = settle(sheet, lead, (seal.front, seal.size));
+        let front = self.settle(sheet, lead, (seal.front, seal.size));
         let mut at = seal.at + front - seal.front;
         if seal.place == reply::Place::Near {
             let data = crate::Frame::data(id, seal.size, seal.is_last);
@@ -132,15 +255,15 @@ impl<'a> reply::Plan for Plan<'a> {
     }
 
     fn trail(&self, sheet: &mut reply::Sheet<'_>, trailers: &impl reply::Headers) {
+        if self.is_open {
+            self.encoder.open();
+        }
         let start = sheet.size();
         sheet.run(([0; HEAD], self.encoder.update()));
         let mut line = None;
         trailers.write(&mut reply::Lines::new(reply::Wire::Two, sheet).aside(&mut line));
         if let Some(line) = line {
-            match self.encoder.finds(line) {
-                Some(index) => sheet.run([0x80 | index]),
-                None => sheet.run(&line.keep),
-            }
+            say(sheet, self.encoder.tail(line), line);
         }
         let block = sheet.size() - start - HEAD;
         let head = crate::Frame::lines(self.stream.get(), block, true);

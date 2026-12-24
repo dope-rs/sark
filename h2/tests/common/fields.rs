@@ -1,4 +1,4 @@
-use sark::reply;
+use sark::{json, reply};
 
 pub struct Fields(pub usize);
 
@@ -13,6 +13,17 @@ impl reply::Headers for Fields {
                 &42u32,
             );
         }
+    }
+}
+
+/// a body that breaks off behind its head, and the status that its error has
+pub struct Broken(pub sark::Status);
+
+impl sark::Encode for Broken {
+    fn encode(&self, out: &mut json::Writer<'_>) {
+        use sark::Error;
+        out.raw("[1");
+        out.fail(Error::literal(self.0, "broken"));
     }
 }
 

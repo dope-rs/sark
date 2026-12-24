@@ -85,7 +85,7 @@ impl Shared {
         rows: &[[u8; 6]],
     ) -> Result<impl Iterator<Item = (i32, i32)> + use<>, crate::Fault> {
         let (low, windows) = self.settings.read(rows)?;
-        self.encoder.limit(low, self.settings.table);
+        self.encoder.far.hear(low, self.settings.table);
         Ok(windows)
     }
 
@@ -156,9 +156,7 @@ impl Shared {
         use sark::reply::More;
         let more = More::from(sent);
         let Some(stream) = stream else {
-            if more.head != 0 {
-                self.encoder.lost();
-            } else {
+            if more.head == 0 {
                 self.encoder.sent();
             }
             return crate::Went::Cut(crate::Code::Cancel);

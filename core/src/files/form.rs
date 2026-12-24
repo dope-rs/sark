@@ -54,18 +54,19 @@ impl Open<'_> {
     /// a part of the file, which `Want` has judged
     pub(super) fn part<C: reply::Carrier, H: reply::Headers>(
         self,
-        out: reply::Out<'_, C, H>,
+        (out, lead): (reply::Out<'_, C, H>, reply::Lead),
         range: ops::Range<u64>,
     ) -> reply::Sent {
         match self {
             Self::Here(text) => {
                 use crate::reply::{Load, Part};
                 let part = Part::new(text.clone(), range);
-                out.page().file(part.map_or(Load::Fixed(b""), Load::Part))
+                let load = part.map_or(Load::Fixed(b""), Load::Part);
+                out.page().file(lead, load)
             }
             Self::Disk(file) => {
                 use crate::files::Rest;
-                out.page().goes(Rest { file, range })
+                out.page().goes(lead, Rest { file, range })
             }
         }
     }

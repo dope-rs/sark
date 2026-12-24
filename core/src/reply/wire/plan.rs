@@ -7,6 +7,8 @@ pub trait Plan: Sized {
     const EXACT: bool = false;
     /// does it say in front of a head how long that is
     const FRAMES: bool = false;
+    /// is that front laid line by line, or is it one phrase
+    const LINES: bool = false;
     const LONG: usize = usize::MAX;
 
     /// what stands in front of a head that is so long as far as anybody knows
@@ -15,7 +17,12 @@ pub trait Plan: Sized {
         ""
     }
 
-    fn front(&self, lead: reply::Lead) -> impl write::Phrase + use<Self>;
+    #[inline(always)]
+    fn front(&self, _: reply::Lead) -> impl write::Phrase + use<Self> {
+        ""
+    }
+
+    fn lines(&self, _: &mut reply::Sheet<'_>, _: reply::Lead) {}
 
     /// between a head and a body, which is so long as far as anybody knows
     fn gap(&self, place: reply::Place, size: u64) -> impl write::Phrase + use<Self>;

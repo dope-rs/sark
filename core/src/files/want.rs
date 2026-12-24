@@ -21,7 +21,7 @@ struct Asked<'a> {
 }
 
 impl Want {
-    pub(super) fn of(terms: head::Terms<'_>, tag: &files::Tag, changed: u64, size: u64) -> Self {
+    pub(super) fn of(terms: head::Terms<'_>, tag: files::Tag, changed: u64, size: u64) -> Self {
         use crate::Verb;
         let mut asked = Asked::default();
         for (name, value) in terms.lines {
@@ -105,7 +105,7 @@ fn number(text: &[u8]) -> Option<u64> {
     }
 }
 
-fn is_listed(text: &[u8], tag: &files::Tag, is_weak: bool) -> bool {
+fn is_listed(text: &[u8], tag: files::Tag, is_weak: bool) -> bool {
     let mut rest = text.trim_ascii();
     if rest == b"*" {
         return true;

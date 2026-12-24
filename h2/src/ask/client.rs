@@ -76,7 +76,7 @@ impl<T> Client<T> {
     /// the place for the head of the next request
     pub fn block<'a>(&self, space: queue::Space<'a>) -> crate::Block<'a> {
         let stream = self.link.roll.next();
-        crate::Block::new(space, stream, self.link.encoder.update())
+        crate::Block::new(space, stream, self.link.limit.update())
     }
 
     /// that head is out; `limit` is what its answer may have, `is_bare`: that has no body, whatever it says
@@ -88,7 +88,7 @@ impl<T> Client<T> {
         now: timer::Tick,
     ) {
         use crate::{ask::Asked, line::Fresh};
-        self.link.encoder.sent();
+        self.link.limit.sent();
         let window = self.link.settings.window;
         let row = Asked::new(own, load, (limit, is_bare), (window, now));
         if let Some(stream) = Fresh::new(self.link.roll.next(), 0) {

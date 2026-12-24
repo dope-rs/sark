@@ -2,7 +2,7 @@ use dope::{queue, timer, wake};
 use dope_manifold::{conn, io, keep, worker};
 use dope_test::alloc;
 use o3::proof::region;
-use sark::{Response as _, head, reply, request};
+use sark::{Response as _, files, head, reply, request};
 use std::{net, ops, rc};
 
 pub mod fields;
@@ -52,6 +52,8 @@ pub enum Job {
     Never,
     /// so much of a text when that moment is past, behind so many fields
     Doze(sark::Due, usize, usize),
+    /// answers at that moment, whoever has left
+    Will(sark::Due),
     Body(rc::Rc<head::Kept>),
     /// does it read by drops, and how much has it read
     Pour(bool, usize),
@@ -101,12 +103,11 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
     {
         use fields::Done;
         use sark::Text;
-        use std::str::from_utf8;
         let path = req.head.target.path;
         if path == b"/wake" {
             return resume(seat, req, out);
         }
-        let size = from_utf8(req.head.target.query).unwrap_or_default();
+        let size = std::str::from_utf8(req.head.target.query).unwrap_or_default();
         let size: usize = size.parse().unwrap_or_default();
         if let Some(link) = req.link {
             seat.into().expect("flow").work.0 = match path {
@@ -144,9 +145,15 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
                 seat.work.0 = Job::Doze(due, size, fields);
                 return ops::ControlFlow::Break(sark::Wait { due, kept: None });
             }
+            b"/will" => {
+                let seat = seat.into().expect("will");
+                let due = seat.seen.now.after(timer::Span::ms(10));
+                seat.work.0 = Job::Will(due);
+                return ops::ControlFlow::Break(sark::Wait { due, kept: None });
+            }
             b"/disk" => {
                 use dope::file::How;
-                use sark::files::{Asset, Body, Far, Form, Tag};
+                use sark::files::{Body, Far, Form, Tag};
                 use std::fs::File;
                 seat.into().expect("disk").work.0 = Job::Disk;
                 let [root, null] =
@@ -157,7 +164,7 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
                     tag: Tag::stamp([0; 4]),
                     body: Body::Far(far),
                 };
-                let file = rc::Rc::new(Asset::new("null", 0, form, [None, None]));
+                let file = rc::Rc::new(files::Asset::new("null", 0, form, [None, None]));
                 file.send(out.with(fields::Fields(20)))
             }
             b"/big" => vec![12u8; 100_000].send(out),
@@ -169,9 +176,18 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
                 };
                 out.status(status).write("a body")
             }
+            b"/break" => {
+                use fields::Broken;
+                let status = sark::Status::from_u16(size as u16).expect("a status");
+                out.json(&Broken(status))
+            }
             b"/fill" => vec![7u8; size].send(out),
             b"/tail" => out.trailers(Done).write(vec![7u8; size].as_slice()),
             b"/term" => out.trailers(fields::Fields(size)).write("done"),
+            b"/toll" => {
+                let fields = fields::Fields(size);
+                out.trailers((Done, fields)).write("done")
+            }
             b"/text" => (fields::Fields(1), Text(1234567u32)).send(out),
             b"/spill" => (fields::Fields(1500), "tail").send(out),
             b"/done" => out.trailers(Done).write("done"),
@@ -273,6 +289,42 @@ impl<'d> sark::Page<'d, Hand> for Pour {
     }
 }
 
+/// a file of so many letters, and packed one of half as many
+#[derive(Clone, Copy)]
+struct Packs;
+
+impl<'d> sark::Page<'d, Hand> for Packs {
+    const SHAPE: sark::Shape = sark::Shape {
+        terms: true,
+        ..sark::Shape::BLANK
+    };
+    const ROUTE: &'static str = "file";
+    const WAITS: bool = false;
+
+    type Held = head::Own<()>;
+    type Asks<'a> = ();
+
+    fn call<'w, 'a, 'o, C: reply::Carrier>(
+        self,
+        _: &mut Hand,
+        _: impl Into<Option<sark::Seat<'w, 'd, keep::Plain<Job>>>>,
+        req: &request::Request<'a>,
+        (): (),
+        out: reply::Out<'o, C>,
+    ) -> ops::ControlFlow<sark::Wait, reply::Sent>
+    where
+        'd: 'w,
+    {
+        use sark::reply::Store;
+        let size = std::str::from_utf8(req.head.target.query).unwrap_or_default();
+        let size: usize = size.parse().unwrap_or_default();
+        let form = |letter, size| Store::new(size).shelve(vec![letter; size]).into();
+        let packed = [None, Some(form(b'b', size / 2))];
+        let file = files::Asset::new("a.css", 1_700_000_000, form(b'a', size), packed);
+        ops::ControlFlow::Continue(rc::Rc::new(file).send(out))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Lines;
 
@@ -331,12 +383,13 @@ impl<'d> sark::App<'d> for Hand {
             b"/wake" => visit.page(Page::<true, false, true>),
             b"/keep" => visit.page(Keep::<false>),
             b"/stay" => visit.page(Keep::<true>),
-            b"/wait" | b"/never" | b"/disk" | b"/doze" | b"/nod" => {
+            b"/wait" | b"/never" | b"/disk" | b"/doze" | b"/nod" | b"/will" => {
                 visit.page(Page::<false, false, true>)
             }
             b"/flow" | b"/lost" | b"/late" | b"/long" => visit.page(Page::<false, true, true>),
             b"/ok" | b"/big" | b"/fill" | b"/text" | b"/spill" | b"/done" | b"/tail" | b"/term"
-            | b"/list" | b"/bare" => visit.page(Page::<false, false, false>),
+            | b"/toll" | b"/list" | b"/bare" | b"/break" => visit.page(Page::<false, false, false>),
+            b"/file" => visit.page(Packs),
             _ => visit.miss(sark::Refusal::Missing),
         }
     }
@@ -349,6 +402,10 @@ impl<'d> sark::App<'d> for Hand {
         }
     }
 
+    fn is_out(_: &mut Self::Host, work: &mut Self::Work) -> bool {
+        matches!(work.0, Job::Will(_))
+    }
+
     fn poll<C: reply::Carrier>(
         _: &mut Self::Host,
         seat: sark::Seat<'_, 'd, Self::Work>,
@@ -359,7 +416,8 @@ impl<'d> sark::App<'d> for Hand {
             Job::Doze(due, size, fields) if due.is_past(seat.seen.now) => {
                 (fields::Fields(*fields), vec![7u8; *size]).send(out)
             }
-            Job::Doze(due, ..) => return ops::ControlFlow::Break(Some(*due)),
+            Job::Will(due) if due.is_past(seat.seen.now) => out.json(&[u32::MAX; 3]),
+            Job::Doze(due, ..) | Job::Will(due) => return ops::ControlFlow::Break(Some(*due)),
             Job::Body(kept) => {
                 use sark::request::Body;
                 Body::from(kept).send(out)
@@ -416,7 +474,9 @@ impl<'d> sark::App<'d> for Hand {
                     return ops::ControlFlow::Continue(out.blank());
                 }
             }
-            Job::Wait | Job::Ready | Job::Never | Job::Doze(..) | Job::Body(_) => Step::Wait,
+            Job::Wait | Job::Ready | Job::Never | Job::Doze(..) | Job::Will(_) | Job::Body(_) => {
+                Step::Wait
+            }
             Job::Send(lost) => {
                 assert!(pen.carrier.is_open());
                 let n = wire.input.bytes().len().min(wire.out.space().spare());
@@ -519,7 +579,8 @@ pub(crate) fn lends<const N: u32>(pool: u64) -> net::SocketAddr {
         use std::num::NonZeroU32;
         let rows = NonZeroU32::new(N).expect("rows");
         let need = Need {
-            row: 2 << 10,
+            rest: [2 << 10; 2],
+            work: 0,
             window: 16 << 10,
         };
         // the closes of all programs on this machine count against `tails`

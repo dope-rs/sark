@@ -7,7 +7,21 @@ use std::{io, io::Write as _};
 #[test]
 fn order() -> io::Result<()> {
     use dope_test::Dice;
-    const PATHS: [&str; 5] = ["/ok", "/done", "/text", "/spill", "/big"];
+    const PATHS: [&str; 13] = [
+        "/ok",
+        "/done",
+        "/text",
+        "/spill",
+        "/big",
+        "/fill?7",
+        "/fill?300",
+        "/fill?65535",
+        "/list?1",
+        "/list?900",
+        "/break?200",
+        "/break?500",
+        "/bare?304",
+    ];
     let address = common::serve::<8>();
     let mut dice = Dice(0x7541);
     use std::collections::BTreeMap;
@@ -25,7 +39,7 @@ fn order() -> io::Result<()> {
             let mut asks = BTreeMap::new();
             for _ in 0..=dice.roll(9) {
                 if dice.roll(6) == 0 {
-                    let most = dice.pick(&[0u32, 40, 100, 4095, 4096, 8192]);
+                    let most = dice.pick(&[0u32, 40, 255, 256, 300, 1000, 4095, 4096, 8192]);
                     let row = [&[0, 1], &most.to_be_bytes()[..]].concat();
                     bytes.extend(http2::Peer::frame(4, 0, 0, &row));
                     named.push_back(most as usize);

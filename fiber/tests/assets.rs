@@ -121,6 +121,9 @@ fn coded(child: &dope_test::Server) -> io::Result<()> {
 
 fn framed(child: &dope_test::Server) -> io::Result<()> {
     let mut peer = http2::Peer::dial(child.addr)?;
+    // it keeps no table, so each line comes in letters
+    peer.send(4, 0, 0, &[0, 1, 0, 0, 0, 0])?;
+    peer.take(4, 1, 0)?;
     let mut turns = (0..).map(stream);
     for (accept, body) in [
         ("", "plain"),

@@ -69,7 +69,7 @@ impl<'a> Plan<'a> {
                 .then(|| (b"\x5f\x0a\x03", lead.status.digits()));
             (b"\0\0", ((index, digits), DATE))
         });
-        let kind = lead.kind(reply::Wire::Three);
+        let kind = lead.three();
         ((ok, other), (self.date.as_bytes(), kind))
     }
 }
@@ -146,7 +146,7 @@ impl<'a> reply::Plan for Plan<'a> {
         impl write::Phrase + use<'a, 's>,
         impl write::Phrase + use<'a, 's>,
     )> {
-        let word = pack::Length::word(lead.size)?;
+        let word = pack::Length::word::<999_999>(lead.size)?;
         let lines = (self.lines(lead), [SIZE]);
         let head = (lines.size() + word.1) as u64;
         let front = (begin.lay(frame(HEADERS, head)), lines);

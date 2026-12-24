@@ -8,7 +8,7 @@ const RANGE: &reply::Field = &reply::Field::new(head::Name::new("content-range")
 
 /// a file in all its codings, the head of each spelled for every wire
 pub struct Asset {
-    media: &'static str,
+    media: &'static reply::Media,
     changed: u64,
     /// the codings that are there, the one we like best first, the file as it is last
     forms: Vec<shown::Shown>,
@@ -85,23 +85,28 @@ impl Asset {
         };
         let form = &shown.form;
         let size = form.size();
-        match Want::of(terms, &form.tag, self.changed, size) {
+        match Want::of(terms, form.tag, self.changed, size) {
             Want::Whole => shown.send(&self, out),
             Want::Part(range) => {
                 let Some(open) = form.open() else {
                     return out.later(self.clone(), shown.coding);
                 };
                 use crate::files::shown::Kind;
+                let size = range.end - range.start;
                 let kind = Kind {
-                    media: self.media,
-                    size: range.end - range.start,
+                    media: self.media.name,
+                    size,
                     coding: shown.coding,
                 };
-                let span = Span(Some(range.clone()), size);
-                let out = out.status(Status::PARTIAL_CONTENT);
-                open.part(out.with(kind).with(&shown.known).with(span), range)
+                let span = Span(Some(range.clone()), form.size());
+                let out = out.status(Status::PARTIAL_CONTENT).with(kind);
+                let lead = shown.lead(C::WIRE, Some(size));
+                open.part((out.with(&shown.known).with(span), lead), range)
             }
-            Want::Fresh => out.status(Status::NOT_MODIFIED).with(&shown.known).blank(),
+            Want::Fresh => {
+                let out = out.status(Status::NOT_MODIFIED).with(&shown.known);
+                out.page().told(shown.lead(C::WIRE, None))
+            }
             Want::Failed => out.status(Status::PRECONDITION_FAILED).blank(),
             Want::Beyond => {
                 let out = out.status(Status::RANGE_NOT_SATISFIABLE);
@@ -150,43 +155,43 @@ impl reply::Value for Span {
     }
 }
 
-fn media(name: &[u8]) -> &'static str {
+fn media(name: &[u8]) -> &'static reply::Media {
     use crate::reply::{BYTES, HTML, JSON, PLAIN};
     let file = name.rsplit(|byte| *byte == b'/').next().unwrap_or(name);
     let mut parts = file.rsplitn(2, |byte| *byte == b'.');
     let (Some(end), Some(_)) = (parts.next(), parts.next()) else {
-        return BYTES.name;
+        return &BYTES;
     };
     match &*end.to_ascii_lowercase() {
-        b"html" | b"htm" => HTML.name,
-        b"css" => "text/css; charset=utf-8",
-        b"js" | b"mjs" => "text/javascript; charset=utf-8",
-        b"txt" | b"log" => PLAIN.name,
-        b"md" => "text/markdown; charset=utf-8",
-        b"csv" => "text/csv; charset=utf-8",
-        b"xml" => "text/xml; charset=utf-8",
-        b"json" | b"map" => JSON.name,
-        b"webmanifest" => "application/manifest+json",
-        b"wasm" => "application/wasm",
-        b"pdf" => "application/pdf",
-        b"zip" => "application/zip",
-        b"gz" => "application/gzip",
-        b"svg" => "image/svg+xml",
-        b"png" => "image/png",
-        b"jpg" | b"jpeg" => "image/jpeg",
-        b"gif" => "image/gif",
-        b"webp" => "image/webp",
-        b"avif" => "image/avif",
-        b"ico" => "image/x-icon",
-        b"woff2" => "font/woff2",
-        b"woff" => "font/woff",
-        b"ttf" => "font/ttf",
-        b"otf" => "font/otf",
-        b"mp4" => "video/mp4",
-        b"webm" => "video/webm",
-        b"mp3" => "audio/mpeg",
-        b"ogg" => "audio/ogg",
-        b"wav" => "audio/wav",
-        _ => BYTES.name,
+        b"html" | b"htm" => &HTML,
+        b"css" => const { &reply::Media::new("text/css; charset=utf-8") },
+        b"js" | b"mjs" => const { &reply::Media::new("text/javascript; charset=utf-8") },
+        b"txt" | b"log" => &PLAIN,
+        b"md" => const { &reply::Media::new("text/markdown; charset=utf-8") },
+        b"csv" => const { &reply::Media::new("text/csv; charset=utf-8") },
+        b"xml" => const { &reply::Media::new("text/xml; charset=utf-8") },
+        b"json" | b"map" => &JSON,
+        b"webmanifest" => const { &reply::Media::new("application/manifest+json") },
+        b"wasm" => const { &reply::Media::new("application/wasm") },
+        b"pdf" => const { &reply::Media::new("application/pdf") },
+        b"zip" => const { &reply::Media::new("application/zip") },
+        b"gz" => const { &reply::Media::new("application/gzip") },
+        b"svg" => const { &reply::Media::new("image/svg+xml") },
+        b"png" => const { &reply::Media::new("image/png") },
+        b"jpg" | b"jpeg" => const { &reply::Media::new("image/jpeg") },
+        b"gif" => const { &reply::Media::new("image/gif") },
+        b"webp" => const { &reply::Media::new("image/webp") },
+        b"avif" => const { &reply::Media::new("image/avif") },
+        b"ico" => const { &reply::Media::new("image/x-icon") },
+        b"woff2" => const { &reply::Media::new("font/woff2") },
+        b"woff" => const { &reply::Media::new("font/woff") },
+        b"ttf" => const { &reply::Media::new("font/ttf") },
+        b"otf" => const { &reply::Media::new("font/otf") },
+        b"mp4" => const { &reply::Media::new("video/mp4") },
+        b"webm" => const { &reply::Media::new("video/webm") },
+        b"mp3" => const { &reply::Media::new("audio/mpeg") },
+        b"ogg" => const { &reply::Media::new("audio/ogg") },
+        b"wav" => const { &reply::Media::new("audio/wav") },
+        _ => &BYTES,
     }
 }

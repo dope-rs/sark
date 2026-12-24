@@ -191,7 +191,7 @@ where
         let (work, still) = &mut *both;
         let waits = still.pin().get_mut();
         let now = wire.seen.now;
-        self.shared.encoder.at(host.ink.clock.stamp(now));
+        self.shared.encoder.far.at(host.ink.clock.stamp(now));
         if waits.is_short {
             let fed = waits.feed(&self.shared.trunk.pile, &mut wire.out.space());
             if fed.is_err() {

@@ -37,6 +37,7 @@ impl<'a, C: reply::Plan, L: write::Phrase + Copy> reply::Plan for Along<'a, C, L
     const WIRE: reply::Wire = C::WIRE;
     const EXACT: bool = C::EXACT;
     const FRAMES: bool = C::FRAMES;
+    const LINES: bool = C::LINES;
     const LONG: usize = C::LONG;
 
     #[inline(always)]
@@ -47,6 +48,10 @@ impl<'a, C: reply::Plan, L: write::Phrase + Copy> reply::Plan for Along<'a, C, L
     #[inline(always)]
     fn front(&self, lead: reply::Lead) -> impl write::Phrase + use<'a, C, L> {
         self.carrier.front(lead)
+    }
+
+    fn lines(&self, sheet: &mut reply::Sheet<'_>, lead: reply::Lead) {
+        self.carrier.lines(sheet, lead);
     }
 
     #[inline(always)]

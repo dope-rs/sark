@@ -2,6 +2,7 @@
 
 mod apart;
 mod body;
+mod front;
 mod headers;
 mod load;
 mod out;
@@ -30,9 +31,10 @@ pub use secret::Secret;
 pub use sent::Sent;
 pub use sheet::Sheet;
 pub use value::Value;
+pub(crate) use wire::kind::Kind;
 pub use wire::{
-    Wire, few::Few, field::Field, kind::Kind, lead::Lead, line::Line, lines::Lines, media::Media,
-    place::Place, places::Places, plan::Plan, seal::Seal, size::Size,
+    Wire, few::Few, field::Field, lead::Lead, line::Line, lines::Lines, media::Media, place::Place,
+    places::Places, plan::Plan, seal::Seal, size::Size,
 };
 
 pub static BLANK: Media = Media::new("");

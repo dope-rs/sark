@@ -31,12 +31,12 @@ impl Length {
         ([places.count() as u8], (known, guess))
     }
 
-    /// the same as one word, and how many bytes of it count, from 1 to 999,999
+    /// the same as one word, and how many bytes of it count, from 1 to `MOST`, which is 999,999 at the most
     #[inline(always)]
-    pub fn word(size: reply::Size) -> Option<([u8; 8], usize)> {
+    pub fn word<const MOST: usize>(size: reply::Size) -> Option<([u8; 8], usize)> {
         use o3::proof::range::Fitted;
         let few = Fitted::try_new(size.guess()).ok()?;
-        let (known, count) = decimal::Printer::word::<999_999>(few);
+        let (known, count) = decimal::Printer::word::<MOST>(few);
         let figures = match size {
             reply::Size::Known(1..) => known,
             reply::Size::Later(_) => u64::from_le_bytes([b' '; 8]),

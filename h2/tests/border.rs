@@ -3,7 +3,10 @@
 pub mod common;
 
 use dope::wake;
-use dope_manifold::{io, keep};
+use dope_manifold::{
+    io::{self, layer},
+    keep,
+};
 use dope_test::{http2, play};
 use dope_tls::rustls;
 use sark::reply;
@@ -19,7 +22,7 @@ impl io::Pace for Slow {}
 /// the server of HTTP/2, as it stands behind TLS
 struct Safe(Inner);
 
-impl<'d> dope_tls::Secure<'d, dope_tls::Server<'d>> for Safe {
+impl<'d> layer::Secure<'d, dope_tls::Server<'d>> for Safe {
     fn tls(
         _: &mut Self::Host,
         hold: &mut dope_tls::Server<'d>,
@@ -284,7 +287,7 @@ fn turns() {
     row.tell(&[get(1, "/doze?20000"), get(3, "/doze?1")]);
     assert_eq!(row.go(0), io::Step::Read);
     assert_eq!(row.go(20), io::Step::Rest);
-    assert_eq!(row.hear(), "H1 D1(16300) | H3 D3(1). D1(3700).");
+    assert_eq!(row.hear(), "H1 D1(16301) | H3 D3(1). D1(3699).");
     row.tell(&[
         get(5, "/doze?100000"),
         get(7, "/doze?100000"),
@@ -293,9 +296,9 @@ fn turns() {
     row.go(20);
     assert_eq!(row.hear(), "");
     row.go(40);
-    let said = "H5 D5(16354) | H7 D7(16354) | H9 D9(1). D5(16349) | D7(16203) \
+    let said = "H5 D5(16354) | H7 D7(16354) | H9 D9(1). D5(16352) | D7(16203) \
         | D5(16375) | D7(16375) | D5(16375) | D7(16203) \
-        | D5(16375) | D7(16375) | D5(16375) | D7(16203) | D5(1797). D7(2287).";
+        | D5(16375) | D7(16375) | D5(16375) | D7(16203) | D5(1794). D7(2287).";
     assert_eq!(row.hear(), said);
 }
 
@@ -420,7 +423,7 @@ fn early() {
         data(3, 16_000),
     ]);
     row.go(0);
-    let said = "H3 D3(1000) D3(15346) | D3(16375) | D3(7279). R3(0)";
+    let said = "H3 D3(1000) D3(15347) | D3(16375) | D3(7278). R3(0)";
     assert_eq!(row.hear(), said);
     row.tell(&[data(3, 16_000), get(5, "/ok")]);
     assert_eq!(row.go(0), io::Step::Rest);

@@ -61,6 +61,7 @@ fn known() -> io::Result<()> {
         asks.push(format!("/fill?{size}"));
         asks.push(format!("/list?{}", size / 11));
         asks.push(format!("/doze?{size}"));
+        asks.push(format!("/file?{size}"));
     }
     let mut ids = (1..).step_by(2);
     for path in &asks {

@@ -16,12 +16,15 @@ const UNIT: &reply::Field = &reply::Field::new(head::Name::new("accept-ranges"))
 pub(super) struct Shown {
     pub(super) form: files::Form,
     pub(super) coding: head::Coding,
+    media: &'static reply::Media,
+    mark: files::Mark,
+    varies: bool,
     pub(super) whole: spelled::Spelled,
     /// what one is told who gets no text, too
     pub(super) known: spelled::Spelled,
 }
 
-/// what an answer says of the text that follows it
+/// what an answer says of the text that follows it, if its lead does not
 pub(super) struct Kind {
     pub(super) media: &'static str,
     pub(super) size: u64,
@@ -30,6 +33,9 @@ pub(super) struct Kind {
 
 impl reply::Headers for Kind {
     fn write(&self, lines: &mut reply::Lines<'_, '_>) {
+        if lines.wire.has_rows() {
+            return;
+        }
         lines.field(TYPE, self.media);
         lines.field(LENGTH, &self.size);
         if self.coding != head::Coding::Plain {
@@ -39,19 +45,19 @@ impl reply::Headers for Kind {
 }
 
 /// what holds of a file whether its text follows or not
-struct Known<'a> {
+struct Known {
     varies: bool,
-    tag: &'a files::Tag,
-    changed: crate::Date,
+    mark: files::Mark,
 }
 
-impl reply::Headers for Known<'_> {
+impl reply::Headers for Known {
     fn write(&self, lines: &mut reply::Lines<'_, '_>) {
+        use crate::Date;
         if self.varies {
             lines.field(VARY, "accept-encoding");
         }
-        lines.field(TAG, self.tag);
-        lines.field(CHANGED, &self.changed);
+        lines.field(TAG, &self.mark.tag);
+        lines.field(CHANGED, &Date::new(self.mark.changed));
         lines.field(UNIT, "bytes");
     }
 }
@@ -59,25 +65,49 @@ impl reply::Headers for Known<'_> {
 impl Shown {
     /// one form of a file, its heads spelled for every wire
     pub(super) fn new(
-        (media, changed): (&'static str, u64),
+        (media, changed): (&'static reply::Media, u64),
         varies: bool,
         (coding, form): (head::Coding, files::Form),
     ) -> Self {
         let kind = Kind {
-            media,
+            media: media.name,
             size: form.size(),
             coding,
         };
-        let known = spelled::Spelled::new(&Known {
-            varies,
-            tag: &form.tag,
-            changed: crate::Date::new(changed),
-        });
+        let tag = form.tag;
+        let mark = files::Mark { tag, changed };
+        let known = spelled::Spelled::new(&Known { varies, mark });
         Self {
             whole: spelled::Spelled::new(&(kind, &known)),
             known,
             form,
             coding,
+            media,
+            mark,
+            varies,
+        }
+    }
+
+    /// what a wire says line by line if its peers keep them: with so many bytes, or of a file that has not changed
+    pub(super) fn lead(&self, wire: reply::Wire, size: Option<u64>) -> reply::Lead {
+        use crate::{
+            Status,
+            reply::{BLANK, Size},
+        };
+        let blank = reply::Lead::new(Status::OK, &BLANK, Size::None);
+        if !wire.has_rows() {
+            return blank;
+        }
+        let (media, coding, size) = match size {
+            Some(size) => (self.media, self.coding, Size::Known(size)),
+            None => (&BLANK, head::Coding::Plain, Size::None),
+        };
+        reply::Lead {
+            media,
+            coding: self.varies.then_some(coding),
+            size,
+            mark: Some(self.mark),
+            ..blank
         }
     }
 
@@ -92,9 +122,14 @@ impl Shown {
         asset: &rc::Rc<files::Asset>,
         out: reply::Out<'_, C, H>,
     ) -> reply::Sent {
-        use crate::{files::Body, reply::Load};
+        use crate::files::Body;
         match &self.form.body {
-            Body::Here(text) => out.with(&self.whole).page().file(Load::Shelf(text.clone())),
+            Body::Here(text) => {
+                use crate::reply::Load;
+                let lead = self.lead(C::WIRE, Some(self.form.size()));
+                let load = Load::Shelf(text.clone());
+                out.with(&self.whole).page().file(lead, load)
+            }
             Body::Far(far) => self.far((far, asset), out),
         }
     }
@@ -107,15 +142,16 @@ impl Shown {
         out: reply::Out<'_, C, H>,
     ) -> reply::Sent {
         use crate::files::Rest;
+        let lead = self.lead(C::WIRE, Some(far.size));
         if out.wants().0.is_silent {
-            use crate::reply::{BLANK, Size};
-            return out.with(&self.whole).page().bare(&BLANK, Size::None);
+            return out.with(&self.whole).page().told(lead);
         }
         let Some(file) = far.held() else {
             return out.later(asset.clone(), self.coding);
         };
         let range = 0..far.size;
-        out.with(&self.whole).page().goes(Rest { file, range })
+        let rest = Rest { file, range };
+        out.with(&self.whole).page().goes(lead, rest)
     }
 }
 

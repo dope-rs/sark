@@ -132,15 +132,11 @@ where
             let vacant = vacant(self.work, self.seat.take(), (self.host, self.seen));
             return self.shared.stay(vacant, sent, (asker, left));
         }
-        self.shared.encoder.lost();
         let pen = asker.pen(self.shared, &mut self.host.ink, self.seen);
         let out = reply::Out::new(pen, Lazy(&mut self.space));
         match sark::Response::send(sark::Refusal::Busy, out) {
             sent @ reply::Sent::Near(_) => self.finish(sent, asker, None),
-            _ => {
-                self.shared.encoder.lost();
-                crate::Went::Cut(crate::Code::Internal)
-            }
+            _ => crate::Went::Cut(crate::Code::Internal),
         }
     }
 
@@ -280,6 +276,7 @@ where
         use crate::Frame;
         use o3::data::bytes::write::Fixed;
         let encoder = &mut self.shared.encoder;
+        encoder.open();
         let told = encoder.update().map_or(&b""[..], Fixed::as_bytes);
         let head = Frame::lines(stream.get(), 5 + told.len(), false);
         self.space

@@ -45,15 +45,11 @@ impl Offer {
         size: usize,
     ) -> reply::Lead {
         use crate::reply::Size;
-        reply::Lead {
-            status,
-            media,
-            coding: if self.is_varied(media, size) {
-                Some(head::Coding::Plain)
-            } else {
-                None
-            },
-            size: Size::Later(0),
+        let lead = reply::Lead::new(status, media, Size::Later(0));
+        if self.is_varied(media, size) {
+            lead.coded(head::Coding::Plain)
+        } else {
+            lead
         }
     }
 }

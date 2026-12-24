@@ -755,7 +755,8 @@ fn secret() {
         let mut out = reply::Sheet::default();
         let mut lines = reply::Lines::new(wire, &mut out);
         lines.field(OWN, &Secret(1));
-        lines.field(COOKIE, &Some(Secret(1)));
+        // whoever writes a cookie need not say so
+        lines.field(COOKIE, &Some(1));
         lines.field(OWN, &Secret(None::<u8>));
         assert_eq!(out.text(), [own, cookie].concat(), "{wire:?}");
         let mut plain = reply::Sheet::default();

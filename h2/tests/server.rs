@@ -35,13 +35,15 @@ fn answers() -> io::Result<()> {
     peer.get(1, "/ok")?;
     let block = peer.take(1, 4, 1)?;
     assert!(block.starts_with(b"\x88\x5f\x19text/plain; charset=utf-8\x61\x1d"));
-    assert!(block[59..] == *b"\x0f\x0d\x012");
+    assert_eq!(block[59..], *b"\x5c\x012");
     assert_eq!(peer.take(0, 1, 1)?, b"ok");
     peer.get(3, "/text")?;
-    assert!(peer.take(1, 4, 3)?.ends_with(b"\x00\x07x-count\x0242"));
+    let block = peer.take(1, 4, 3)?;
+    assert!(block.ends_with(b"\x5c\x017\x00\x07x-count\x0242"));
     assert_eq!(peer.take(0, 1, 3)?, b"1234567");
     peer.send(1, 5, 5, b"\x02\x04HEAD\x86\x01\x01a\x04\x03/ok")?;
-    assert!(peer.take(1, 5, 5)?.ends_with(b"\x0f\x0d\x012"));
+    // the length of the first answer stands one row behind that of the second
+    assert!(peer.take(1, 5, 5)?.ends_with(b"\xbf"));
     peer.get(7, "/wait")?;
     peer.answer(7, b"awake")
 }
@@ -81,20 +83,23 @@ fn resize() -> io::Result<()> {
         }
         peer.take(0, 1, id)?;
         let next = peer.take(1, 4, id + 2)?;
-        if next.starts_with(b"\x88\x5f\x19") {
-            assert_ne!(&next[30..59], &block[block.len() - 33..block.len() - 4]);
+        if next.len() == 4 {
+            assert_eq!(next, b"\x88\xc0\xbf\xbe");
         } else {
-            assert_eq!(next, b"\x88\xbf\xbe\x0f\x0d\x012");
+            // a new second says its date alone
+            assert!(next.starts_with(b"\x88\xc0\x61\x1d") && next.ends_with(b"\xbf"));
+            assert_eq!(next.len(), 34);
         }
         peer.take(0, 1, id + 2)?;
     }
     peer.send(4, 0, 0, &[0, 1, 0, 0, 0, 0])?;
     peer.take(4, 1, 0)?;
     peer.get(9, "/ok")?;
-    assert!(peer.take(1, 4, 9)?.starts_with(b"\x20\x88\x5f\x19"));
+    assert!(peer.take(1, 4, 9)?.starts_with(b"\x20\x88\x0f\x10\x19"));
     peer.take(0, 1, 9)?;
     peer.get(11, "/ok")?;
-    assert!(peer.take(1, 4, 11)?.starts_with(b"\x88\x5f\x19"));
+    let block = peer.take(1, 4, 11)?;
+    assert!(block.starts_with(b"\x88\x0f\x10\x19") && block.ends_with(b"\x0f\x0d\x012"));
     Ok(())
 }
 
@@ -106,7 +111,7 @@ fn spill() -> io::Result<()> {
     let mut block = peer.take(1, 0, 1)?;
     block.extend(peer.take(9, 4, 1)?);
     assert!(block.starts_with(b"\x88\x5f\x19"));
-    let lines = block[59..].strip_prefix(b"\x0f\x0d\x014").expect("size");
+    let lines = block[59..].strip_prefix(b"\x5c\x014").expect("size");
     assert_eq!(lines, b"\x00\x07x-count\x0242".repeat(1500));
     assert_eq!(peer.take(0, 1, 1)?, b"tail");
     peer.take(6, 1, 0)?;
@@ -137,9 +142,9 @@ fn waits() -> io::Result<Vec<Vec<u8>>> {
 fn kept() -> io::Result<()> {
     let is_kept = |heads: &[Vec<u8>]| {
         assert!(heads[0].starts_with(b"\x88\x5f\x19"));
-        heads[1] == b"\x88\xbf\xbe\x0f\x0d\x012"
-            && heads[2].starts_with(b"\x88\xbf\xbe\x0f\x0d\x014\x00\x07x-count")
-            && heads[3] == heads[1]
+        heads[1] == b"\x88\xc0\xbf\x5c\x012"
+            && heads[2].starts_with(b"\x88\xc1\xc0\xbf\x00\x07x-count")
+            && heads[3] == b"\x88\xc1\xc0\xbe"
     };
     // a new second writes the date anew
     let mut heads = waits()?;
@@ -181,12 +186,8 @@ fn trails() -> io::Result<()> {
     let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let done = "/done";
     let term = b"\x40\x06x-done\x03yes".as_slice();
-    // the page with a line behind its body says no length
-    let size = b"\x0f\x0d\x012";
-    let fresh = |block: &[u8]| {
-        let block = block.strip_suffix(size).unwrap_or(block);
-        block.starts_with(b"\x88\x5f\x19") && block.len() == 59
-    };
+    use crate::common::table::Table;
+    let mut table = Table::default();
     let mut id = 1;
     let mut ask = |path: &str| {
         peer.get(id, path)?;
@@ -202,23 +203,26 @@ fn trails() -> io::Result<()> {
         io::Result::Ok((head, tail))
     };
     let (head, tail) = ask(done)?;
-    assert!(fresh(&head));
+    // the page with a line behind its body says no length
+    assert!(head.starts_with(b"\x88\x5f\x19") && head.len() == 59);
     assert_eq!(tail, term);
-    let mut seen = 0;
+    let end = [(b"x-done".to_vec(), b"yes".to_vec())];
+    table.read(&head);
+    assert_eq!(table.read(&tail), end);
+    table.read(&ask("/ok")?.0);
     for _ in 0..3000 {
-        let (head, _) = ask("/ok")?;
-        let (more, tail) = ask(done)?;
-        if fresh(&head) || fresh(&more) {
-            seen += 2;
-        } else {
-            let known = if seen == 0 {
-                b"\x88\xc0\xbf"
-            } else {
-                b"\x88\xbf\xbe"
-            };
-            assert_eq!((head, more), ([&known[..], size].concat(), known.to_vec()));
+        for (path, size) in [("/ok", 4), (done, 3)] {
+            let (head, tail) = ask(path)?;
+            // 30 more in a new second
+            assert!(matches!(head.len() - size, 0 | 30), "{head:?}");
+            assert_eq!(table.read(&head).len(), size);
+            if path == done {
+                assert_eq!(
+                    (tail.len(), table.read(&tail).as_slice()),
+                    (1, end.as_slice())
+                );
+            }
         }
-        assert_eq!(tail, [0xbe + seen]);
     }
     Ok(())
 }
@@ -936,7 +940,7 @@ fn dropped() -> io::Result<()> {
     peer.get(3, "/spill")?;
     assert_eq!(peer.take(3, 0, 3)?, 8u32.to_be_bytes());
     peer.get(5, "/ok")?;
-    assert!(peer.take(1, 4, 5)?.starts_with(b"\x20\x88\x5f\x19"));
+    assert!(peer.take(1, 4, 5)?.starts_with(b"\x20\x88\x0f\x10\x19"));
     Ok(())
 }
 

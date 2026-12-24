@@ -54,7 +54,7 @@ impl<'a> Plan<'a> {
             }
             reply::Size::Open | reply::Size::None => (None, None),
         };
-        let kind = (lead.kind(reply::Wire::One), (known, later));
+        let kind = (lead.one(), (known, later));
         ((ok, other), (self.date.as_bytes(), kind))
     }
 

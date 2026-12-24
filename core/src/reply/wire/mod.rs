@@ -1,4 +1,7 @@
-use crate::pack::{hpack, qpack};
+use crate::{
+    head,
+    pack::{hpack, qpack},
+};
 use o3::data::bytes::write;
 
 pub(super) mod few;
@@ -23,6 +26,11 @@ pub enum Wire {
 }
 
 impl Wire {
+    /// its peer keeps lines in a table, so what is said of a file is told line by line
+    pub(crate) const fn has_rows(self) -> bool {
+        matches!(self, Self::Two)
+    }
+
     /// a head on this wire is the same without the body that it tells of
     pub(super) const fn can_cut(self) -> bool {
         matches!(self, Self::One)
@@ -30,13 +38,17 @@ impl Wire {
 
     pub const fn name<const N: usize>(self, name: &str) -> write::Fixed<N> {
         let text = name.as_bytes();
+        // a token of its peer, whoever writes it
+        let is_token = text.eq_ignore_ascii_case(b"set-cookie");
         match self {
             Self::One => write::Fixed::BLANK.and(text).and(b": "),
             Self::Two => match seek(&hpack::ROWS, text, None) {
+                Some(at) if is_token => number(4, self.never(0), at + 1),
                 Some(at) => number(4, 0, at + 1),
                 None => write::Fixed::new(&[0, short(text)]).and(text),
             },
             Self::Three => match seek(&qpack::ROWS, text, None) {
+                Some(at) if is_token => number(4, self.never(0x50), at),
                 Some(at) => number(4, 0x50, at),
                 None => number(3, 0x20, short(text)).and(text),
             },
@@ -68,18 +80,31 @@ impl Wire {
         }
     }
 
-    pub const fn keep<const N: usize>(self, name: &str, value: &[u8]) -> write::Fixed<N> {
-        assert!(is_clean(value), "a constant header holds printable letters");
+    /// a line of HTTP/2 that the table of a peer takes in
+    const fn keep<const N: usize>(name: &str, value: &[u8]) -> write::Fixed<N> {
         let text = name.as_bytes();
-        match self {
-            Self::One | Self::Three => self.line(name, value),
-            Self::Two => match seek(&hpack::ROWS, text, None) {
-                Some(at) => number(6, 0x40, at + 1),
-                None => write::Fixed::new(&[0x40, short(text)]).and(text),
-            }
-            .and(&[short(value)])
-            .and(value),
+        match seek(&hpack::ROWS, text, None) {
+            Some(at) => number(6, 0x40, at + 1),
+            None => write::Fixed::new(&[0x40, short(text)]).and(text),
         }
+        .and(&[short(value)])
+        .and(value)
+    }
+
+    /// what is said of a media type and a coding
+    const fn lines(self, media: &str, coding: Option<head::Coding>) -> write::Fixed<192> {
+        let mut text = write::Fixed::BLANK;
+        if !media.is_empty() {
+            text = text.join(&self.line::<160>("content-type", media.as_bytes()));
+        }
+        if let Some(coding) = coding {
+            if !matches!(coding, head::Coding::Plain) {
+                let name = coding.name().as_bytes();
+                text = text.join(&self.line::<32>("content-encoding", name));
+            }
+            text = text.join(&self.line::<32>("vary", b"accept-encoding"));
+        }
+        text
     }
 }
 
@@ -88,10 +113,6 @@ const fn number<const N: usize>(bits: u32, first: u8, number: u8) -> write::Fixe
     use crate::pack::Integer;
     let (text, size) = Integer::spell(bits, first, number as u64);
     write::Fixed::BLANK.and(text.split_at(size).0)
-}
-
-const fn weight(name: &str, value: &[u8]) -> u16 {
-    (32 + name.len() + value.len()) as u16
 }
 
 const fn is_clean(mut text: &[u8]) -> bool {

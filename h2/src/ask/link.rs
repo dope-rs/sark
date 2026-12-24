@@ -23,7 +23,7 @@ type Said<'w> = Option<(usize, Heard<'w>)>;
 pub(crate) struct Link<T> {
     pub(super) settings: crate::Settings,
     pub(super) trunk: window::Trunk,
-    pub(super) encoder: crate::Encoder,
+    pub(super) limit: hpack::Limit,
     decoder: hpack::Decoder,
     pub(super) line: crate::Line<ask::Asked<T>>,
     pub(super) roll: ask::Roll,
@@ -35,7 +35,7 @@ impl<T> Default for Link<T> {
         Self {
             settings: crate::Settings::INITIAL,
             trunk: window::Trunk::default(),
-            encoder: crate::Encoder::default(),
+            limit: hpack::Limit::default(),
             decoder: hpack::Decoder::default(),
             line: crate::Line::default(),
             roll: ask::Roll::NEW,
@@ -231,7 +231,7 @@ impl<T> Link<T> {
                 use crate::settings::most;
                 self.quota.charge(sark::Cost::Frame, wire.seen.now)?;
                 let (low, windows) = self.settings.read(rows)?;
-                self.encoder.limit(low, self.settings.table);
+                self.limit.hear(low, self.settings.table);
                 for (old, new) in windows {
                     for (_, row) in self.line.iter_mut() {
                         row.cap.shift(old, new).map_err(crate::Fault::end)?;

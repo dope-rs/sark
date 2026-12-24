@@ -1,31 +1,46 @@
 use crate::{head, reply};
+use o3::data::bytes::write;
 
 /// a media type with the lines of a head that tell of it, made when it is compiled
 #[derive(Debug)]
 pub struct Media {
     pub name: &'static str,
     pub(in crate::reply) packs: bool,
-    kinds: [[reply::Kind; 4]; 3],
+    /// by the coding of what is sent
+    one: [reply::Kind; 4],
+    three: [write::Fixed<192>; 4],
+    pub(super) line: Option<reply::Line>,
 }
 
 impl Media {
     pub const fn new(name: &'static str) -> Self {
-        const fn all(wire: reply::Wire, name: &str) -> [reply::Kind; 4] {
-            [
-                reply::Kind::new(wire, name, None),
-                reply::Kind::new(wire, name, Some(head::Coding::Plain)),
-                reply::Kind::new(wire, name, Some(head::Coding::Gzip)),
-                reply::Kind::new(wire, name, Some(head::Coding::Brotli)),
-            ]
+        const CODINGS: [Option<head::Coding>; 4] = [
+            None,
+            Some(head::Coding::Plain),
+            Some(head::Coding::Gzip),
+            Some(head::Coding::Brotli),
+        ];
+        let mut one = [const { reply::Kind::new("", None) }; 4];
+        let mut three = [write::Fixed::BLANK; 4];
+        let mut at = 0;
+        while at < CODINGS.len() {
+            use crate::reply::Wire;
+            one[at] = reply::Kind::new(name, CODINGS[at]);
+            three[at] = Wire::Three.lines(name, CODINGS[at]);
+            at += 1;
         }
+        let line = if name.is_empty() {
+            None
+        } else {
+            use crate::head::Name;
+            Some(reply::Line::new(Name::new("content-type"), name))
+        };
         Self {
             name,
             packs: is_text(name.as_bytes()),
-            kinds: [
-                all(reply::Wire::One, name),
-                all(reply::Wire::Two, name),
-                all(reply::Wire::Three, name),
-            ],
+            one,
+            three,
+            line,
         }
     }
 
@@ -33,8 +48,13 @@ impl Media {
     pub const ONE: &'static [u8; 23] = b"HTTP/1.1 200 OK\r\ndate: ";
 
     #[inline(always)]
-    pub const fn kind(&self, wire: reply::Wire, coding: Option<head::Coding>) -> &reply::Kind {
-        &self.kinds[wire as usize][place(coding)]
+    pub(in crate::reply) const fn one(&self, coding: Option<head::Coding>) -> &reply::Kind {
+        &self.one[place(coding)]
+    }
+
+    #[inline(always)]
+    pub(super) const fn three(&self, coding: Option<head::Coding>) -> &write::Fixed<192> {
+        &self.three[place(coding)]
     }
 }
 

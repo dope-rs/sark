@@ -25,13 +25,13 @@ impl Whole {
 }
 
 const fn spell(text: &str) -> Option<write::Fixed<512>> {
-    use crate::reply::{PLAIN, Wire};
+    use crate::reply::PLAIN;
     if text.len() > Whole::MOST {
         return None;
     }
     use o3::proof::decimal::Number;
     let head = write::Fixed::BLANK
-        .join(&PLAIN.kind(Wire::One, None).text)
+        .join(&PLAIN.one(None).text)
         .and(Number::literal(text.len()).as_str().as_bytes());
     Some(head.and(b"\r\n\r\n").and(text.as_bytes()))
 }

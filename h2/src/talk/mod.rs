@@ -38,7 +38,6 @@ fn follow(
     end: State,
 ) -> Result<(), crate::Code> {
     if matches!(sent, reply::Sent::Busy) {
-        hold.encoder.lost();
         return Err(crate::Code::Internal);
     }
     let more = reply::More::from(sent);
@@ -185,7 +184,6 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                             Wire::Shut(_) => sent,
                             Wire::Open(_, left) => {
                                 if sent.is_lost() || left.is_some_and(|n| n != 0) {
-                                    hold.encoder.lost();
                                     return Err(crate::Code::Internal);
                                 }
                                 follow(hold, own, sent, State::End)?;
@@ -246,7 +244,6 @@ impl<'d, A: sark::App<'d>> Talk<A> {
             let sent = match sent {
                 reply::Sent::Busy => {
                     use sark::{Refusal, Response as _};
-                    hold.encoder.lost();
                     let pen = own.pen(hold, ink, &wire.seen);
                     Refusal::Busy.send(Out::new(pen, wire.out.space()))
                 }
