@@ -20,12 +20,25 @@ impl Read<'_> {
     ///     fn sum(#[json(strict)] list: Vec<i64>) -> i64 { list.iter().sum() }
     /// }
     /// ```
+    /// ```compile_fail
+    /// #[derive(sark::Server)]
+    /// #[server(h1 = "127.0.0.1:8080")]
+    /// struct Site;
+    /// #[sark::routes]
+    /// impl Site {
+    ///     #[get("/:name")]
+    ///     fn hello(name: &str) -> String { name.to_owned() }
+    /// }
+    /// ```
     pub(super) fn write(
         self,
         plan: &mut routes::plan::Plan<'_>,
         sark: &proc_macro2::TokenStream,
     ) -> syn::Result<proc_macro2::TokenStream> {
-        use crate::item::{file, held, traits};
+        use crate::{
+            item::{file, held, traits},
+            routes::{is_str, rpc::inner},
+        };
         use quote::format_ident;
         use syn::{Error, Meta, parse_quote};
         let Self {
@@ -69,6 +82,12 @@ impl Read<'_> {
                 ));
             }
             plan.body.say(&req, &kind, &arg.name)?;
+        }
+        let is_sent = matches!(kind.as_str(), "path" | "query" | "header" | "body" | "form");
+        let mut types = [Some(ty), inner(ty, "Option")].into_iter().flatten();
+        if let Some(ty) = types.find(|ty| is_sent && is_str(ty)) {
+            let text = "expected String or Cow<'_, str>: a text of a request may have to be decoded, it can not be lent as &str";
+            return Err(Error::new_spanned(ty, text));
         }
         let read = match (kind.as_str(), source) {
             ("path", None) => {

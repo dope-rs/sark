@@ -16,11 +16,16 @@ fn emit(result: syn::Result<proc_macro2::TokenStream>) -> proc_macro::TokenStrea
 }
 
 fn is_in(tokens: proc_macro2::TokenStream, name: &str) -> bool {
+    seek(tokens, name).is_some()
+}
+
+/// where this word stands first
+fn seek(tokens: proc_macro2::TokenStream, name: &str) -> Option<proc_macro2::Ident> {
     use proc_macro2::TokenTree;
-    tokens.into_iter().any(|token| match token {
-        TokenTree::Ident(id) => id == name,
-        TokenTree::Group(group) => is_in(group.stream(), name),
-        TokenTree::Literal(_) | TokenTree::Punct(_) => false,
+    tokens.into_iter().find_map(|token| match token {
+        TokenTree::Ident(id) => (id == name).then_some(id),
+        TokenTree::Group(group) => seek(group.stream(), name),
+        TokenTree::Literal(_) | TokenTree::Punct(_) => None,
     })
 }
 
@@ -107,6 +112,24 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// A server out of a struct: every worker opens one of it, and `run` ends with the process
 ///
 /// ```no_run
+/// #[derive(sark::Server)]
+/// #[server(h1 = "127.0.0.1:8080")]
+/// struct Hello;
+///
+/// #[sark::routes]
+/// impl Hello {
+///     #[get("/:name")]
+///     fn hello(name: String) -> String {
+///         format!("Hello {name}")
+///     }
+/// }
+///
+/// fn main() -> Result<(), sark_fiber::run::Error> {
+///     Hello::run()
+/// }
+/// ```
+///
+/// ```no_run
 /// use sark_fiber::run;
 /// use std::{net, num};
 ///
@@ -117,12 +140,12 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///
 /// #[derive(sark::Server)]
 /// #[server(
-///     // what `run` takes, and what all other values are read from
+///     // what `run` takes, and what all other values are read from; left out: `run` takes nothing
 ///     inputs = Inputs,
 ///     // a door without TLS, for HTTP/1.1
 ///     h1 = inputs.door,
-///     // the same for HTTP/2
-///     h2c = (net::Ipv4Addr::LOCALHOST, 8082).into(),
+///     // the same for HTTP/2; an address in letters is judged when this is compiled
+///     h2c = "localhost:8082",
 ///     // for HTTP/1.1, under a path
 ///     unix = "/run/town.sock",
 ///     // how many threads, each on a processor of its own; left out: one for each processor
@@ -149,7 +172,7 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///
 /// ```no_run
 /// use sark_fiber::run;
-/// use std::{net::Ipv4Addr, path};
+/// use std::path;
 ///
 /// struct Files {
 ///     cert: path::PathBuf,
@@ -160,11 +183,11 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// #[server(
 ///     inputs = Files,
 ///     // a door with TLS, for HTTP/2 and HTTP/1.1
-///     https = (Ipv4Addr::UNSPECIFIED, 443).into(),
+///     https = "0.0.0.0:443",
 ///     // for HTTP/3
-///     h3 = (Ipv4Addr::UNSPECIFIED, 443).into(),
+///     h3 = "0.0.0.0:443",
 ///     // for HTTP/2 alone
-///     h2 = (Ipv4Addr::UNSPECIFIED, 8443).into(),
+///     h2 = "0.0.0.0:8443",
 ///     // the certificate of all these doors and its key, as PEM files
 ///     cert = inputs.cert,
 ///     key = inputs.key,

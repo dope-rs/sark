@@ -58,10 +58,19 @@ impl Page {
     }
 
     fn is_text(&self) -> bool {
-        self.kind.fixed
-            && matches!(&self.reply.ty, syn::Type::Reference(text)
-                if matches!(&*text.elem, syn::Type::Path(name) if name.path.is_ident("str")))
+        self.kind.fixed && is_str(&self.reply.ty)
     }
+
+    /// a route, a fallback or an RPC, no layer and no job
+    fn is_asked(&self) -> bool {
+        self.place.fallback || self.place.rpc.is_some() || !self.place.paths.is_empty()
+    }
+}
+
+/// `&str`, for however long
+fn is_str(ty: &syn::Type) -> bool {
+    matches!(ty, syn::Type::Reference(text)
+        if matches!(&*text.elem, syn::Type::Path(name) if name.path.is_ident("str")))
 }
 
 struct Arg {
@@ -326,18 +335,18 @@ fn named(tokens: proc_macro2::TokenStream, app: &syn::Ident) -> proc_macro2::Tok
         .collect()
 }
 
+/// what an `impl` serves; beside a fault it has no page, or its server would find a fault of its own
 pub(super) fn expand(mut item: syn::ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
-    use crate::routes::{every::write, rpc::Calls, tree::Tree};
-    use syn::Error;
+    use crate::paths;
     let syn::Type::Path(ty) = &*item.self_ty else {
-        return Err(Error::new_spanned(
+        return Err(syn::Error::new_spanned(
             &item.self_ty,
             "expected an application name",
         ));
     };
     let app = ty.path.require_ident()?.clone();
-    let sark = crate::paths::sark()?;
-    let fiber = crate::paths::fiber()?;
+    let sark = paths::sark()?;
+    let fiber = paths::fiber()?;
     let server = quote::quote!(<#app as #fiber::run::Server>);
     let names = Names {
         sark,
@@ -349,6 +358,25 @@ pub(super) fn expand(mut item: syn::ItemImpl) -> syn::Result<proc_macro2::TokenS
         server,
         app,
     };
+    let code = read::pages(&mut item, &names.fiber).and_then(|pages| {
+        if !pages.iter().any(Page::is_asked) {
+            let text = "expected at least one route, fallback or RPC";
+            return Err(syn::Error::new(names.app.span(), text));
+        }
+        write(&names, &pages)
+    });
+    Ok(match code {
+        Ok(code) => quote::quote!(#item #code),
+        Err(fault) => {
+            let (fault, none) = (fault.into_compile_error(), write(&names, &[])?);
+            quote::quote!(#fault #none)
+        }
+    })
+}
+
+/// the application of these pages
+fn write(names: &Names, pages: &[Page]) -> syn::Result<proc_macro2::TokenStream> {
+    use crate::routes::{rpc::Calls, tree::Tree};
     let Names {
         sark,
         fiber,
@@ -356,14 +384,13 @@ pub(super) fn expand(mut item: syn::ItemImpl) -> syn::Result<proc_macro2::TokenS
         job,
         server,
         ..
-    } = &names;
-    let pages = read::pages(&mut item, fiber)?;
+    } = names;
     let mut tree = Tree::default();
     let mut sheets = proc_macro2::TokenStream::new();
     let mut jobs = job::Jobs::default();
     let mut helds = held::Helds::default();
     let mut calls = Calls::default();
-    let every = write(&names, &pages);
+    let every = every::write(names, pages);
     for page in pages
         .iter()
         .filter(|p| p.reply.made.is_none() && p.place.every.is_none())
@@ -373,7 +400,9 @@ pub(super) fn expand(mut item: syn::ItemImpl) -> syn::Result<proc_macro2::TokenS
             let layer = pages
                 .iter()
                 .find(|p| p.reply.made.is_some() && p.name == *id)
-                .ok_or_else(|| Error::new(id.span(), "expected a method marked #[sark::layer]"))?;
+                .ok_or_else(|| {
+                    syn::Error::new(id.span(), "expected a method marked #[sark::layer]")
+                })?;
             layers.push(layer);
         }
         if page.place.fallback || !page.place.paths.is_empty() {
@@ -381,25 +410,19 @@ pub(super) fn expand(mut item: syn::ItemImpl) -> syn::Result<proc_macro2::TokenS
             let both = (&mut jobs, &mut helds);
             sheets.extend(names.sheet((&layers, page), &page.case, &captures, None, both)?);
         }
-        if let Some(rpc) = calls.add(&names, page, &layers)? {
+        if let Some(rpc) = calls.add(names, page, &layers)? {
             let case = quote::format_ident!("{}Rpc", page.case);
             let both = (&mut jobs, &mut helds);
             sheets.extend(names.sheet((&layers, page), &case, &[], Some(rpc), both)?);
         }
     }
-    if sheets.is_empty() {
-        return Err(Error::new(
-            app.span(),
-            "expected at least one route, fallback or RPC",
-        ));
-    }
-    let visit = tree.write(&names, &calls);
+    let visit = tree.write(names, &calls);
     let io = quote::quote!(#fiber::dope_manifold::io);
     let (decl, work, poll) = if jobs.cases.is_empty() {
         (quote::quote!(), quote::quote!(()), quote::quote!())
     } else {
         (
-            jobs.write(&names),
+            jobs.write(names),
             quote::quote!((
                 #fiber::dope_manifold::keep::Still<#job<'d>>,
                 #server::Asks<'d>,
@@ -425,11 +448,10 @@ pub(super) fn expand(mut item: syn::ItemImpl) -> syn::Result<proc_macro2::TokenS
             },
         )
     };
-    let [kept, whole] = helds.write(&names);
+    let [kept, whole] = helds.write(names);
     let checks = &calls.checks;
-    let paths = tree.paths(&names, &calls);
+    let paths = tree.paths(names, &calls);
     Ok(quote::quote! {
-        #item
         const _: () = {
         #checks
         #decl

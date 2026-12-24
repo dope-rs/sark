@@ -26,3 +26,38 @@ fn bare() -> io::Result<()> {
     Answer::ask(&mut peer, "CONNECT other:80", "")?.check(404, b"");
     Ok(())
 }
+
+/// a server that takes nothing, with each door in letters
+#[derive(sark::Server)]
+#[server(
+    h1 = "127.0.0.1:0",
+    h2c = "[::1]:65535",
+    https = "localhost:443",
+    h2 = "[fe80::1%7]:8443",
+    h3 = "0.0.0.0:443",
+    unix = "/run/town.sock",
+    cert = "town.crt",
+    key = "town.key"
+)]
+struct Town;
+
+#[sark::routes]
+impl Town {
+    #[get("/")]
+    const HOME: &str = "a town";
+}
+
+#[test]
+fn letters() {
+    use sark_fiber::run::Server as _;
+    let doors = [
+        "http://127.0.0.1:0",
+        "h2c://[::1]:65535",
+        "https://127.0.0.1:443",
+        "h2://[fe80::1%7]:8443",
+        "h3://0.0.0.0:443",
+        "unix:/run/town.sock",
+    ];
+    let doors = doors.map(|door| door.parse().expect("a door"));
+    assert_eq!(Town::doors(&()), doors);
+}
