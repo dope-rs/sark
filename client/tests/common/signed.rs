@@ -1,4 +1,5 @@
 use dope_fiber::{ask, resource};
+use dope_manifold::io::layer;
 use std::{num, rc};
 
 #[derive(Clone)]
@@ -38,14 +39,15 @@ impl resource::Remote for Signed {
     type Config = sark_client::Origin;
     type Error = sark_client::Start;
     type Pool = sark_client::Pool<Order>;
-    type Link<'d, H, I> = sark_client::Lane<'d, Order, H, I>;
+    type Link<'d, H, I, T: layer::Client> = sark_client::Lane<'d, Order, H, I, T>;
 
     fn most(_: &Self::Config) -> Option<num::NonZeroU32> {
         None
     }
 
-    fn open(origin: &Self::Config) -> Result<resource::Address<Self::Pool>, Self::Error> {
-        let (own, peer) = origin.open(None, None)?;
-        Ok(resource::Address { peer, own })
+    fn open<T: layer::Client>(
+        origin: &Self::Config,
+    ) -> Result<resource::Address<Self::Pool, T>, Self::Error> {
+        origin.open(None, None)
     }
 }

@@ -1,5 +1,8 @@
 use crate::run;
-use dope_manifold::{io, keep};
+use dope_manifold::{
+    io::{self, layer},
+    keep,
+};
 use dope_sys::socket::addr;
 use sark::reply;
 use std::{convert, ops};
@@ -17,8 +20,16 @@ const fn most(one: usize, two: usize) -> usize {
     if one > two { one } else { two }
 }
 
-impl<'d, S: run::Server> dope_tls::Secure<'d, dope_tls::Server<'d>> for Http<S> {
-    fn tls(host: &mut Self::Host, (): &mut (), door: u8) -> Option<dope_tls::Server<'d>> {
+/// what the TLS of a server has set for one connection
+type Side<'d, S> = <<S as run::Server>::Tls as layer::Server>::Side<'d>;
+
+impl<'d, S: run::Server> layer::Secure<'d, Side<'d, S>> for Http<S> {
+    const PIECE: usize = {
+        use dope_manifold::io::Protocol as _;
+        most(One::<S>::RX, Two::<S>::RX)
+    };
+
+    fn tls(host: &mut Self::Host, (): &mut (), door: u8) -> Option<Side<'d, S>> {
         host.app.port(door)?.tls.clone()
     }
 }
@@ -59,7 +70,8 @@ impl<'d, S: run::Server> io::Protocol<'d> for Http<S> {
     type Load = reply::Owed;
     type Error = convert::Infallible;
 
-    const RX: usize = most(One::<S>::RX, Two::<S>::RX);
+    /// one piece in use, one in transit
+    const RX: usize = 2 * <Self as layer::Secure<'d, Side<'d, S>>>::PIECE;
     const TX: usize = most(One::<S>::TX, Two::<S>::TX);
     const DUPLEX: bool = true;
     const FIRST: bool = false;

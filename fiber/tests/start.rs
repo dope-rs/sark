@@ -61,7 +61,7 @@ impl Counter {
 
 #[derive(sark::Server)]
 #[server(inputs = Inputs, listen = inputs.listen, workers = inputs.workers, ready = inputs.ready,
-         cert = inputs.cert, key = inputs.key)]
+         tls = dope_tls::Rustls, cert = inputs.cert, key = inputs.key)]
 #[http(coding = sark::Coding::Plain)]
 struct Local;
 
@@ -257,7 +257,7 @@ MAwXrzLDEoaeVMVgPLtdAq7lZMehRANCAASg6AkNzjPb1fVK03tkkX7eaUiozqFu
     let odd = format!("Cannot read {own} (");
     let empty = format!("{} contains no certificates", blank.display());
     let blank = format!("--cert={}", blank.display());
-    let bare = "the server names no cert = .. and key = ..";
+    let bare = "the server names none, as in tls = dope_tls::Rustls, cert = .., key = ..";
     Ok([
         Row::tls(&[&key], NONE)?,
         Row::tls(&[&cert], NONE)?,

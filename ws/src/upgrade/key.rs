@@ -26,10 +26,12 @@ impl Key {
         is_right.then_some(Self(*key))
     }
 
-    pub fn accept(&self) -> Option<upgrade::Accept> {
-        use dope_tls::crypto::Sha1;
-        let sha = Sha1::try_new().ok()?;
-        let digest = sha.digest([&self.0, b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"]);
-        Some(upgrade::Accept::new(digest))
+    /// SHA-1 of the key and of the letters that RFC 6455 (1.3) puts behind it
+    pub fn accept(&self) -> upgrade::Accept {
+        use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+        let mut text = *b"________________________258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        text[..24].copy_from_slice(&self.0);
+        let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, &text);
+        upgrade::Accept::new(hash.as_ref().as_chunks().0[0])
     }
 }

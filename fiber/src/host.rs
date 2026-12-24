@@ -35,7 +35,7 @@ pub struct Host<'d, A: run::Server> {
     disk: Option<disk::Disk>,
     pub(crate) table: ask::Table<A::Asks<'d>>,
     stocks: Stocks<'d, A>,
-    doors: Vec<run::Port<'d>>,
+    doors: Vec<run::Port<'d, A>>,
     pub(crate) pace: Option<around::Pace>,
     pub(crate) ids: around::Ids,
 }
@@ -44,7 +44,7 @@ impl<'d, A: run::Server> Host<'d, A> {
     pub(crate) fn new(
         app: &'d A,
         (base, disk): (Base<'d, A>, Option<disk::Disk>),
-        doors: Vec<run::Port<'d>>,
+        doors: Vec<run::Port<'d, A>>,
         (peers, purse): (u32, &conn::Purse),
         seed: &random::Seed,
     ) -> Self {
@@ -69,7 +69,7 @@ impl<'d, A: run::Server> Host<'d, A> {
         self.disk
     }
 
-    pub(crate) fn port(&self, door: u8) -> Option<&run::Port<'d>> {
+    pub(crate) fn port(&self, door: u8) -> Option<&run::Port<'d, A>> {
         self.doors.get(usize::from(door))
     }
 

@@ -16,7 +16,6 @@ dope-manifold.workspace = true
 dope-quic.workspace = true
 dope-runtime.workspace = true
 dope-sys.workspace = true
-dope-tls.workspace = true
 o3.workspace = true
 pin-project-lite.workspace = true
 sark.workspace = true
@@ -28,6 +27,7 @@ sark-ws.workspace = true
 [dev-dependencies]
 clap.workspace = true
 dope-test.workspace = true
+dope-tls.workspace = true
 
 [[test]]
 name = "around"

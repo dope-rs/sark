@@ -1,4 +1,4 @@
-use dope_manifold::desk;
+use dope_manifold::{desk, io::layer};
 use sark::press;
 use std::fmt;
 
@@ -15,7 +15,7 @@ pub enum Fault {
     Gzip(press::Fault),
     Link(desk::Miss),
     Dns(dope_dns::Fault),
-    Tls(dope_tls::Fault),
+    Tls(layer::Fault),
     /// it speaks no HTTP/2
     Alpn,
     /// it gave this request up, and says why

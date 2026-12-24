@@ -1,3 +1,5 @@
+use dope_fiber::resource;
+
 #[test]
 fn origin() {
     for url in [
@@ -29,14 +31,27 @@ fn origin() {
 #[test]
 fn target() {
     use dope_dns::Target;
+    use sark_client::Client;
+    type Pool = <Client as resource::Remote>::Pool;
     let origin: sark_client::Origin = "http://example.org:8080/v1".parse().expect("origin");
-    let (_, Target::Name(name, port)) = origin.open(None, None).expect("target") else {
+    let to = origin.open::<Pool, ()>(None, None).expect("target");
+    let Target::Name(name, port) = to.peer else {
         panic!("expected a DNS target");
     };
     assert_eq!(name.as_str(), "example.org");
     assert_eq!(port.get(), 8080);
     let origin: sark_client::Origin = "http://[::1]".parse().expect("origin");
-    assert!(matches!(origin.open(None, None), Ok((_, Target::Peer(_)))));
+    let to = origin.open::<Pool, ()>(None, None).expect("target");
+    assert!(matches!(to.peer, Target::Peer(_)));
+    let origin: sark_client::Origin = "https://example.org".parse().expect("origin");
+    let Err(why) = origin.open::<Pool, ()>(None, None) else {
+        panic!("https:// in the clear")
+    };
+    assert!(
+        why.to_string()
+            .starts_with("https:// needs a TLS at its pool"),
+        "{why}"
+    );
 }
 
 #[test]

@@ -115,8 +115,14 @@ impl Peer {
     fn bye(&mut self) -> io::Result<u32> {
         while let Some(frame) = self.0.more()? {
             if frame.kind == GOAWAY {
+                use std::io::ErrorKind;
                 let code = frame.body[4..8].try_into().expect("a code");
-                assert!(self.0.more()?.is_none(), "it ends behind it");
+                // it closes at once: what we said meanwhile is met by a reset
+                let is_over = match self.0.more() {
+                    Ok(end) => end.is_none(),
+                    Err(why) => why.kind() == ErrorKind::ConnectionReset,
+                };
+                assert!(is_over, "it ends behind it");
                 return Ok(u32::from_be_bytes(code));
             }
         }

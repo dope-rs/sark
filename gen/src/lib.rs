@@ -174,25 +174,32 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// use sark_fiber::run;
 /// use std::path;
 ///
-/// struct Files {
+/// struct Inputs {
 ///     cert: path::PathBuf,
 ///     key: path::PathBuf,
+///     bank: sark_client::Config,
 /// }
 ///
 /// #[derive(sark::Server)]
 /// #[server(
-///     inputs = Files,
+///     inputs = Inputs,
 ///     // a door with TLS, for HTTP/2 and HTTP/1.1
 ///     https = "0.0.0.0:443",
 ///     // for HTTP/3
 ///     h3 = "0.0.0.0:443",
 ///     // for HTTP/2 alone
 ///     h2 = "0.0.0.0:8443",
-///     // the certificate of all these doors and its key, as PEM files
+///     // who makes the TLS of all these doors: rustls, out of the crate `dope-tls`
+///     tls = dope_tls::Rustls,
+///     // the certificate and its key, as PEM files
 ///     cert = inputs.cert,
 ///     key = inputs.key,
 /// )]
-/// struct Town;
+/// struct Town {
+///     // the same for a pool: `https://` wants it here, `sark_client::Client` alone goes in the clear
+///     #[resource(from = inputs.bank)]
+///     bank: sark_fiber::Over<sark_client::Client, dope_tls::Rustls>,
+/// }
 ///
 /// #[sark::routes]
 /// impl Town {
@@ -202,7 +209,8 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///
 /// fn main() -> Result<(), run::Error> {
 ///     let [cert, key] = ["town.crt", "town.key"].map(Into::into);
-///     Town::run(Files { cert, key })
+///     let bank = "https://bank.example".parse().expect("a bank");
+///     Town::run(Inputs { cert, key, bank })
 /// }
 /// ```
 ///
@@ -250,7 +258,7 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///     const HOME: &str = "a town";
 /// }
 ///
-/// // also `https://`, `h1-tls://`, `h2://` and `h3://`, which want `cert` and `key`
+/// // also `https://`, `h1-tls://`, `h2://` and `h3://`, which want `tls`, `cert` and `key`
 /// fn main() -> Result<(), run::Error> {
 ///     let doors = ["http://0.0.0.0:80", "h2c://localhost:8082", "unix:/run/town.sock"];
 ///     Town::run(doors.map(|door| door.parse().expect("a door")).into())

@@ -2,6 +2,7 @@ mod common;
 
 use common::signed;
 use dope::native;
+use dope_fiber::resource;
 use dope_manifold::log;
 use sark::press;
 use sark_fiber::run;
@@ -49,7 +50,7 @@ struct Ways {
 
 #[derive(sark::Server)]
 #[server(inputs = Args, listen = inputs.listen, workers = 1, peers = 8,
-         cert = inputs.pair.cert, key = inputs.pair.key)]
+         tls = dope_tls::Rustls, cert = inputs.pair.cert, key = inputs.pair.key)]
 struct Site;
 
 #[sark::routes]
@@ -89,14 +90,17 @@ async fn echo(client: sark_client::Client<sark_client::H2>, size: usize) {
 
 #[dope_fiber::service]
 impl Many {
-    async fn serve(&mut self, client: sark_client::Client<sark_client::H2>) {
+    async fn serve(
+        &mut self,
+        client: resource::Over<sark_client::Client<sark_client::H2>, dope_tls::Rustls>,
+    ) {
         for _ in 0..3 {
             use dope_fiber::several::Group;
             use std::pin::pin;
             let mut group = pin!(Group::<_, 16>::default());
             for at in 0..16 {
                 let place = group.as_mut().vacant().expect("sixteen at once");
-                place.insert(echo(client, [1, 100, 5_000, 100_000, 1 << 20][at % 5]));
+                place.insert(echo(*client, [1, 100, 5_000, 100_000, 1 << 20][at % 5]));
             }
             while let Some(()) = group.as_mut().next().await {}
         }
@@ -123,7 +127,10 @@ struct Alien;
 
 #[dope_fiber::service]
 impl Alien {
-    async fn serve(&mut self, client: sark_client::Client<sark_client::H2>) -> String {
+    async fn serve(
+        &mut self,
+        client: resource::Over<sark_client::Client<sark_client::H2>, dope_tls::Rustls>,
+    ) -> String {
         let error = client.get("/item").await.err();
         error.expect("no HTTP/2").to_string()
     }
@@ -135,7 +142,7 @@ struct Gate {
     #[resource(from = inputs.ways.left, join = 2)]
     left: sark_client::Client,
     #[resource(from = inputs.ways.right)]
-    right: sark_client::Client,
+    right: resource::Over<sark_client::Client, dope_tls::Rustls>,
 }
 
 #[sark::routes]

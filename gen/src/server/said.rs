@@ -2,8 +2,8 @@ use crate::server::{self, door};
 use syn::meta;
 
 const SERVER: &[&str] = &[
-    "inputs", "h1", "h2c", "h2", "h3", "https", "unix", "listen", "cert", "key", "policy", "log",
-    "workers", "peers", "ready",
+    "inputs", "h1", "h2c", "h2", "h3", "https", "unix", "listen", "tls", "cert", "key", "policy",
+    "log", "workers", "peers", "ready",
 ];
 const HTTP: &[&str] = &[
     "access",
@@ -14,6 +14,15 @@ const HTTP: &[&str] = &[
     "coding",
 ];
 
+/// how a server is kept secret
+#[derive(Default)]
+pub(super) struct Secret {
+    /// who makes its TLS
+    pub(super) tls: Option<syn::Type>,
+    /// `cert` and `key`
+    pub(super) files: [Option<proc_macro2::TokenStream>; 2],
+}
+
 /// what the attributes of a server say
 #[derive(Default)]
 pub(super) struct Said {
@@ -23,8 +32,7 @@ pub(super) struct Said {
     /// is there a line for each request
     pub(super) logs: bool,
     pub(super) doors: door::Doors,
-    /// `cert` and `key`
-    pub(super) files: [Option<proc_macro2::TokenStream>; 2],
+    pub(super) secret: Secret,
     /// the constants and functions that all others become
     pub(super) options: proc_macro2::TokenStream,
     seen: Vec<syn::Ident>,
@@ -97,6 +105,7 @@ impl Said {
         match tag {
             "inputs" => self.inputs = Some(meta.value()?.parse()?),
             "policy" => self.policy = Some(meta.value()?.parse()?),
+            "tls" => self.secret.tls = Some(meta.value()?.parse()?),
             "log" => self.log = Some(meta.value()?.parse()?),
             "access" => {
                 use syn::LitBool;
@@ -108,7 +117,7 @@ impl Said {
             "cert" | "key" => {
                 use crate::server::owned;
                 let file = owned(&meta.value()?.parse()?);
-                self.files[usize::from(tag == "key")] = Some(quote::quote!((#file).into()));
+                self.secret.files[usize::from(tag == "key")] = Some(quote::quote!((#file).into()));
             }
             _ => {
                 let expr = meta.value()?.parse::<syn::Expr>()?;

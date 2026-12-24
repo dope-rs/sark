@@ -1,4 +1,5 @@
 use dope_fiber::{ask, resource};
+use dope_manifold::io::layer;
 use std::{num, rc};
 
 type Pool<W> = crate::Pool<rc::Rc<crate::Query<W>>, W>;
@@ -17,18 +18,22 @@ impl<W: crate::Wire> resource::Remote for Client<W> {
     type Config = crate::Config;
     type Error = crate::Start;
     type Pool = Pool<W>;
-    type Link<'d, H, I> = W::Lane<'d, rc::Rc<crate::Query<W>>, H, I>;
+    type Link<'d, H, I, T: layer::Client> = W::Lane<'d, rc::Rc<crate::Query<W>>, H, I, T>;
     const EACH: num::NonZeroU32 = W::EACH;
 
     fn most(config: &crate::Config) -> Option<num::NonZeroU32> {
         config.max_connections
     }
 
-    fn open(config: &crate::Config) -> Result<resource::Address<Self::Pool>, Self::Error> {
-        let (ca, tls) = (config.ca.as_deref(), config.tls.clone());
-        let (mut own, peer) = config.origin.meet::<W>(ca, tls)?;
-        own.idle = config.idle.into();
-        Ok(resource::Address { peer, own })
+    fn open<T: layer::Client>(
+        config: &crate::Config,
+    ) -> Result<resource::Address<Self::Pool, T>, Self::Error> {
+        let identity = config.identity.as_ref();
+        let identity = identity.map(|(cert, key)| (&**cert, &**key));
+        let ca = config.ca.as_deref();
+        let mut to = config.origin.meet::<W, Self::Pool, T>(ca, identity)?;
+        to.own.idle = config.idle.into();
+        Ok(to)
     }
 }
 

@@ -6,8 +6,7 @@ fn accept() {
     use sark_ws::upgrade::Key;
     let (_, key) = ws::KEY.trim_end().split_once(": ").expect("a key");
     let key = key.as_bytes();
-    let accept = Key::read(key).and_then(|key| key.accept());
-    let accept = accept.expect("a key");
+    let accept = Key::read(key).expect("a key").accept();
     let want = ACCEPT.as_bytes();
     assert!(accept == want[..]);
     assert!(accept != want[..want.len() - 1]);

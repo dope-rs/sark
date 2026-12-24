@@ -1,6 +1,9 @@
 use crate::h2;
 use dope::timer;
-use dope_manifold::{conn, desk, io};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+};
 use sark::{pack::rows, reply};
 use std::{marker, ops, rc};
 
@@ -12,7 +15,7 @@ type Own<'d, Q> = (desk::Tag<'d, Pool<Q>>, h2::Gather);
 const LOST: crate::Fault = crate::Fault::Link(desk::Miss::Lost);
 
 /// one connection to an origin over HTTP/2, and all questions on it
-pub struct Lane<'d, Q: crate::Request<crate::H2>, H, I> {
+pub struct Lane<'d, Q: crate::Request<crate::H2>, H, I, T> {
     origin: rc::Rc<crate::Origin>,
     talk: sark_h2::Client<Own<'d, Q>>,
     rows: Box<rows::Rows>,
@@ -24,35 +27,43 @@ pub struct Lane<'d, Q: crate::Request<crate::H2>, H, I> {
     /// how long it may lie idle
     rest: timer::Due,
     due: timer::Due,
-    host: marker::PhantomData<fn(&mut H, I)>,
+    host: marker::PhantomData<fn(&mut H, I, T)>,
 }
 
-impl<'d, Q: crate::Request<crate::H2>, H: desk::Lend<'d, Pool<Q>, I>, I> conn::Kind<'d>
-    for Lane<'d, Q, H, I>
+impl<'d, Q: crate::Request<crate::H2>, H, I, T: layer::Client> conn::Kind<'d>
+    for Lane<'d, Q, H, I, T>
+where
+    H: layer::Lend<'d, Pool<Q>, T, I>,
 {
-    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+    type Protocol = T::Wire<'d, Pool<Q>, Self>;
     type Intake = conn::Own<64>;
     type Door = desk::Dial<'d, Pool<Q>, I>;
     type Pace = Self;
     const BESIDE: bool = true;
 }
 
-impl<Q: crate::Request<crate::H2>, H, I> io::Pace for Lane<'_, Q, H, I> {
+impl<Q: crate::Request<crate::H2>, H, I, T> io::Pace for Lane<'_, Q, H, I, T> {
     const READ: timer::Span = timer::Span::NEVER;
     const SEND: timer::Span = Q::SEND;
     const SHUT: Option<timer::Span> = None;
 }
 
-impl<'d, Q: crate::Request<crate::H2>, H: desk::Lend<'d, Pool<Q>, I>, I>
-    dope_tls::Secure<'d, dope_tls::Client> for Lane<'d, Q, H, I>
+impl<'d, Q: crate::Request<crate::H2>, H, I, T: layer::Client> layer::Secure<'d, T::Side>
+    for Lane<'d, Q, H, I, T>
+where
+    H: layer::Lend<'d, Pool<Q>, T, I>,
 {
-    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<dope_tls::Client> {
-        host.desk().own.tls.clone()
+    const PIECE: usize = sark_h2::Client::<Own<'d, Q>>::RX;
+
+    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<T::Side> {
+        host.side()
     }
 }
 
-impl<'d, Q: crate::Request<crate::H2>, H: desk::Lend<'d, Pool<Q>, I>, I> desk::Carry<'d, Pool<Q>>
-    for Lane<'d, Q, H, I>
+impl<'d, Q: crate::Request<crate::H2>, H, I, T: layer::Client> desk::Carry<'d, Pool<Q>>
+    for Lane<'d, Q, H, I, T>
+where
+    H: layer::Lend<'d, Pool<Q>, T, I>,
 {
     fn blame(cause: io::Cause<&crate::Fault>) -> crate::Miss {
         cause.into()
@@ -86,15 +97,18 @@ fn hear<'d, Q: crate::Request<crate::H2>>(
     }
 }
 
-impl<'d, Q: crate::Request<crate::H2>, H: desk::Lend<'d, Pool<Q>, I>, I> io::Protocol<'d>
-    for Lane<'d, Q, H, I>
+impl<'d, Q: crate::Request<crate::H2>, H, I, T: layer::Client> io::Protocol<'d>
+    for Lane<'d, Q, H, I, T>
+where
+    H: layer::Lend<'d, Pool<Q>, T, I>,
 {
     type Host = H;
     type Hold = desk::Lane<'d, Pool<Q>>;
     type Work = ();
     type Load = reply::Owed;
     type Error = crate::Fault;
-    const RX: usize = sark_h2::Client::<Own<'d, Q>>::RX;
+    /// one piece in use, one in transit
+    const RX: usize = 2 * sark_h2::Client::<Own<'d, Q>>::RX;
     const TX: usize = sark_h2::Client::<Own<'d, Q>>::TX;
     const DUPLEX: bool = true;
     const FIRST: bool = true;
@@ -152,7 +166,7 @@ impl<'d, Q: crate::Request<crate::H2>, H: desk::Lend<'d, Pool<Q>, I>, I> io::Pro
     }
 }
 
-impl<'d, Q: crate::Request<crate::H2>, H, I> Lane<'d, Q, H, I> {
+impl<'d, Q: crate::Request<crate::H2>, H, I, T> Lane<'d, Q, H, I, T> {
     /// says why, and ends
     fn bye<'w>(
         peer: &mut io::Io<'w, 'd, impl io::Out<'w, reply::Owed>>,

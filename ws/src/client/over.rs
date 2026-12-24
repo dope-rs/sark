@@ -1,5 +1,5 @@
 use crate::{ask, client};
-use dope_manifold::desk;
+use dope_manifold::{desk, io::layer};
 use std::fmt;
 
 /// how a connection ended
@@ -34,8 +34,8 @@ impl From<dope_dns::Fault> for Over {
     }
 }
 
-impl From<dope_tls::Fault> for Over {
-    fn from(why: dope_tls::Fault) -> Self {
+impl From<layer::Fault> for Over {
+    fn from(why: layer::Fault) -> Self {
         Self::Fault(client::Fault::Tls(why))
     }
 }

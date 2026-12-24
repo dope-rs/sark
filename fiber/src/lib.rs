@@ -17,7 +17,7 @@ pub mod run;
 pub mod ws;
 
 pub use cache::{Cache, entry::Entry};
-pub use dope_fiber::time;
+pub use dope_fiber::{resource::Over, time};
 pub use dope_manifold::log;
 pub use files::{file::File, folder::Folder, stage::Stage};
 pub use flow::{

@@ -1,4 +1,7 @@
-use dope_manifold::{desk, io};
+use dope_manifold::{
+    desk,
+    io::{self, layer},
+};
 use std::{error, fmt};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,8 +46,8 @@ impl From<dope_dns::Fault> for Miss {
     }
 }
 
-impl From<dope_tls::Fault> for Miss {
-    fn from(why: dope_tls::Fault) -> Self {
+impl From<layer::Fault> for Miss {
+    fn from(why: layer::Fault) -> Self {
         Self::Unsent(crate::Fault::Tls(why))
     }
 }

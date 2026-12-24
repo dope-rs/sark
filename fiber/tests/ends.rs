@@ -16,7 +16,7 @@ struct Inputs {
 #[derive(sark::Server)]
 #[server(inputs = Inputs, policy = run::Public, workers = 1,
          h3 = inputs.door, h1 = inputs.door,
-         cert = inputs.dir.join("cert"), key = inputs.dir.join("key"))]
+         tls = dope_tls::Rustls, cert = inputs.dir.join("cert"), key = inputs.dir.join("key"))]
 struct Site;
 
 /// a code that ends no request is answered with 418
@@ -171,11 +171,7 @@ fn table() {
             let [(_, first, _), (_, second, _), _] = &said;
             let first = Head(String::from_utf8_lossy(first).into());
             assert_eq!(first.field("content-length"), size, "{line}");
-            assert_eq!(
-                has_line(second, b"\x0f\x0d\x010"),
-                size == Some("0"),
-                "{line}"
-            );
+            assert_eq!(has_line(second, b"\x5c\x010"), size == Some("0"), "{line}");
             for (status, _, text) in &said {
                 assert_eq!((*status, &text[..]), (code, body), "{line}");
             }

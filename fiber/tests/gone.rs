@@ -29,7 +29,7 @@ impl run::Policy for Quick {
 #[derive(sark::Server)]
 #[server(inputs = Inputs, policy = Quick, workers = 1, peers = PEERS,
          h3 = inputs.door, h1 = inputs.door,
-         cert = inputs.root.join("cert"), key = inputs.root.join("key"))]
+         tls = dope_tls::Rustls, cert = inputs.root.join("cert"), key = inputs.root.join("key"))]
 struct Site {
     #[state(value = Dir::open(&inputs.root)?)]
     root: Dir,

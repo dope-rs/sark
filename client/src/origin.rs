@@ -1,3 +1,5 @@
+use dope_fiber::resource;
+use dope_manifold::{desk, io::layer};
 use sark_h1::ask;
 use std::{fmt, path};
 
@@ -50,40 +52,52 @@ impl std::str::FromStr for Origin {
 }
 
 impl Origin {
-    pub fn open(
+    /// whom a pool `U` dials for it, and how, over HTTP/1.1
+    pub fn open<U, T>(
         &self,
         ca: Option<&path::Path>,
-        tls: Option<dope_tls::Client>,
-    ) -> Result<(crate::Own, dope_dns::Target), crate::Start> {
+        identity: Option<(&path::Path, &path::Path)>,
+    ) -> Result<resource::Address<U, T>, crate::Start>
+    where
+        U: desk::Pool<Own = crate::Own>,
+        T: layer::Client,
+    {
         use crate::H1;
-        self.meet::<H1>(ca, tls)
+        self.meet::<H1, U, T>(ca, identity)
     }
 
     /// the same for the wire `W`, which TLS offers alone
-    pub fn meet<W: crate::Wire>(
+    pub fn meet<W, U, T>(
         &self,
         ca: Option<&path::Path>,
-        tls: Option<dope_tls::Client>,
-    ) -> Result<(crate::Own, dope_dns::Target), crate::Start> {
+        identity: Option<(&path::Path, &path::Path)>,
+    ) -> Result<resource::Address<U, T>, crate::Start>
+    where
+        W: crate::Wire,
+        U: desk::Pool<Own = crate::Own>,
+        T: layer::Client,
+    {
         use dope::timer::Span;
-        let tls = if !self.tls {
-            None
-        } else if tls.is_some() {
-            tls
-        } else {
-            use crate::Wrong;
-            use dope_tls::{Trust, rustls::pki_types::ServerName};
-            let name = ServerName::try_from(self.peer.host()).map_err(|_name| Wrong::Host)?;
-            let roots = Trust::public(ca).map_err(crate::Start::Tls)?;
-            let config =
-                dope_tls::Client::config(roots, &[W::ALPN], None).map_err(crate::Start::Tls)?;
-            Some(dope_tls::Client::new(config, name))
-        };
-        let own = crate::Own {
-            origin: self.clone().into(),
+        let mut tls = None;
+        if self.tls {
+            use dope_manifold::io::layer::peer::{Peer, Roots, Trust};
+            let to = Peer {
+                name: &self.peer.host(),
+                trust: Trust::Full(Roots::Public(ca)),
+                identity,
+                alpn: &[W::ALPN],
+                ask: None,
+            };
+            let side = T::side(&to).map_err(crate::Start::Tls)?;
+            tls = Some(side.ok_or(crate::Start::Bare)?);
+        }
+        Ok(resource::Address {
+            peer: self.peer.clone(),
             tls,
-            idle: Span::ms(30_000),
-        };
-        Ok((own, self.peer.clone()))
+            own: crate::Own {
+                origin: self.clone().into(),
+                idle: Span::ms(30_000),
+            },
+        })
     }
 }

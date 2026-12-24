@@ -11,7 +11,7 @@ const MOST: usize = 16 << 20;
 
 /// agrees to the upgrade, says `wire`, and hands on what the client has said behind its request
 fn serve(door: &net::UnixListener, wire: &[u8]) -> io::Result<Vec<u8>> {
-    use dope_tls::crypto::Sha1;
+    use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
     use o3::data::bytes::text::Base64;
     use std::net::Shutdown;
     let (mut peer, _) = door.accept()?;
@@ -28,11 +28,9 @@ fn serve(door: &net::UnixListener, wire: &[u8]) -> io::Result<Vec<u8>> {
         name.eq_ignore_ascii_case("sec-websocket-key")
             .then_some(value)
     });
-    let digest = Sha1::try_new().expect("sha1").digest([
-        key.expect("a key").as_bytes(),
-        b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
-    ]);
-    let accept: [u8; 28] = Base64::spell(&digest);
+    let key = key.expect("a key").to_owned() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes());
+    let accept: [u8; 28] = Base64::spell(&hash.as_ref().as_chunks::<20>().0[0]);
     let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ";
     peer.write_all(&[head.as_bytes(), &accept, b"\r\n\r\n", wire].concat())?;
     peer.shutdown(Shutdown::Write)?;

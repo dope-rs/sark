@@ -1,5 +1,8 @@
 use dope::{random, timer, wake};
-use dope_manifold::{desk, io};
+use dope_manifold::{
+    desk,
+    io::{self, layer},
+};
 use std::{convert, marker};
 
 mod ask;
@@ -106,11 +109,13 @@ impl At {
 /// what a program does with its connections
 pub trait Hear<'d, I>: desk::Lend<'d, Pool<Self::Law>, I> {
     type Law: Law;
+    /// who makes the TLS of its connections; `()`: nobody
+    type Tls: layer::Client;
 
     /// nothing more is read as long as this is so
     fn is_busy(&self) -> bool;
     /// none for a plain connection
-    fn tls(&mut self, at: At) -> Option<dope_tls::Client>;
+    fn tls(&mut self, at: At) -> Option<<Self::Tls as layer::Client>::Side>;
     /// writes the request of the upgrade
     fn ask<'a>(&mut self, at: At, out: Ask<'a>)
     -> Result<crate::ask::Lines<'a>, crate::ask::Wrong>;

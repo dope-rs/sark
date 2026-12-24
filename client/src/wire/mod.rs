@@ -23,7 +23,7 @@ pub trait Wire: Copy + 'static {
     type Head: crate::Spell;
     /// the place of one request
     type Out<'a>;
-    type Lane<'d, Q: crate::Request<Self>, H, I>;
+    type Lane<'d, Q: crate::Request<Self>, H, I, T>;
 
     fn write<'a>(
         query: &'a crate::Query<Self>,

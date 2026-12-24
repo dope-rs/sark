@@ -20,5 +20,7 @@ syn.workspace = true
 
 # by path alone, or the package would ask for crates that stand on it
 [dev-dependencies]
+dope-tls.workspace = true
 sark = { path = "../core" }
+sark-client = { path = "../client" }
 sark-fiber = { path = "../fiber" }

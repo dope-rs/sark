@@ -2,7 +2,10 @@ pub mod common;
 
 use dope::{queue, timer};
 use dope_fiber::{ask, resource, time};
-use dope_manifold::{conn, desk, io};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+};
 use dope_sys::kernel;
 use dope_test::ws;
 use sark_ws::client;
@@ -37,12 +40,6 @@ impl From<desk::Miss> for Miss {
 
 impl From<dope_dns::Fault> for Miss {
     fn from(why: dope_dns::Fault) -> Self {
-        client::Over::from(why).into()
-    }
-}
-
-impl From<dope_tls::Fault> for Miss {
-    fn from(why: dope_tls::Fault) -> Self {
         client::Over::from(why).into()
     }
 }
@@ -117,7 +114,7 @@ struct Lane<'d, H, I> {
 }
 
 impl<'d, H: desk::Lend<'d, Calls, I>, I> conn::Kind<'d> for Lane<'d, H, I> {
-    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+    type Protocol = Self;
     type Intake = conn::Own<16>;
     type Door = desk::Dial<'d, Calls, I>;
     type Pace = Self;
@@ -127,12 +124,6 @@ impl<'d, H: desk::Lend<'d, Calls, I>, I> conn::Kind<'d> for Lane<'d, H, I> {
 impl<H, I> io::Pace for Lane<'_, H, I> {
     const READ: timer::Span = timer::Span::NEVER;
     const SHUT: Option<timer::Span> = None;
-}
-
-impl<'d, H: desk::Lend<'d, Calls, I>, I> dope_tls::Secure<'d, dope_tls::Client> for Lane<'d, H, I> {
-    fn tls(_: &mut H, _: &mut Self::Hold, _: u8) -> Option<dope_tls::Client> {
-        None
-    }
 }
 
 impl<'d, H: desk::Lend<'d, Calls, I>, I> desk::Carry<'d, Calls> for Lane<'d, H, I> {
@@ -259,18 +250,21 @@ impl resource::Remote for Client {
     type Config = net::SocketAddr;
     type Error = Wrong;
     type Pool = Calls;
-    type Link<'d, H, I> = Lane<'d, H, I>;
+    type Link<'d, H, I, T: layer::Client> = Lane<'d, H, I>;
 
     fn most(_: &net::SocketAddr) -> Option<num::NonZeroU32> {
         Some(num::NonZeroU32::MIN)
     }
 
-    fn open(config: &net::SocketAddr) -> Result<resource::Address<Calls>, Wrong> {
+    fn open<T: layer::Client>(
+        config: &net::SocketAddr,
+    ) -> Result<resource::Address<Calls, T>, Wrong> {
         use dope::random::{Domain, Salt, Seed};
         use dope_dns::Target;
         let salt = Salt::from_seed(&Seed::new()?, Domain::new(*b"testcall", 0));
         Ok(resource::Address {
             peer: Target::Peer(config.into()),
+            tls: None,
             own: Own {
                 keys: client::Keys::new(salt),
                 count: 0,

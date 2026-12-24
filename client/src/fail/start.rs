@@ -1,4 +1,5 @@
 use dope_dns::invalid;
+use dope_manifold::io::layer;
 use dope_sys::kernel;
 use std::{error, fmt};
 
@@ -7,7 +8,9 @@ pub enum Start {
     Scheme,
     Peer(invalid::Target),
     Ask(crate::Wrong),
-    Tls(dope_tls::Invalid),
+    Tls(layer::Refused),
+    /// `https://` at a pool that names no TLS
+    Bare,
     Resolve(dope::Parse),
     Native(kernel::Error),
 }
@@ -37,6 +40,9 @@ impl fmt::Display for Start {
             Self::Peer(why) => return why.fmt(f),
             Self::Ask(why) => return why.fmt(f),
             Self::Tls(error) => return error.fmt(f),
+            Self::Bare => {
+                "https:// needs a TLS at its pool, as in fiber::Over<sark_client::Client, dope_tls::Rustls>"
+            }
             Self::Resolve(error) => return write!(f, "cannot resolve the HTTP host ({error})"),
             Self::Native(error) => return error.fmt(f),
         })

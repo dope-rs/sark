@@ -1,8 +1,7 @@
 use crate::run::{self, work};
 use dope::queue;
-use dope_manifold::{conn, post};
+use dope_manifold::{conn, io::layer, post};
 use dope_quic::endpoint;
-use dope_tls::{rustls::pki_types, zeroize};
 use std::{net, num, os::fd, path};
 
 /// datagrams of one worker that land at once
@@ -17,16 +16,26 @@ type Server<'d, S> =
     endpoint::Endpoint<'d, sark_h3::Server<S, run::Limits<S>>, { sark_h3::STREAMS + 1 }, 16384>;
 pub(super) type Ports<'d, S, const N: usize> =
     post::Posts<'d, Server<'d, S>, work::After<'d, S, N>, LANDS>;
+/// the same where there is QUIC
+pub(super) type Post<'d, S, const N: usize> =
+    <<S as run::Server>::Tls as dope_quic::Tls>::Post<'d, work::After<'d, S, N>, Ports<'d, S, N>>;
 pub(super) type Bed<'d, S, const N: usize> = post::Bed<'d, work::After<'d, S, N>>;
 pub(super) type Rooms = Option<post::Rooms<LANDS>>;
 
 /// the socket of one worker for HTTP/3
 pub(super) struct Quic {
     file: fd::OwnedFd,
-    addr: net::SocketAddr,
     worker: endpoint::Worker,
-    pub(super) alpn: &'static [&'static [u8]],
-    key: zeroize::Zeroizing<pki_types::PrivateKeyDer<'static>>,
+    alpn: &'static [&'static [u8]],
+    reset: endpoint::Reset,
+}
+
+/// the same tokens after a restart, for they are made of the server's key and of where it listens
+fn reset(key: &path::Path, local: net::SocketAddr) -> Result<endpoint::Reset, run::Error> {
+    use dope_sys::System;
+    let host = System::host()
+        .map_err(|cause| run::Error::new("cannot read the name of the host", cause))?;
+    endpoint::Reset::read(key, &format!("{host} {local}")).map_err(run::Error::tls)
 }
 
 impl Quic {
@@ -37,7 +46,6 @@ impl Quic {
         alpn: &'static [&'static [u8]],
     ) -> Result<(net::SocketAddr, Vec<Self>), run::Error> {
         use dope::datagram;
-        use dope_tls::{Invalid, rustls::pki_types::pem::PemObject as _};
         use std::num::NonZeroU16;
         let count = NonZeroU16::try_from(workers)
             .map_err(|_cause| run::Error::door(addr, "HTTP/3 goes to 65535 workers at most"))?;
@@ -45,51 +53,47 @@ impl Quic {
         let (files, local) = quic
             .bind(addr)
             .map_err(|cause| run::Error::door(addr, cause))?;
-        let key = zeroize::Zeroizing::new(
-            pki_types::PrivateKeyDer::from_pem_file(key)
-                .map_err(|cause| run::Error::tls(Invalid::File(key.into(), cause)))?,
-        );
+        let reset = reset(key, local)?;
         let mut doors = Vec::with_capacity(files.len());
         for (at, file) in files.into_iter().enumerate() {
             let worker = endpoint::Worker::new(at as u16, count.get())
                 .ok_or_else(|| run::Error::door(addr, format_args!("no worker for socket {at}")))?;
             doors.push(Self {
                 file,
-                addr: local,
                 worker,
                 alpn,
-                key: zeroize::Zeroizing::new(key.clone_key()),
+                reset: reset.clone(),
             });
         }
         Ok((local, doors))
     }
 
+    /// what it serves with behind the door of a worker
+    pub(super) fn serve<S: run::Server>(
+        &self,
+        door: &<S::Tls as layer::Server>::Door,
+    ) -> Option<endpoint::Serve> {
+        use dope_quic::Tls as _;
+        S::Tls::serve(door, self.alpn, self.reset.clone())
+    }
+
     pub(super) fn mount<'d, S: run::Server, const N: usize>(
         self,
-        tls: dope_tls::Door,
+        serve: endpoint::Serve,
         (rooms, bed): (&'d mut Rooms, &'d mut Bed<'d, S, N>),
         ring: &mut queue::Ring<'d>,
         (slot, purse): (queue::Slot<'d>, &'d conn::Purse),
         host: &mut sark::Host<crate::Host<'d, S>>,
-    ) -> Result<Ports<'d, S, N>, run::Error> {
+    ) -> Result<Option<Post<'d, S, N>>, run::Error> {
         use dope::random::Seed;
-        use dope_quic::endpoint::{Plan, Reset, Serve, Start};
-        use dope_sys::System;
+        use dope_quic::{Tls as _, endpoint::Plan};
         use std::os::fd::AsFd as _;
-        let name = format!(
-            "{} {}",
-            System::host()
-                .map_err(|cause| run::Error::new("cannot read the name of the host", cause))?,
-            self.addr
-        );
-        let reset = Reset::new(self.key.secret_der(), &name)
-            .map_err(|cause| run::Error::new("cannot start QUIC", Start::Crypto(cause)))?;
         let pages = u64::from(PAGES) * purse.buy(ROOM) / ROOM;
         let server = Server::<S>::new(Plan {
             seed: Seed::new()
                 .map_err(|cause| run::Error::new("the kernel gives no random bytes", cause))?,
             worker: self.worker,
-            serve: Some(Serve { tls, reset }),
+            serve: Some(serve),
             dial: None,
             purse: Some(purse),
         })
@@ -103,9 +107,10 @@ impl Quic {
         let mail = post::Rooms::new::<Server<S>>(pages as u32, sends).map_err(|cause| {
             run::Error::new("the kernel has no memory for the datagrams", cause)
         })?;
-        rooms
+        let ports = rooms
             .insert(mail)
             .mount(bed, ring, slot, server, host)
-            .map_err(run::Error::rows)
+            .map_err(run::Error::rows)?;
+        Ok(S::Tls::post(ports))
     }
 }

@@ -12,7 +12,7 @@ impl crate::Wire for H1 {
 
     type Head = crate::Head;
     type Out<'a> = crate::Out<'a>;
-    type Lane<'d, Q: crate::Request, H, I> = crate::Lane<'d, Q, H, I>;
+    type Lane<'d, Q: crate::Request, H, I, T> = crate::Lane<'d, Q, H, I, T>;
 
     fn write<'a>(
         query: &'a crate::Query,

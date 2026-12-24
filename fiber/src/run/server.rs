@@ -5,6 +5,8 @@ use std::{fmt, num, path};
 
 pub trait Server: for<'d> sark::App<'d, Host = crate::Host<'d, Self>> + 'static {
     type Policy: run::Policy;
+    /// who makes its TLS; `()`: nobody, it speaks in the clear
+    type Tls: dope_quic::Tls;
     type Inputs: Sync;
     type Log: log::Log;
     type Access: around::Access<Self::Log>;
@@ -26,6 +28,7 @@ pub trait Server: for<'d> sark::App<'d, Host = crate::Host<'d, Self>> + 'static 
 
     fn doors(inputs: &Self::Inputs) -> Vec<sark::Listener>;
 
+    /// the files of its certificate and of the key
     fn cert(_: &Self::Inputs) -> Option<(path::PathBuf, path::PathBuf)> {
         None
     }

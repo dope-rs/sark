@@ -10,10 +10,10 @@ authors.workspace = true
 exclude.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
 dope.workspace = true
 dope-dns.workspace = true
 dope-manifold.workspace = true
-dope-tls.workspace = true
 o3.workspace = true
 sark.workspace = true
 sark-h1.workspace = true
@@ -22,3 +22,4 @@ sark-h1.workspace = true
 dope-fiber.workspace = true
 dope-sys.workspace = true
 dope-test.workspace = true
+dope-tls.workspace = true

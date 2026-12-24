@@ -37,9 +37,9 @@ impl Asked {
     pub fn yes(&self) -> String {
         use sark::reply::Sheet;
         use sark_ws::upgrade::Key;
-        let accept = Key::read(self.key().as_bytes()).and_then(|key| key.accept());
+        let key = Key::read(self.key().as_bytes()).expect("nonce");
         let mut head = Sheet::default();
-        head.run(accept.expect("nonce").head(None, b""));
+        head.run(key.accept().head(None, b""));
         String::from_utf8(head.into()).expect("head")
     }
 }

@@ -57,7 +57,17 @@ fn logger(
 /// ```
 /// ```compile_fail
 /// #[derive(sark::Server)]
-/// #[server(inputs = std::net::SocketAddr, h1 = *inputs, cert = "cert.pem", key = "key.pem")]
+/// #[server(inputs = std::net::SocketAddr, https = *inputs)]
+/// struct Site;
+/// #[sark::routes]
+/// impl Site {
+///     #[get("/")]
+///     fn home() -> &'static str { "home" }
+/// }
+/// ```
+/// ```compile_fail
+/// #[derive(sark::Server)]
+/// #[server(h1 = "127.0.0.1:8080", tls = dope_tls::Rustls, cert = "cert.pem", key = "key.pem")]
 /// struct Site;
 /// #[sark::routes]
 /// impl Site {
@@ -154,24 +164,35 @@ impl Own {
             });
         };
         let mut options = said.options.clone();
-        let pair = said
-            .word(&["cert", "key"])
-            .map_or(name.span(), |word| word.span());
-        match &said.files {
-            [None, None] => {}
-            [Some(_), Some(_)] if said.word(&["listen", "https", "h2", "h3"]).is_none() => {
-                let text =
-                    "expected https, h2 or h3 beside cert and key, no other listener reads them";
-                return Err(Error::new(pair, text));
+        let door = said.word(&["https", "h2", "h3"]);
+        use crate::server::said::Secret;
+        let Secret { tls, files } = &said.secret;
+        match (said.word(&["tls", "cert", "key"]), tls, files) {
+            (None, ..) => {
+                if let Some(word) = door {
+                    let text = format!(
+                        "expected tls, cert and key beside {word}, as in tls = dope_tls::Rustls"
+                    );
+                    return Err(Error::new(word.span(), text));
+                }
             }
-            [Some(cert), Some(key)] => options.extend(quote::quote! {
+            (Some(word), Some(_), [Some(_), Some(_)])
+                if door.or(said.word(&["listen"])).is_none() =>
+            {
+                let text = "expected https, h2 or h3 beside tls, cert and key, no other listener reads them";
+                return Err(Error::new(word.span(), text));
+            }
+            (_, Some(_), [Some(cert), Some(key)]) => options.extend(quote::quote! {
                 fn cert(inputs: &Self::Inputs)
                     -> Option<(::std::path::PathBuf, ::std::path::PathBuf)>
                 {
                     Some((#cert, #key))
                 }
             }),
-            _ => return Err(Error::new(pair, "expected cert and key together")),
+            (Some(word), ..) => {
+                let text = "expected tls, cert and key together, as in tls = dope_tls::Rustls";
+                return Err(Error::new(word.span(), text));
+            }
         }
         let ids: Vec<_> = parts.iter().map(|part| &part.id).collect();
         let kept = ids.iter().filter(|id| {
@@ -223,6 +244,10 @@ impl Own {
             Some(policy) => quote::quote!(#policy),
             None => quote::quote!(#run::Public),
         };
+        let tls = match &said.secret.tls {
+            Some(tls) => quote::quote!(#tls),
+            None => quote::quote!(()),
+        };
         let [log, logger] = logger(name, said.log.as_ref(), fiber);
         let access = if said.logs {
             quote::quote!(Option<#fiber::around::Record<#log>>)
@@ -234,6 +259,7 @@ impl Own {
 
             impl #run::Server for #name {
                 type Policy = #policy;
+                type Tls = #tls;
                 type Inputs = #inputs;
                 type Log = #log;
                 type Access = #access;

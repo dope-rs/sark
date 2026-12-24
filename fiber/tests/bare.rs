@@ -36,6 +36,7 @@ fn bare() -> io::Result<()> {
     h2 = "[fe80::1%7]:8443",
     h3 = "0.0.0.0:443",
     unix = "/run/town.sock",
+    tls = dope_tls::Rustls,
     cert = "town.crt",
     key = "town.key"
 )]

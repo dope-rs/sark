@@ -42,8 +42,7 @@ pub(super) fn read(input: &mut io::Input<'_>, key: &upgrade::Key) -> Result<bool
             Code::Status(status) => return Err(client::Over::Refused(status)),
         }
         let is_ours = upgrade::is_ours(answer.upgrade);
-        let accept = told.accept.zip(key.accept());
-        let is_right = accept.is_some_and(|(text, ours)| ours == *text);
+        let is_right = told.accept.is_some_and(|text| key.accept() == *text);
         if answer.is_last || told.is_bad || !is_ours || !is_right {
             return Err(Fault::Upgrade.into());
         }

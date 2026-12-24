@@ -1,21 +1,24 @@
 use crate::wire::{self, read};
 use dope::timer;
-use dope_manifold::{conn, desk, io};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+};
 use o3::data::bytes;
 use sark::reply;
 use std::{marker, ops, rc};
 
-pub struct Lane<'d, Q: crate::Request, H, I> {
+pub struct Lane<'d, Q: crate::Request, H, I, T> {
     origin: rc::Rc<crate::Origin>,
     asked: Option<(desk::Tag<'d, crate::Pool<Q>>, wire::read::Read)>,
     load: Option<bytes::Rest<reply::Owed>>,
     /// it has answered before
     is_used: bool,
     due: timer::Due,
-    host: marker::PhantomData<fn(Q, &mut H, I)>,
+    host: marker::PhantomData<fn(Q, &mut H, I, T)>,
 }
 
-impl<'d, Q: crate::Request, H, I> Lane<'d, Q, H, I> {
+impl<'d, Q: crate::Request, H, I, T> Lane<'d, Q, H, I, T> {
     fn go<'w>(&mut self, out: &mut impl io::Out<'w, reply::Owed>) -> io::Pause {
         if let Some(rest) = &mut self.load {
             use dope_manifold::io::Text;
@@ -28,47 +31,56 @@ impl<'d, Q: crate::Request, H, I> Lane<'d, Q, H, I> {
     }
 }
 
-impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> conn::Kind<'d>
-    for Lane<'d, Q, H, I>
+impl<'d, Q: crate::Request, H, I, T: layer::Client> conn::Kind<'d> for Lane<'d, Q, H, I, T>
+where
+    H: layer::Lend<'d, crate::Pool<Q>, T, I>,
 {
-    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+    type Protocol = T::Wire<'d, crate::Pool<Q>, Self>;
     type Intake = conn::Own<64>;
     type Door = desk::Dial<'d, crate::Pool<Q>, I>;
     type Pace = Self;
     const BESIDE: bool = true;
 }
 
-impl<Q: crate::Request, H, I> io::Pace for Lane<'_, Q, H, I> {
+impl<Q: crate::Request, H, I, T> io::Pace for Lane<'_, Q, H, I, T> {
     const READ: timer::Span = timer::Span::NEVER;
     const SEND: timer::Span = Q::SEND;
     const SHUT: Option<timer::Span> = None;
 }
 
-impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I>
-    dope_tls::Secure<'d, dope_tls::Client> for Lane<'d, Q, H, I>
+impl<'d, Q: crate::Request, H, I, T: layer::Client> layer::Secure<'d, T::Side>
+    for Lane<'d, Q, H, I, T>
+where
+    H: layer::Lend<'d, crate::Pool<Q>, T, I>,
 {
-    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<dope_tls::Client> {
-        host.desk().own.tls.clone()
+    const PIECE: usize = read::WINDOW;
+
+    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<T::Side> {
+        host.side()
     }
 }
 
-impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> desk::Carry<'d, crate::Pool<Q>>
-    for Lane<'d, Q, H, I>
+impl<'d, Q: crate::Request, H, I, T: layer::Client> desk::Carry<'d, crate::Pool<Q>>
+    for Lane<'d, Q, H, I, T>
+where
+    H: layer::Lend<'d, crate::Pool<Q>, T, I>,
 {
     fn blame(cause: io::Cause<&crate::Fault>) -> crate::Miss {
         cause.into()
     }
 }
 
-impl<'d, Q: crate::Request, H: desk::Lend<'d, crate::Pool<Q>, I>, I> io::Protocol<'d>
-    for Lane<'d, Q, H, I>
+impl<'d, Q: crate::Request, H, I, T: layer::Client> io::Protocol<'d> for Lane<'d, Q, H, I, T>
+where
+    H: layer::Lend<'d, crate::Pool<Q>, T, I>,
 {
     type Host = H;
     type Hold = desk::Lane<'d, crate::Pool<Q>>;
     type Work = ();
     type Load = reply::Owed;
     type Error = crate::Fault;
-    const RX: usize = read::WINDOW;
+    /// one piece in use, one in transit
+    const RX: usize = 2 * read::WINDOW;
     const TX: usize = read::WINDOW;
     const DUPLEX: bool = true;
     const FIRST: bool = true;

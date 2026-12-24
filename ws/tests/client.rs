@@ -80,6 +80,7 @@ impl<'d> desk::Lend<'d, client::Pool<Law>> for Host<'d> {
 
 impl<'d> client::Hear<'d, ()> for Host<'d> {
     type Law = Law;
+    type Tls = dope_tls::Rustls;
 
     fn is_busy(&self) -> bool {
         self.wants.is_busy

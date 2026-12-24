@@ -1,5 +1,5 @@
 use crate::ask;
-use dope_manifold::desk;
+use dope_manifold::{desk, io::layer};
 use std::fmt;
 
 /// why a connection has not come about, or was lost
@@ -7,7 +7,7 @@ use std::fmt;
 pub enum Fault {
     Link(desk::Miss),
     Dns(dope_dns::Fault),
-    Tls(dope_tls::Fault),
+    Tls(layer::Fault),
     Late,
     Number,
     Ask(ask::Wrong),

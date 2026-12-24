@@ -28,7 +28,7 @@ impl crate::Wire for H2 {
 
     type Head = Head;
     type Out<'a> = Out<'a>;
-    type Lane<'d, Q: crate::Request<Self>, H, I> = Lane<'d, Q, H, I>;
+    type Lane<'d, Q: crate::Request<Self>, H, I, T> = Lane<'d, Q, H, I, T>;
 
     fn write<'a>(
         query: &'a crate::Query<Self>,

@@ -78,7 +78,6 @@ impl<'a> dope_fiber::Op for Open<'a> {
             return task::Poll::Ready(Err(sark::Status::CONFLICT.into()));
         }
         let accept = self.0.key.accept();
-        let accept = accept.ok_or(sark::Status::SERVICE_UNAVAILABLE)?;
         let name = self.0.names.get(self.0.choice.get());
         let name = name.filter(|name| !name.is_empty());
         use sark::reply::Sheet;

@@ -1,6 +1,10 @@
 use crate::client::{self, Law as _};
 use dope::{timer, wake};
-use dope_manifold::{conn, desk, io, keep};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+    keep,
+};
 use std::{marker, ops};
 
 pub struct Link<'d, H, I> {
@@ -16,15 +20,18 @@ struct Live<'d> {
 }
 
 impl<'d, H: client::Hear<'d, I>, I> conn::Kind<'d> for Link<'d, H, I> {
-    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+    type Protocol = <H::Tls as layer::Client>::Wire<'d, client::Pool<H::Law>, Self>;
     type Intake = conn::Own<{ desk::LANES }>;
     type Door = desk::Dial<'d, client::Pool<H::Law>, I>;
     type Pace = client::Pool<H::Law>;
     const BESIDE: bool = true;
 }
 
-impl<'d, H: client::Hear<'d, I>, I> dope_tls::Secure<'d, dope_tls::Client> for Link<'d, H, I> {
-    fn tls(host: &mut H, hold: &mut Self::Hold, _: u8) -> Option<dope_tls::Client> {
+/// the settings of one connection of `H`
+type Side<'d, H, I> = <<H as client::Hear<'d, I>>::Tls as layer::Client>::Side;
+
+impl<'d, H: client::Hear<'d, I>, I> layer::Secure<'d, Side<'d, H, I>> for Link<'d, H, I> {
+    fn tls(host: &mut H, hold: &mut Self::Hold, _: u8) -> Option<Side<'d, H, I>> {
         let at = client::At::new(host.desk(), hold)?;
         host.tls(at)
     }

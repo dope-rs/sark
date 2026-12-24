@@ -1,14 +1,14 @@
 use crate::run::{self, every, quic};
 use dope::{limit, queue, socket, wake};
 use dope_fiber::resource;
-use dope_manifold::{conn, worker};
+use dope_manifold::{conn, io::layer, worker};
 use o3::proof::region;
 use std::{mem, num, os::fd};
 
 pub(super) type Rows<'d, S, const N: usize> = conn::Conns<'d, run::Site<S, N>, worker::Zero>;
 pub(super) type After<'d, S, const N: usize> = worker::After<worker::Zero, Rows<'d, S, N>>;
 type Doors<'d, S, const N: usize> =
-    worker::After<worker::Zero, (Rows<'d, S, N>, Option<quic::Ports<'d, S, N>>)>;
+    worker::After<worker::Zero, (Rows<'d, S, N>, Option<quic::Post<'d, S, N>>)>;
 /// where the resources of a server stand on the ring: behind its doors and its jobs
 pub(super) type Behind<'d, S, const N: usize> =
     worker::After<Doors<'d, S, N>, <S as every::Every<'d>>::Jobs<Doors<'d, S, N>>>;
@@ -22,16 +22,16 @@ struct Door {
     accepts: u32,
 }
 
-/// certificates of one worker, and its socket for HTTP/3
-struct Tls<L> {
-    certs: dope_tls::Certs<L>,
+/// what the TLS of one worker has read, and its socket for HTTP/3
+struct Tls<S: run::Server> {
+    keys: <S::Tls as layer::Server>::Keys<S::Log>,
     quic: Option<run::quic::Quic>,
 }
 
 pub(super) struct Work<'run, S: run::Server, const N: usize> {
     inputs: &'run S::Inputs,
     doors: Vec<Door>,
-    tls: Option<Tls<S::Log>>,
+    tls: Option<Tls<S>>,
     rows: num::NonZeroU32,
     files: num::NonZeroU32,
     /// its part of the memory
@@ -74,10 +74,11 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
             let workers = num::NonZeroU32::try_from(process.count());
             let workers = workers.unwrap_or(num::NonZeroU32::MAX);
             let wanted = num::NonZeroU32::MIN.saturating_add(peers - 1);
-            limit::Purse::claim(workers, wanted, run::Site::<S, N>::need(has_tls))
+            let all = ports.iter().all(|door| !door.alpn().is_empty());
+            limit::Purse::claim(workers, wanted, run::Site::<S, N>::need([all, has_tls]))
         };
-        let seats = cut.seats.max(N as u32);
-        let table = Table::claim(doors as u32 + N as u32 + 1 + more, seats - N as u32)
+        let most = cut.house.rows.max(N as u32);
+        let table = Table::claim(doors as u32 + N as u32 + 1 + more, most - N as u32)
             .map_err(|cause| run::Error::new("cannot get the file descriptors", cause))?;
         let rows = num::NonZeroU32::MIN.saturating_add(table.more + N as u32 - 1);
         if rows.get() < peers {
@@ -95,12 +96,13 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
         let mut tls = Vec::new();
         let mut key = None;
         if has_tls {
-            let pair = S::cert(inputs).ok_or_else(bare)?;
+            use dope_manifold::io::layer::Server as _;
+            let (cert, own) = S::cert(inputs).ok_or_else(bare)?;
             for _ in 0..count {
-                let certs = dope_tls::Certs::open([pair.clone()]).map_err(run::Error::tls)?;
-                tls.push(Tls { certs, quic: None });
+                let keys = S::Tls::read(&cert, &own).map_err(run::Error::tls)?;
+                tls.push(Tls { keys, quic: None });
             }
-            key = Some(pair.1);
+            key = Some(own);
         }
         use std::iter::repeat_with;
         let crew = || Vec::with_capacity(doors);
@@ -197,7 +199,7 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
 }
 
 fn bare() -> run::Error {
-    run::Error::tls("the server names no cert = .. and key = ..")
+    run::Error::tls("the server names none, as in tls = dope_tls::Rustls, cert = .., key = ..")
 }
 
 impl<S: for<'x> run::Opens<'x, N>, const N: usize> dope_runtime::Job for Work<'_, S, N> {
@@ -256,7 +258,7 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
                 conn::Bed<'d, run::Site<S, N>, worker::Zero>,
                 quic::Bed<'d, S, N>,
             ),
-            mem::MaybeUninit<dope_tls::Line<'d>>,
+            mem::MaybeUninit<<S::Tls as layer::Server>::Line<'d>>,
         ),
         (<S::Pools as resource::Resource>::Bed<'d>, Place<'d, S, N>),
     )
@@ -279,9 +281,9 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
         use dope_fiber::{Gate, resource::Site};
         use dope_manifold::{
             conn::{Listen, Miss},
+            io::layer::Server as _,
             worker::Worker,
         };
-        use dope_tls::Server;
         use sark::{Clock, Spare, press::Press};
         use std::os::fd::AsFd as _;
         let Work {
@@ -292,29 +294,33 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
             ..
         } = self.work;
         let (mut base, mut quic) = (None, None);
-        if let Some(tls) = tls {
-            let door = Server::config(tls.certs, &[], None).map_err(run::Error::tls)?;
-            quic = tls.quic.map(|quic| (door.offer(quic.alpn), quic));
+        if let Some(Tls { keys, quic: own }) = tls {
+            let door = S::Tls::door(keys).map_err(run::Error::tls)?;
+            quic = own.and_then(|quic| Some((quic.serve::<S>(&door)?, quic)));
             base = Some(door);
         }
         let tcp = doors.len() as u32;
         let slots = ring
             .files(tcp + u32::from(quic.is_some()))
             .ok_or_else(|| run::Error::rows(Miss::Files))?;
-        let line = &*line.write(dope_tls::Line::new());
+        let line = &*line.write(Default::default());
         let mut places = Vec::with_capacity(doors.len());
         let mut ports = Vec::with_capacity(doors.len());
+        let mut rests = Vec::with_capacity(doors.len());
         for (at, door) in doors.into_iter().enumerate() {
             use crate::run::Port;
+            use dope::limit::House;
             let slot = slots.at(at as u32);
             ring.install(slot, door.file.as_fd())
                 .map_err(|cause| run::Error::new("cannot give a socket to its worker", cause))?;
             places.push((slot, door.accepts));
+            let rest = run::Site::<S, N>::rest(!door.alpn.is_empty());
+            rests.push(House::row(rest));
             let mut tls = None;
             if let Some(base) = &base
                 && !door.alpn.is_empty()
             {
-                tls = Some(Server::new(base.offer(door.alpn), line));
+                tls = Some(S::Tls::side(base, door.alpn, line));
             }
             ports.push(Port {
                 tls,
@@ -347,7 +353,7 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
                 app,
                 (crate::host::Base::<S>::new(gate, own.part), disk),
                 ports,
-                (cut.seats, purse),
+                (cut.house.rows, purse),
                 &seed,
             ),
             Press::new(level).ok_or_else(|| run::Error::worker("no memory to pack its answers"))?,
@@ -355,12 +361,17 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
             purse.buy(Spare::ROOM as u64) as usize,
         );
         let rows = rooms
-            .mount(bed, ring, Listen::new(places, (), purse), &mut host)
+            .mount(
+                bed,
+                ring,
+                Listen::new(places, (), purse).rests(rests),
+                &mut host,
+            )
             .map_err(run::Error::rows)?;
         let posts = match quic {
-            Some((tls, quic)) => {
+            Some((serve, quic)) => {
                 let slot = (slots.at(tcp), purse);
-                Some(quic.mount::<S, N>(tls, (mail, tray), ring, slot, &mut host)?)
+                quic.mount::<S, N>(serve, (mail, tray), ring, slot, &mut host)?
             }
             None => None,
         };

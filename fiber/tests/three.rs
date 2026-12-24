@@ -19,7 +19,7 @@ struct Inputs {
 #[derive(sark::Server)]
 #[server(inputs = Inputs, policy = run::Public, workers = 2, peers = 4096,
          h3 = inputs.door, h1 = inputs.door,
-         cert = inputs.dir.join("cert"), key = inputs.dir.join("key"))]
+         tls = dope_tls::Rustls, cert = inputs.dir.join("cert"), key = inputs.dir.join("key"))]
 struct Site {
     #[state(value = cell::Cell::new(0))]
     live: cell::Cell<u32>,
