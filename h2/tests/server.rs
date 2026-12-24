@@ -6,7 +6,7 @@ use std::{io, io::Write as _};
 #[test]
 fn preface() -> io::Result<()> {
     use dope_test::Server;
-    let address = common::serve::<8>(8);
+    let address = common::serve::<8>();
     let mut peer = http2::Peer(Server::reach(address)?);
     for byte in http2::Peer::PREFACE {
         peer.0.write_all(&[*byte])?;
@@ -31,11 +31,11 @@ fn preface() -> io::Result<()> {
 
 #[test]
 fn answers() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(10))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.get(1, "/ok")?;
     let block = peer.take(1, 4, 1)?;
     assert!(block.starts_with(b"\x88\x5f\x19text/plain; charset=utf-8\x61\x1d"));
-    assert_eq!(block.len(), 59);
+    assert!(block[59..] == *b"\x0f\x0d\x012");
     assert_eq!(peer.take(0, 1, 1)?, b"ok");
     peer.get(3, "/text")?;
     assert!(peer.take(1, 4, 3)?.ends_with(b"\x00\x07x-count\x0242"));
@@ -48,7 +48,7 @@ fn answers() -> io::Result<()> {
 
 #[test]
 fn head() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(4, 0, 0, &[0, 1, 0, 0, 0, 0])?;
     peer.take(4, 1, 0)?;
     peer.get(1, "/ok")?;
@@ -66,7 +66,7 @@ fn head() -> io::Result<()> {
 
 #[test]
 fn resize() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(1))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     for id in [1, 5] {
         if id == 5 {
             peer.send(4, 0, 0, &[0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 16, 0])?;
@@ -82,9 +82,9 @@ fn resize() -> io::Result<()> {
         peer.take(0, 1, id)?;
         let next = peer.take(1, 4, id + 2)?;
         if next.starts_with(b"\x88\x5f\x19") {
-            assert_ne!(&next[30..], &block[block.len() - 29..]);
+            assert_ne!(&next[30..59], &block[block.len() - 33..block.len() - 4]);
         } else {
-            assert_eq!(next, b"\x88\xbf\xbe");
+            assert_eq!(next, b"\x88\xbf\xbe\x0f\x0d\x012");
         }
         peer.take(0, 1, id + 2)?;
     }
@@ -100,13 +100,13 @@ fn resize() -> io::Result<()> {
 
 #[test]
 fn spill() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.get(1, "/spill")?;
     peer.send(6, 0, 0, b"12345678")?;
     let mut block = peer.take(1, 0, 1)?;
     block.extend(peer.take(9, 4, 1)?);
     assert!(block.starts_with(b"\x88\x5f\x19"));
-    let lines = block[59..].strip_suffix(b"\x0f\x0d\x014").expect("size");
+    let lines = block[59..].strip_prefix(b"\x0f\x0d\x014").expect("size");
     assert_eq!(lines, b"\x00\x07x-count\x0242".repeat(1500));
     assert_eq!(peer.take(0, 1, 1)?, b"tail");
     peer.take(6, 1, 0)?;
@@ -115,7 +115,7 @@ fn spill() -> io::Result<()> {
 
 /// the heads of four answers on one connection, the first and the third have to wait
 fn waits() -> io::Result<Vec<Vec<u8>>> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let mut heads = Vec::new();
     for (id, path) in [(1, "/spill"), (3, "/ok"), (5, "/spill"), (7, "/ok")] {
         peer.get(id, path)?;
@@ -137,8 +137,8 @@ fn waits() -> io::Result<Vec<Vec<u8>>> {
 fn kept() -> io::Result<()> {
     let is_kept = |heads: &[Vec<u8>]| {
         assert!(heads[0].starts_with(b"\x88\x5f\x19"));
-        heads[1] == b"\x88\xbf\xbe"
-            && heads[2].starts_with(b"\x88\xbf\xbe\x00\x07x-count")
+        heads[1] == b"\x88\xbf\xbe\x0f\x0d\x012"
+            && heads[2].starts_with(b"\x88\xbf\xbe\x0f\x0d\x014\x00\x07x-count")
             && heads[3] == heads[1]
     };
     // a new second writes the date anew
@@ -155,7 +155,7 @@ fn kept() -> io::Result<()> {
 
 #[test]
 fn over() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(1, 4, 1, common::ECHO)?;
     for n in 1..=8 {
         peer.send(0, 0, 1, &[n; 16384])?;
@@ -178,10 +178,15 @@ fn over() -> io::Result<()> {
 
 #[test]
 fn trails() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let done = "/done";
     let term = b"\x40\x06x-done\x03yes".as_slice();
-    let fresh = |block: &[u8]| block.starts_with(b"\x88\x5f\x19") && block.len() == 59;
+    // the page with a line behind its body says no length
+    let size = b"\x0f\x0d\x012";
+    let fresh = |block: &[u8]| {
+        let block = block.strip_suffix(size).unwrap_or(block);
+        block.starts_with(b"\x88\x5f\x19") && block.len() == 59
+    };
     let mut id = 1;
     let mut ask = |path: &str| {
         peer.get(id, path)?;
@@ -211,7 +216,7 @@ fn trails() -> io::Result<()> {
             } else {
                 b"\x88\xbf\xbe"
             };
-            assert_eq!((head.as_slice(), more.as_slice()), (&known[..], &known[..]));
+            assert_eq!((head, more), ([&known[..], size].concat(), known.to_vec()));
         }
         assert_eq!(tail, [0xbe + seen]);
     }
@@ -220,7 +225,7 @@ fn trails() -> io::Result<()> {
 
 #[test]
 fn list() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let mut block = common::OK.to_vec();
     block.extend([0x93; 450]);
     block.extend(b"\x40\x01x\x01b");
@@ -232,7 +237,7 @@ fn list() -> io::Result<()> {
 
 #[test]
 fn expect() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(
         1,
         4,
@@ -246,7 +251,7 @@ fn expect() -> io::Result<()> {
 
 #[test]
 fn drain() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(1, 4, 1, common::ECHO)?;
     peer.send(7, 0, 0, &[0; 8])?;
     peer.get(3, "/ok")?;
@@ -257,7 +262,7 @@ fn drain() -> io::Result<()> {
 
 #[test]
 fn trailers() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     for (id, bits, tail) in [
         (1, 4, &b""[..]),
         (3, 5, b"\x82"),
@@ -278,7 +283,7 @@ fn trailers() -> io::Result<()> {
 
 #[test]
 fn length() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let block = [common::ECHO, b"\x0f\x0d\x013"].concat();
     for (id, body) in [(1, &b""[..]), (3, b"ab"), (5, b"abcd"), (7, b"abc")] {
         peer.send(1, 4 | u8::from(body.is_empty()), id, &block)?;
@@ -297,7 +302,7 @@ fn length() -> io::Result<()> {
 /// a HEAD ends with its head, also where a long body or trailers would follow
 #[test]
 fn silent() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(8))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let paths = [
         "/ok",
         "/big",
@@ -318,7 +323,7 @@ fn silent() -> io::Result<()> {
 
 #[test]
 fn early() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(1, 4, 1, common::OK)?;
     peer.answer(1, b"ok")?;
     peer.send(0, 0, 1, b"abc")?;
@@ -330,7 +335,7 @@ fn early() -> io::Result<()> {
 
 #[test]
 fn fields() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     for (id, bad) in [
         (1, &b"\x00\x01X\x01a"[..]),
         (3, b"\x82"),
@@ -350,7 +355,7 @@ fn fields() -> io::Result<()> {
 
 #[test]
 fn bomb() -> io::Result<()> {
-    let address = common::serve::<8>(8);
+    let address = common::serve::<8>();
     let row = [&[64, 127, 161, 30][..], &[b'n'; 4000], b"\x01v"].concat();
     for (id, bits, count) in [
         (3, 5, 13),
@@ -384,7 +389,7 @@ fn bomb() -> io::Result<()> {
 
 #[test]
 fn idle() -> io::Result<()> {
-    let address = common::serve::<12>(3);
+    let address = common::serve::<12>();
     for (kind, id, body) in [
         (0, 3, &b"x"[..]),
         (3, 3, &[0; 4]),
@@ -403,7 +408,7 @@ fn idle() -> io::Result<()> {
 
 #[test]
 fn closed() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(4, 0, 0, &[0, 4, 0, 0, 0, 0])?;
     peer.take(4, 1, 0)?;
     for id in [3, 5] {
@@ -430,15 +435,16 @@ fn closed() -> io::Result<()> {
 #[test]
 fn refused() -> io::Result<()> {
     use crate::common::NEVER;
-    for (more, count, bits, ask) in [
-        (1, 2, 5, NEVER),
-        (100, 100, 5, NEVER),
-        (1, 2, 4, common::ECHO),
-        (100, 100, 4, common::ECHO),
-        (1, 2, 4, common::KEEP),
-        (100, 100, 4, common::KEEP),
+    // half of the pool holds the second place, and not the two that come behind it
+    for (pool, count, bits, ask) in [
+        (4 * common::PLACE, 2, 5, NEVER),
+        (1 << 30, 100, 5, NEVER),
+        (4 * common::PLACE, 2, 4, common::ECHO),
+        (1 << 30, 100, 4, common::ECHO),
+        (4 * common::PLACE, 2, 4, common::KEEP),
+        (1 << 30, 100, 4, common::KEEP),
     ] {
-        let address = common::serve::<4>(more);
+        let address = common::lends::<4>(pool);
         let mut peer = http2::Peer::dial(address)?;
         for n in 0..=count {
             peer.send(1, bits, 1 + 2 * n, ask)?;
@@ -460,20 +466,90 @@ fn refused() -> io::Result<()> {
     Ok(())
 }
 
+/// a request that waits for its body keeps what its page asks of its head: out of a long one only where there is room
+#[test]
+fn long() -> io::Result<()> {
+    let mut peer = http2::Peer::dial(common::lends::<4>(64 << 10))?;
+    peer.send(4, 0, 0, &[0, 4, 0, 0, 0, 0])?;
+    peer.take(4, 1, 0)?;
+    // this text stays, so of the half for gifts some 12 KB are left
+    peer.get(1, "/fill?20000")?;
+    peer.take(1, 4, 1)?;
+    let lines = http2::Peer::field("x-line", &"y".repeat(100)).repeat(93);
+    let head = |id| http2::Peer::head(id, 3, "/keep", &lines, false);
+    peer.0.write_all(&head(3))?;
+    assert_eq!(peer.take(3, 0, 3)?, 7u32.to_be_bytes());
+    peer.send(1, 4, 5, common::KEEP)?;
+    peer.reset(1)?;
+    peer.send(4, 0, 0, &[0, 4, 0, 0, 255, 255])?;
+    peer.take(4, 1, 0)?;
+    peer.0.write_all(&head(7))?;
+    for id in [5, 7] {
+        peer.send(0, 1, id, b"done")?;
+        peer.answer(id, b"done")?;
+    }
+    Ok(())
+}
+
+/// what a peer has a connection remember of its heads is owed: where there is no room for it, it goes, and nobody else
+#[test]
+fn remembered() -> io::Result<()> {
+    let address = common::lends::<4>(4 << 10);
+    let mut ask = http2::Peer::dial(address)?;
+    let mut peer = http2::Peer::dial(address)?;
+    let block = |count: u8| {
+        let mut block = common::OK.to_vec();
+        for n in 0..count {
+            block.extend([b"\x40\x02x", &[b'a' + n][..], b"\x7e", &[b'y'; 126]].concat());
+        }
+        block
+    };
+    for id in [1, 3] {
+        // its row pays for a few letters
+        peer.send(1, 5, id, &block(4))?;
+        peer.answer(id, b"ok")?;
+        peer.ping()?;
+    }
+    peer.send(1, 5, 5, &block(24))?;
+    peer.answer(5, b"ok")?;
+    ask.get(1, "/ok")?;
+    ask.answer(1, b"ok")?;
+    use std::io::ErrorKind;
+    let end = loop {
+        match peer.more() {
+            Ok(Some(_)) => {}
+            Ok(None) => break None,
+            Err(error) => break Some(error.kind()),
+        }
+    };
+    assert_ne!(end, Some(ErrorKind::WouldBlock), "it stays");
+    ask.get(3, "/ok")?;
+    ask.answer(3, b"ok")
+}
+
+/// an answer whose head is out ends in the middle if there is no place for its stream; one whose text finds none says so
 #[test]
 fn processed() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(0))?;
+    const SIZE: u64 = 20_000;
+    let mut peer = http2::Peer::dial(common::lends::<4>(2 * SIZE + common::PLACE))?;
     peer.send(1, 4, 1, common::ECHO)?;
-    peer.get(5, "/big")?;
+    peer.get(5, &format!("/fill?{SIZE}"))?;
     peer.take(1, 4, 5)?;
     assert_eq!(peer.take(3, 0, 5)?, 8u32.to_be_bytes());
+    peer.get(7, "/big")?;
+    let busy = b"\x08\x03503";
+    assert!(peer.take(1, 5, 7)?.starts_with(busy));
     peer.send(0, 1, 1, b"done")?;
-    peer.answer(1, b"done")
+    peer.answer(1, b"done")?;
+    peer.get(9, "/doze?90000")?;
+    assert!(peer.take(1, 5, 9)?.starts_with(busy));
+    peer.get(11, "/ok")?;
+    peer.answer(11, b"ok")
 }
 
 #[test]
 fn sparse() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     for id in [1, 257, 513] {
         peer.send(1, 4, id, common::ECHO)?;
         peer.send(0, 0, id, &id.to_be_bytes())?;
@@ -492,7 +568,7 @@ fn sparse() -> io::Result<()> {
 
 #[test]
 fn aside() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(1, 4, 1, common::ECHO)?;
     let mut bytes = Vec::new();
     for (kind, bits, id, body) in [
@@ -513,7 +589,7 @@ fn aside() -> io::Result<()> {
 
 #[test]
 fn credit() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(4, 0, 0, &[0, 4, 0, 0, 0, 0])?;
     peer.take(4, 1, 0)?;
     peer.get(1, "/ok")?;
@@ -536,7 +612,7 @@ fn credit() -> io::Result<()> {
 
 #[test]
 fn overflow() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(1, 4, 1, common::ECHO)?;
     peer.send(8, 0, 1, &i32::MAX.to_be_bytes())?;
     assert_eq!(peer.take(3, 0, 1)?, 3u32.to_be_bytes());
@@ -550,7 +626,7 @@ fn overflow() -> io::Result<()> {
 
 #[test]
 fn flow() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(3))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(4, 0, 0, &[0, 4, 0, 0, 0, 0])?;
     peer.take(4, 1, 0)?;
     peer.0
@@ -582,7 +658,7 @@ fn flow() -> io::Result<()> {
 
 #[test]
 fn consumed() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(3))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(4, 0, 0, &[0, 4, 0, 0, 0, 0])?;
     peer.take(4, 1, 0)?;
     peer.0
@@ -612,7 +688,7 @@ fn consumed() -> io::Result<()> {
 
 #[test]
 fn load() -> io::Result<()> {
-    let address = common::serve::<4>(3);
+    let address = common::serve::<4>();
     let mut peer = http2::Peer::dial(address)?;
     peer.get(1, "/big")?;
     peer.take(1, 4, 1)?;
@@ -640,7 +716,7 @@ fn load() -> io::Result<()> {
 
 #[test]
 fn floods() -> io::Result<()> {
-    let address = common::serve::<12>(4);
+    let address = common::serve::<12>();
     for kind in [0, 1, 3, 4, 8, 9] {
         let mut peer = http2::Peer::dial(address)?;
         if kind == 0 {
@@ -686,7 +762,7 @@ fn floods() -> io::Result<()> {
 
 #[test]
 fn pings() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(1))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     for n in 0..600 {
         let id = 2 * n + 1;
         peer.get(id, "/ok")?;
@@ -700,7 +776,7 @@ fn pings() -> io::Result<()> {
 
 #[test]
 fn late() -> io::Result<()> {
-    let address = common::serve::<4>(4);
+    let address = common::serve::<4>();
     for (id, path) in [(1, "/late"), (3, "/long")] {
         let mut peer = http2::Peer::dial(address)?;
         peer.0
@@ -730,7 +806,7 @@ fn late() -> io::Result<()> {
 
 #[test]
 fn crowd() -> io::Result<()> {
-    let address = common::serve::<16>(16);
+    let address = common::serve::<16>();
     for last in (900..1140).step_by(20) {
         let mut peer = http2::Peer::dial(address)?;
         let mut asks = Vec::new();
@@ -759,7 +835,7 @@ fn crowd() -> io::Result<()> {
 #[test]
 fn tails() -> io::Result<()> {
     let term = b"\x00\x06x-done\x03yes";
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.get(1, "/tail?16385")?;
     peer.take(1, 4, 1)?;
     let mut body = peer.take(0, 0, 1)?;
@@ -802,7 +878,7 @@ fn budget() -> io::Result<()> {
 }
 
 fn room(ask: &[u8]) -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(100))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     for id in (1..130).step_by(2) {
         peer.send(1, 4, id, ask)?;
         for _ in 0..2 {
@@ -831,7 +907,7 @@ fn room(ask: &[u8]) -> io::Result<()> {
 
 #[test]
 fn star() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(1, 5, 1, b"\x02\x07CONNECT\x01\x01*")?;
     assert_eq!(peer.take(1, 5, 1)?[0], 0x8d);
     peer.send(1, 5, 3, b"\x02\x07OPTIONS\x86\x01\x01a\x04\x01*")?;
@@ -842,7 +918,7 @@ fn star() -> io::Result<()> {
 #[test]
 fn policy() -> io::Result<()> {
     use std::time::{Duration, Instant};
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let start = Instant::now();
     peer.get(1, "/never")?;
     assert_eq!(peer.take(3, 0, 1)?, 8u32.to_be_bytes());
@@ -852,7 +928,8 @@ fn policy() -> io::Result<()> {
 
 #[test]
 fn dropped() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(0))?;
+    // half of it holds a head of 18 KB, which lies in 32, and no second place beside that
+    let mut peer = http2::Peer::dial(common::lends::<4>(65 << 10))?;
     peer.send(4, 0, 0, &[0, 1, 0, 0, 0, 0])?;
     peer.take(4, 1, 0)?;
     peer.send(1, 4, 1, common::KEEP)?;
@@ -865,7 +942,7 @@ fn dropped() -> io::Result<()> {
 
 #[test]
 fn ended() -> io::Result<()> {
-    let address = common::serve::<8>(2);
+    let address = common::serve::<8>();
     for (kind, bits, id, body, code) in [
         (1, 5, 3, common::OK, 1),
         (1, 5, 1, common::OK, 1),
@@ -887,7 +964,7 @@ fn ended() -> io::Result<()> {
 
 #[test]
 fn answered() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<1>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<1>())?;
     for n in 0..300 {
         let id = 2 * n + 1;
         peer.send(1, 4, id, common::OK)?;

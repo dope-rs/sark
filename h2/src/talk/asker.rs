@@ -1,3 +1,4 @@
+use dope_manifold::io;
 use sark::reply;
 use std::num;
 
@@ -18,11 +19,12 @@ impl Asker {
         self,
         shared: &'a crate::Shared,
         ink: &'a mut reply::Ink,
+        seen: &'a io::Seen<'a, 'a>,
     ) -> reply::Pen<'a, crate::Plan<'a>> {
         let most = match self.cap {
             Some(cap) => shared.most(&cap),
             None => shared.trunk.cap.left().min(shared.settings.near()),
         };
-        shared.pen(ink, (self.stream, most), self.offer)
+        shared.pen(ink, (self.stream, most), self.offer, seen)
     }
 }

@@ -1,4 +1,5 @@
 use crate::talk;
+use dope_manifold::io;
 use sark::reply;
 use std::num;
 
@@ -54,8 +55,9 @@ impl Stream {
         &self,
         shared: &'a crate::Shared,
         ink: &'a mut reply::Ink,
+        seen: &'a io::Seen<'a, 'a>,
     ) -> reply::Pen<'a, crate::Plan<'a>> {
-        shared.pen(ink, (self.id, shared.most(&self.cap)), self.offer)
+        shared.pen(ink, (self.id, shared.most(&self.cap)), self.offer, seen)
     }
 
     pub(crate) fn held(&self) -> usize {
@@ -93,7 +95,8 @@ impl Stream {
             && let crate::State::Flows(flow) = &mut self.state
             && flow.held() == 0
         {
-            flow.bytes = Vec::new();
+            use dope_manifold::conn::Kept;
+            flow.bytes = Kept::new();
             self.room = sark::Room::Free;
         }
     }

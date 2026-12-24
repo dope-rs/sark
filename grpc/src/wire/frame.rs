@@ -1,3 +1,5 @@
+use std::borrow;
+
 /// what stands in front of a message: is it packed, and how long it is
 pub(crate) struct Frame {
     pub(crate) size: usize,
@@ -9,8 +11,11 @@ impl Frame {
     pub(crate) const NEAR: usize = 64 << 10;
 
     pub(crate) const fn head(size: u32) -> [u8; crate::Call::HEAD] {
-        let [a, b, c, d] = size.to_be_bytes();
-        [0, a, b, c, d]
+        let mut head = [0; crate::Call::HEAD];
+        if let Some(place) = head.last_chunk_mut() {
+            *place = size.to_be_bytes();
+        }
+        head
     }
 
     pub(crate) fn read(
@@ -32,16 +37,14 @@ impl Frame {
         Ok(Self { size, unpack })
     }
 
-    pub(crate) fn decode<T, R: crate::Reader<T>>(self, body: &[u8]) -> Result<T, crate::Status> {
-        let plain;
-        let bytes = match self.unpack {
+    /// the message itself, unpacked if it came packed
+    pub(crate) fn text(self, body: &[u8]) -> Result<borrow::Cow<'_, [u8]>, crate::Status> {
+        Ok(match self.unpack {
             Some(limit) => {
                 use sark::press::Press;
-                plain = Press::unpack(body, limit)?;
-                &plain[..]
+                Press::unpack(body, limit)?.into()
             }
-            None => body,
-        };
-        Ok(R::read(bytes)?)
+            None => body.into(),
+        })
     }
 }

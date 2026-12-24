@@ -33,7 +33,7 @@ impl<'d> io::Protocol<'d> for Safe {
     type Host = <Inner as io::Protocol<'d>>::Host;
     type Hold = dope_tls::Server<'d>;
     type Work = <Inner as io::Protocol<'d>>::Work;
-    type Load = reply::Load;
+    type Load = reply::Owed;
     type Error = convert::Infallible;
 
     const RX: usize = <Inner as io::Protocol<'d>>::RX;
@@ -120,7 +120,7 @@ impl<'d> Row<'d> {
         let (server, peer) = pair();
         let mut hold = dope_tls::Server::new(server, line);
         // its clock begins behind all moments of a case: another date would be another head
-        let mut host = common::Hand::host(100, dope_test::Clock::tick(1 << 30));
+        let mut host = common::Hand::host(dope_test::Clock::tick(1 << 30));
         let from = io::Origin {
             door: 0,
             peer: None,
@@ -293,9 +293,9 @@ fn turns() {
     row.go(20);
     assert_eq!(row.hear(), "");
     row.go(40);
-    let said = "H5 D5(16354) | H7 D7(16354) | H9 D9(1). D5(16353) | D7(16203) \
+    let said = "H5 D5(16354) | H7 D7(16354) | H9 D9(1). D5(16349) | D7(16203) \
         | D5(16375) | D7(16375) | D5(16375) | D7(16203) \
-        | D5(16375) | D7(16375) | D5(16375) | D7(16203) | D5(1793). D7(2287).";
+        | D5(16375) | D7(16375) | D5(16375) | D7(16203) | D5(1797). D7(2287).";
     assert_eq!(row.hear(), said);
 }
 
@@ -326,7 +326,7 @@ fn alone() {
 #[test]
 fn plain() {
     use crate::common::serve;
-    let mut peer = http2::Peer::dial(serve::<4>(1)).expect("a connection");
+    let mut peer = http2::Peer::dial(serve::<4>()).expect("a connection");
     let wide = 0x3000_0000u32.to_be_bytes();
     peer.send(8, 0, 0, &wide).expect("a window for all");
     let rows = [&[0, 4][..], &wide].concat();

@@ -84,7 +84,7 @@ fn frames() -> io::Result<()> {
     const BAD: Reply = Reply::End(1);
     const SIZE: Reply = Reply::End(6);
     const BYE: &[u8] = &[128, 0, 0, 1, 255, 255, 255, 255, 42];
-    let address = common::serve::<16>(4);
+    let address = common::serve::<16>();
     let rows: &[(u8, u8, u32, &[u8], Reply)] = &[
         (0, 0, 0, b"", BAD),
         (0, 8, 1, b"", SIZE),
@@ -143,7 +143,7 @@ fn frames() -> io::Result<()> {
 
 #[test]
 fn join() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(1))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(8, 0, 0, &2_000_000u32.to_be_bytes())?;
     let mut id = 1;
     for count in [1, 2, 40] {
@@ -175,7 +175,7 @@ fn join() -> io::Result<()> {
 
 #[test]
 fn pieces() -> io::Result<()> {
-    let address = common::serve::<4>(1);
+    let address = common::serve::<4>();
     let mut wire = http2::Peer::frame(1, 1, 1, common::OK);
     wire.extend(http2::Peer::frame(9, 0, 1, b"").repeat(64));
     let mut peer = http2::Peer::dial(address)?;
@@ -231,7 +231,7 @@ fn cut(id: u32, bits: u8, block: &[u8], size: usize) -> Vec<u8> {
 /// the fate of a head hangs on what it says, not on how it was coded, cut or sent
 #[test]
 fn fate() -> io::Result<()> {
-    let address = common::serve::<32>(9);
+    let address = common::serve::<32>();
     for size in [15_000, 20_000, 40_000, 48_000, 60_000] {
         for (is_coded, piece) in [(false, 16_384), (false, 1000), (true, 16_384), (true, 1000)] {
             let block = long(size, is_coded);
@@ -272,7 +272,7 @@ fn fate() -> io::Result<()> {
 /// letters of rows that have left the table take no room from a long head
 #[test]
 fn dead() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(1))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     for id in (1..11).step_by(2) {
         let row = [&b"\x40\x01y\x7f\xb9\x16"[..], &[b'b'; 3000]].concat();
         peer.send(1, 5, id, &[common::OK, &row].concat())?;
@@ -287,7 +287,7 @@ fn dead() -> io::Result<()> {
 
 #[test]
 fn limits() -> io::Result<()> {
-    let address = common::serve::<32>(1);
+    let address = common::serve::<32>();
     let mut block = common::OK.to_vec();
     block.extend([0, 1, b'x', 127, 232, 126]);
     block.resize(16375, b'a');
@@ -319,7 +319,7 @@ fn limits() -> io::Result<()> {
 /// lines behind a body that are too long end their stream and no other
 #[test]
 fn trailers() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(1))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     for id in [1, 3] {
         peer.send(1, 4, id, common::ECHO)?;
         peer.send(0, 0, id, b"a")?;
@@ -335,7 +335,7 @@ fn trailers() -> io::Result<()> {
 #[test]
 fn begun() -> io::Result<()> {
     use std::time::Duration;
-    let mut peer = http2::Peer::dial(common::serve::<4>(1))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(1, 1, 1, common::OK)?;
     let start = time::Instant::now();
     while peer.more()?.is_some() {}

@@ -10,7 +10,7 @@ fn setting(id: u8, value: u32) -> [u8; 6] {
 
 #[test]
 fn bounds() -> io::Result<()> {
-    let address = common::serve::<8>(2);
+    let address = common::serve::<8>();
     for (id, value, error) in [
         (1, 0, 0),
         (1, u32::MAX, 0),
@@ -70,7 +70,7 @@ fn bounds() -> io::Result<()> {
 
 #[test]
 fn changes() -> io::Result<()> {
-    let address = common::serve::<4>(3);
+    let address = common::serve::<4>();
     let rows = [setting(4, 65536), setting(4, 16384)];
     for shift in [false, true] {
         let mut peer = http2::Peer::dial(address)?;
@@ -109,7 +109,7 @@ fn changes() -> io::Result<()> {
 #[test]
 fn model() -> io::Result<()> {
     const TURNS: usize = 8192;
-    let address = common::serve::<8>(4);
+    let address = common::serve::<8>();
     let mut dice = dope_test::Dice(1837);
     let mut turns = 0;
     while turns < TURNS {
@@ -172,7 +172,7 @@ fn model() -> io::Result<()> {
 
 #[test]
 fn half() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(3))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let mut dice = dope_test::Dice(1837);
     let mut conn = 0u32;
     let mut id = 1;
@@ -227,19 +227,16 @@ fn half() -> io::Result<()> {
     Ok(())
 }
 
-/// the bytes of a body count once, whoever keeps it, and also in a place that another body has left
+/// what a body has borrowed goes home with it, whoever kept it: eighty of them pass through a pool that holds sixteen
 #[test]
 fn counted() -> io::Result<()> {
-    const COUNT: u32 = 80;
     for path in ["/keep", "/echo", "/stay", "/pour"] {
-        use crate::common::{Watch, watched};
-        let watch = Watch::default();
-        let address = watched::<4>(4, watch.clone());
+        use crate::common::lends;
+        let address = lends::<4>(1 << 20);
         let mut peer = http2::Peer::dial(address)?;
         peer.send(8, 0, 0, &(1u32 << 30).to_be_bytes())?;
         peer.ping()?;
-        let before = watch.looks();
-        for id in (1..).step_by(2).take(COUNT as usize) {
+        for id in (1..).step_by(2).take(80) {
             let mut frames = http2::Peer::head(id, 3, path, b"", false);
             for part in [7; 60_000].chunks(16_000) {
                 frames.extend(http2::Peer::frame(0, 0, id, part));
@@ -248,12 +245,10 @@ fn counted() -> io::Result<()> {
             peer.0.write_all(&frames)?;
             let mut frame = peer.read()?;
             while frame.id != id || frame.kind > 1 || frame.bits & 1 == 0 {
+                assert!(frame.kind != 3 && frame.kind != 7, "{path} {id}: {frame:?}");
                 frame = peer.read()?;
             }
         }
-        let looks = watch.looks() - before;
-        // a receive counts as what it may bring at most, less than twice what it brings
-        assert!((4..=9).contains(&looks), "{path}: {looks} looks for 4.8 MB");
     }
     Ok(())
 }

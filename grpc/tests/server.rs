@@ -1,6 +1,6 @@
 use dope_test::http2;
 use sark_fiber::run;
-use std::{borrow, cell, io, net};
+use std::{borrow, cell, io, net, time};
 
 const SUM: sark_grpc::Method<u32, u32> = sark_grpc::Method::new("/test.Math/Sum");
 const MARK: sark_grpc::Method<u32, u32> = sark_grpc::Method::new("/test.Math/Mark");
@@ -38,7 +38,12 @@ struct Site {
 #[derive(sark::Server)]
 #[server(inputs = Inputs, policy = run::Public, h1 = inputs.door.expect("door"),
     workers = 1, peers = 128)]
-#[http(access = true, rate = PerMin(1000), cors = "http://localhost:8081", uncached = true)]
+#[http(
+    access = true,
+    worker_rate = run::Rate::new(1000, time::Duration::from_mins(1)),
+    cors = "http://localhost:8081",
+    uncached = true,
+)]
 struct Layered;
 
 #[sark::routes]

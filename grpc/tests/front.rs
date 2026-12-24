@@ -1,3 +1,4 @@
+use dope_manifold::io;
 use o3::data::bytes::write;
 use prost::{Message as _, bytes, encoding};
 use sark::reply;
@@ -165,7 +166,7 @@ impl reply::Plan for Bare {
         ""
     }
 
-    fn gap(&self, _: reply::Place) -> impl write::Phrase + use<> {
+    fn gap(&self, _: reply::Place, _: u64) -> impl write::Phrase + use<> {
         ""
     }
 
@@ -173,13 +174,14 @@ impl reply::Plan for Bare {
 }
 
 /// `Known` sends these bytes behind the five that say how many they are
-fn sends<T: sark_grpc::Front + prost::Message>(value: T, bytes: &[u8]) {
+fn sends<T: sark_grpc::Front + prost::Message>(seen: &io::Seen<'_, '_>, value: T, bytes: &[u8]) {
     use sark::reply::{More, Offer, Out, Pen};
     let pen = Pen {
         terms: None,
         press: None,
         carrier: Bare,
         offer: Offer::default(),
+        seen,
     };
     let out = Out::new(pen, reply::Sheet::default());
     let sent = <sark_grpc::Known as sark_grpc::Writer<T>>::send(value, out);
@@ -189,36 +191,46 @@ fn sends<T: sark_grpc::Front + prost::Message>(value: T, bytes: &[u8]) {
 }
 
 /// the straight way writes what prost writes, and reads all of it back
-fn alone<T: Made>(value: T) {
+fn alone<T: Made>(seen: &io::Seen<'_, '_>, value: T) {
     let bytes = value.encode_to_vec();
     let back = <sark_grpc::Known as sark_grpc::Reader<Alone<T>>>::read(&bytes);
     let back = back.expect("in order");
     assert_eq!(back.0.encode_to_vec(), bytes, "{value:?}");
-    sends(Alone(value), &bytes);
+    sends(seen, Alone(value), &bytes);
 }
 
 #[test]
 fn flat() {
+    use dope_test::{Clock, Turn};
+    let turn = Turn::new();
+    let pass = turn.pass(Clock::tick(0));
+    let seen = &io::Seen::from(&pass);
     let mut dice = dope_test::Dice(0xfeed_f00d);
     for _ in 0..100_000 {
-        alone(Slim::made(&mut dice));
-        alone(Wide::made(&mut dice));
+        alone(seen, Slim::made(&mut dice));
+        alone(seen, Wide::made(&mut dice));
         let mixed = Mixed::made(&mut dice);
         let bytes = mixed.encode_to_vec();
-        sends(mixed, &bytes);
+        sends(seen, mixed, &bytes);
     }
     for bits in 0..64 {
         for more in [0, 1, u64::MAX] {
-            alone(Slim {
-                last: Some((1 << bits) + (more & ((1 << bits) - 1))),
-                ..Slim::default()
-            });
+            alone(
+                seen,
+                Slim {
+                    last: Some((1 << bits) + (more & ((1 << bits) - 1))),
+                    ..Slim::default()
+                },
+            );
         }
     }
-    alone(Wide {
-        float: -0.0,
-        ..Wide::default()
-    });
+    alone(
+        seen,
+        Wide {
+            float: -0.0,
+            ..Wide::default()
+        },
+    );
 }
 
 /// both readers take it to the same value, or neither takes it

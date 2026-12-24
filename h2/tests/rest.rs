@@ -5,7 +5,7 @@ use std::io;
 
 fn heads() -> io::Result<()> {
     use crate::common::OK;
-    let address = common::serve::<1001>(0);
+    let address = common::serve::<1001>();
     let mut block = [OK, &[64, 127, 161, 30]].concat();
     block.extend([b'n'; 4000]);
     block.extend([1, b'v']);
@@ -28,7 +28,7 @@ fn heads() -> io::Result<()> {
 
 #[test]
 fn rest() -> io::Result<()> {
-    let address = common::serve::<1001>(0);
+    let address = common::serve::<1001>();
     let mut peers = Vec::with_capacity(1000);
     let first = dope_test::Resident::now()?;
     for _ in 0..1000 {
@@ -54,7 +54,7 @@ fn rest() -> io::Result<()> {
 #[test]
 fn bye() -> io::Result<()> {
     use dope_test::Server;
-    let address = common::serve::<1>(0);
+    let address = common::serve::<1>();
     let mut peer = http2::Peer::dial(address)?;
     peer.get(17, "/ok")?;
     peer.answer(17, b"ok")?;

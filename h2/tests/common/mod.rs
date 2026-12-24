@@ -3,9 +3,10 @@ use dope_manifold::{conn, io, keep, worker};
 use dope_test::alloc;
 use o3::proof::region;
 use sark::{Response as _, head, reply, request};
-use std::{net, num, ops, rc, sync, sync::atomic};
+use std::{net, ops, rc};
 
 pub mod fields;
+pub mod table;
 
 pub struct Hand {
     stock: keep::Stock<keep::Slot<keep::Plain<Job>, sark_h2::Talk<Hand>>>,
@@ -16,16 +17,16 @@ pub struct Hand {
 }
 
 impl Hand {
-    /// for a connection that may have so many streams beside its first
-    pub fn host(more: u32, now: timer::Tick) -> sark::Host<Self> {
-        use sark::{Clock, press::Press};
+    pub fn host(now: timer::Tick) -> sark::Host<Self> {
+        use sark::{Clock, Spare, press::Press};
         let app = Self {
-            stock: keep::Stock::new(more),
+            stock: keep::Stock::new(8),
             span: None,
             drip: 0,
             read: 0,
         };
-        sark::Host::new(app, Press::new(1).expect("press"), Clock::new(now))
+        let press = Press::new(1).expect("press");
+        sark::Host::new(app, press, Clock::new(now), Spare::ROOM)
     }
 }
 
@@ -103,7 +104,7 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
         use std::str::from_utf8;
         let path = req.head.target.path;
         if path == b"/wake" {
-            return resume(seat, req);
+            return resume(seat, req, out);
         }
         let size = from_utf8(req.head.target.query).unwrap_or_default();
         let size: usize = size.parse().unwrap_or_default();
@@ -129,7 +130,7 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
             b"/wait" => {
                 let seat = seat.into().expect("wait");
                 seat.work.0 = Job::Ready;
-                seat.wake.wake();
+                seat.seen.wake().wake();
                 return ops::ControlFlow::Break(sark::Wait::NONE);
             }
             b"/never" => {
@@ -138,7 +139,7 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
             }
             b"/doze" | b"/nod" => {
                 let seat = seat.into().expect("doze");
-                let due = seat.now.after(timer::Span::ms(10));
+                let due = seat.seen.now.after(timer::Span::ms(10));
                 let fields = if path == b"/nod" { 1500 } else { 0 };
                 seat.work.0 = Job::Doze(due, size, fields);
                 return ops::ControlFlow::Break(sark::Wait { due, kept: None });
@@ -160,6 +161,14 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
                 file.send(out.with(fields::Fields(20)))
             }
             b"/big" => vec![12u8; 100_000].send(out),
+            b"/list" => out.json(&vec![u32::MAX; size]),
+            b"/bare" => {
+                let status = match size {
+                    204 => sark::Status::NO_CONTENT,
+                    _ => sark::Status::NOT_MODIFIED,
+                };
+                out.status(status).write("a body")
+            }
             b"/fill" => vec![7u8; size].send(out),
             b"/tail" => out.trailers(Done).write(vec![7u8; size].as_slice()),
             b"/term" => out.trailers(fields::Fields(size)).write("done"),
@@ -210,19 +219,23 @@ impl<'d, const WAIT: bool> sark::Page<'d, Hand> for Keep<WAIT> {
         'd: 'w,
     {
         if WAIT {
-            return resume(seat, req);
+            return resume(seat, req, out);
         }
         ops::ControlFlow::Continue(req.body.send(out))
     }
 }
 
-fn resume<'w, 'd: 'w>(
+fn resume<'w, 'd: 'w, C: reply::Carrier>(
     seat: impl Into<Option<sark::Seat<'w, 'd, keep::Plain<Job>>>>,
     req: &request::Request<'_>,
+    out: reply::Out<'_, C>,
 ) -> ops::ControlFlow<sark::Wait, reply::Sent> {
     let seat = seat.into().expect("a row");
-    seat.work.0 = Job::Body(req.keep().expect("a body"));
-    seat.wake.wake();
+    match req.keep(seat.seen) {
+        Ok(kept) => seat.work.0 = Job::Body(kept),
+        Err(refusal) => return ops::ControlFlow::Continue(refusal.send(out)),
+    }
+    seat.seen.wake().wake();
     ops::ControlFlow::Break(sark::Wait::NONE)
 }
 
@@ -322,9 +335,8 @@ impl<'d> sark::App<'d> for Hand {
                 visit.page(Page::<false, false, true>)
             }
             b"/flow" | b"/lost" | b"/late" | b"/long" => visit.page(Page::<false, true, true>),
-            b"/ok" | b"/big" | b"/fill" | b"/text" | b"/spill" | b"/done" | b"/tail" | b"/term" => {
-                visit.page(Page::<false, false, false>)
-            }
+            b"/ok" | b"/big" | b"/fill" | b"/text" | b"/spill" | b"/done" | b"/tail" | b"/term"
+            | b"/list" | b"/bare" => visit.page(Page::<false, false, false>),
             _ => visit.miss(sark::Refusal::Missing),
         }
     }
@@ -344,7 +356,7 @@ impl<'d> sark::App<'d> for Hand {
     ) -> ops::ControlFlow<Option<sark::Due>, reply::Sent> {
         ops::ControlFlow::Continue(match &seat.work.0 {
             Job::Ready => "awake".send(out),
-            Job::Doze(due, size, fields) if due.is_past(seat.now) => {
+            Job::Doze(due, size, fields) if due.is_past(seat.seen.now) => {
                 (fields::Fields(*fields), vec![7u8; *size]).send(out)
             }
             Job::Doze(due, ..) => return ops::ControlFlow::Break(Some(*due)),
@@ -356,7 +368,7 @@ impl<'d> sark::App<'d> for Hand {
         })
     }
 
-    fn flow<'w, O: io::Out<'w, reply::Load>, P: reply::Plan>(
+    fn flow<'w, O: io::Out<'w, reply::Owed>, P: reply::Plan>(
         hand: &mut Self::Host,
         job: &mut Self::Work,
         wire: &mut io::Io<'w, 'd, O>,
@@ -419,11 +431,10 @@ impl<'d> sark::App<'d> for Hand {
                     if !wire.input.is_empty() {
                         Step::Room
                     } else if wire.seen.ended {
-                        use sark::Status;
                         let status = if *lost {
-                            Status::BAD_REQUEST
+                            sark::Status::BAD_REQUEST
                         } else {
-                            Status::OK
+                            sark::Status::OK
                         };
                         let out = reply::Out::new(pen, wire.out.space());
                         return ops::ControlFlow::Continue(out.status(status).blank());
@@ -437,33 +448,7 @@ impl<'d> sark::App<'d> for Hand {
     }
 }
 
-/// counts how often the memory is looked at; there is plenty of it, and a look is due every MiB
-#[derive(Clone, Default)]
-pub struct Watch(sync::Arc<atomic::AtomicU32>);
-
-impl Watch {
-    const LEFT: u64 = 1 << 44;
-    const SHARE: num::NonZeroU32 = num::NonZeroU32::new(1 << 23).expect("a number");
-
-    pub fn looks(&self) -> u32 {
-        self.0.load(atomic::Ordering::Relaxed)
-    }
-}
-
-impl conn::Limit for Watch {
-    type Permit = ();
-
-    fn left(&mut self) -> Option<u64> {
-        self.0.fetch_add(1, atomic::Ordering::Relaxed);
-        Some(Self::LEFT)
-    }
-
-    fn come(&mut self, _: &io::Origin<'_>) -> Option<Self::Permit> {
-        Some(())
-    }
-}
-
-struct Site<const N: u32>(net::TcpListener, u32, Watch);
+struct Site<const N: u32>(net::TcpListener);
 
 impl<const N: u32> io::Pace for Site<N> {
     const READ: timer::Span = timer::Span::ms(3000);
@@ -477,12 +462,12 @@ impl<'d, const N: u32> conn::Kind<'d> for Site<N> {
     type Protocol = sark_h2::Server<Hand, Self>;
     type Intake = conn::Pick<N, 16>;
     type Pace = Self;
-    type Door = conn::Listen<'d, Watch, 1>;
+    type Door = conn::Listen<'d, (), 1>;
     const BESIDE: bool = false;
 }
 
 impl<const N: u32> queue::Start for Site<N> {
-    type Store = (conn::Rooms, wake::Bell);
+    type Store = (conn::Rooms, wake::Bell, conn::Purse);
     type Bed<'d> = conn::Bed<'d, Self, worker::Zero>;
     type Out = ();
 
@@ -490,7 +475,7 @@ impl<const N: u32> queue::Start for Site<N> {
         self,
         ring: &mut queue::Ring<'d>,
         _: region::Sprout<'d, ()>,
-        (rooms, bell): &'d mut Self::Store,
+        (rooms, bell, purse): &'d mut Self::Store,
         bed: &'d mut Self::Bed<'d>,
     ) where
         Self: 'd,
@@ -499,8 +484,8 @@ impl<const N: u32> queue::Start for Site<N> {
         use std::os::fd::AsFd as _;
         let slot = ring.files(1).expect("door").at(0);
         ring.install(slot, self.0.as_fd()).expect("install");
-        let mut host = Hand::host(self.1, ring.now());
-        let door = conn::Listen::new([(slot, 1)], self.2, Watch::SHARE);
+        let mut host = Hand::host(ring.now());
+        let door = conn::Listen::new([(slot, 1)], (), purse);
         let kinds = rooms.mount(bed, ring, door, &mut host).expect("mount");
         Worker {
             ring,
@@ -512,27 +497,48 @@ impl<const N: u32> queue::Start for Site<N> {
     }
 }
 
-pub(crate) fn serve<const N: u32>(more: u32) -> net::SocketAddr {
-    watched::<N>(more, Watch::default())
+/// what the place of one stream costs
+pub const PLACE: u64 = keep::Slot::<keep::Plain<Job>, sark_h2::Talk<Hand>>::SIZE as u64;
+
+pub(crate) fn serve<const N: u32>() -> net::SocketAddr {
+    lends::<N>(1 << 30)
 }
 
-pub(crate) fn watched<const N: u32>(more: u32, watch: Watch) -> net::SocketAddr {
+/// a server whose worker has so many bytes to lend
+pub(crate) fn lends<const N: u32>(pool: u64) -> net::SocketAddr {
+    use dope_test::Server;
     use std::thread::spawn;
-    let door = net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let door = Server::door();
     let address = door.local_addr().expect("address");
     spawn(move || {
+        use dope::{
+            limit::{Need, Purse},
+            random::Seed,
+        };
         use dope_sys::ring::{Depth, Plan};
-        let rows = num::NonZeroU32::new(N).expect("rows");
+        use std::num::NonZeroU32;
+        let rows = NonZeroU32::new(N).expect("rows");
+        let need = Need {
+            row: 2 << 10,
+            window: 16 << 10,
+        };
+        // the closes of all programs on this machine count against `tails`
+        let cut = Purse {
+            pool,
+            tails: 1 << 16,
+            ..Purse::cut(1 << 30, NonZeroU32::MIN, rows, need)
+        };
         let mut store = (
             conn::Rooms::new::<Site<N>>(rows).expect("rooms"),
             wake::Bell::new().expect("bell"),
+            conn::Purse::new(cut, &Seed::from_bytes([7; 16])),
         );
         let plan = Plan {
             entries: Depth::fixed::<256>(),
             returns: Depth::fixed::<512>(),
-            files: num::NonZeroU32::new(N + 6).expect("files"),
+            files: NonZeroU32::new(N + 6).expect("files"),
         };
-        queue::Ring::mount(&plan, &mut store, Site::<N>(door, more, watch)).expect("ring");
+        queue::Ring::mount(&plan, &mut store, Site::<N>(door)).expect("ring");
     });
     address
 }

@@ -30,6 +30,10 @@ impl<'a> head::Fields<'a> for Call {
 
 impl Call {
     pub const HEAD: usize = 5;
+    /// so much memory a byte of a message takes at the most, but in lists of messages that are wider than 64 bytes
+    pub(super) const WIDE: usize = 32;
+    /// the place of a page has room for a message that is no longer
+    pub(super) const SHORT: usize = (1 << 10) / Self::WIDE;
 
     pub fn admit(head: &head::Head<'_>) -> Result<(), sark::Refusal> {
         use sark::Verb;
@@ -105,26 +109,48 @@ impl Call {
     }
 
     #[inline(always)]
-    pub(super) fn unary<T, R: crate::Reader<T>>(&self, body: &[u8]) -> Result<T, crate::Status> {
-        if let Some(([0, a, b, c, d], message)) = body.split_first_chunk()
+    pub(super) fn unary<T, R: crate::Reader<T>>(
+        &self,
+        request: &request::Request<'_>,
+    ) -> Result<T, crate::Status> {
+        if let Some(([0, a, b, c, d], message)) = request.body.split_first_chunk()
             && u32::from_be_bytes([*a, *b, *c, *d]) as usize == message.len()
         {
+            Self::count(request, message)?;
             return Ok(R::read(message)?);
         }
-        self.odd::<T, R>(body)
+        self.odd::<T, R>(request)
     }
 
     #[cold]
-    fn odd<T, R: crate::Reader<T>>(&self, body: &[u8]) -> Result<T, crate::Status> {
+    fn odd<T, R: crate::Reader<T>>(
+        &self,
+        request: &request::Request<'_>,
+    ) -> Result<T, crate::Status> {
         use crate::wire::frame::Frame;
         use std::cmp::Ordering;
-        let (head, body) = body.split_first_chunk().ok_or_else(crate::Status::short)?;
+        let parts = request.body.split_first_chunk();
+        let (head, body) = parts.ok_or_else(crate::Status::short)?;
         let frame = Frame::read(head, self)?;
         match body.len().cmp(&frame.size) {
             Ordering::Less => Err(crate::Status::short()),
             Ordering::Greater => Err(crate::Status::extra()),
-            Ordering::Equal => frame.decode::<T, R>(body),
+            Ordering::Equal => {
+                let text = frame.text(body)?;
+                Self::count(request, &text)?;
+                Ok(R::read(&text)?)
+            }
         }
+    }
+
+    /// what a message takes of the memory that its page may keep while it waits
+    #[inline(always)]
+    fn count(request: &request::Request<'_>, text: &[u8]) -> Result<(), crate::Status> {
+        if text.len() > Self::SHORT {
+            let left = request.room.get().checked_sub(Self::WIDE * text.len());
+            request.room.set(left.ok_or(sark::Refusal::Busy)?);
+        }
+        Ok(())
     }
 }
 

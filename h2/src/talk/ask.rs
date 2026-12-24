@@ -94,7 +94,11 @@ where
     fn keeps<'a, P: sark::Page<'d, A>>(
         wave: &mut crate::Wave<'_, '_, 'd, A, T>,
         page: P,
-        (asks, body): (<P::Asks<'a> as head::Fields<'a>>::Slots, &head::Notice<'_>),
+        (sound, asks, body): (
+            rows::Sound<'_>,
+            <P::Asks<'a> as head::Fields<'a>>::Slots,
+            &head::Notice<'_>,
+        ),
         (fresh, asker): (line::Fresh, talk::Asker),
     ) -> crate::Went {
         use sark::{Again as _, head::Fields as _};
@@ -106,7 +110,7 @@ where
             Err(code) => crate::Went::Cut(code),
             Ok(None) => match page.hold(held) {
                 Some(held) => {
-                    let held = crate::Held::Asks(held);
+                    let held = (crate::Held::Asks(held), sound.size());
                     wave.later()
                         .stand((fresh, asker), held, (size, body.expect))
                 }
@@ -153,7 +157,7 @@ where
         if !asker.is_last
             && let Some(held) = held.and_then(|held| page.hold(held))
         {
-            let held = crate::Held::Asks(held);
+            let held = (crate::Held::Asks(held), sound.size());
             let went = wave.later().stand((fresh, asker), held, (size, expect));
             if let crate::Went::Done = went
                 && let Some(wait) = wave.waits.line.last()
@@ -182,7 +186,9 @@ where
         let site = &mut wave.site;
         let req = request::Request::new(head, request::Body::NONE, site.peer);
         let has_body = !asker.is_last;
-        if let Err(refusal) = A::Around::admit::<P>(&mut site.host.app, &req, has_body, site.now) {
+        if let Err(refusal) =
+            A::Around::admit::<P>(&mut site.host.app, &req, has_body, site.seen.now)
+        {
             asker.offer.packs = false;
             return site.refuse::<P>(&req, refusal, asker);
         }
@@ -208,7 +214,7 @@ where
         }
         let site = &mut wave.site;
         if P::WAITS {
-            site.seat = site.work.seat(site.host);
+            site.seat = site.work.seat(site.seen);
             if site.seat.is_none() {
                 return crate::Went::Cut(crate::Code::Refused);
             }
@@ -246,7 +252,9 @@ where
         };
         let req = request::Request::new(&head, request::Body::NONE, site.peer);
         let has_body = !asker.is_last;
-        if let Err(refusal) = A::Around::admit::<P>(&mut site.host.app, &req, has_body, site.now) {
+        if let Err(refusal) =
+            A::Around::admit::<P>(&mut site.host.app, &req, has_body, site.seen.now)
+        {
             drop(asks);
             return self.deny::<P>(refusal);
         }
@@ -254,7 +262,8 @@ where
             return Self::sour(self.wave, page, (sound, asks), refusal, (fresh, asker));
         }
         if const { P::HOLDS } {
-            return Self::keeps(self.wave, page, (asks, &head.body), (fresh, asker));
+            let head = (sound, asks, &head.body);
+            return Self::keeps(self.wave, page, head, (fresh, asker));
         }
         site.call(page, (&req, None), asks, asker)
     }

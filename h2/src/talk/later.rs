@@ -13,25 +13,35 @@ pub(crate) struct Later<'x, 't, 's, 'd, A: sark::App<'d>, T> {
     pub(crate) waits: &'x mut crate::Waits<A::Held>,
 }
 
-impl<'d, A, T> Later<'_, '_, '_, 'd, A, T>
+impl<'t, 'd, A, T> Later<'_, 't, '_, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,
     A::Host: keep::Lent<shared::Slot<'d, A>>,
 {
-    /// its place is taken now, its row comes with its page
+    /// its place is taken now, its row comes with its page; so much of its head it may keep itself
     #[inline(always)]
     pub(super) fn stand(
         &mut self,
         (fresh, asker): (line::Fresh, talk::Asker),
-        held: crate::Held<A::Held>,
+        (held, letters): (crate::Held<A::Held>, usize),
         (size, expect): (crate::Size, bool),
     ) -> crate::Went {
+        // the place of a stream pays for a short one
+        const SHORT: usize = 1 << 10;
         let site = &mut *self.site;
-        let Some(seat) = site.work.seat(site.host) else {
+        let mut parts = None;
+        if letters > SHORT {
+            parts = crate::Parts::lent(&mut self.waits.spare, letters, site.seen);
+            if parts.is_none() {
+                return crate::Went::Cut(crate::Code::Refused);
+            }
+        }
+        let Some(seat) = site.work.seat(site.seen) else {
             return crate::Went::Cut(crate::Code::Refused);
         };
-        let wait = crate::Wait::new((held, seat), asker.offer, size, site.now);
+        let since = site.seen.now;
+        let wait = crate::Wait::new((held, seat), asker.offer, (size, since), parts);
         self.waits.push(fresh, wait, T::READ);
         if expect && let Err(code) = site.urge(asker.stream) {
             return crate::Went::Cut(code);
@@ -48,14 +58,22 @@ where
         all: bool,
     ) -> crate::Went {
         let site = &mut *self.site;
-        let spare = &mut site.host.spare;
-        let mut kept = sound.keep::<P::Asks<'_>>(spare, head, P::SHAPE.most, all);
-        let Some(part) = near else {
-            let held = crate::Held::Head(kept, P::WAITS);
-            return self.stand((fresh, asker), held, (size, head.body.expect));
+        let (spare, seen) = (&mut site.host.spare, site.seen);
+        let (top, most) = ((head, near.unwrap_or_default()), P::SHAPE.most);
+        let kept = match sound.keep::<P::Asks<'_>>(spare, top, (most, all), seen) {
+            Ok(kept) => kept,
+            // no page was asked yet: its peer may send it again
+            Err(_none) if near.is_none() => return crate::Went::Cut(crate::Code::Refused),
+            Err(refusal) => {
+                let req = request::Request::new(head, request::Body::NONE, site.peer);
+                return site.refuse::<P>(&req, refusal, asker);
+            }
         };
-        let pushed = rc::Rc::make_mut(&mut kept).push(part);
-        self.again((asker, timer::Span::ZERO), kept, None, pushed.err())
+        if near.is_some() {
+            return self.again((asker, timer::Span::ZERO), kept, None, None);
+        }
+        let held = crate::Held::Head(kept, P::WAITS);
+        self.stand((fresh, asker), (held, 0), (size, head.body.expect))
     }
 
     /// a part of a body, if there is a page that waits for all of it
@@ -63,7 +81,7 @@ where
     pub(crate) fn came(
         &mut self,
         stream: num::NonZeroU32,
-        data: frame::Data<'_>,
+        data: frame::Data<'t>,
     ) -> Option<crate::Went> {
         let line = &mut self.waits.line;
         let (at, wait) = line.find(stream)?;
@@ -78,13 +96,13 @@ where
 
     /// it is not all of it, or its page cannot read it where it lies
     #[inline(never)]
-    fn keep(&mut self, stream: num::NonZeroU32, at: usize, data: frame::Data<'_>) -> crate::Went {
+    fn keep(&mut self, stream: num::NonZeroU32, at: usize, data: frame::Data<'t>) -> crate::Went {
         let site = &mut *self.site;
         let Some(wait) = self.waits.line.get_mut(at) else {
             return crate::Went::Cut(crate::Code::Internal);
         };
         let spare = (&mut self.waits.spare, &mut site.host.spare);
-        let is_over = match wait.push(spare, site.now, data) {
+        let is_over = match wait.push(spare, (site.seen, &site.input), data) {
             Ok(is_over) => is_over,
             Err(code) => return crate::Went::Cut(code),
         };
@@ -117,7 +135,7 @@ where
         &mut self,
         (stream, is_last): (num::NonZeroU32, bool),
         wait: crate::Wait<A::Held>,
-        part: Option<&[u8]>,
+        part: Option<&'t [u8]>,
     ) -> crate::Went {
         let site = &mut *self.site;
         let mut asker = talk::Asker {
@@ -133,7 +151,7 @@ where
             kept = parts.kept.as_ref();
         }
         site.seat = Some(wait.seat);
-        let age = site.now.since(wait.since);
+        let age = site.seen.now.since(wait.since);
         let went = match wait.held {
             crate::Held::Head(top, _) => self.again((asker, age), top, part, refusal),
             crate::Held::Asks(held) => match refusal {
@@ -173,6 +191,7 @@ where
             site.host.spare.give(kept);
         }
         let room = take(&mut parts.room);
+        parts.loan = None;
         self.waits.spare = Some(parts);
         if let Room::Has(_) = room
             && let Ok(Some(at)) = site.shared.roll.find(stream)

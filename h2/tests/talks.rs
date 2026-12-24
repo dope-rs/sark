@@ -191,7 +191,7 @@ fn brief(told: &Option<Told>) -> Vec<Brief<'_>> {
 fn talks() -> io::Result<()> {
     use crate::common::serve;
     const SEEDS: u64 = 150;
-    let address = serve::<12>(400);
+    let address = serve::<12>();
     let mut ended = 0;
     for seed in 1..=SEEDS {
         for (one, two) in [("/echo", "/keep"), ("/wake", "/stay")] {

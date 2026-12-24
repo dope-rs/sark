@@ -49,10 +49,7 @@ macro_rules! numbers {
 
             #[inline(always)]
             fn size(&self) -> usize {
-                match usize::try_from(*self) {
-                    Ok(number) => reply::Places::of(number).count(),
-                    Err(_) => decimal::Printer::new(*self).width().get(),
-                }
+                reply::Places::letters(*self)
             }
         }
     )*};

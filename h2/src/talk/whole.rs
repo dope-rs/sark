@@ -11,7 +11,7 @@ pub(super) struct Whole<'x, 't, 's, 'd, A: sark::App<'d>, T> {
     /// how long it has waited
     pub(super) age: timer::Span,
     /// the body where it lies in the window, or as it was kept part by part
-    pub(super) part: &'x [u8],
+    pub(super) part: &'t [u8],
     pub(super) kept: Option<&'x rc::Rc<head::Kept>>,
 }
 
@@ -57,7 +57,8 @@ where
             Some(kept) => kept.into(),
             None if P::WAITS => {
                 let kept = own.insert(site.host.spare.body(part.len()));
-                if rc::Rc::make_mut(kept).push(part).is_err() {
+                let from = (site.seen, &site.input);
+                if head::Kept::push(kept, from, part).is_err() {
                     return crate::Went::Cut(crate::Code::Internal);
                 }
                 (&*kept).into()

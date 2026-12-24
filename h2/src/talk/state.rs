@@ -27,7 +27,7 @@ impl State {
             Some(Then::Lines(lines)) => (None, Some(lines)),
             Some(Then::Later(_)) | None => (None, None),
         };
-        let send = text.map(|load| talk::Send::new(load, head, tail));
+        let send = text.map(|text| talk::Send::new(text, head, tail));
         match file {
             Some(size) => Self::Flows(talk::Flow::rest(size, send)),
             None => send.map_or(end, Self::Sends),

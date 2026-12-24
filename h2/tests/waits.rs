@@ -6,7 +6,7 @@ use std::io;
 /// all heads first, then the bodies in any order
 #[test]
 fn many() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(99))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     use dope_test::Dice;
     let mut dice = Dice(0xbad_cafe);
     let mut first = 1;
@@ -32,7 +32,7 @@ fn many() -> io::Result<()> {
 /// a body that does not move is cut, one that moves gets its time anew
 #[test]
 fn still() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(2))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     use std::time::{Duration, Instant};
     let start = Instant::now();
     let timeout = peer.0.read_timeout()?;
@@ -67,7 +67,7 @@ fn still() -> io::Result<()> {
 #[test]
 fn places() -> io::Result<()> {
     for ask in [common::KEEP, common::ECHO] {
-        let mut peer = http2::Peer::dial(common::serve::<4>(8))?;
+        let mut peer = http2::Peer::dial(common::serve::<4>())?;
         peer.send(4, 0, 0, &[0, 4, 0, 0, 0, 0])?;
         peer.take(4, 1, 0)?;
         for id in [1, 3, 5] {
@@ -91,7 +91,7 @@ fn places() -> io::Result<()> {
 /// what the peer grants one stream while its body is on the way
 #[test]
 fn grants() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(4))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(4, 0, 0, &[0, 4, 0, 0, 0, 2])?;
     peer.take(4, 1, 0)?;
     for (id, ask) in [(1, common::KEEP), (3, common::ECHO)] {
@@ -121,7 +121,7 @@ fn grants() -> io::Result<()> {
 /// whoever goes away while bodies lack leaves nobody behind in the place that the next one gets
 #[test]
 fn gone() -> io::Result<()> {
-    let server = common::serve::<4>(8);
+    let server = common::serve::<4>();
     for _ in 0..4 {
         let mut peer = http2::Peer::dial(server)?;
         for id in [1, 3, 5] {
@@ -139,7 +139,7 @@ fn gone() -> io::Result<()> {
 /// a row that is opened late, for an early stream, is found like all others
 #[test]
 fn early() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(8))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(4, 0, 0, &[0, 4, 0, 0, 0, 0])?;
     peer.take(4, 1, 0)?;
     for ask in [common::KEEP, common::ECHO] {

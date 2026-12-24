@@ -34,10 +34,15 @@ impl Frame {
     /// the longest frame that is read
     pub(crate) const MOST: usize = Self::HEAD + MAX;
 
+    #[inline(always)]
     pub(crate) const fn head(kind: u8, bits: u8, stream: u32, size: u32) -> [u8; Self::HEAD] {
-        let [_, a, b, c] = size.to_be_bytes();
-        let [d, e, f, g] = (stream & MASK).to_be_bytes();
-        [a, b, c, kind, bits, d, e, f, g]
+        let (stream, size) = ((stream & MASK) as u64, size as u64);
+        let word = size << 40 | (kind as u64) << 32 | (bits as u64) << 24 | stream >> 8;
+        let mut head = [stream as u8; Self::HEAD];
+        if let Some(front) = head.first_chunk_mut() {
+            *front = word.to_be_bytes();
+        }
+        head
     }
 
     /// in front of a part of a body

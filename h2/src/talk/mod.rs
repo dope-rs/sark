@@ -30,11 +30,22 @@ pub struct Talk<A> {
     app: marker::PhantomData<fn(A)>,
 }
 
-fn follow(hold: &mut crate::Shared, own: &mut Stream, sent: reply::Sent, end: State) {
+/// `Err`: nothing of it is out, and there is no place for its text
+fn follow(
+    hold: &mut crate::Shared,
+    own: &mut Stream,
+    sent: reply::Sent,
+    end: State,
+) -> Result<(), crate::Code> {
+    if matches!(sent, reply::Sent::Busy) {
+        hold.encoder.lost();
+        return Err(crate::Code::Internal);
+    }
     let more = reply::More::from(sent);
     hold.encoder.sent();
     hold.spend(&mut own.cap, more.near);
     own.state = State::follow(more, end);
+    Ok(())
 }
 
 impl<A> From<Stream> for Talk<A> {
@@ -54,7 +65,7 @@ impl<A> Default for Talk<A> {
 }
 
 impl<'d, A: sark::App<'d>> Talk<A> {
-    fn step<'w, O: io::Out<'w, reply::Load>>(
+    fn step<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         io::Turn {
             host,
@@ -74,7 +85,8 @@ impl<'d, A: sark::App<'d>> Talk<A> {
             let sent = match &mut own.state {
                 State::Sends(send) => {
                     if send.is_ahead()
-                        && let Err(step) = send.head(&mut wire.out, id, &mut hold.encoder)
+                        && let Err(step) =
+                            send.head((&mut wire.out, &wire.seen), id, &mut hold.encoder)
                     {
                         return Ok(step.into());
                     }
@@ -85,7 +97,7 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                             own.is_shut = true;
                             return Ok(io::Step::Wait.into());
                         }
-                        match send.data(&mut wire.out, id, most) {
+                        match send.data((&mut wire.out, &wire.seen), id, most) {
                             Ok((sent, is_over)) => {
                                 hold.spend(&mut own.cap, sent);
                                 is_done = is_over;
@@ -107,23 +119,24 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                 }
                 State::Close => return Ok(io::Step::Close.into()),
                 State::Left(left) => {
-                    let pen = hold.pen(ink, (id, hold.most(&own.cap)), own.offer);
+                    let most = hold.most(&own.cap);
+                    let pen = hold.pen(ink, (id, most), own.offer, &wire.seen);
                     return Ok(match left.turn::<A>((app, work), wire.seen, pen) {
                         Some(due) => io::Step::Wait.by(due),
                         None => io::Step::Close.into(),
                     });
                 }
                 State::Runs(kept) => {
-                    if wire.out.space().spare() < ROOM {
+                    if wire.out.space().spare() < ROOM && wire.out.widen(&wire.seen).is_err() {
                         return Ok(wire.out.tide().full().into());
                     }
                     use sark::Seat;
-                    let mut pen = hold.pen(ink, (id, hold.most(&own.cap)), own.offer);
+                    let most = hold.most(&own.cap);
+                    let mut pen = hold.pen(ink, (id, most), own.offer, &wire.seen);
                     pen.terms = kept.as_ref().and_then(|kept| kept.terms());
                     let seat = Seat {
                         work: &mut *work,
-                        now: wire.seen.now,
-                        wake: wire.seen.wake(),
+                        seen: &wire.seen,
                     };
                     match A::poll(app, seat, Out::new(pen, wire.out.space())) {
                         ops::ControlFlow::Break(due) => {
@@ -139,14 +152,18 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                     use crate::talk::flow::Wire;
                     let is_open = match &mut flow.wire {
                         Wire::Shut(_) => {
-                            if wire.out.space().spare() < ROOM {
+                            if wire.out.space().spare() < ROOM
+                                && wire.out.widen(&wire.seen).is_err()
+                            {
                                 return Ok(wire.out.tide().full().into());
                             }
                             false
                         }
                         Wire::Open(ahead, _) => {
                             if let Some(head) = ahead {
-                                if let Err(step) = head.head(&mut wire.out, id, &mut hold.encoder) {
+                                if let Err(step) =
+                                    head.head((&mut wire.out, &wire.seen), id, &mut hold.encoder)
+                                {
                                     return Ok(step.into());
                                 }
                                 *ahead = None;
@@ -154,7 +171,9 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                             true
                         }
                     };
-                    let mut pen = hold.pen(ink, (id, hold.most(&own.cap)), own.offer);
+                    let most = hold.most(&own.cap);
+                    let seen = wire.seen;
+                    let mut pen = hold.pen(ink, (id, most), own.offer, &seen);
                     pen.carrier.is_open = is_open;
                     let before = flow.held();
                     let (step, wrote) =
@@ -166,9 +185,10 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                             Wire::Shut(_) => sent,
                             Wire::Open(_, left) => {
                                 if sent.is_lost() || left.is_some_and(|n| n != 0) {
+                                    hold.encoder.lost();
                                     return Err(crate::Code::Internal);
                                 }
-                                follow(hold, own, sent, State::End);
+                                follow(hold, own, sent, State::End)?;
                                 continue;
                             }
                         },
@@ -178,11 +198,11 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                             {
                                 use sark::reply::Opened;
                                 let most = hold.most(&own.cap);
-                                let pen = hold.pen(ink, (id, most), own.offer);
+                                let pen = hold.pen(ink, (id, most), own.offer, &seen);
                                 let sent = match opening.send(Out::new(pen, wire.out.space())) {
                                     Opened::Flows(sent) => sent,
                                     Opened::Ends(sent) => {
-                                        follow(hold, own, sent, State::Close);
+                                        follow(hold, own, sent, State::Close)?;
                                         continue;
                                     }
                                 };
@@ -202,6 +222,12 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                                 continue;
                             }
                             let left = hold.most(&own.cap);
+                            if step == io::Step::Room
+                                && left != 0
+                                && wire.out.widen(&wire.seen).is_ok()
+                            {
+                                continue;
+                            }
                             own.is_shut = is_open
                                 && match step {
                                     io::Step::Room => left == 0,
@@ -217,7 +243,16 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                     }
                 }
             };
-            follow(hold, own, sent, State::Close);
+            let sent = match sent {
+                reply::Sent::Busy => {
+                    use sark::{Refusal, Response as _};
+                    hold.encoder.lost();
+                    let pen = own.pen(hold, ink, &wire.seen);
+                    Refusal::Busy.send(Out::new(pen, wire.out.space()))
+                }
+                sent => sent,
+            };
+            follow(hold, own, sent, State::Close)?;
         }
     }
 }
@@ -226,7 +261,7 @@ impl<'d, A: sark::App<'d>> io::Protocol<'d> for Talk<A> {
     type Host = sark::Host<A::Host>;
     type Hold = crate::Shared;
     type Work = A::Work;
-    type Load = reply::Load;
+    type Load = reply::Owed;
     type Error = crate::Code;
 
     const RX: usize = crate::Frame::MOST;
@@ -246,7 +281,7 @@ impl<'d, A: sark::App<'d>> io::Protocol<'d> for Talk<A> {
         }
     }
 
-    fn turn<'w, O: io::Out<'w, reply::Load>>(
+    fn turn<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         io::Turn {
             host,

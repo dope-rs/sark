@@ -1,4 +1,5 @@
 use crate::{frame, window};
+use dope_manifold::io;
 use std::num;
 
 /// the body of one stream as it comes
@@ -18,13 +19,20 @@ impl Come {
         }
     }
 
-    pub(crate) fn take(&mut self, data: frame::Data<'_>) -> Result<(), crate::Code> {
+    pub(crate) fn take(
+        &mut self,
+        data: frame::Data<'_>,
+        seen: &io::Seen<'_, '_>,
+    ) -> Result<(), crate::Code> {
         if self.is_last {
             return Err(crate::Code::Closed);
         }
         self.grant.take(data.size)?;
         self.size = self.size.less(data.body.len(), data.is_last)?;
         self.is_last = data.is_last;
+        if !data.is_last {
+            self.size.tell(seen, data.size);
+        }
         Ok(())
     }
 

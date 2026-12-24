@@ -11,6 +11,7 @@ exclude.workspace = true
 
 [dependencies]
 dope-fiber.workspace = true
+dope-manifold.workspace = true
 o3.workspace = true
 prost.workspace = true
 sark.workspace = true

@@ -1,5 +1,5 @@
 use crate::{frame, shared, talk};
-use dope::{queue, timer, wake};
+use dope::queue;
 use dope_manifold::{io, keep};
 use sark::{head, pack::rows, reply, request};
 use std::{marker, net, num, rc};
@@ -21,14 +21,15 @@ pub(crate) struct Site<'t, 's, 'd, A: sark::App<'d>, T> {
     pub(crate) work: &'t mut shared::Streams<'d, A>,
     pub(crate) host: &'t mut sark::Host<A::Host>,
     pub(crate) space: queue::Space<'s>,
-    pub(crate) now: timer::Tick,
-    pub(crate) wake: wake::Wake<'d>,
+    /// the frames that nobody has read
+    pub(crate) input: io::Input<'t>,
+    pub(crate) seen: &'t io::Seen<'t, 'd>,
     /// the place of the stream whose page is called, until it has a row
     pub(crate) seat: Option<keep::Seat>,
     pub(crate) pace: marker::PhantomData<fn(T)>,
 }
 
-impl<'s, 'd, A, T> Site<'_, 's, 'd, A, T>
+impl<'t, 's, 'd, A, T> Site<'t, 's, 'd, A, T>
 where
     A: sark::App<'d>,
     T: io::Pace,
@@ -61,12 +62,12 @@ where
     }
 
     /// a part of a body that a page reads as it comes, asked for it when no frame is left
-    pub(crate) fn body(&mut self, at: u8, data: frame::Data<'_>) -> crate::Went {
+    pub(crate) fn body(&mut self, at: u8, data: frame::Data<'t>) -> crate::Went {
         let Some(mut row) = self.work.at(at.into()) else {
             return crate::Went::Cut(crate::Code::Internal);
         };
         let own = &mut row.own.own;
-        if let Err(code) = own.come.take(data) {
+        if let Err(code) = own.come.take(data, self.seen) {
             return crate::Went::Cut(code);
         }
         row.live.call();
@@ -74,7 +75,7 @@ where
         let crate::State::Flows(flow) = &mut own.state else {
             return crate::Went::Done;
         };
-        let refusal = match flow.push(data.body, own.room.window()) {
+        let refusal = match flow.push((self.seen, &self.input), data.body) {
             Ok(Ok(())) => {
                 own.rest();
                 return crate::Went::Done;
@@ -84,16 +85,18 @@ where
         };
         use crate::talk::follow;
         use sark::Response as _;
-        let pen = own.pen(self.shared, &mut self.host.ink);
+        let pen = own.pen(self.shared, &mut self.host.ink, self.seen);
         let sent = refusal.send(reply::Out::new(pen, Lazy(&mut self.space)));
-        follow(self.shared, own, sent, crate::State::Close);
-        crate::Went::Done
+        match follow(self.shared, own, sent, crate::State::Close) {
+            Ok(()) => crate::Went::Done,
+            Err(code) => crate::Went::Cut(code),
+        }
     }
 
     /// no row was put into the place
     pub(super) fn rise(&mut self) {
         if let Some(seat) = self.seat.take() {
-            self.work.rise(seat, self.host);
+            self.work.rise(seat);
         }
     }
 
@@ -107,8 +110,7 @@ where
     ) -> crate::Went {
         let reply::Sent::Near(near) = sent else {
             let left = head.and_then(|head| head.body.length);
-            let vacant = vacant(self.work, self.seat.take(), self.host);
-            return self.shared.stay(vacant, sent, (asker, left));
+            return self.stay(sent, (asker, left));
         };
         self.shared.encoder.sent();
         self.shared.trunk.cap.spend(near);
@@ -119,8 +121,31 @@ where
         }
     }
 
+    /// it is not out whole: it goes on in a row, or nothing of it is out and there is no place for its text
+    #[inline(never)]
+    fn stay(
+        &mut self,
+        sent: reply::Sent,
+        (asker, left): (talk::Asker, Option<u64>),
+    ) -> crate::Went {
+        if !matches!(sent, reply::Sent::Busy) {
+            let vacant = vacant(self.work, self.seat.take(), (self.host, self.seen));
+            return self.shared.stay(vacant, sent, (asker, left));
+        }
+        self.shared.encoder.lost();
+        let pen = asker.pen(self.shared, &mut self.host.ink, self.seen);
+        let out = reply::Out::new(pen, Lazy(&mut self.space));
+        match sark::Response::send(sark::Refusal::Busy, out) {
+            sent @ reply::Sent::Near(_) => self.finish(sent, asker, None),
+            _ => {
+                self.shared.encoder.lost();
+                crate::Went::Cut(crate::Code::Internal)
+            }
+        }
+    }
+
     pub(super) fn send(&mut self, value: impl sark::Response, asker: talk::Asker) -> crate::Went {
-        let pen = asker.pen(self.shared, &mut self.host.ink);
+        let pen = asker.pen(self.shared, &mut self.host.ink, self.seen);
         let sent = value.send(reply::Out::new(pen, Lazy(&mut self.space)));
         self.finish(sent, asker, None)
     }
@@ -134,7 +159,7 @@ where
         asker: talk::Asker,
     ) -> crate::Went {
         use sark::Around as _;
-        let pen = asker.pen(self.shared, &mut self.host.ink);
+        let pen = asker.pen(self.shared, &mut self.host.ink, self.seen);
         let out = reply::Out::new(pen, Lazy(&mut self.space));
         let sent = A::Around::refuse::<P, _>(&mut self.host.app, req, refusal, out);
         self.finish(sent, asker, None)
@@ -151,27 +176,29 @@ where
     ) -> crate::Went {
         use sark::{Around as _, Seat};
         use std::ops::ControlFlow;
-        let (now, wake) = (self.now, self.wake);
         let mut stream = None;
         if P::WAITS {
-            stream = vacant(self.work, self.seat.take(), self.host);
+            stream = vacant(self.work, self.seat.take(), (self.host, self.seen));
             if stream.is_none() {
                 return crate::Went::Cut(crate::Code::Refused);
             }
         }
-        let seat = stream.as_mut().map(|stream| Seat {
-            wake: stream.bell(wake),
-            work: stream.work(),
-            now,
-        });
-        let mut pen = asker.pen(self.shared, &mut self.host.ink);
+        let seen = stream.as_ref().map(|stream| stream.seen(self.seen));
+        let seat = stream
+            .as_mut()
+            .zip(seen.as_ref())
+            .map(|(stream, seen)| Seat {
+                work: stream.work(),
+                seen,
+            });
+        let mut pen = asker.pen(self.shared, &mut self.host.ink, self.seen);
         pen.terms = terms;
         let out = reply::Out::new(pen, Lazy(&mut self.space));
         let app = &mut self.host.app;
         match A::Around::call(page, app, seat, req, asks, out) {
             ControlFlow::Continue(sent) => {
                 if let Some(stream) = stream {
-                    if !sent.is_out() {
+                    if !matches!(sent, reply::Sent::Near(_) | reply::Sent::Busy) {
                         let left = req.head.body.length;
                         return self.shared.stay(Some(stream), sent, (asker, left));
                     }
@@ -199,7 +226,7 @@ where
                 }
                 row.own.own.is_due = !wait.due.is_none();
                 use dope_manifold::io::Step;
-                row.live.wait::<T>(Step::Wait, wait.due, now);
+                row.live.wait::<T>(Step::Wait, wait.due, self.seen.now);
                 crate::Went::Done
             }
         }
@@ -223,7 +250,8 @@ where
             return crate::Went::Cut(code);
         }
         let spare = &mut self.host.spare;
-        let kept = match all.then(|| sound.whole(spare, whole, part)).transpose() {
+        let kept = all.then(|| sound.whole(spare, whole, part, self.seen));
+        let kept = match kept.transpose() {
             Ok(kept) => kept,
             Err(error) => return self.send(error, asker),
         };
@@ -268,7 +296,7 @@ where
 fn vacant<'t, 'd, A>(
     work: &'t mut shared::Streams<'d, A>,
     seat: Option<keep::Seat>,
-    host: &mut sark::Host<A::Host>,
+    (host, seen): (&mut sark::Host<A::Host>, &io::Seen<'_, 'd>),
 ) -> Option<shared::Vacant<'t, 'd, A>>
 where
     A: sark::App<'d>,
@@ -277,7 +305,7 @@ where
     use dope_manifold::keep::Vacant;
     let place = match seat {
         Some(seat) => Some(work.sit(seat, host)),
-        None => work.vacant(host),
+        None => work.vacant(host, seen),
     };
     place.map(Vacant::begin)
 }

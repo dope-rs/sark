@@ -1,7 +1,7 @@
 pub mod common;
 
 use dope_test::http2;
-use std::{collections, io};
+use std::{collections, io, sync::mpsc};
 
 /// what each stream may send at first, and the share of a page that reads
 const FREE: usize = 64 << 10;
@@ -15,9 +15,10 @@ struct Load {
     more: Vec<usize>,
 }
 
-/// a peer that counts what it may send and never sends more
+/// a peer that counts what it may send and never sends more; it reads all the while, also when its way is full
 struct Peer {
     wire: http2::Peer,
+    ear: mpsc::Receiver<http2::Frame>,
     all: usize,
     loads: collections::BTreeMap<u32, Load>,
     said: collections::VecDeque<http2::Frame>,
@@ -25,13 +26,18 @@ struct Peer {
 
 impl Peer {
     fn new() -> io::Result<Self> {
-        let mut wire = http2::Peer::dial(common::serve::<4>(128))?;
+        use std::{sync::mpsc::channel, thread::spawn};
+        let mut wire = http2::Peer::dial(common::serve::<4>())?;
         let wide = 0x3000_0000u32.to_be_bytes();
         wire.send(8, 0, 0, &wide)?;
         wire.send(4, 0, 0, &[&[0, 4], &wide[..]].concat())?;
         wire.take(4, 1, 0)?;
+        let mut other = http2::Peer(wire.0.try_clone()?);
+        let (said, ear) = channel();
+        spawn(move || while other.read().is_ok_and(|frame| said.send(frame).is_ok()) {});
         Ok(Self {
             wire,
+            ear,
             all: 8 << 20,
             loads: collections::BTreeMap::new(),
             said: collections::VecDeque::new(),
@@ -67,7 +73,8 @@ impl Peer {
 
     /// one frame more
     fn step(&mut self) -> io::Result<()> {
-        let frame = self.wire.read()?;
+        use std::io::Error;
+        let frame = self.ear.recv().map_err(Error::other)?;
         assert!(!matches!(frame.kind, 3 | 7), "{frame:?}");
         if frame.kind != 8 {
             self.said.push_back(frame);
@@ -158,6 +165,13 @@ impl Peer {
         let frame = self.hear()?;
         assert_eq!((frame.kind, frame.bits), (6, 1), "{frame:?}");
         Ok(())
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        use std::net::Shutdown;
+        let _ = self.wire.0.shutdown(Shutdown::Both);
     }
 }
 
@@ -312,7 +326,7 @@ fn stood() -> io::Result<()> {
 #[test]
 fn ten() -> io::Result<()> {
     use std::io::Write as _;
-    let mut peer = http2::Peer::dial(common::serve::<4>(3))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let parts: Vec<Vec<u8>> = (0..10).map(|n| vec![b'a' + n; 1 + n as usize]).collect();
     for (id, is_last) in [(1, false), (3, true)] {
         let head = http2::Peer::head(id, 3, "/flow", b"", false);

@@ -1,3 +1,5 @@
+use dope_manifold::io;
+
 /// what may still come of a body
 #[derive(Clone, Copy)]
 pub(crate) enum Size {
@@ -32,6 +34,21 @@ impl Size {
         match self {
             Self::Told(told) => told,
             Self::Most(most) => (most as u64).saturating_add(1).saturating_sub(held),
+        }
+    }
+
+    /// behind a part of so many bytes its peer may have much more: its length says so, or a frame that could be no longer
+    pub(crate) fn tell(self, seen: &io::Seen<'_, '_>, part: u32) {
+        use crate::{GRANT, Settings};
+        // what a connection may always send
+        const FIRST: u64 = 8 << 10;
+        let left = match self {
+            Self::Told(left) => left,
+            Self::Most(_) if part == Settings::INITIAL.frame => GRANT.into(),
+            Self::Most(_) => return,
+        };
+        if left > FIRST {
+            seen.tell(left);
         }
     }
 

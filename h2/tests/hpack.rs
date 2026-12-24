@@ -39,24 +39,27 @@ fn row(peer: &mut http2::Peer, id: u32, index: usize, expected: &[u8]) -> io::Re
 
 #[test]
 fn empty() -> io::Result<()> {
-    let mut peer = http2::Peer::dial(common::serve::<4>(1))?;
-    peer.get(1, "/meter")?;
-    peer.answer(1, &0usize.to_be_bytes())?;
-    peer.send(1, 5, 3, &[130, 134])?;
-    assert_eq!(peer.take(3, 0, 3)?, [0, 0, 0, 1]);
-    peer.get(5, "/meter")?;
-    peer.answer(5, &0usize.to_be_bytes())?;
-    peer.send(1, 5, 7, b"\x41\x01a")?;
-    assert_eq!(peer.take(3, 0, 7)?, [0, 0, 0, 1]);
-    peer.get(9, "/meter")?;
-    peer.take(1, 4, 9)?;
-    let bytes = peer.take(0, 1, 9)?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
+    // the first letters that a worker keeps begin the lists of its purse
+    peer.get(1, "/ok")?;
+    peer.answer(1, b"ok")?;
+    peer.get(3, "/meter")?;
+    peer.answer(3, &0usize.to_be_bytes())?;
+    peer.send(1, 5, 5, &[130, 134])?;
+    assert_eq!(peer.take(3, 0, 5)?, [0, 0, 0, 1]);
+    peer.get(7, "/meter")?;
+    peer.answer(7, &0usize.to_be_bytes())?;
+    peer.send(1, 5, 9, b"\x41\x01a")?;
+    assert_eq!(peer.take(3, 0, 9)?, [0, 0, 0, 1]);
+    peer.get(11, "/meter")?;
+    peer.take(1, 4, 11)?;
+    let bytes = peer.take(0, 1, 11)?;
     assert!(usize::from_be_bytes(bytes.try_into().expect("size")) < 1024);
-    row(&mut peer, 11, 0, b":authority:a")
+    row(&mut peer, 13, 0, b":authority:a")
 }
 
 fn vector(prior: &[&[u8]], bytes: &[u8], ends: &[usize], rows: &[&[u8]]) -> io::Result<()> {
-    let address = common::serve::<8>(2);
+    let address = common::serve::<8>();
     for cut in 0..=bytes.len() {
         let mut peer = http2::Peer::dial(address)?;
         let mut id = 1;
@@ -97,7 +100,7 @@ fn fields() -> io::Result<()> {
     for block in [path, secret, b"\x82"] {
         vector(&[], block, &[], &[])?;
     }
-    let mut peer = http2::Peer::dial(common::serve::<4>(1))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.send(1, 5, 1, &[b"\x82\x86\x01\x01a", path, secret].concat())?;
     peer.answer(1, b"GET\n/sample/path\n\na\nhost:a\npassword:secret\n")
 }
@@ -178,7 +181,7 @@ fn insert(wire: &mut reply::Sheet<'_>, line: &[u8]) {
 fn model() -> io::Result<()> {
     use dope_test::Dice;
     use std::collections::VecDeque;
-    let address = common::serve::<16>(2);
+    let address = common::serve::<16>();
     let mut dice = Dice(77);
     let mut rows = VecDeque::<Vec<u8>>::new();
     let mut limit = 4096;
@@ -234,7 +237,7 @@ fn model() -> io::Result<()> {
 #[test]
 fn far() -> io::Result<()> {
     const COUNT: usize = 100;
-    let mut peer = http2::Peer::dial(common::serve::<4>(1))?;
+    let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let mut id = 1;
     for at in 0..COUNT {
         let name = format!("x{at:02}");
@@ -253,7 +256,7 @@ fn far() -> io::Result<()> {
 
 #[test]
 fn faults() -> io::Result<()> {
-    let address = common::serve::<8>(1);
+    let address = common::serve::<8>();
     for bad in [
         &[128][..],
         &[190],
@@ -283,7 +286,7 @@ fn faults() -> io::Result<()> {
 
 #[test]
 fn edge() -> io::Result<()> {
-    let address = common::serve::<4>(1);
+    let address = common::serve::<4>();
     for count in [0, 2] {
         let mut peer = http2::Peer::dial(address)?;
         peer.send(1, 5, 1, b"\x3f\x0b\x82\x87\x84\x41\x01a")?;
@@ -315,7 +318,7 @@ const POST: &[u8] = b"\x83\x86\x01\x01h";
 
 #[test]
 fn paths() -> io::Result<()> {
-    let address = common::serve::<8>(1);
+    let address = common::serve::<8>();
     for path in [
         "/a.B/C",
         "/a.B/D",
@@ -342,7 +345,7 @@ fn paths() -> io::Result<()> {
 
 #[test]
 fn twice() -> io::Result<()> {
-    let address = common::serve::<4>(1);
+    let address = common::serve::<4>();
     for first in [4, 68] {
         let good = told(first, "/a.B/C?a=1");
         let mut bad = good.clone();

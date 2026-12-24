@@ -1,4 +1,5 @@
 use crate::{head, pack::rows, request};
+use dope_manifold::io;
 use std::rc;
 
 type Line<'a> = (&'a [u8], &'a [u8]);
@@ -12,6 +13,11 @@ const _: () = assert!(size_of::<Sound<'_>>() == 8);
 impl<'a> Sound<'a> {
     pub fn verb(self) -> crate::Verb {
         self.0.verb()
+    }
+
+    /// no page asks for more letters than this
+    pub const fn size(self) -> usize {
+        self.0.size()
     }
 
     /// what a page is found by; `OPTIONS *` asks the server, not a page
@@ -123,10 +129,10 @@ impl<'a> Sound<'a> {
     pub fn keep<F: head::Fields<'a>>(
         self,
         spare: &mut crate::Spare<head::Kept>,
-        top: &head::Head<'a>,
-        most: usize,
-        all: bool,
-    ) -> rc::Rc<head::Kept> {
+        (top, body): (&head::Head<'a>, &[u8]),
+        (most, all): (usize, bool),
+        seen: &io::Seen<'_, '_>,
+    ) -> Result<rc::Rc<head::Kept>, crate::Refusal> {
         let all = all || F::LINES;
         let has_host = all || const { F::NAMES.place(head::Host::NAME, 0).is_some() };
         let host = top.host.filter(|_host| has_host);
@@ -140,9 +146,10 @@ impl<'a> Sound<'a> {
             head::Found::Known(path, _) if !path.is_open() => Some(path),
             _ => None,
         };
-        let mut kept = spare.take();
-        rc::Rc::make_mut(&mut kept).fill(&top, known, line.into_iter().chain(wanted), most);
-        kept
+        use crate::head::Letters;
+        let lines = line.into_iter().chain(wanted);
+        let letters = Letters::lay(spare.text(), &top, known, lines);
+        Ok(spare.take(letters.keep(body, most, seen)?))
     }
 
     pub fn whole(
@@ -150,10 +157,9 @@ impl<'a> Sound<'a> {
         spare: &mut crate::Spare<head::Kept>,
         top: &head::Head<'a>,
         body: &[u8],
+        seen: &io::Seen<'_, '_>,
     ) -> Result<rc::Rc<head::Kept>, crate::Refusal> {
-        let mut kept = self.keep::<()>(spare, top, body.len(), true);
-        rc::Rc::make_mut(&mut kept).push(body)?;
-        Ok(kept)
+        self.keep::<()>(spare, (top, body), (body.len(), true), seen)
     }
 
     /// what a page asks of its head; `pad` takes the letters of the pairs that the code of a query does not tell

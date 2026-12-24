@@ -102,6 +102,7 @@ impl Shared {
         ink: &'a mut reply::Ink,
         (stream, most): (num::NonZeroU32, usize),
         offer: reply::Offer,
+        seen: &'a io::Seen<'a, 'a>,
     ) -> reply::Pen<'a, crate::Plan<'a>> {
         let reply::Ink { press, clock } = ink;
         reply::Pen {
@@ -115,6 +116,7 @@ impl Shared {
                 is_open: false,
             },
             offer,
+            seen,
         }
     }
 

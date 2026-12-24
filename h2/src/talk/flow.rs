@@ -1,5 +1,5 @@
 use crate::talk;
-use dope_manifold::io;
+use dope_manifold::{conn, io};
 use sark::reply;
 use std::{ops, rc};
 
@@ -18,8 +18,8 @@ pub(crate) struct Flow {
     pub(crate) wire: Wire,
     /// so much more its page takes
     pub(crate) room: usize,
-    pub(crate) bytes: Vec<u8>,
-    start: u32,
+    /// what has come of it and is not read
+    pub(crate) bytes: conn::Kept,
 }
 
 impl Flow {
@@ -35,19 +35,18 @@ impl Flow {
         Self {
             wire,
             room,
-            bytes: Vec::new(),
-            start: 0,
+            bytes: conn::Kept::new(),
         }
     }
 
     pub(crate) fn held(&self) -> usize {
-        self.bytes.len() - self.start as usize
+        self.bytes.len()
     }
 
-    pub(crate) fn push(
+    pub(crate) fn push<'w>(
         &mut self,
-        body: &[u8],
-        window: u64,
+        (seen, input): (&io::Seen<'_, '_>, &io::Input<'w>),
+        body: &'w [u8],
     ) -> Result<Result<(), sark::Refusal>, crate::Code> {
         let Some(room) = self.room.checked_sub(body.len()) else {
             return match self.wire {
@@ -56,16 +55,7 @@ impl Flow {
             };
         };
         self.room = room;
-        if self.start != 0 && self.bytes.len() + body.len() > self.bytes.capacity() {
-            self.bytes.drain(..self.start as usize);
-            self.start = 0;
-        }
-        let size = self.bytes.len() + body.len();
-        if size > self.bytes.capacity() {
-            let limit = (2 * size).min(window as usize).max(size);
-            self.bytes.reserve_exact(limit - self.bytes.len());
-        }
-        self.bytes.extend_from_slice(body);
+        self.bytes.push(seen, input, body);
         Ok(Ok(()))
     }
 
@@ -79,19 +69,18 @@ impl Flow {
     ) -> (Step, usize)
     where
         A: sark::App<'d>,
-        O: io::Out<'w, reply::Load>,
+        O: io::Out<'w, reply::Owed>,
     {
-        use dope_manifold::io::{Input, Seen};
         const HEAD: usize = crate::Frame::HEAD;
         let (stream, most) = (pen.carrier.stream, pen.carrier.most);
-        let seen = Seen {
+        let seen = io::Seen {
             ended: is_last,
             ..wire.seen
         };
         let units = &mut *wire.units;
-        let input = Input::new(&mut self.bytes[self.start as usize..], self.start);
+        let input = io::Input::new(self.bytes.as_mut(), 0);
         let mut wrote = 0;
-        let step;
+        let (step, read);
         match &mut self.wire {
             Wire::Shut(_) => {
                 use dope_manifold::io::Aside;
@@ -102,7 +91,7 @@ impl Flow {
                     out: Aside(&mut wire.out),
                 };
                 step = A::flow(app, work, &mut aside, pen);
-                self.start = aside.input.at();
+                read = aside.input.at();
             }
             Wire::Open(_, left) => {
                 let most = left.map_or(most, |n| n.min(most as u64) as usize);
@@ -113,7 +102,7 @@ impl Flow {
                     out: io::Frame::<_, HEAD, 0>::new(&mut wire.out, most),
                 };
                 step = A::flow(app, work, &mut aside, pen);
-                self.start = aside.input.at();
+                read = aside.input.at();
                 if let Some((head, body, [])) = aside.out.seal() {
                     wrote = body.len();
                     *head = crate::Frame::data(stream.get(), wrote, false);
@@ -123,10 +112,7 @@ impl Flow {
                 }
             }
         }
-        if self.start as usize == self.bytes.len() {
-            self.bytes.clear();
-            self.start = 0;
-        }
+        self.bytes.skip(read as usize);
         (step, wrote)
     }
 }

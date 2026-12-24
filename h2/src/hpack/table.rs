@@ -1,9 +1,17 @@
+use dope_manifold::{conn, io};
 use sark::pack::{self, rows};
 
 /// so many rows are passed over before the rest moves to the front
 const GONE: usize = 128;
 /// so many rows lie behind the fixed ones of HPACK within one byte
 const NEAR: usize = 126 - rows::Statics::TWO.len();
+
+/// who pays for the memory of a table
+struct Debt {
+    /// its letters lie in less than this, or they have to be paid anew
+    paid: usize,
+    loan: Option<conn::Loan>,
+}
 
 /// the rows that a peer has a connection remember
 pub(crate) struct Table {
@@ -14,6 +22,7 @@ pub(crate) struct Table {
     ends: usize,
     size: usize,
     limit: usize,
+    debt: Debt,
 }
 
 impl Table {
@@ -28,6 +37,10 @@ impl Table {
             ends: 0,
             size: 0,
             limit: Self::MAX,
+            debt: Debt {
+                paid: 1,
+                loan: None,
+            },
         }
     }
 
@@ -55,6 +68,9 @@ impl Table {
             return Err(pack::Full);
         }
         self.size += row.size();
+        if self.rows.len() == self.rows.capacity() {
+            self.debt.paid = 0;
+        }
         self.rows.push(row);
         self.reach();
         self.ends = self.text.end();
@@ -75,17 +91,29 @@ impl Table {
 
     /// the letters of the last section are over
     #[inline(always)]
-    pub(crate) fn rest(&mut self) {
+    pub(crate) fn rest(&mut self, seen: &io::Seen<'_, '_>) {
         self.text.cut(self.ends);
-        if self.text.room() > 4 * Self::MAX {
-            self.clean();
+        if self.text.room() >= self.debt.paid {
+            self.owe(seen);
         }
     }
 
+    /// it lies in more memory than before: what is too much goes back, the rest its peer has filled
     #[cold]
-    fn clean(&mut self) {
-        self.pack();
-        self.text.trim(4 * Self::MAX);
+    fn owe(&mut self, seen: &io::Seen<'_, '_>) {
+        // its row pays for a small one
+        const FREE: usize = 1 << 10;
+        if self.text.room() > 4 * Self::MAX {
+            self.pack();
+            self.text.trim(4 * Self::MAX);
+        }
+        let size = self.text.room() + self.rows.capacity() * size_of::<rows::Entry>();
+        self.debt.paid = self.text.room() + 1;
+        self.debt.loan = None;
+        if size > FREE {
+            let more = (size - FREE) as u32;
+            self.debt.loan = Some(seen.pass.purse.earn(seen.row, more, seen.now));
+        }
     }
 
     /// letters of rows that are gone give their room back, once they are many

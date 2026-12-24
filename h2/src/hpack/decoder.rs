@@ -1,4 +1,5 @@
 use crate::hpack;
+use dope_manifold::io;
 use sark::{
     head,
     pack::{self, rows},
@@ -109,8 +110,8 @@ impl Decoder {
     }
 
     /// the section is over, and its letters with it
-    pub(crate) fn rest(&mut self) {
-        self.table.rest();
+    pub(crate) fn rest(&mut self, seen: &io::Seen<'_, '_>) {
+        self.table.rest(seen);
     }
 
     /// a row that is not one byte, `first` is the first of it

@@ -18,23 +18,23 @@ enum Mode {
     Reset,
 }
 
-/// a head of 200 and the front of its body, where the lines stand in the table
-type Front = [u8; 32];
+/// the block of a 200 whose lines stand in the table
+type Rows = [u8; 8];
 
 /// the lines of a kind of answer that stand in the table, and how many came after them
 #[derive(Clone, Copy)]
 struct Block {
     kind: &'static reply::Kind,
-    fronts: &'static [Front; 2],
+    rows: &'static Rows,
     after: u8,
 }
 
 impl Block {
     fn new(kind: &'static reply::Kind, after: u8) -> Option<Self> {
-        let fronts = FRONTS.get(usize::from(kind.lines))?;
+        let both = ROWS.get(usize::from(kind.lines))?;
         Some(Self {
             kind,
-            fronts: &fronts[usize::from(after != 0)],
+            rows: &both[usize::from(after != 0)],
             after,
         })
     }
@@ -43,34 +43,23 @@ impl Block {
 /// a kind has fewer lines than this
 const LINES: usize = 4;
 
-/// by the number of lines, whether one row came after them, and whether the body is the end
-static FRONTS: [[[Front; 2]; 2]; LINES] = {
-    let mut fronts = [[[[0; 32]; 2]; 2]; LINES];
+/// by the number of lines, and whether one row came after them
+static ROWS: [[Rows; 2]; LINES] = {
+    let mut all = [[[0; 8]; 2]; LINES];
     let mut at = 0;
-    while at < 4 * LINES {
-        let [after, last] = [at / 2 % 2, at % 2];
-        fronts[at / 4][after][last] = front(at / 4, after as u8, last != 0);
+    while at < 2 * LINES {
+        let (lines, after) = (at / 2, (at % 2) as u8);
+        let rows = &mut all[lines][at % 2];
+        rows[0] = 0x88;
+        let mut line = 0;
+        while line <= lines {
+            rows[1 + line] = 0xbe + after + (lines - line) as u8;
+            line += 1;
+        }
         at += 1;
     }
-    fronts
+    all
 };
-
-const fn front(lines: usize, after: u8, is_last: bool) -> Front {
-    let mut front = [0; 32];
-    let (head, rest) = front.split_at_mut(crate::Frame::HEAD);
-    head.copy_from_slice(&crate::Frame::lines(0, 2 + lines, false));
-    let (block, rest) = rest.split_at_mut(2 + lines);
-    block[0] = 0x88;
-    let mut line = 0;
-    while line <= lines {
-        block[1 + line] = 0xbe + after + (lines - line) as u8;
-        line += 1;
-    }
-    rest.split_at_mut(crate::Frame::HEAD)
-        .0
-        .copy_from_slice(&crate::Frame::data(0, 0, is_last));
-    front
-}
 
 /// the line behind a body that stands in the table, and what came after it
 #[derive(Clone, Copy)]
@@ -164,21 +153,16 @@ impl Encoder {
         Some(text)
     }
 
-    /// the front of the everyday answer, if all of its lines stand in the table
+    /// the block of the everyday answer, if all of its lines stand in the table
     #[inline(always)]
-    pub(crate) fn usual(
-        &self,
-        kind: &'static reply::Kind,
-        is_last: bool,
-    ) -> Option<write::Block<'static, 32>> {
+    pub(crate) fn usual(&self, kind: &'static reply::Kind) -> Option<write::Block<'static, 8>> {
         use o3::proof::range::Degree;
         let block = self.block?;
         if !ptr::eq(block.kind, kind) {
             return None;
         }
-        let size = 2 * crate::Frame::HEAD + 2 + usize::from(kind.lines);
-        let front = &block.fronts[usize::from(is_last)];
-        Some(write::Block(front, Degree::<31>::mask(size).fit()))
+        let size = Degree::<7>::mask(2 + usize::from(kind.lines));
+        Some(write::Block(block.rows, size.fit()))
     }
 
     /// the row of this line behind the body of an everyday answer
@@ -196,8 +180,8 @@ impl Encoder {
             ..Next::default()
         };
         self.next.set(block.is_none().then_some(next));
-        let Block { fronts, .. } = Block::new(kind, block?.after)?;
-        fronts[1].get(crate::Frame::HEAD + 1..crate::Frame::HEAD + 2 + usize::from(kind.lines))
+        let Block { rows, .. } = Block::new(kind, block?.after)?;
+        rows.get(1..2 + usize::from(kind.lines))
     }
 
     /// the row of this line behind a body, or a note that it is written out now

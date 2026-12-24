@@ -5,8 +5,8 @@ use std::num;
 
 /// an answer on its way: a head, a body, and the lines behind it
 pub(crate) struct Send {
-    rest: bytes::Rest<reply::Load>,
-    tail: Option<Vec<u8>>,
+    rest: bytes::Rest<reply::Owed>,
+    tail: Option<reply::Owed>,
     /// so much of what is left is its head
     head: usize,
     is_begun: bool,
@@ -14,9 +14,9 @@ pub(crate) struct Send {
 }
 
 impl Send {
-    pub(crate) fn new(load: reply::Load, head: usize, tail: Option<Vec<u8>>) -> Self {
+    pub(crate) fn new(text: reply::Owed, head: usize, tail: Option<reply::Owed>) -> Self {
         Self {
-            rest: load.into(),
+            rest: text.into(),
             tail,
             head,
             is_begun: false,
@@ -34,16 +34,16 @@ impl Send {
 
     pub(crate) fn tail(&mut self) -> Option<Self> {
         let tail = self.tail.take()?;
-        let head = tail.len();
+        let head = tail.as_ref().len();
         Some(Self {
             is_tail: true,
-            ..Self::new(tail.into(), head, None)
+            ..Self::new(tail, head, None)
         })
     }
 
-    pub(crate) fn head<'w, O: io::Out<'w, reply::Load>>(
+    pub(crate) fn head<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
-        out: &mut O,
+        (out, seen): (&mut O, &io::Seen<'_, '_>),
         stream: num::NonZeroU32,
         encoder: &mut crate::Encoder,
     ) -> Result<(), io::Step> {
@@ -53,6 +53,9 @@ impl Send {
         };
         use o3::data::bytes::write::Fixed;
         const HEAD: usize = crate::Frame::HEAD;
+        if out.space().spare() < self.head {
+            let _ = out.widen(seen);
+        }
         let header = self.rest.as_ref().get(..self.head).ok_or(io::Step::Stuck)?;
         let mut space = out.space();
         if space.spare() < 16 {
@@ -102,12 +105,17 @@ impl Send {
     }
 
     /// one frame of its body, how much that was and whether it was the last
-    pub(crate) fn data<'w, O: io::Out<'w, reply::Load>>(
+    pub(crate) fn data<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
-        out: &mut O,
+        (out, seen): (&mut O, &io::Seen<'_, '_>),
         stream: num::NonZeroU32,
         most: usize,
     ) -> Result<(usize, bool), io::Step> {
+        const HEAD: usize = crate::Frame::HEAD;
+        let spare = out.space().spare();
+        if spare < HEAD + most && spare < HEAD + self.rest.as_ref().len() {
+            let _ = out.widen(seen);
+        }
         let Ok((head, sent)) = out.frame(&mut self.rest, most) else {
             return Err(out.tide().full());
         };

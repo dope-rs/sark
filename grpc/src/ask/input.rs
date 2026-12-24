@@ -11,7 +11,7 @@ impl<R: crate::Reader<T>, T: prost::Message + Default> Input<R> for T {
 
     #[inline(always)]
     fn take(call: crate::Call, request: &request::Request<'_>) -> Result<Self, crate::Status> {
-        call.unary::<Self, R>(&request.body)
+        call.unary::<Self, R>(request)
     }
 }
 

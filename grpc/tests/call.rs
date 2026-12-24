@@ -31,10 +31,8 @@ fn open(
 fn take<T: prost::Message + Default>(lines: &[u8], limit: usize, body: &[u8]) -> Result<T, u8> {
     let head = asked(lines);
     let taken = open(&head, limit).and_then(|(call, _)| {
-        use sark::request::Request;
-        use sark_grpc::Method;
-        let ask = Request::new(&head, request::Body::new(body), &None);
-        Method::<T, T>::new("/").take(call, &ask)
+        let ask = request::Request::new(&head, request::Body::new(body), &None);
+        sark_grpc::Method::<T, T>::new("/").take(call, &ask)
     });
     taken.map_err(|status| status.code() as u8)
 }
@@ -68,6 +66,37 @@ fn gzip() {
     assert_eq!(take::<String>(GZIP, 26, large), Err(8));
     for bad in [&[1, 0, 0, 0, 1, 0][..], &[1, 0, 0, 0, 0]] {
         assert_eq!(take::<u32>(GZIP, 26, bad), Err(13), "{bad:?}");
+    }
+}
+
+/// a message that a page keeps while it waits has its room by its size once it is unpacked, a short one asks for none
+#[test]
+fn room() {
+    const PACKED: &[u8] =
+        b"\x01\0\0\0\x19\x1f\x8b\x08\0\0\0\0\0\x02\xff\xe3rH\xa4\x10\0\0v\xf2[\x04B\0\0\0";
+    let plain = |size: u8| {
+        [
+            &[0, 0, 0, 0, size + 2, 10, size][..],
+            &vec![b'y'; size.into()],
+        ]
+        .concat()
+    };
+    for (body, room, want) in [
+        (&plain(30)[..], 0, Ok(0)),
+        (&plain(31), 1055, Err(14)),
+        (&plain(31), 1056, Ok(0)),
+        (&plain(100), 10_000, Ok(10_000 - 32 * 102)),
+        (PACKED, 2111, Err(14)),
+        (PACKED, 3000, Ok(3000 - 32 * 66)),
+    ] {
+        let head = asked(b"grpc-encoding:gzip\n");
+        let mut ask = request::Request::new(&head, request::Body::new(body), &None);
+        ask.room = room.into();
+        let taken = open(&head, 1000)
+            .and_then(|(call, _)| sark_grpc::Method::<String, String>::new("/").take(call, &ask));
+        let left = taken.map(|_text| ask.room.get());
+        let left = left.map_err(|status| status.code() as u8);
+        assert_eq!(left, want, "{} in {room}", body.len());
     }
 }
 
