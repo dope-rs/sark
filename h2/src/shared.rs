@@ -163,7 +163,7 @@ impl Shared {
         };
         self.encoder.sent();
         self.trunk.cap.spend(more.near);
-        let state = crate::State::follow(more, crate::State::Close);
+        let state = crate::State::follow(more);
         let own = talk::Stream::new(asker, (left, self.settings.window), state);
         crate::Went::Open(self.enter(stream, own).at as u32)
     }

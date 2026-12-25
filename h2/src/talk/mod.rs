@@ -35,7 +35,6 @@ fn follow(
     hold: &mut crate::Shared,
     own: &mut Stream,
     sent: reply::Sent,
-    end: State,
 ) -> Result<(), crate::Code> {
     if matches!(sent, reply::Sent::Busy) {
         return Err(crate::Code::Internal);
@@ -43,7 +42,7 @@ fn follow(
     let more = reply::More::from(sent);
     hold.encoder.sent();
     hold.spend(&mut own.cap, more.near);
-    own.state = State::follow(more, end);
+    own.state = State::follow(more);
     Ok(())
 }
 
@@ -186,7 +185,14 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                                 if sent.is_lost() || left.is_some_and(|n| n != 0) {
                                     return Err(crate::Code::Internal);
                                 }
-                                follow(hold, own, sent, State::End)?;
+                                let more = reply::More::from(sent);
+                                own.state = match more.text {
+                                    Some(lines) => {
+                                        hold.encoder.sent();
+                                        State::Sends(Send::new(lines, more.head, None))
+                                    }
+                                    None => State::End,
+                                };
                                 continue;
                             }
                         },
@@ -200,7 +206,7 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                                 let sent = match opening.send(Out::new(pen, wire.out.space())) {
                                     Opened::Flows(sent) => sent,
                                     Opened::Ends(sent) => {
-                                        follow(hold, own, sent, State::Close)?;
+                                        follow(hold, own, sent)?;
                                         continue;
                                     }
                                 };
@@ -249,7 +255,7 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                 }
                 sent => sent,
             };
-            follow(hold, own, sent, State::Close)?;
+            follow(hold, own, sent)?;
         }
     }
 }

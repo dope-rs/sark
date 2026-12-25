@@ -17,7 +17,7 @@ pub(crate) enum State {
 }
 
 impl State {
-    pub(crate) fn follow(more: reply::More, end: Self) -> Self {
+    pub(crate) fn follow(more: reply::More) -> Self {
         use sark::reply::Then;
         let reply::More {
             text, head, then, ..
@@ -30,7 +30,7 @@ impl State {
         let send = text.map(|text| talk::Send::new(text, head, tail));
         match file {
             Some(size) => Self::Flows(talk::Flow::rest(size, send)),
-            None => send.map_or(end, Self::Sends),
+            None => send.map_or(Self::Close, Self::Sends),
         }
     }
 }

@@ -3,7 +3,7 @@
 pub mod common;
 
 use dope_test::http2;
-use std::{io, thread, time};
+use std::{io, net, thread, time};
 
 type Line = (Vec<u8>, Vec<u8>);
 
@@ -16,8 +16,11 @@ struct Site {
 impl Site {
     /// a peer whose table has so many bytes
     fn new(most: usize) -> io::Result<Self> {
-        use crate::common::serve;
-        let mut peer = http2::Peer::dial(serve::<4>())?;
+        Self::on(common::serve::<4>(), most)
+    }
+
+    fn on(address: net::SocketAddr, most: usize) -> io::Result<Self> {
+        let mut peer = http2::Peer::dial(address)?;
         let wide = 0x4000_0000u32.to_be_bytes();
         let size = (most as u32).to_be_bytes();
         let rows = [&[0, 4], &wide[..], &[0, 1], &size[..]].concat();
@@ -44,7 +47,8 @@ impl Site {
         assert_eq!((head.kind, head.id), (1, id), "{path}: {head:?}");
         let mut lines = self.table.read(&head.body);
         let date = lines.iter().position(|line| line.0 == b"date");
-        let (_, date) = lines.remove(date.expect("a date"));
+        let date = date.unwrap_or_else(|| panic!("{path}: no date in {lines:?}"));
+        let (_, date) = lines.remove(date);
         assert!(date.len() == 29 && date.ends_with(b" GMT"), "{path}");
         // a new one stands there by its letters, behind its name and its length
         let is_new = head.body.windows(29).any(|part| part == date);
@@ -56,6 +60,21 @@ impl Site {
             (is_last, size) = (frame.bits & 1 != 0, size + frame.body.len());
         }
         Ok((lines, took, size))
+    }
+
+    /// what a stream says last, once it is over, and all its heads read
+    fn over(&mut self, id: u32) -> io::Result<Vec<Line>> {
+        let mut lines = Vec::new();
+        loop {
+            let frame = common::table::Table::frame(&mut self.peer)?;
+            assert_eq!(frame.id, id, "{frame:?}");
+            if frame.kind == 1 {
+                lines = self.table.read(&frame.body);
+            }
+            if frame.kind == 3 || frame.bits & 1 != 0 {
+                return Ok(lines);
+            }
+        }
     }
 }
 
@@ -192,16 +211,7 @@ fn tolls() -> io::Result<()> {
         let (id, path) = (site.id, format!("/toll?{count}"));
         site.id += 2;
         site.peer.get(id, &path)?;
-        let mut lines = Vec::new();
-        loop {
-            let frame = common::table::Table::frame(&mut site.peer)?;
-            if frame.kind == 1 {
-                lines = site.table.read(&frame.body);
-            }
-            if frame.bits & 1 != 0 {
-                break;
-            }
-        }
+        let lines = site.over(id)?;
         assert_eq!(lines.len(), count + 1);
         assert!(lines.contains(&done), "{path}");
         let (lines, _, size) = site.ask("/ok")?;
@@ -236,6 +246,54 @@ fn wills() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// what was asked says the same when it is asked again, though others noted rows meanwhile that nobody was sent
+fn same(asks: &[&str]) -> io::Result<()> {
+    use crate::common::lends;
+    for (address, path) in [
+        (common::serve::<4>(), "/will"),
+        (lends::<4>(65 << 10), "/spill"),
+    ] {
+        let mut site = Site::on(address, 4096)?;
+        let mut known = Vec::new();
+        for ask in asks {
+            known.push((ask, site.ask(ask)?.0));
+        }
+        for (page, tail) in [("/flow", 0), ("/told", 1), ("/told", 1), ("/flow", 0)] {
+            use std::io::Write as _;
+            let (flow, gone) = (site.id, site.id + 2);
+            site.id += 4;
+            let head = http2::Peer::head(flow, 3, page, b"", false);
+            site.peer.0.write_all(&head)?;
+            site.table.read(&site.peer.take(1, 4, flow)?);
+            site.peer.get(gone, path)?;
+            if path == "/will" {
+                site.peer.reset(gone)?;
+                thread::sleep(time::Duration::from_millis(40));
+            } else {
+                site.over(gone)?;
+            }
+            site.peer.send(0, 1, flow, b"")?;
+            assert_eq!(site.over(flow)?, vec![line("x-done", "yes"); tail]);
+            for (ask, lines) in known.iter().rev() {
+                assert_eq!(site.ask(ask)?.0, *lines, "{ask} behind {path}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// the end of an answer in pieces is no head, and counts no rows
+#[test]
+fn ends() -> io::Result<()> {
+    same(&["/ok"])
+}
+
+/// where the table is deep a wrong count is silent: each name still finds a row, and says what another answer said
+#[test]
+fn silent() -> io::Result<()> {
+    same(&["/list?1", "/fill?9000", "/ok"])
 }
 
 /// a head whose body broke off was never said: what it would have added has no row, whatever its error's page is

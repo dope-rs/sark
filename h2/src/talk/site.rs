@@ -87,7 +87,7 @@ where
         use sark::Response as _;
         let pen = own.pen(self.shared, &mut self.host.ink, self.seen);
         let sent = refusal.send(reply::Out::new(pen, Lazy(&mut self.space)));
-        match follow(self.shared, own, sent, crate::State::Close) {
+        match follow(self.shared, own, sent) {
             Ok(()) => crate::Went::Done,
             Err(code) => crate::Went::Cut(code),
         }

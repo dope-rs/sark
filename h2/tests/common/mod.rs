@@ -40,13 +40,21 @@ impl keep::Lent<keep::Slot<keep::Plain<Job>, sark_h2::Talk<Hand>>> for Hand {
     }
 }
 
+/// how an answer in pieces ends: as it should, in an error, or with lines behind its body
+#[derive(Clone, Copy)]
+pub enum End {
+    Well,
+    Lost,
+    Told,
+}
+
 #[derive(Default)]
 pub enum Job {
     #[default]
     Wait,
     Ready,
-    Flow(rc::Rc<sark::Link>, bool),
-    Send(bool),
+    Flow(rc::Rc<sark::Link>, End),
+    Send(End),
     Late(rc::Rc<sark::Link>, usize),
     Disk,
     Never,
@@ -101,7 +109,6 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
     where
         'd: 'w,
     {
-        use fields::Done;
         use sark::Text;
         let path = req.head.target.path;
         if path == b"/wake" {
@@ -113,7 +120,9 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
             seat.into().expect("flow").work.0 = match path {
                 b"/late" => Job::Late(link.clone(), 1),
                 b"/long" => Job::Late(link.clone(), 1500),
-                _ => Job::Flow(link.clone(), path == b"/lost"),
+                b"/lost" => Job::Flow(link.clone(), End::Lost),
+                b"/told" => Job::Flow(link.clone(), End::Told),
+                _ => Job::Flow(link.clone(), End::Well),
             };
             return ops::ControlFlow::Break(sark::Wait::NONE);
         }
@@ -183,15 +192,15 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
                 out.json(&Broken(status))
             }
             b"/fill" => vec![7u8; size].send(out),
-            b"/tail" => out.trailers(Done).write(vec![7u8; size].as_slice()),
+            b"/tail" => out.trailers(fields::Done).write(vec![7u8; size].as_slice()),
             b"/term" => out.trailers(fields::Fields(size)).write("done"),
             b"/toll" => {
-                let fields = fields::Fields(size);
-                out.trailers((Done, fields)).write("done")
+                let lines = (fields::Done, fields::Fields(size));
+                out.trailers(lines).write("done")
             }
             b"/text" => (fields::Fields(1), Text(1234567u32)).send(out),
             b"/spill" => (fields::Fields(1500), "tail").send(out),
-            b"/done" => out.trailers(Done).write("done"),
+            b"/done" => out.trailers(fields::Done).write("done"),
             _ => "ok".send(out),
         })
     }
@@ -387,7 +396,9 @@ impl<'d> sark::App<'d> for Hand {
             b"/wait" | b"/never" | b"/disk" | b"/doze" | b"/nod" | b"/will" => {
                 visit.page(Page::<false, false, true>)
             }
-            b"/flow" | b"/lost" | b"/late" | b"/long" => visit.page(Page::<false, true, true>),
+            b"/flow" | b"/lost" | b"/told" | b"/late" | b"/long" => {
+                visit.page(Page::<false, true, true>)
+            }
             b"/ok" | b"/big" | b"/fill" | b"/text" | b"/spill" | b"/done" | b"/tail" | b"/term"
             | b"/toll" | b"/list" | b"/bare" | b"/break" => visit.page(Page::<false, false, false>),
             b"/file" => visit.page(Packs),
@@ -453,15 +464,15 @@ impl<'d> sark::App<'d> for Hand {
                     Step::Read
                 }
             }
-            Job::Flow(link, lost) => {
+            Job::Flow(link, end) => {
                 link.open(&BLANK, &());
-                job.0 = Job::Send(*lost);
+                job.0 = Job::Send(*end);
                 Step::Wait
             }
             Job::Late(link, count) => {
                 if wire.input.take(65536).is_some() {
                     link.open(&BLANK, &fields::Fields(*count));
-                    job.0 = Job::Send(false);
+                    job.0 = Job::Send(End::Well);
                     Step::Wait
                 } else {
                     Step::Read
@@ -478,7 +489,7 @@ impl<'d> sark::App<'d> for Hand {
             Job::Wait | Job::Ready | Job::Never | Job::Doze(..) | Job::Will(_) | Job::Body(_) => {
                 Step::Wait
             }
-            Job::Send(lost) => {
+            Job::Send(end) => {
                 assert!(pen.carrier.is_open());
                 let n = wire.input.bytes().len().min(wire.out.space().spare());
                 if !wire.input.is_empty() && n == 0 {
@@ -492,13 +503,12 @@ impl<'d> sark::App<'d> for Hand {
                     if !wire.input.is_empty() {
                         Step::Room
                     } else if wire.seen.ended {
-                        let status = if *lost {
-                            sark::Status::BAD_REQUEST
-                        } else {
-                            sark::Status::OK
-                        };
                         let out = reply::Out::new(pen, wire.out.space());
-                        return ops::ControlFlow::Continue(out.status(status).blank());
+                        return ops::ControlFlow::Continue(match end {
+                            End::Well => out.blank(),
+                            End::Lost => out.status(sark::Status::BAD_REQUEST).blank(),
+                            End::Told => out.trailers(fields::Done).blank(),
+                        });
                     } else {
                         Step::Read
                     }
