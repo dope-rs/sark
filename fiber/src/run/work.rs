@@ -49,6 +49,7 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
             socket::{Backlog, option::Set},
         };
         use dope_fiber::resource::Faults;
+        use sark::Listener;
         let peers = S::PEERS;
         let ports = S::doors(inputs);
         let doors = ports.len();
@@ -75,7 +76,11 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
             let workers = workers.unwrap_or(num::NonZeroU32::MAX);
             let wanted = num::NonZeroU32::MIN.saturating_add(peers - 1);
             let all = ports.iter().all(|door| !door.alpn().is_empty());
-            limit::Purse::claim(workers, wanted, run::Site::<S, N>::need([all, has_tls]))
+            let is_tcp = |door: &&Listener| !matches!(door, Listener::H3(_) | Listener::Unix(_));
+            let doors = ports.iter().filter(is_tcp).count() as u32;
+            let doors = num::NonZeroU32::MIN.saturating_add(doors.saturating_sub(1));
+            let need = run::Site::<S, N>::need([all, has_tls]);
+            limit::Purse::claim(workers, wanted, doors, need)
         };
         let most = cut.house.rows.max(N as u32);
         let table = Table::claim(doors as u32 + N as u32 + 1 + more, most - N as u32)
@@ -111,7 +116,6 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
         let mut tcp = Vec::with_capacity(doors);
         let mut kinds = Vec::with_capacity(doors);
         for (at, door) in ports.into_iter().enumerate() {
-            use sark::Listener;
             let alpn = door.alpn();
             let is_two = matches!(door, Listener::H2(_) | Listener::H2c(_));
             match door {
