@@ -1,30 +1,19 @@
 pub mod common;
 
+use dope_fiber::file;
 use sark_fiber::run;
-use std::{cell, io, net, rc, time};
+use std::{cell, io, net, path, time};
 
 #[derive(sark::Server)]
 #[server(inputs = net::SocketAddr, policy = run::Public, h1 = *inputs, workers = 1,
          log = ::dope_test::Told)]
 struct Site {
-    #[resource]
-    disk: dope_fiber::file::Files<8, 65536>,
-    #[state(value = note()?)]
-    note: rc::Rc<dope::file::File>,
+    #[resource(from = path::Path::new(env!("CARGO_TARGET_TMPDIR")))]
+    home: file::Dir,
     #[state(value = cell::Cell::new(0))]
     runs: cell::Cell<u32>,
     #[state(value = cell::Cell::new(0))]
     long: cell::Cell<u32>,
-}
-
-/// four bytes in a file without a name
-fn note() -> sark::Result<rc::Rc<dope::file::File>> {
-    use dope_test::Dir;
-    use std::{fs::File, io::Write as _};
-    let home = Dir::new(env!("CARGO_TARGET_TMPDIR"), "every");
-    let mut file = File::create_new(home.join("note"))?;
-    file.write_all(b"note")?;
-    Ok(rc::Rc::new(File::open(home.join("note"))?.into()))
 }
 
 #[sark::routes]
@@ -50,7 +39,8 @@ impl Site {
         if runs == 2 {
             return Err(sark::error!(500, "not this time"));
         }
-        let bytes = self.disk.read(&self.note, 0, 4).await?;
+        self.home.write("every", b"note").await?;
+        let bytes = self.home.read("every", 4).await?;
         assert_eq!(bytes, b"note");
         Ok(bytes[0])
     }

@@ -1,9 +1,10 @@
 use crate::{
-    disk, host,
+    host,
     page::{self, outs},
     run,
 };
 use dope::timer;
+use dope_fiber::file;
 use dope_manifold::{io, keep};
 use sark::reply;
 use std::{ops, pin, task};
@@ -20,7 +21,7 @@ pub trait Job: page::Polls + Default {
         self: pin::Pin<&mut Self>,
         used: &mut keep::Use,
         sent: reply::Sent,
-        (disk, seen): (Option<disk::Disk>, &io::Seen<'_, '_>),
+        (disk, seen): (Option<file::Disk>, &io::Seen<'_, '_>),
     ) -> task::Poll<reply::Sent> {
         if sent.is_far()
             && let Some(disk) = disk
@@ -37,7 +38,7 @@ pub trait Job: page::Polls + Default {
         mut self: pin::Pin<&mut Self>,
         used: &mut keep::Use,
         sent: reply::Sent,
-        (disk, seen): (disk::Disk, &io::Seen<'_, '_>),
+        (disk, seen): (file::Disk, &io::Seen<'_, '_>),
     ) -> task::Poll<reply::Sent> {
         *used = keep::Use::Live;
         match sent.later() {

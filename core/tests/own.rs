@@ -78,6 +78,63 @@ fn nested() {
     }
 }
 
+/// a part with a way of its own may stand in any place of a tuple, however long that is
+#[test]
+fn eight() {
+    type Seven = (u8, u8, u8, (u8, Price), u8, u8, u8);
+    type Eight = (u8, String, bool, Option<u8>, [u8; 1], Vec<u8>, (u8,), Price);
+    #[derive(sark::Encode, sark::Decode)]
+    struct All {
+        five: (u8, u8, u8, u8, Price),
+        six: (Price, u8, Option<Price>, u8, u8, u8),
+        seven: Vec<Seven>,
+        eight: Eight,
+        plain: (u8, u8, u8, u8, u8, u8, u8, (u8, u8)),
+    }
+    All::both(concat!(
+        r#"{"five":[1,2,3,4,"5.00"],"six":["1.00",2,null,4,5,6],"#,
+        r#""seven":[[1,2,3,[4,"4.00"],5,6,7]],"#,
+        r#""eight":[1,"b",true,null,[5],[6],[7],"8.00"],"plain":[1,2,3,4,5,6,7,[8,9]]}"#
+    ));
+    for (bad, at) in [
+        ("[1,2,3,4]", 9),
+        ("[1,2,3,4,5,6]", 11),
+        ("[1,2,3,4,null]", 9),
+    ] {
+        let read = json::Reader::parse::<(u8, u8, u8, u8, u8), _>(bad.as_bytes());
+        assert_eq!(read.err().map(|error| error.at), Some(at), "{bad}");
+    }
+}
+
+struct Held<T>(T);
+
+impl<M, T: sark::Encode<M>> sark::Encode<M> for Held<T> {
+    fn encode(&self, out: &mut json::Writer<'_>) {
+        self.0.encode(out);
+    }
+}
+
+impl<'a, M, T: sark::Decode<'a, M>> sark::Decode<'a, M> for Held<T> {
+    fn decode(from: &mut json::Reader<'a>) -> Result<Self, json::Error> {
+        T::decode(from).map(Self)
+    }
+}
+
+/// what an application wraps around any value is written and read as that is
+#[test]
+fn wrapped() {
+    fn plain<T: sark::Encode + ?Sized>(value: &T) -> String {
+        json::Writer::text(value).expect("text")
+    }
+    let text = r#"["1.25",null]"#;
+    let list = json::Reader::parse::<Vec<Option<Held<Price>>>, _>(text.as_bytes()).expect(text);
+    assert_eq!(common::Text::write(&list), text);
+    let pair = json::Reader::parse::<Held<(u8, Held<Price>)>, _>(br#"[1,"2.50"]"#).expect("pair");
+    assert_eq!(common::Text::write(&pair), r#"[1,"2.50"]"#);
+    assert_eq!(plain(&vec![Some(Held(1)), None]), "[1,null]");
+    assert_eq!(plain(&(Held("a"), Box::new([2]), &3)), r#"["a",[2],3]"#);
+}
+
 #[derive(Debug, PartialEq, sark::Encode, sark::Decode)]
 struct Book {
     #[json(name = "u")]

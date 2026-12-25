@@ -12,7 +12,7 @@ mod same;
 
 pub(crate) use maybe::Maybe;
 pub(crate) use own::Own;
-pub(crate) use rows::{Key, Rows};
+pub(crate) use rows::{Kept, Key, Rows, Seed, Text};
 pub(crate) use same::Same;
 
 /// so much of the room in which texts are written stays with a cache
@@ -31,7 +31,7 @@ type Found<'l, L, M, T = entry::Entry> = <Good<'l, L> as Maybe<M>>::Of<T>;
 /// }
 /// ```
 pub struct Cache<K, V, S: store::Behind<K> = Own> {
-    rows: cell::RefCell<Rows<K>>,
+    rows: cell::RefCell<Rows<K, Text>>,
     loads: Loads<K>,
     life: timer::Span,
     side: S::Keys,
@@ -122,9 +122,9 @@ impl<K: Clone + Eq + hash::Hash, V, S: store::Behind<K>> Cache<K, V, S> {
             && let reply::Load::Shelf(text) = text
             && let Some(rest) = left.get().checked_sub(1)
         {
-            let end = from.after(timer::Span::ms(rest));
+            let (text, end) = (text.clone(), from.after(timer::Span::ms(rest)));
             let mut rows = self.rows.borrow_mut();
-            rows.keep(key.clone(), text.clone(), end, from);
+            rows.keep(key.clone(), Text { text, end }, from);
         }
     }
 
@@ -166,8 +166,8 @@ impl<K: Clone + Eq + hash::Hash, V, S: store::Behind<K>> Cache<K, V, S> {
         let (lead, now) = loop {
             let now = Now.await;
             self.hear();
-            if let Some(text) = self.rows.borrow().find(&key, now) {
-                let text = reply::Load::Shelf(text.clone());
+            if let Some(held) = self.rows.borrow().find(key.lend(), now) {
+                let text = reply::Load::Shelf(held.text.clone());
                 return entry::<Good<'s, L>, M>(Some(text), false);
             }
             match self.loads.join(key) {

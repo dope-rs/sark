@@ -1,3 +1,4 @@
+use crate::cache;
 use o3::data::map;
 use std::hash;
 
@@ -18,10 +19,17 @@ pub(crate) struct Key<K> {
 }
 
 impl<K: hash::Hash> Key<K> {
-    pub(crate) fn new(seed: &hash::RandomState, own: K) -> Self {
+    pub(crate) fn new(seed: &cache::Seed, own: K) -> Self {
         use std::hash::BuildHasher as _;
         let tag = Tag(seed.hash_one(&own));
         Self { own, tag }
+    }
+}
+
+impl<K> Key<K> {
+    pub(crate) const fn lend(&self) -> Key<&K> {
+        let Self { own, tag } = self;
+        Key { own, tag: *tag }
     }
 }
 

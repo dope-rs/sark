@@ -19,14 +19,18 @@ impl Later {
     }
 
     /// its file stands open: the answer is of what is there now
-    pub fn open(mut self, file: file::File) -> crate::Result<Self> {
-        use crate::files::Facts;
-        let facts = Facts::of(&file)?.ok_or(crate::Status::NOT_FOUND)?;
+    pub fn open(mut self, file: rc::Rc<file::File>) -> crate::Result<Self> {
+        use crate::files::Tag;
+        use dope_sys::file::Kind;
+        let facts = file.facts()?;
+        if facts.kind != Kind::File {
+            return Err(crate::Status::NOT_FOUND.into());
+        }
         let (shown, far) = self
             .asset
             .far(self.coding)
             .ok_or(crate::Status::NOT_FOUND)?;
-        if facts.tag() == shown.form.tag {
+        if Tag::from(&facts) == shown.form.tag {
             self.file = Some(far.share(file));
         } else {
             let far = far.again(facts.size);

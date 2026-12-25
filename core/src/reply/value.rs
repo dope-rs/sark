@@ -1,4 +1,5 @@
 use crate::reply;
+use o3::proof::width;
 use std::borrow;
 
 /// the value of a header; an absent one leaves out its whole line
@@ -63,16 +64,14 @@ impl<V: Value> Value for Option<V> {
     }
 }
 
-macro_rules! numbers {
-    ($($number:ty)*) => {$(
-        impl Value for $number {
-            #[inline(always)]
-            fn write(&self, out: &mut reply::Sheet<'_>) {
-                use o3::proof::decimal::Printer;
-                out.run(Printer::new(*self));
-            }
-        }
-    )*};
+#[diagnostic::do_not_recommend]
+impl<T: width::Bitwidth> Value for T
+where
+    [T]: reply::Numbers,
+{
+    #[inline(always)]
+    fn write(&self, out: &mut reply::Sheet<'_>) {
+        use o3::proof::decimal::Printer;
+        out.run(Printer::new(*self));
+    }
 }
-
-numbers!(u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize);

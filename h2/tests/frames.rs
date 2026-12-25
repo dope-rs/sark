@@ -22,9 +22,14 @@ fn split(peer: &mut http2::Peer, wire: &[u8], cut: usize) -> io::Result<()> {
     peer.0.write_all(b)
 }
 
-fn cuts(addr: net::SocketAddr, wire: &[u8], want: Reply) -> io::Result<()> {
+fn cuts(
+    addr: net::SocketAddr,
+    wire: &[u8],
+    places: impl Iterator<Item = usize>,
+    want: Reply,
+) -> io::Result<()> {
     let mut live = None;
-    for cut in 0..wire.len() {
+    for cut in places {
         let start = time::Instant::now();
         let mut peer = match live.take() {
             Some(peer) => peer,
@@ -136,7 +141,7 @@ fn frames() -> io::Result<()> {
     ];
     for &(kind, bits, id, body, want) in rows {
         let wire = http2::Peer::frame(kind, bits, id | 0x8000_0000, body);
-        cuts(address, &wire, want)?;
+        cuts(address, &wire, 0..wire.len(), want)?;
     }
     Ok(())
 }
@@ -302,9 +307,11 @@ fn limits() -> io::Result<()> {
     ] {
         wire.truncate(8201);
         wire.extend([0, (size >> 8) as u8, size as u8, kind, 4, 0, 0, 0, id]);
-        cuts(address, &wire, Reply::End(code))?;
+        // a frame is taken as a whole: one place in its body is like the next
+        let places = (0..16).chain(8192..wire.len());
+        cuts(address, &wire, places, Reply::End(code))?;
     }
-    cuts(address, &[0, 64, 1, 0, 0, 0, 0, 0, 1], Reply::End(6))?;
+    cuts(address, &[0, 64, 1, 0, 0, 0, 0, 0, 1], 0..9, Reply::End(6))?;
     // no byte of a piece is waited for that is too much
     let mut peer = http2::Peer::dial(address)?;
     let mut wire = http2::Peer::frame(1, 1, 1, &[42; 16384]);

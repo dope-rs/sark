@@ -2,6 +2,7 @@ use crate::{
     files::{self, shown},
     head, reply,
 };
+use dope_sys::file;
 use std::{ops, rc};
 
 const RANGE: &reply::Field = &reply::Field::new(head::Name::new("content-range"));
@@ -54,18 +55,14 @@ impl Asset {
     }
 
     /// the same file as it lies there now, in this coding alone
-    pub(super) fn again(
-        &self,
-        coding: head::Coding,
-        facts: &files::Facts,
-        far: files::Far,
-    ) -> Self {
-        let (tag, body) = (facts.tag(), files::Body::Far(far));
-        let kind = (self.media, facts.changed);
+    pub(super) fn again(&self, coding: head::Coding, facts: &file::Facts, far: files::Far) -> Self {
+        let (tag, body) = (facts.into(), files::Body::Far(far));
+        let changed = facts.changed.to_secs().get();
+        let kind = (self.media, changed);
         let form = (coding, files::Form { tag, body });
         Self {
             media: self.media,
-            changed: facts.changed,
+            changed,
             forms: vec![shown::Shown::new(kind, self.forms.len() > 1, form)],
         }
     }
@@ -116,17 +113,17 @@ impl Asset {
     }
 
     /// what it holds of memory beside its texts, which count for themselves
-    pub(super) fn weight(&self) -> usize {
+    pub fn weight(&self) -> usize {
         self.forms.iter().map(shown::Shown::weight).sum()
     }
 
     /// is one of its texts on its way to somebody
-    pub(super) fn is_out(&self) -> bool {
+    pub fn is_out(&self) -> bool {
         self.forms.iter().any(|shown| shown.form.is_out())
     }
 
     /// had one of its texts no place in memory
-    pub(super) fn is_short(&self) -> bool {
+    pub fn is_short(&self) -> bool {
         self.forms.iter().any(|shown| shown.form.is_short())
     }
 }

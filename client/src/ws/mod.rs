@@ -1,6 +1,9 @@
 //! a WebSocket that a fiber holds, over the bytes of a stream
 
-use dope_fiber::{file::pipe, time};
+use dope_fiber::{
+    file::{self, pipe},
+    time,
+};
 use sark_ws::client;
 use std::{error, fmt};
 
@@ -42,7 +45,7 @@ pub struct Talk {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Over {
     /// the stream broke
-    Cut,
+    Cut(file::pipe::Cut),
     /// the server has not agreed to a WebSocket of ours
     Refused(client::Over),
     /// one of the two closed it with this code
@@ -54,6 +57,12 @@ pub enum Over {
     Late,
 }
 
+impl From<file::pipe::Cut> for Over {
+    fn from(cut: file::pipe::Cut) -> Self {
+        Self::Cut(cut)
+    }
+}
+
 impl From<time::Elapsed> for Over {
     fn from(_: time::Elapsed) -> Self {
         Self::Late
@@ -63,7 +72,7 @@ impl From<time::Elapsed> for Over {
 impl fmt::Display for Over {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cut => f.write_str("the connection broke"),
+            Self::Cut(why) => why.fmt(f),
             Self::Refused(why) => why.fmt(f),
             Self::Closed(code) => code.fmt(f),
             Self::Half => f.write_str("the connection ended within a message"),
@@ -86,7 +95,7 @@ impl Talk {
         let mut come = Come(both.clone());
         // the first news of a connection is that it stands
         if come.text().await?.is_none() {
-            return Err(Over::Cut);
+            return Err(file::pipe::Cut::Lost.into());
         }
         Ok(Self {
             come,

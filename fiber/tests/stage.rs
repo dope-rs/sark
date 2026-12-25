@@ -27,11 +27,12 @@ impl Site {
         name: files::Name,
         mut upload: sark_fiber::Upload,
     ) -> sark::Result<String> {
-        let mut stage = self.root.stage(&name).await?;
+        let (mut stage, mut size) = (self.root.stage(&name).await?, 0);
         while let Some(chunk) = upload.chunk().await? {
-            stage.write(chunk).await?;
+            size += chunk.len();
+            stage.send(chunk).await?;
         }
-        let size = stage.publish().await?;
+        stage.finish().await?;
         Ok(size.to_string())
     }
 
@@ -45,9 +46,10 @@ impl Site {
         let mut field = form.next_field().await?.ok_or(Status::BAD_REQUEST)?;
         let mut stage = self.root.stage(&name).await?;
         while let Some(chunk) = field.chunk().await? {
-            stage.write(chunk).await?;
+            stage.send(chunk).await?;
         }
-        Ok(stage.publish().await?.to_string())
+        stage.finish().await?;
+        Ok("stored".to_owned())
     }
 
     #[get("/files/*name")]
@@ -58,8 +60,9 @@ impl Site {
     #[post("/made/:n")]
     async fn make(&self, n: i32) -> sark::Result<String> {
         let mut stage = self.root.stage(format!("sub/{n}")).await?;
-        stage.write(b"made").await?;
-        Ok(stage.publish().await?.to_string())
+        stage.send(b"made").await?;
+        stage.finish().await?;
+        Ok("made".to_owned())
     }
 
     #[get("/made/:n")]
@@ -69,8 +72,8 @@ impl Site {
 
     #[post("/out")]
     async fn leave(&self) -> sark::Result<String> {
-        let stage = self.root.stage("sub/../../out").await?;
-        Ok(stage.publish().await?.to_string())
+        self.root.stage("sub/../../out").await?.finish().await?;
+        Ok("out".to_owned())
     }
 
     #[get("/out")]
@@ -126,7 +129,7 @@ fn stored(site: &common::Door, root: &path::Path) -> io::Result<()> {
     }
     http::Answer::ask(peer, "GET /out", "")?.check(404, b"");
     assert_eq!(names(root)?, ["a", "b", "c", "d", "e", "sub"]);
-    post(peer, "/made/7", b"")?.check(200, b"4");
+    post(peer, "/made/7", b"")?.check(200, b"made");
     http::Answer::ask(peer, "GET /made/7", "")?.check(200, b"made");
     assert_eq!(names(&root.join("sub"))?, ["7", "f"]);
     Ok(())

@@ -98,11 +98,11 @@ impl<'d, H: client::Hear<'d, I>, I> io::Protocol<'d> for Link<'d, H, I> {
         let Some(live) = &mut self.live else {
             use crate::client::Ask;
             let desk = host.desk();
-            let place = client::At::new(desk, hold).zip(work.open(desk));
+            let due = now.after(H::Law::ANSWER);
+            let place = client::At::new(desk, hold).zip(work.open(desk, due));
             let (at, member) = place.ok_or(client::Fault::Number)?;
             let (socket, key) =
                 client::Socket::new(desk.own.keys.fork(), H::Law::MOST, Self::RX as u32);
-            let due = now.after(H::Law::ANSWER);
             self.live = Some(Live {
                 at,
                 wake: member.wake(wire.seen.wake()),

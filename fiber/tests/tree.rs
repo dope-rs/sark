@@ -10,7 +10,7 @@ struct Inputs {
 }
 
 #[derive(sark::Server)]
-#[server(inputs = Inputs, policy = run::Public, h1 = inputs.door, workers = 1)]
+#[server(inputs = Inputs, policy = run::Public, h1 = inputs.door, workers = 4)]
 struct Site {
     #[resource(from = inputs.root)]
     root: sark_fiber::Folder,
@@ -115,16 +115,34 @@ fn link(peer: &mut Peer, site: &path::Path) -> io::Result<()> {
     Ok(())
 }
 
+/// a file has another name outside of the site, made after it was asked for, and is written to through that one
+fn other(peer: &mut Peer, site: &path::Path) -> io::Result<()> {
+    use std::fs::hard_link;
+    lay(&site.join("both"), "one")?;
+    peer.says("both/x", "one");
+    let away = site.join("../../other");
+    hard_link(site.join("both/x"), &away)?;
+    peer.says("both/x", "one");
+    for text in ["two", "three"] {
+        std::fs::write(&away, text)?;
+        peer.says("both/x", text);
+        peer.says("both/x", text);
+    }
+    Ok(())
+}
+
 /// a folder that was asked for costs its server no descriptor
 fn few(peer: &mut Peer, site: &path::Path) -> io::Result<()> {
-    use std::{fs::read_dir, io::Error};
-    let held = || Ok::<_, Error>(read_dir("/proc/self/fd")?.count());
-    let before = held()?;
+    use std::fs::{read_dir, read_link};
     for at in 0..100 {
         lay(&site.join(format!("f{at}")), "text")?;
         peer.says(&format!("f{at}/x"), "text");
     }
-    assert_eq!(held()?, before);
+    let home = site.canonicalize()?;
+    let files = read_dir("/proc/self/fd")?.filter_map(|file| read_link(file.ok()?.path()).ok());
+    let held = files.filter(|file| file.starts_with(&home) && *file != home);
+    let held = held.collect::<Vec<_>>();
+    assert!(held.is_empty(), "{held:?}");
     Ok(())
 }
 
@@ -134,9 +152,7 @@ fn anew(peer: &mut Peer, site: &path::Path) -> io::Result<()> {
     lay(&site.join("../2/a"), "two")?;
     peer.says("a/x", "one");
     for (goal, text) in [("2", "two"), ("1", "one")] {
-        use std::{thread::sleep, time::Duration};
         point(site, goal)?;
-        sleep(Duration::from_millis(1_050));
         peer.says("a/x", text);
     }
     std::fs::remove_file(site)?;
@@ -144,19 +160,38 @@ fn anew(peer: &mut Peer, site: &path::Path) -> io::Result<()> {
     Ok(())
 }
 
+/// a release and the file that its page alone names are there once its link is laid, whichever worker is asked
+fn swap(door: &common::Door, site: &path::Path) -> io::Result<()> {
+    let peers = (0..32).map(|_| door.dial().map(Peer));
+    let mut peers = peers.collect::<io::Result<Vec<_>>>()?;
+    for turn in 0..20 {
+        let (page, own) = (format!("page {turn}"), format!("own{turn}"));
+        let home = site.with_file_name(format!("release{turn}"));
+        lay(&home, &page)?;
+        std::fs::write(home.join(&own), "own")?;
+        point(site, &format!("release{turn}"))?;
+        for peer in &mut peers {
+            peer.says("x", &page);
+            peer.says(&own, "own");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn tree() -> io::Result<()> {
-    use crate::common::Door;
     use dope_test::Dir;
     let dir = Dir::new(env!("CARGO_TARGET_TMPDIR"), "tree");
     let site = dir.join("sites/site");
     std::fs::create_dir_all(dir.join("sites/1"))?;
     unix::fs::symlink("1", &site)?;
     let root = site.clone();
-    let door = Door::open(|door| Site::run(Inputs { door, root }));
+    let door = common::Door::open(|door| Site::run(Inputs { door, root }));
     let peer = &mut Peer(door.dial()?);
     above(peer, &site)?;
     few(peer, &site)?;
+    other(peer, &site)?;
     link(peer, &site)?;
-    anew(peer, &site)
+    anew(peer, &site)?;
+    swap(&door, &site)
 }

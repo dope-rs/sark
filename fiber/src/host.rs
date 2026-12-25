@@ -1,6 +1,6 @@
-use crate::{around, disk, run};
+use crate::{around, run};
 use dope::random;
-use dope_fiber::{ask, resource};
+use dope_fiber::{ask, file, resource};
 use dope_manifold::{conn, desk, io, keep, worker};
 use dope_quic::stream;
 
@@ -32,7 +32,7 @@ struct Stocks<'d, A: run::Server> {
 pub struct Host<'d, A: run::Server> {
     pub app: &'d A,
     pub(crate) base: Base<'d, A>,
-    disk: Option<disk::Disk>,
+    disk: Option<file::Disk>,
     pub(crate) table: ask::Table<A::Asks<'d>>,
     stocks: Stocks<'d, A>,
     doors: Vec<run::Port<'d, A>>,
@@ -43,7 +43,7 @@ pub struct Host<'d, A: run::Server> {
 impl<'d, A: run::Server> Host<'d, A> {
     pub(crate) fn new(
         app: &'d A,
-        (base, disk): (Base<'d, A>, Option<disk::Disk>),
+        (base, disk): (Base<'d, A>, Option<file::Disk>),
         doors: Vec<run::Port<'d, A>>,
         (peers, purse): (u32, &conn::Purse),
         seed: &random::Seed,
@@ -65,7 +65,7 @@ impl<'d, A: run::Server> Host<'d, A> {
         }
     }
 
-    pub const fn disk(&self) -> Option<disk::Disk> {
+    pub const fn disk(&self) -> Option<file::Disk> {
         self.disk
     }
 

@@ -3,16 +3,17 @@
 mod decode;
 pub mod derive;
 mod doc;
+mod each;
 mod encode;
 mod error;
 mod judged;
 mod least;
-mod nested;
 mod number;
 mod pairs;
 mod read;
 mod source;
 mod tuple;
+mod whole;
 mod writer;
 mod zone;
 
@@ -23,13 +24,10 @@ pub use doc::{
     misfit::Misfit,
     value::{Fields, Items, Value},
 };
+pub use each::Each;
 pub use encode::Encode;
 pub use error::Error;
 pub use number::Number;
 pub use pairs::Pairs;
 pub use read::{list::List, object::Object, reader::Reader};
 pub use writer::Writer;
-
-/// the items of an iterator, written as a list
-#[derive(Clone)]
-pub struct Each<I>(pub I);

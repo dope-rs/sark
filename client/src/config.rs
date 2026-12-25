@@ -5,7 +5,7 @@ use std::{num, path, time};
 #[derive(Clone)]
 pub struct Config {
     pub(crate) origin: crate::Origin,
-    /// whom to trust beside those that browsers know
+    /// whom to trust in place of those that browsers know
     pub ca: Option<path::PathBuf>,
     /// our own certificate and its key, for a peer that asks for one
     pub identity: Option<(path::PathBuf, path::PathBuf)>,

@@ -79,7 +79,6 @@ type Said = (u16, Vec<u8>, Vec<u8>);
 /// the next answer on the connection stands right behind it, unless the head ends that
 fn one(line: &str, fields: &str) -> io::Result<Said> {
     use dope_test::http::Answer;
-    use std::io::Read as _;
     let mut peer = SITE.door.dial()?;
     write!(
         peer,
@@ -87,7 +86,10 @@ fn one(line: &str, fields: &str) -> io::Result<Said> {
     )?;
     let answer = Answer::read(&mut peer, line.starts_with("HEAD "))?;
     if answer.head.0.contains("\r\nconnection: close\r\n") {
-        assert_eq!(peer.read(&mut [0])?, 0, "{line}");
+        use std::io::Read as _;
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest)?;
+        assert!(rest.is_empty(), "{line}");
     } else {
         Answer::read(&mut peer, false)?.check(200, b"ok");
     }
@@ -134,10 +136,11 @@ fn has_line(head: &[u8], line: &[u8]) -> bool {
 }
 
 fn each(mut check: impl FnMut(&str, [Said; 3]), lines: &[&str]) {
+    let near = |line: &&str| [one(line, "").expect("HTTP/1"), two(line).expect("HTTP/2")];
+    // the guest of HTTP/3 comes last: nobody turns him while the others are waited for
+    let near: Vec<_> = lines.iter().map(near).collect();
     common::Far::open(SITE.door.0, &SITE.dir.join("cert"), None, |mut far| {
-        for line in lines {
-            let first = one(line, "").expect("HTTP/1");
-            let second = two(line).expect("HTTP/2");
+        for (line, [first, second]) in lines.iter().zip(near) {
             check(line, [first, second, three(&mut far, line)]);
         }
     });

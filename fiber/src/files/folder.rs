@@ -1,42 +1,41 @@
-use crate::{cache, disk, load};
+use crate::{cache, files::shelf, load};
 use dope::{file, queue, timer};
 use dope_fiber::{resource, several, time};
 use dope_manifold::{conn, worker};
-use dope_sys::{file::watch, kernel, ring};
-use sark::files;
-use std::{cell, hash, io, num, rc};
+use dope_sys::{file::watch, ring};
+use std::{cell, io, num, os::fd::AsFd as _, rc};
 
-type Path = rc::Rc<[u8]>;
-/// who tells of a file, or its name if nobody does
-type Told = Result<files::Due, Path>;
-type Lead<'a> = load::Lead<'a, Told, rc::Rc<files::Asset>>;
+/// a name that is told of, or its path if nobody tells
+type Told = Result<sark::files::Place, Box<[u8]>>;
+type Lead<'a> = load::Lead<'a, Told, rc::Rc<sark::files::Asset>>;
+/// a folder by the way to it; the first one has none
+type Home<'a> = Option<file::path::Relative<'a>>;
 
-/// the files below one directory, at hand until one is replaced or written to by its name, or a folder above it
+/// the files below one directory, at hand until one is changed or replaced, or a folder on the way to it
 pub struct Folder {
-    disk: disk::Disk,
-    shelf: cell::RefCell<files::Shelf>,
-    seed: hash::RandomState,
-    homes: load::Loads<files::Due, ()>,
-    assets: load::Loads<Told, rc::Rc<files::Asset>>,
-    /// that the kernel tells of no more folders was said
+    shelf: cell::RefCell<crate::files::shelf::Shelf>,
+    loads: load::Loads<Told, rc::Rc<sark::files::Asset>>,
+    seed: cache::Seed,
+    /// that nobody tells of a change was said
     is_said: cell::Cell<bool>,
 }
 
 impl resource::Resource for Folder {
     type Config<'a> = &'a std::path::Path;
     type Error = io::Error;
-    type Store = <disk::Disk as resource::Resource>::Store;
-    type Bed<'d> = <disk::Disk as resource::Resource>::Bed<'d>;
-    type Part<'d> = <disk::Disk as resource::Resource>::Part<'d>;
-    type Door<'d, I> = <disk::Disk as resource::Resource>::Door<'d, I>;
-    type Asks<'d, I, const J: usize> = <disk::Disk as resource::Resource>::Asks<'d, I, J>;
+    type Store = <dope_fiber::file::Dir as resource::Resource>::Store;
+    type Bed<'d> = <dope_fiber::file::Dir as resource::Resource>::Bed<'d>;
+    type Part<'d> = <dope_fiber::file::Dir as resource::Resource>::Part<'d>;
+    type Door<'d, I> = <dope_fiber::file::Dir as resource::Resource>::Door<'d, I>;
+    type Asks<'d, I, const J: usize> =
+        <dope_fiber::file::Dir as resource::Resource>::Asks<'d, I, J>;
 
-    fn disk(&self) -> Option<disk::Disk> {
-        Some(self.disk)
+    fn disk(&self) -> Option<dope_fiber::file::Disk> {
+        Some(self.shelf.borrow().dir.disk)
     }
 
-    fn rows(_: &std::path::Path, workers: num::NonZeroUsize) -> Result<u32, resource::Few> {
-        <disk::Disk as resource::Resource>::rows((), workers)
+    fn rows(root: &std::path::Path, workers: num::NonZeroUsize) -> Result<u32, resource::Few> {
+        <dope_fiber::file::Dir as resource::Resource>::rows(root, workers)
     }
 
     fn open<'d, P, I>(
@@ -45,26 +44,21 @@ impl resource::Resource for Folder {
         store: &'d mut Self::Store,
         bed: &'d mut Self::Bed<'d>,
     ) -> io::Result<resource::Opened<'d, Self, I>> {
-        let room = site.buy(files::Shelf::ROOM as u64) as usize;
-        let mut shelf = files::Shelf::open(root, room).map_err(|cause| {
-            let text = format!("Cannot open {} ({cause}).", root.display());
-            io::Error::new(cause.kind(), text)
-        })?;
-        if let Some(due) = shelf.due(b"")
-            && let Err(why) = shelf.enter(&due, &due.root)
+        use crate::files::shelf::ROOM;
+        let room = site.buy(ROOM as u64) as usize;
+        let own =
+            <dope_fiber::file::Dir as resource::Resource>::open::<P, I>(root, site, store, bed)?;
+        let mut shelf = crate::files::shelf::Shelf::new(root, own.handle, room)?;
+        if let Err(why) = shelf.enter()
             && !is_passing(&why)
         {
             let text = format!("Cannot serve {}: {why}.", root.display());
             return Err(io::Error::other(text));
         }
-        let own = <disk::Disk as resource::Resource>::open::<P, I>((), site, store, bed)
-            .map_err(io::Error::other)?;
         let handle = Self {
-            disk: own.handle,
             shelf: shelf.into(),
-            seed: hash::RandomState::new(),
-            homes: load::Loads::default(),
-            assets: load::Loads::default(),
+            loads: load::Loads::default(),
+            seed: cache::Seed::default(),
             is_said: cell::Cell::default(),
         };
         Ok(resource::Opened {
@@ -78,10 +72,10 @@ impl resource::Resource for Folder {
 impl<'d, N, H, I> resource::Mount<'d, N, H, I> for Folder
 where
     N: worker::Nat,
-    disk::Disk: resource::Mount<'d, N, H, I>,
+    dope_fiber::file::Dir: resource::Mount<'d, N, H, I>,
 {
-    type Place = <disk::Disk as resource::Mount<'d, N, H, I>>::Place;
-    type Kinds = <disk::Disk as resource::Mount<'d, N, H, I>>::Kinds;
+    type Place = <dope_fiber::file::Dir as resource::Mount<'d, N, H, I>>::Place;
+    type Kinds = <dope_fiber::file::Dir as resource::Mount<'d, N, H, I>>::Kinds;
 
     fn mount<K: ring::raw::Kernel>(
         door: Self::Door<'d, I>,
@@ -89,11 +83,11 @@ where
         ring: &mut queue::Ring<'d, K>,
         host: &mut H,
     ) -> Result<Self::Kinds, conn::Miss> {
-        <disk::Disk as resource::Mount<'d, N, H, I>>::mount(door, place, ring, host)
+        <dope_fiber::file::Dir as resource::Mount<'d, N, H, I>>::mount(door, place, ring, host)
     }
 }
 
-impl<N: files::Named> several::Hits<N> for &Folder {
+impl<N: sark::files::Named> several::Hits<N> for &Folder {
     type Out = sark::Result<crate::File>;
 
     fn hit(self, name: &N, now: timer::Tick) -> Option<Self::Out> {
@@ -106,7 +100,7 @@ impl Folder {
     /// a file of the folder; one that was asked for and has not changed is at hand
     pub fn open(
         &self,
-        name: impl files::Named,
+        name: impl sark::files::Named,
     ) -> impl dope_fiber::Op<Output = sark::Result<crate::File>> {
         use dope_fiber::several::Near;
         Near::new(self, name, Self::fetch)
@@ -114,21 +108,23 @@ impl Folder {
 
     /// from the disk, by one for all who ask while it is on its way
     #[dope_fiber::fiber]
-    async fn fetch(&self, name: impl files::Named) -> sark::Result<crate::File> {
+    async fn fetch(&self, name: impl sark::files::Named) -> sark::Result<crate::File> {
         let path = name.path().ok_or(sark::Status::NOT_FOUND)?;
-        let (text, came) = (path.as_bytes(), self.assets.now());
-        self.walk(path.split().0).await?;
-        let (lead, now) = loop {
+        let (text, came) = (path.as_bytes(), self.loads.now());
+        let home = self.walk(path.split().0).await?;
+        let (lead, dir) = loop {
             let now = time::Now.await;
-            let told = {
+            let (told, dir) = {
                 let mut shelf = self.shelf.borrow_mut();
                 if let Some(asset) = shelf.find(text, now) {
                     return Ok(crate::File(asset));
                 }
-                shelf.due(text).ok_or_else(|| text.into())
+                let place = shelf.site.place(text);
+                (place.ok_or_else(|| text.into()), shelf.dir.clone())
             };
-            match self.assets.join(cache::Key::new(&self.seed, told)) {
-                Ok(lead) => break (lead, now),
+            use crate::cache::Key;
+            match self.loads.join(Key::new(&self.seed, told)) {
+                Ok(lead) => break (lead, dir),
                 Err((_, load)) => {
                     if let Some(asset) = load.wait(came).await {
                         return Ok(crate::File(asset?));
@@ -136,81 +132,87 @@ impl Folder {
                 }
             }
         };
-        let root = match &lead.key.own {
-            Ok(due) => due.root.clone(),
-            Err(_) => {
-                lead.begin();
-                self.shelf.borrow_mut().root(now)
-            }
-        };
-        let asset = self.gather(&root, path, &lead).await;
-        if let (Ok(due), Ok(asset)) = (&lead.key.own, &asset)
+        drop(home);
+        if lead.key.own.is_err() {
+            lead.begin();
+        }
+        let asset = self.gather(&dir, path, &lead).await;
+        if let (Ok(place), Ok(asset)) = (&lead.key.own, &asset)
             && lead.is_told()
+            && !asset.is_short()
         {
-            self.shelf.borrow_mut().keep(due, asset);
+            let (held, now) = (
+                shelf::Held::File(place.clone(), asset.clone()),
+                time::Now.await,
+            );
+            self.shelf.borrow_mut().keep(text, held, now);
         }
         Ok(crate::File(lead.tell(asset)?))
     }
 
-    /// every folder on the way is told of before a name in it is opened
+    /// the folder of a name; each one on the way is told of before a name in it is opened, or it is none
     #[dope_fiber::fiber]
-    async fn walk(&self, mut home: Option<file::path::Relative<'_>>) -> sark::Result<()> {
+    async fn walk(&self, mut home: Home<'_>) -> sark::Result<Option<sark::files::Place>> {
         let mut way = Vec::new();
-        while !self.shelf.borrow().is_dir(spelled(home)) {
+        let mut last = loop {
+            let place = self.shelf.borrow().site.folder(spelled(home));
+            if place.is_some() {
+                break place;
+            }
             way.push(home);
-            let Some(name) = home else { break };
+            let Some(name) = home else { break None };
             home = name.split().0;
-        }
+        };
         while let Some(home) = way.pop() {
-            self.enter(home).await?;
+            last = self.enter(home).await?;
+            if last.is_none() {
+                break;
+            }
         }
-        Ok(())
+        Ok(last)
     }
 
-    /// one try: a folder of which nobody can tell is passed by, and what lies in it is not kept
+    /// one try: of a folder that nobody can tell of nothing is kept
     #[dope_fiber::fiber]
-    async fn enter(&self, home: Option<file::path::Relative<'_>>) -> sark::Result<()> {
-        let Some(due) = self.shelf.borrow().due(spelled(home)) else {
-            return Ok(());
+    async fn enter(&self, home: Home<'_>) -> sark::Result<Option<sark::files::Place>> {
+        let (path, now) = (spelled(home), time::Now.await);
+        let (place, dir) = {
+            let mut shelf = self.shelf.borrow_mut();
+            shelf.hear(now);
+            (shelf.site.place(path), shelf.dir.clone())
         };
-        let lead = match self.homes.join(cache::Key::new(&self.seed, due)) {
-            Ok(lead) => lead,
-            Err((_, load)) => return load.wait(0).await.unwrap_or(Ok(())),
+        let Some(place) = place else {
+            return Ok(None);
         };
-        let due = &lead.key.own;
-        let dir = match home {
-            None => Ok(due.root.clone()),
-            Some(home) => {
-                let how = dope::file::How::DIR.beneath();
-                let dir = self.disk.open(&due.root, home, how).await;
-                dir.map(rc::Rc::new)
-            }
-        };
-        let done = match dir {
-            Ok(dir) => {
-                let done = self.shelf.borrow_mut().enter(due, &dir);
-                if let Err(why) = done {
-                    self.warn(spelled(home), why).await;
+        let folder = match home {
+            None => dir,
+            Some(home) => match dir.within(home).await {
+                Ok(folder) => folder,
+                Err(dope_fiber::file::Fault::File(
+                    dope_sys::file::Open::Missing(_) | dope_sys::file::Open::Kind(_),
+                )) => {
+                    return Err(sark::Status::NOT_FOUND.into());
                 }
-                Ok(())
-            }
-            Err(dope_fiber::file::Fault::File(
-                dope_sys::file::Open::Missing(_) | dope_sys::file::Open::Kind(_),
-            )) => Err(sark::Status::NOT_FOUND.into()),
-            Err(_) => Ok(()),
+                Err(_) => return Ok(None),
+            },
         };
-        lead.tell(done)
+        if let Err(why) = place.mark(folder.own.as_fd(), watch::Kind::Dir) {
+            self.warn(path, why);
+            return Ok(None);
+        }
+        let held = shelf::Held::Folder(place.clone());
+        self.shelf.borrow_mut().keep(path, held, now);
+        Ok(Some(place))
     }
 
     /// once, why files are not kept
-    #[dope_fiber::fiber]
-    async fn warn(&self, home: &[u8], why: watch::Error) {
+    fn warn(&self, path: &[u8], why: watch::Error) {
         if why != watch::Error::Platform && !self.is_said.replace(true) {
-            let line = format!(
+            use dope_fiber::Turn;
+            Turn::warn(format_args!(
                 "/{}: {why}: files whose changes are not reported are read for every request",
-                home.escape_ascii()
-            );
-            let _ = self.disk.warn(line).await;
+                path.escape_ascii()
+            ));
         }
     }
 
@@ -218,91 +220,92 @@ impl Folder {
     #[dope_fiber::fiber]
     async fn gather(
         &self,
-        root: &rc::Rc<dope::file::File>,
+        dir: &dope_fiber::file::Dir,
         path: file::path::Relative<'_>,
         lead: &Lead<'_>,
-    ) -> sark::Result<rc::Rc<files::Asset>> {
-        let plain = self.load(root, path, b"", lead).await?;
+    ) -> sark::Result<rc::Rc<sark::files::Asset>> {
+        let plain = self.load(dir, path, b"", lead).await?;
         let (plain, changed) = plain.ok_or(sark::Status::NOT_FOUND)?;
         let mut packed = [None, None];
-        for (place, end) in packed.iter_mut().zip(files::Asset::ENDS) {
-            let form = self.load(root, path, end, lead).await?;
+        for (place, end) in packed.iter_mut().zip(sark::files::Asset::ENDS) {
+            let form = self.load(dir, path, end, lead).await?;
             *place = form.map(|(form, _changed)| form);
         }
-        Ok(files::Asset::new(path.as_bytes(), changed, plain, packed).into())
+        Ok(sark::files::Asset::new(path.as_bytes(), changed, plain, packed).into())
     }
 
     /// an upload, into the folder that stands there now
     #[dope_fiber::fiber]
-    pub async fn stage(&self, name: impl files::Named) -> sark::Result<crate::Stage> {
-        let (home, name) = name.path().ok_or(sark::Status::NOT_FOUND)?.split();
+    pub async fn stage(&self, name: impl sark::files::Named) -> sark::Result<crate::Stage> {
+        let path = name.path().ok_or(sark::Status::NOT_FOUND)?;
         let now = time::Now.await;
-        let root = self.shelf.borrow_mut().root(now);
-        let dir = match home {
-            None => root,
-            Some(home) => {
-                let how = dope::file::How::DIR.beneath();
-                let dir = self.disk.open(&root, home, how).await;
-                dir.map_err(missing)?.into()
-            }
+        let dir = {
+            let mut shelf = self.shelf.borrow_mut();
+            shelf.hear(now);
+            shelf.dir.clone()
         };
-        let file = self.disk.stage(&dir, 0o666).await?;
-        Ok(crate::Stage::new(self.disk, dir, file, name.into()))
+        use crate::files::stage::Stage;
+        Ok(Stage(dir.fresh(path).await.map_err(missing)?))
     }
 
     #[dope_fiber::fiber]
     async fn load(
         &self,
-        root: &rc::Rc<dope::file::File>,
+        dir: &dope_fiber::file::Dir,
         path: file::path::Relative<'_>,
         end: &'static [u8],
         lead: &Lead<'_>,
-    ) -> sark::Result<Option<(files::Form, u64)>> {
+    ) -> sark::Result<Option<(sark::files::Form, u64)>> {
+        let Some(name) = path.ended(end) else {
+            return Ok(None);
+        };
         let file = loop {
-            let Some(name) = path.ended(end) else {
-                return Ok(None);
-            };
-            let how = dope::file::How::READ;
-            let how = if lead.is_told() {
-                how.beneath()
+            let file = if lead.is_told() {
+                dir.open(name.lend()).await
             } else {
-                how.within()
+                dir.follow(name.lend()).await
             };
-            match self.disk.open(root, name, how).await {
-                Ok(file) => break rc::Rc::new(file),
+            match file {
+                Ok(file) => break file,
                 Err(dope_fiber::file::Fault::File(dope_sys::file::Open::Loop(_)))
                     if lead.is_told() =>
                 {
                     lead.begin()
                 }
-                Err(dope_fiber::file::Fault::File(dope_sys::file::Open::Failed(
-                    kernel::Error::EAGAIN,
-                ))) => {}
                 Err(fault) if is_absent(&fault) => return Ok(None),
                 Err(fault) => return Err(fault.into()),
             }
         };
-        use sark::files::Facts;
-        while let Some(facts) = Facts::of(&file)? {
-            let size = facts.size as usize;
-            let room = match facts.is_near() {
-                true => self.shelf.borrow_mut().room(size),
-                false => None,
+        // what is done to it from here on is heard, so what is read now is what lies there or is not kept
+        let told = match &lead.key.own {
+            Ok(place) if lead.is_told() => place.mark(file.own.as_fd(), watch::Kind::File),
+            _ => Ok(()),
+        };
+        if let Err(why) = told {
+            lead.begin();
+            self.warn(path.as_bytes(), why);
+        }
+        loop {
+            use dope_sys::file::Kind;
+            use sark::files::Far;
+            let facts = file.facts()?;
+            if facts.kind != Kind::File {
+                return Ok(None);
+            }
+            let (size, changed) = (facts.size as usize, facts.changed.to_secs().get());
+            let room = match facts.size {
+                0..=Far::NEAR => self.shelf.borrow_mut().room(size),
+                _ => None,
             };
             let Some(mut text) = room else {
-                let Some(name) = path.ended(end) else {
-                    return Ok(None);
-                };
-                let how = dope::file::How::READ.within();
-                use sark::files::{Body, Far};
-                let body = Body::Far(Far::new(root.clone(), name, how, facts.size));
-                let tag = facts.tag();
-                return Ok(Some((files::Form { tag, body }, facts.changed)));
+                use sark::files::Body;
+                let far = Far::new(dir.own.clone(), name, facts.size);
+                let (tag, body) = ((&facts).into(), Body::Far(far));
+                return Ok(Some((sark::files::Form { tag, body }, changed)));
             };
             let mut at = 0;
             while at != size {
-                let most = (size - at) as u32;
-                let bytes = self.disk.read(&file, at as u64, most).await?;
+                let bytes = file.read(at as u64, (size - at) as u32).await?;
                 if bytes.is_empty() {
                     break;
                 }
@@ -310,10 +313,9 @@ impl Folder {
                 at += bytes.len();
             }
             if at == size {
-                return Ok(Some((text.into(), facts.changed)));
+                return Ok(Some((text.into(), changed)));
             }
         }
-        Ok(None)
     }
 }
 
@@ -325,12 +327,12 @@ const fn is_passing(why: &watch::Error) -> bool {
     )
 }
 
-/// the first folder has no name
-fn spelled(home: Option<file::path::Relative<'_>>) -> &[u8] {
+fn spelled(home: Home<'_>) -> &[u8] {
     home.map_or(b"", |home| home.as_bytes())
 }
 
 fn is_absent(fault: &dope_fiber::file::Fault) -> bool {
+    use dope_sys::kernel::Error;
     let dope_fiber::file::Fault::File(cause) = fault else {
         return false;
     };
@@ -341,7 +343,7 @@ fn is_absent(fault: &dope_fiber::file::Fault) -> bool {
             | dope_sys::file::Open::Loop(_)
             | dope_sys::file::Open::Long(_)
             | dope_sys::file::Open::Denied(_)
-            | dope_sys::file::Open::Failed(kernel::Error::EXDEV)
+            | dope_sys::file::Open::Failed(Error::EXDEV)
     )
 }
 

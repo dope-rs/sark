@@ -4,6 +4,7 @@ use std::borrow;
 
 pub(super) mod json;
 pub(super) mod phrase;
+pub(super) mod plain;
 pub(super) mod text;
 pub(super) mod whole;
 
@@ -41,6 +42,26 @@ pub trait Body<M = ()> {
     #[inline(always)]
     fn parts(&self, _: &mut reply::Sheet<'_>) -> Option<crate::Result<()>> {
         None
+    }
+}
+
+#[diagnostic::do_not_recommend]
+impl<T: reply::Plain> Body for T {
+    const MEDIA: &'static reply::Media = &reply::JSON;
+
+    #[inline(always)]
+    fn write(self, out: &mut reply::Sheet<'_>, head: impl write::Phrase) -> crate::Result<()> {
+        out.json(&self, head)
+    }
+
+    #[inline(always)]
+    fn least(&self) -> usize {
+        crate::Encode::least(self)
+    }
+
+    #[inline(always)]
+    fn guess(&self) -> usize {
+        crate::Encode::guess(self)
     }
 }
 

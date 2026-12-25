@@ -1,6 +1,6 @@
 use crate::talk;
 use dope::timer;
-use dope_manifold::{io, keep, post};
+use dope_manifold::{io, keep, post, worker};
 use dope_quic::{app, codec, stream};
 use dope_sys::socket::addr;
 use sark::reply;
@@ -280,7 +280,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
 
 impl<'d, A: sark::App<'d>, T: io::Pace> app::App<'d> for Server<A, T>
 where
-    A::Host: keep::Lent<keep::Slot<talk::Work<A::Held, A::Work>, stream::Flow>>,
+    A::Host: worker::Host + keep::Lent<keep::Slot<talk::Work<A::Held, A::Work>, stream::Flow>>,
 {
     type Path = addr::Internet;
     type Pace = T;

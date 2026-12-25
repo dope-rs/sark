@@ -20,15 +20,13 @@ impl Door {
         Self(addr)
     }
 
-    /// a folder for its files, empty at the start of each run
+    /// a folder for its files, of this run alone and until it ends
     pub fn home(name: &str) -> io::Result<path::PathBuf> {
-        use std::{fs::create_dir_all, path::Path};
-        let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        if home.exists() {
-            use std::fs::remove_dir_all;
-            remove_dir_all(&home)?;
-        }
-        create_dir_all(&home)?;
+        use dope_test::Dir;
+        use std::mem::forget;
+        let dir = Dir::new(env!("CARGO_TARGET_TMPDIR"), name);
+        let home = dir.to_path_buf();
+        forget(dir);
         Ok(home)
     }
 

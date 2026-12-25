@@ -80,10 +80,10 @@ impl Origin {
         use dope::timer::Span;
         let mut tls = None;
         if self.tls {
-            use dope_manifold::io::layer::peer::{Peer, Roots, Trust};
+            use dope_manifold::io::layer::peer::{Peer, Trust};
             let to = Peer {
                 name: &self.peer.host(),
-                trust: Trust::Full(Roots::Public(ca)),
+                trust: Trust::Full(ca),
                 identity,
                 alpn: &[W::ALPN],
                 ask: None,

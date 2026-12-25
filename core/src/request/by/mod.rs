@@ -1,4 +1,4 @@
-use crate::{head, request};
+use crate::{head, reply, request};
 use std::{borrow, marker};
 
 mod crumb;
@@ -21,7 +21,17 @@ impl<T> Default for By<T> {
     }
 }
 
-impl<T: request::Number> By<T> {
+impl<T> By<T>
+where
+    [T]: reply::Numbers,
+{
+    pub const NUMBER: bool = true;
+}
+
+impl<T> By<Option<T>>
+where
+    [T]: reply::Numbers,
+{
     pub const NUMBER: bool = true;
 }
 

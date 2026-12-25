@@ -9,7 +9,6 @@ mod invalid;
 mod media;
 /// for readers that receive a multipart form one chunk at a time
 pub mod multipart;
-mod number;
 mod pairs;
 mod param;
 mod target;
@@ -21,7 +20,6 @@ pub use body::Body;
 pub use by::{By, digits::Digits, letters::Letters, silent::Silent, word::Word};
 pub use invalid::Invalid;
 pub use media::Media;
-pub use number::Number;
 pub use pairs::{Pairs, entries::Entries, formed::Formed, keys::Keys, source::Source};
 pub use param::{Param, of::Of, segment::Segment, std::Std};
 pub use target::{Target, part::Part};

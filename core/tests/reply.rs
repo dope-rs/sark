@@ -19,7 +19,7 @@ fn check<M>(answer: impl reply::Response<M>, head: &str, body: &[u8]) {
 #[test]
 fn responses() {
     use sark::{Refusal, request::Body};
-    use std::borrow::Cow;
+    use std::{borrow::Cow, num::NonZeroU8};
     let plain = "200|text/plain; charset=utf-8|identity|1||";
     let short = "200|text/plain; charset=utf-8||1||";
     let bytes = "200|application/octet-stream||1||";
@@ -34,6 +34,7 @@ fn responses() {
         "200|text/plain; charset=utf-8||3||",
         b"7-8",
     );
+    check(sark::Text(NonZeroU8::MIN), short, b"1");
     check(sark::Text("d"), plain, b"d");
     check(b"e".as_slice(), bytes, b"e");
     check(vec![b'f'], bytes, b"f");
@@ -299,26 +300,27 @@ fn tight() {
 
 #[test]
 fn crowded() {
-    use dope::file::How;
+    use dope::file::path::Relative;
     use dope_test::Dir;
-    use sark::files::{Asset, Body, Facts, Far, Form};
+    use sark::files::{Asset, Body, Far, Form};
     use std::{fs, io::Write as _, rc::Rc};
     let dir = Dir::new(env!("CARGO_TARGET_TMPDIR"), "crowded");
     let mut text = fs::File::create(dir.join("a.txt")).expect("create");
     text.write_all(b"01234567").expect("write");
     let open = |name| dope::file::File::from(fs::File::open(dir.join(name)).expect("open"));
-    let facts = Facts::of(&open("a.txt")).expect("facts").expect("a file");
-    let how = How::READ.beneath();
-    let far = Far::new(Rc::new(open(".")), c"a.txt".into(), how, facts.size);
-    let (tag, body) = (facts.tag(), Body::Far(far));
-    let file = Asset::new("a.txt", facts.changed, Form { tag, body }, [None, None]);
+    let facts = open("a.txt").facts().expect("facts");
+    let name = Relative::parse(b"a.txt").expect("a name");
+    let far = Far::new(Rc::new(open(".")), name.into(), facts.size);
+    let (tag, body) = ((&facts).into(), Body::Far(far));
+    let changed = facts.changed.to_secs().get();
+    let file = Asset::new("a.txt", changed, Form { tag, body }, [None, None]);
     let file = Rc::new(file);
     let mut ask = common::Ask::new(b"", b"Range: bytes=1-7\r\n\r\n", b"");
     ask.head.wants = Some(0);
     let (text, sent) = pieces(100, 4096, ask.head, |out| file.clone().send(out));
     let later = sent.later().ok().expect("its file is not open yet");
     assert!(text.is_empty());
-    let _held = later.open(open("a.txt")).expect("open");
+    let _held = later.open(Rc::new(open("a.txt"))).expect("open");
     let (front, sent) = pieces(100, 4096, ask.head, |out| file.clone().send(out));
     let more = reply::More::from(sent);
     assert!(front.starts_with(b"head|"));

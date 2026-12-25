@@ -33,7 +33,7 @@ impl Site {
         self.want(path, b"")
     }
 
-    /// what the head says but for its date, how many bytes it took, and how long the body is
+    /// what the head says and how many bytes it took, both but for its date, and how long the body is
     fn want(&mut self, path: &str, more: &[u8]) -> io::Result<(Vec<Line>, usize, usize)> {
         let id = self.id;
         self.id += 2;
@@ -46,13 +46,16 @@ impl Site {
         let date = lines.iter().position(|line| line.0 == b"date");
         let (_, date) = lines.remove(date.expect("a date"));
         assert!(date.len() == 29 && date.ends_with(b" GMT"), "{path}");
+        // a new one stands there by its letters, behind its name and its length
+        let is_new = head.body.windows(29).any(|part| part == date);
+        let took = head.body.len() - if is_new { 31 } else { 1 };
         let (mut is_last, mut size) = (head.bits & 1 != 0, 0);
         while !is_last {
             let frame = common::table::Table::frame(&mut self.peer)?;
             assert_eq!((frame.kind, frame.id), (0, id), "{path}: {frame:?}");
             (is_last, size) = (frame.bits & 1 != 0, size + frame.body.len());
         }
-        Ok((lines, head.body.len(), size))
+        Ok((lines, took, size))
     }
 }
 
@@ -87,14 +90,14 @@ fn files() -> io::Result<()> {
                 [&[line(":status", status)], &*kind, &vary, &size, &facts].concat()
             };
             assert_eq!(lines, said(200, body), "{path}");
-            // a byte for each line, and for the date
+            // a byte for each line
             let (again, bytes, _) = site.want(&path, more)?;
-            assert_eq!((&again, bytes), (&lines, lines.len() + 1), "{path}");
+            assert_eq!((&again, bytes), (&lines, lines.len()), "{path}");
             let same = [more, b"\x0f\x1a\x12", &tag.1].concat();
             for _ in 0..2 {
                 let (lines, bytes, body) = site.want(&path, &same)?;
                 let same = [&[line(":status", 304)], &vary[..], &facts].concat();
-                assert_eq!((lines, bytes, body), (same, 6, 0), "{path}");
+                assert_eq!((lines, bytes, body), (same, 5, 0), "{path}");
             }
             if body > 2 {
                 let part = [more, b"\x0f\x23\x09bytes=1-2"].concat();
@@ -103,7 +106,7 @@ fn files() -> io::Result<()> {
                 let span = lines.pop().expect("a range");
                 assert_eq!(span, line("content-range", format!("bytes 1-2/{body}")));
                 assert_eq!((&lines, size), (&said(206, 2), 2), "{path}");
-                assert_eq!(bytes, lines.len() + 1 + 3 + span.1.len(), "{path}");
+                assert_eq!(bytes, lines.len() + 3 + span.1.len(), "{path}");
             }
         }
     }
@@ -132,7 +135,7 @@ fn lengths() -> io::Result<()> {
                 line("content-length", size),
             ];
             assert_eq!(lines, said);
-            named += u32::from(round == 2 && matches!(head, 4 | 34));
+            named += u32::from(round == 2 && head == 3);
         }
     }
     assert!((30..=36).contains(&named), "{named} of 36 places");
@@ -149,11 +152,8 @@ fn kinds() -> io::Result<()> {
     for round in 0..200 {
         for path in paths {
             let (_, head, _) = site.ask(path)?;
-            let most = if path == "/bare?304" { 2 } else { 4 };
-            assert!(
-                round == 0 || matches!(head - most, 0 | 30),
-                "{path}: {head}"
-            );
+            let least = if path == "/bare?304" { 1 } else { 3 };
+            assert!(round == 0 || head == least, "{path}: {head}");
         }
     }
     Ok(())

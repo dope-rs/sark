@@ -713,6 +713,28 @@ fn answers() {
     assert_eq!(error.parts().0, sark::Status::FORBIDDEN);
 }
 
+struct Held<T>(T);
+
+impl<M, T: sark::Response<M>> sark::Response<M> for Held<T> {
+    fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
+        self.0.send(out)
+    }
+}
+
+/// what an application wraps around any answer goes out as that does
+#[test]
+fn wrapped() {
+    let row = Pair(7, 9);
+    answer(Held(7u8), "7");
+    answer(Held(Ok::<_, sark::Status>(true)), "true");
+    answer(Held(row), r#"{"score":7,"count":9}"#);
+    answer(Held(Pairs(&[Ok(row)])), r#"[{"score":7,"count":9}]"#);
+    answer(
+        Held(Rating { score: 7, count: 9 }),
+        r#"{"score":7,"count":9}"#,
+    );
+}
+
 struct Mark(u8);
 
 impl sark::Encode for Mark {
@@ -740,6 +762,7 @@ fn answered() {
     answer(vec![-1i8, 2], "[-1,2]");
     answer(vec![u128::MAX], "[340282366920938463463374607431768211455]");
     answer(vec![NonZeroU8::MIN], "[1]");
+    answer(NonZeroU8::MIN, "1");
     answer(vec![0.5f32, 2.0], "[0.5,2]");
     answer(vec![0.1f64, f64::NAN, -0.0, 1e300], "[0.1,null,-0.0,1e300]");
     answer(vec!["a", "\"b\n"], r#"["a","\"b\n"]"#);

@@ -27,8 +27,8 @@ pub(super) struct Both {
     owed: Vec<u8>,
     /// nothing is read before more has come; whether that is within a message
     dry: Option<bool>,
-    /// the server hears nothing any more, and may still speak
-    is_mute: bool,
+    /// why the server hears nothing any more; it may still speak
+    mute: Option<pipe::Cut>,
 }
 
 impl Both {
@@ -43,9 +43,10 @@ impl Both {
         most: usize,
     ) -> Result<Self, ws::Over> {
         use dope::random::{Domain, Salt, Seed};
+        use dope_fiber::file::Fault;
         use sark_ws::client::{Ask, Keys};
         const HEAD: usize = 512;
-        let seed = Seed::new().map_err(|_none| ws::Over::Cut)?;
+        let seed = Seed::new().map_err(|cause| pipe::Cut::File(Fault::File(cause.into())))?;
         let keys = Keys::new(Salt::from_seed(&seed, Domain::new(*b"ws masks", 0)));
         let (socket, key) = client::Socket::new(keys, most, Self::NEAR);
         let mut owed = vec![0; HEAD + host.len() + path.len()];
@@ -61,7 +62,7 @@ impl Both {
             kept: (Vec::new(), 0),
             owed,
             dry: Some(false),
-            is_mute: false,
+            mute: None,
         })
     }
 
@@ -71,23 +72,22 @@ impl Both {
         turn: &mut dope_fiber::Turn<'_>,
     ) -> task::Poll<Result<(), ws::Over>> {
         loop {
-            if self.is_mute || task::ready!(self.out.poll_ready(turn)).is_err() {
-                self.is_mute = true;
-                return task::Poll::Ready(Err(ws::Over::Cut));
+            if let Some(why) = self.mute {
+                return task::Poll::Ready(Err(why.into()));
             }
-            if self.owed.is_empty() {
-                return task::Poll::Ready(Ok(()));
+            match task::ready!(self.out.room(turn)) {
+                Ok(_) if self.owed.is_empty() => return task::Poll::Ready(Ok(())),
+                Ok(room) => room.fill(mem::take(&mut self.owed)),
+                Err(why) => self.mute = Some(why),
             }
-            self.out.start(mem::take(&mut self.owed));
         }
     }
 
-    /// a message, behind a `flush`
+    /// a message, between two `flush`
     pub(super) fn say(&mut self, text: &str) {
         use std::num::NonZeroUsize;
-        let mut frames = Vec::with_capacity(text.len() + 16);
-        self.socket.parts(text, NonZeroUsize::MAX, &mut frames);
-        self.out.start(frames);
+        self.owed.reserve(text.len() + 16);
+        self.socket.parts(text, NonZeroUsize::MAX, &mut self.owed);
     }
 
     /// the next message, `None` once the server has gone in good order
@@ -101,13 +101,14 @@ impl Both {
             if let Some(is_half) = self.dry {
                 use dope_fiber::Op as _;
                 use std::pin::Pin;
-                let come = task::ready!(Pin::new(&mut self.come.read()).poll(turn));
-                let Some(bytes) = come.map_err(|_cut| ws::Over::Cut)? else {
+                let mut read = self.come.read().into_owned();
+                let come = task::ready!(Pin::new(&mut read).poll(turn));
+                let Some(bytes) = come? else {
                     let is_whole = !is_half && self.socket.is_open();
                     let how = if is_half {
                         ws::Over::Half
                     } else {
-                        ws::Over::Cut
+                        self.mute.unwrap_or(pipe::Cut::Lost).into()
                     };
                     return task::Poll::Ready(if is_whole { Ok(None) } else { Err(how) });
                 };

@@ -152,14 +152,15 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
                 return ops::ControlFlow::Break(sark::Wait { due, kept: None });
             }
             b"/disk" => {
-                use dope::file::How;
+                use dope::file::path::Relative;
                 use sark::files::{Body, Far, Form, Tag};
                 use std::fs::File;
                 seat.into().expect("disk").work.0 = Job::Disk;
                 let [root, null] =
                     ["/dev", "/dev/null"].map(|path| File::open(path).expect("open"));
-                let far = Far::new(rc::Rc::new(root.into()), c"null".into(), How::READ, 5);
-                let _held = far.share(null.into());
+                let name = Relative::parse(b"null").expect("a name").into();
+                let far = Far::new(rc::Rc::new(root.into()), name, 5);
+                let _held = far.share(rc::Rc::new(null.into()));
                 let form = Form {
                     tag: Tag::stamp([0; 4]),
                     body: Body::Far(far),

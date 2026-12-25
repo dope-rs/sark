@@ -31,19 +31,25 @@ fn preface() -> io::Result<()> {
 
 #[test]
 fn answers() -> io::Result<()> {
+    let mut table = common::table::Table::default();
     let mut peer = http2::Peer::dial(common::serve::<4>())?;
     peer.get(1, "/ok")?;
     let block = peer.take(1, 4, 1)?;
+    table.read(&block);
     assert!(block.starts_with(b"\x88\x5f\x19text/plain; charset=utf-8\x61\x1d"));
     assert_eq!(block[59..], *b"\x5c\x012");
     assert_eq!(peer.take(0, 1, 1)?, b"ok");
     peer.get(3, "/text")?;
     let block = peer.take(1, 4, 3)?;
+    table.read(&block);
     assert!(block.ends_with(b"\x5c\x017\x00\x07x-count\x0242"));
     assert_eq!(peer.take(0, 1, 3)?, b"1234567");
     peer.send(1, 5, 5, b"\x02\x04HEAD\x86\x01\x01a\x04\x03/ok")?;
-    // the length of the first answer stands one row behind that of the second
-    assert!(peer.take(1, 5, 5)?.ends_with(b"\xbf"));
+    // the length of the first answer has its row still, one more behind for each new date
+    let block = peer.take(1, 5, 5)?;
+    assert!(block.last() >= Some(&128), "{block:?}");
+    let length = (b"content-length".to_vec(), b"2".to_vec());
+    assert_eq!(table.read(&block).last(), Some(&length));
     peer.get(7, "/wait")?;
     peer.answer(7, b"awake")
 }
@@ -186,8 +192,7 @@ fn trails() -> io::Result<()> {
     let mut peer = http2::Peer::dial(common::serve::<4>())?;
     let done = "/done";
     let term = b"\x40\x06x-done\x03yes".as_slice();
-    use crate::common::table::Table;
-    let mut table = Table::default();
+    let mut table = common::table::Table::default();
     let mut id = 1;
     let mut ask = |path: &str| {
         peer.get(id, path)?;

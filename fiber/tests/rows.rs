@@ -9,12 +9,15 @@ mod cache;
 #[global_allocator]
 static MEMORY: alloc::Tracker = alloc::Tracker;
 
-type Text = rc::Rc<reply::Made>;
+type Rows<K> = cache::Rows<K, cache::Text>;
 
 const LIFE: timer::Span = timer::Span::ms(1_000);
 
 /// a text on the shelf of these rows, if there is room for it
-fn shelve<K: Eq + hash::Hash>(rows: &mut cache::Rows<K>, text: Vec<u8>) -> Option<Text> {
+fn shelve<K>(rows: &mut Rows<K>, text: Vec<u8>) -> Option<rc::Rc<reply::Made>>
+where
+    K: Eq + hash::Hash,
+{
     use sark::reply::Load;
     match rows.shelve(text) {
         Load::Shelf(text) => Some(text),
@@ -22,17 +25,24 @@ fn shelve<K: Eq + hash::Hash>(rows: &mut cache::Rows<K>, text: Vec<u8>) -> Optio
     }
 }
 
-fn put(rows: &mut cache::Rows<String>, key: &str, text: &str, ms: u64) {
-    let now = dope_test::Clock::tick(ms);
+fn keep<K>(rows: &mut Rows<K>, key: cache::Key<K>, text: rc::Rc<reply::Made>, now: timer::Tick)
+where
+    K: Eq + hash::Hash,
+{
+    let end = now.after(LIFE);
+    rows.keep(key, cache::Text { text, end }, now);
+}
+
+fn put(rows: &mut Rows<String>, key: &str, text: &str, ms: u64) {
     if let Some(text) = shelve(rows, text.as_bytes().to_vec()) {
         let key = rows.key(key.to_owned());
-        rows.keep(key, text, now.after(LIFE), now);
+        keep(rows, key, text, dope_test::Clock::tick(ms));
     }
 }
 
-fn get(rows: &cache::Rows<String>, key: &str, ms: u64) -> Option<String> {
-    let text = rows.find(&rows.key(key.to_owned()), dope_test::Clock::tick(ms))?;
-    let text = (**text).as_ref().to_vec();
+fn get(rows: &Rows<String>, key: &str, ms: u64) -> Option<String> {
+    let held = rows.find(rows.key(key), dope_test::Clock::tick(ms))?;
+    let text = (*held.text).as_ref().to_vec();
     Some(String::from_utf8(text).expect("text"))
 }
 
@@ -57,18 +67,17 @@ fn ages() {
             let mut rows = cache::Rows::new(1 << 16);
             let now = dope_test::Clock::tick(ms);
             let text = shelve(&mut rows, vec![1]).expect("room");
-            rows.keep(rows.key(7), text, now.after(timer::Span::ms(life)), now);
+            let end = now.after(timer::Span::ms(life));
+            rows.keep(rows.key(7), cache::Text { text, end }, now);
+            let is_there = |ms| {
+                let found = rows.find(rows.key(&7), dope_test::Clock::tick(ms));
+                found.is_some()
+            };
             for near in [ms, ms + life / 2, ms + life] {
-                assert!(
-                    rows.find(&rows.key(7), dope_test::Clock::tick(near))
-                        .is_some()
-                );
+                assert!(is_there(near));
             }
             for far in [ms + life + 1, ms + life + (1 << 31), ms + life + (1 << 33)] {
-                assert!(
-                    rows.find(&rows.key(7), dope_test::Clock::tick(far))
-                        .is_none()
-                );
+                assert!(!is_there(far));
             }
         }
     }
@@ -126,11 +135,8 @@ fn full() {
 fn lend() {
     let mut rows = cache::Rows::new(1 << 16);
     put(&mut rows, "a", "lent", 0);
-    let key = rows.key("a".to_owned());
-    let share = rows
-        .find(&key, dope_test::Clock::tick(1))
-        .expect("there")
-        .clone();
+    let held = rows.find(rows.key("a"), dope_test::Clock::tick(1));
+    let share = held.expect("there").text.clone();
     rows.clear();
     let text: &[u8] = (*share).as_ref();
     assert_eq!((rc::Rc::strong_count(&share), text), (1, &b"lent"[..]));
@@ -148,7 +154,7 @@ fn bound<K: Clone + Eq + hash::Hash>(name: impl Fn(u64) -> K) {
             let span = alloc::Span::begin();
             let now = dope_test::Clock::tick(n / 10);
             if let Some(text) = shelve(&mut rows, vec![7; dice.roll(size as usize)]) {
-                rows.keep(key.clone(), text, now.after(LIFE), now);
+                keep(&mut rows, key.clone(), text, now);
             }
             if n % 7 == 0 {
                 rows.remove(&rows.key(name(dice.roll(50_000) as u64)));
@@ -156,7 +162,7 @@ fn bound<K: Clone + Eq + hash::Hash>(name: impl Fn(u64) -> K) {
             let used = span.finish();
             live = live + used.bytes - used.released;
             most = most.max(live);
-            kept += usize::from(rows.find(&key, now).is_some());
+            kept += usize::from(rows.find(key.lend(), now).is_some());
         }
     }
     assert!(most <= MOST, "{most} bytes for {MOST}");
@@ -186,7 +192,8 @@ fn away() {
     let mut out = Vec::with_capacity(1_000);
     for key in 0..1_000 {
         if let Some(text) = shelve(&mut rows, vec![7; SIZE]) {
-            rows.keep(rows.key(key), text.clone(), now.after(LIFE), now);
+            let key = rows.key(key);
+            keep(&mut rows, key, text.clone(), now);
             out.push(text);
         }
     }
@@ -195,12 +202,58 @@ fn away() {
     assert!(live <= MOST + 8_000, "{live} bytes for {MOST}");
     assert!(out.len() > 90, "{} texts", out.len());
     // the first of them are at hand all the same, for to drop them would have freed nothing
-    assert!(rows.find(&rows.key(0), now).is_some());
+    assert!(rows.find(rows.key(&0), now).is_some());
     rows.clear();
-    assert!(shelve(&mut rows, vec![7; SIZE]).is_none(), "they are gone");
+    // what the rows themselves took is free, their texts are not
+    let more = (0..100).filter_map(|_| shelve(&mut rows, vec![7; SIZE]));
+    let more = more.collect::<Vec<_>>();
+    assert!(
+        more.len() < 2,
+        "{} fit beside those on their way",
+        more.len()
+    );
+    drop(more);
     out.clear();
     assert!(
         shelve(&mut rows, vec![7; SIZE]).is_some(),
         "there is room again"
     );
+}
+
+/// what is found again and again stays, however much else comes and is asked for once
+#[test]
+fn often() {
+    let mut rows = cache::Rows::new(1 << 16);
+    let few = ["a", "b", "c", "d", "e"];
+    for key in few {
+        put(&mut rows, key, key, 0);
+    }
+    for n in 0..10_000 {
+        put(&mut rows, &n.to_string(), &"x".repeat(300), 0);
+        if n % 20 == 0 {
+            for key in few {
+                assert_eq!(get(&rows, key, 1).as_deref(), Some(key), "{n}");
+            }
+        }
+    }
+    for n in 0..200 {
+        put(&mut rows, &n.to_string(), &"x".repeat(300), 0);
+    }
+    assert_eq!(get(&rows, "a", 1), None, "nobody asked for it any more");
+}
+
+/// room is taken before a text is there, and given back with it
+#[test]
+fn room() {
+    let mut rows = Rows::new(1 << 16);
+    put(&mut rows, "a", "1", 0);
+    let mut text = rows.room(50_000).expect("room");
+    text.fill(b"read into it");
+    assert!(rows.room(20_000).is_none(), "it is taken");
+    assert_eq!(get(&rows, "a", 1), None, "it had to go for it");
+    let key = rows.key("b".to_owned());
+    keep(&mut rows, key, text.into(), dope_test::Clock::tick(0));
+    assert_eq!(get(&rows, "b", 1).as_deref(), Some("read into it"));
+    rows.clear();
+    assert!(rows.room(50_000).is_some());
 }

@@ -258,10 +258,10 @@ fn wants() {
 /// a form that lies on the disk is opened once it is picked, and only for whom it is sent to
 #[test]
 fn far() {
-    use dope::file::{self, How};
+    use dope::file::{self, path::Relative};
     use dope_test::Dir;
     use sark::{
-        files::{Body, Facts, Far, Form},
+        files::{Body, Far, Form},
         reply::{More, Then, Value},
     };
     use std::fs;
@@ -269,15 +269,19 @@ fn far() {
     let open = |name: &str| file::File::from(fs::File::open(dir.join(name)).expect("open"));
     let write = |text: &[u8]| fs::write(dir.join("a.js"), text).expect("write");
     write(&[b'a'; 5000]);
-    let facts = Facts::of(&open("a.js")).expect("facts");
-    let facts = facts.expect("a file");
+    let facts = open("a.js").facts().expect("facts");
     let root = rc::Rc::new(open("."));
-    let how = How::READ.beneath();
-    let body = Body::Far(Far::new(root, c"a.js".into(), how, facts.size));
-    let tag = facts.tag();
+    let name = Relative::parse(b"a.js").expect("a name");
+    let body = Body::Far(Far::new(root, name.into(), facts.size));
+    let tag = (&facts).into();
     let form = Form { tag, body };
     let packed = [None, Some(desk::Desk::form(b"br"))];
-    let asset = rc::Rc::new(files::Asset::new("a.js", facts.changed, form, packed));
+    let asset = rc::Rc::new(files::Asset::new(
+        "a.js",
+        facts.changed.to_secs().get(),
+        form,
+        packed,
+    ));
     let ask = |lines: &str, verb, accept: &str| {
         let text = format!("{lines}\r\n");
         let mut ask = common::Ask::new(b"", text.as_bytes(), b"");
@@ -312,8 +316,8 @@ fn far() {
     let part = "Range: bytes=7-9\r\n";
     for (lines, status, range) in [("", "200|", 0..5000), (part, "206|", 7..10)] {
         let later = ask(lines, sark::Verb::Get, "").later().ok().expect("later");
-        assert_eq!(later.far().expect("far").path.as_bytes(), b"a.js");
-        let held = later.open(open("a.js")).expect("open");
+        assert_eq!(later.far().expect("far").path.lend().as_bytes(), b"a.js");
+        let held = later.open(open("a.js").into()).expect("open");
         // while one is on its way the next takes the same file
         let more = More::from(ask(lines, sark::Verb::Get, ""));
         let front = more.text.expect("head");
@@ -326,7 +330,7 @@ fn far() {
         .ok()
         .expect("closed again");
     write(b"another one");
-    let later = later.open(open("a.js")).expect("open");
+    let later = later.open(open("a.js").into()).expect("open");
     let out = desk::Desk::on(&head::Head::NONE);
     let more = More::from(reply::Response::send(later, out));
     let said = more.text.expect("head");

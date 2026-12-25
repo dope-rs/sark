@@ -1,14 +1,14 @@
 use std::hash;
 
-/// two words that no peer knows, so that names of one sum cannot be chosen
-pub(super) struct Key([u64; 2]);
+/// two words that no peer knows, so that keys of one sum cannot be chosen
+pub(crate) struct Seed([u64; 2]);
 
-pub(super) struct Sum {
+pub(crate) struct Sum {
     sum: u64,
     by: u64,
 }
 
-impl Default for Key {
+impl Default for Seed {
     fn default() -> Self {
         use std::hash::{BuildHasher as _, RandomState};
         let seed = RandomState::new();
@@ -16,7 +16,7 @@ impl Default for Key {
     }
 }
 
-impl hash::BuildHasher for Key {
+impl hash::BuildHasher for Seed {
     type Hasher = Sum;
 
     #[inline]

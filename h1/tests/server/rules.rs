@@ -572,7 +572,7 @@ fn lengths() -> io::Result<()> {
     use crate::ring::serve;
     use dope_test::Server;
     use std::io::Write as _;
-    let mut peer = Server::reach(serve())?;
+    let mut peer = Server::reach(serve::<false>())?;
     for size in [100_000, 1_000_000] {
         use dope_test::http::Answer;
         let path = format!("/fill/{size} HTTP/1.1\r\nHost: a\r\n\r\n");

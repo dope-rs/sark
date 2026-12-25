@@ -223,6 +223,7 @@ fn cookie() {
 #[test]
 fn headers() {
     use sark::reply::{Headers, Lines, Sheet, Wire};
+    use std::num::NonZeroU16;
     #[derive(sark::Headers, Debug, PartialEq)]
     struct Seen {
         #[header("X-Cache")]
@@ -291,16 +292,19 @@ fn headers() {
         out: &'static str,
         #[header("Location")]
         to: String,
+        #[header("X-Count")]
+        count: NonZeroU16,
     }
     let mut out = Sheet::default();
     Only {
         out: "yes",
         to: "/a\r\nset-cookie: b\0c".into(),
+        count: NonZeroU16::MAX,
     }
     .write(&mut Lines::new(Wire::One, &mut out));
     assert_eq!(
         out.text(),
-        b"x-out: yes\r\nlocation: /a  set-cookie: b c\r\n"
+        b"x-out: yes\r\nlocation: /a  set-cookie: b c\r\nx-count: 65535\r\n"
     );
 }
 

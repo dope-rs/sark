@@ -40,8 +40,8 @@ impl Form {
 
     /// is it sent from the disk only because the shelf had no room for it
     pub(super) const fn is_short(&self) -> bool {
-        use crate::files::Facts;
-        matches!(&self.body, files::Body::Far(far) if far.size <= Facts::NEAR)
+        use crate::files::Far;
+        matches!(&self.body, files::Body::Far(far) if far.size <= Far::NEAR)
     }
 }
 

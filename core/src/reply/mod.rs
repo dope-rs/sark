@@ -5,6 +5,7 @@ mod body;
 mod front;
 mod headers;
 mod load;
+mod numbers;
 mod out;
 mod page;
 mod pen;
@@ -15,12 +16,13 @@ mod sheet;
 mod value;
 mod wire;
 
-pub use body::{Body, phrase::Phrase, text::Text, whole::Whole};
+pub use body::{Body, phrase::Phrase, plain::Plain, text::Text, whole::Whole};
 pub use headers::Headers;
 pub use load::{
     Load, made::Made, more::More, opened::Opened, opening::Opening, owed::Owed, own::Own,
     part::Part, store::Store, then::Then,
 };
+pub use numbers::Numbers;
 pub use out::Out;
 pub(crate) use page::Page;
 pub use pen::{

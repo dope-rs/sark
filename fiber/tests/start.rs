@@ -345,7 +345,7 @@ fn lacks(dir: &path::Path) -> io::Result<Vec<Row>> {
     ])
 }
 
-/// three connections of TLS, then uploads
+/// three connections of TLS, then uploads, and a guest who does not get in: the log says why
 fn secure(pair: &dope_test::Cert) -> io::Result<()> {
     let marker = pair.cert.with_extension("ready");
     let [door] = dope_test::Server::free()?;
@@ -359,9 +359,24 @@ fn secure(pair: &dope_test::Cert) -> io::Result<()> {
         .arg("--ready")
         .arg(&marker);
     let child = ready(&mut command, &marker);
-    let told = asks(door, &pair.cert);
-    stop(child);
-    told
+    let told = asks(door, &pair.cert).and_then(|()| bare(door));
+    let said = stop(child);
+    told?;
+    let said = String::from_utf8_lossy(&said);
+    let why = "TLS: a guest did not get in, from 127.0.0.1: the peer does not speak TLS here";
+    assert!(said.contains(why), "{said}");
+    Ok(())
+}
+
+/// speaks HTTP where TLS is spoken, and hears an alert
+fn bare(door: net::SocketAddr) -> io::Result<()> {
+    use std::io::{Read as _, Write as _};
+    let mut peer = dope_test::Server::reach(door)?;
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")?;
+    let mut said = Vec::new();
+    peer.read_to_end(&mut said)?;
+    assert_eq!(said.first(), Some(&21), "{said:?}");
+    Ok(())
 }
 
 type Peer = rustls::StreamOwned<rustls::ClientConnection, net::TcpStream>;

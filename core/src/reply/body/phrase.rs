@@ -1,7 +1,14 @@
 use crate::reply;
-use o3::{data::bytes::write, proof::decimal};
+use o3::{
+    data::bytes::write,
+    proof::{decimal, width},
+};
 
 /// a value as plain text; a tuple of them is one text
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no plain text",
+    label = "a text has one, a whole number, and a tuple of up to eight such values"
+)]
 pub trait Phrase {
     const MOST: usize = usize::MAX;
 
@@ -37,55 +44,21 @@ impl<T: Phrase + ?Sized> Phrase for &T {
     }
 }
 
-macro_rules! numbers {
-    ($($number:ty)*) => {$(
-        impl Phrase for $number {
-            const MOST: usize = decimal::Printer::<Self>::LIMIT;
+#[diagnostic::do_not_recommend]
+impl<T: width::Bitwidth> Phrase for T
+where
+    [T]: reply::Numbers,
+{
+    const MOST: usize = decimal::Printer::<Self>::LIMIT;
 
-            #[inline(always)]
-            fn text(&self) -> impl write::Phrase {
-                decimal::Printer::new(*self)
-            }
+    #[inline(always)]
+    fn text(&self) -> impl write::Phrase {
+        decimal::Printer::new(*self)
+    }
 
-            #[inline(always)]
-            fn size(&self) -> usize {
-                reply::Places::letters(*self)
-            }
-        }
-    )*};
+    #[inline(always)]
+    fn size(&self) -> usize {
+        use crate::reply::Places;
+        Places::letters(*self)
+    }
 }
-
-numbers!(u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize);
-
-macro_rules! tuples {
-    ($first:ident $($name:ident)*) => {
-        impl<$first: Phrase, $($name: Phrase),*> Phrase for ($first, $($name,)*) {
-            const MOST: usize = $first::MOST$(.saturating_add($name::MOST))*;
-
-            #[inline(always)]
-            fn text(&self) -> impl write::Phrase {
-                #[expect(non_snake_case, reason = "one name for a type and its value")]
-                let ($first, $($name,)*) = self;
-                let text = $first.text();
-                $(let text = (text, $name.text());)*
-                text
-            }
-
-            #[inline(always)]
-            fn size(&self) -> usize {
-                #[expect(non_snake_case, reason = "one name for a type and its value")]
-                let ($first, $($name,)*) = self;
-                $first.size()$( + $name.size())*
-            }
-        }
-    };
-}
-
-tuples!(A);
-tuples!(A B);
-tuples!(A B C);
-tuples!(A B C D);
-tuples!(A B C D E);
-tuples!(A B C D E F);
-tuples!(A B C D E F G);
-tuples!(A B C D E F G H);

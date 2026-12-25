@@ -4,7 +4,6 @@ mod group;
 mod is;
 mod key;
 mod row;
-mod rows;
 mod shape;
 mod steps;
 mod text;
@@ -14,7 +13,6 @@ pub use is::Is;
 pub use key::{names::Names, table::Table};
 pub use o3::data::bytes::write::Phrase;
 pub use row::Row;
-pub use rows::Rows;
 pub use shape::Shape;
 pub use steps::Steps;
 pub use text::Text;
@@ -60,8 +58,38 @@ pub trait Members: crate::Encode {
     ) -> (impl Phrase + use<'s, Self, P>, bool);
 }
 
-/// marks a kind that holds a marked one: `Vec<Price>` where `Price` has a way of its own
+/// marks a value that holds one with a way of its own: `Vec<Price>`, `(Price, u8)`
 pub struct Mark<M>(marker::PhantomData<M>);
+
+/// what the parts of a value are marked with, told by its own mark: the first of them, and the rest
+pub trait Whole {
+    type Parts;
+}
+
+/// what a value is marked with, told by the marks of its parts: nothing, if none of them is
+pub trait Parts {
+    type Whole;
+}
+
+impl Whole for () {
+    type Parts = ((), ());
+}
+
+impl<M, N> Whole for Mark<(M, N)> {
+    type Parts = (M, N);
+}
+
+impl Parts for ((), ()) {
+    type Whole = ();
+}
+
+impl<M, N> Parts for (Mark<M>, N) {
+    type Whole = Mark<Self>;
+}
+
+impl<N> Parts for ((), Mark<N>) {
+    type Whole = Mark<Self>;
+}
 
 /// a piece of JSON that is known when it is compiled: `,"id":` between two members, or a whole word
 pub trait Piece {

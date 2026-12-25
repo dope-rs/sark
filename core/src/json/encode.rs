@@ -1,27 +1,31 @@
-use crate::json;
+use crate::reply;
 use o3::{
     data::{
         self,
         bytes::{self, write},
     },
-    proof::{decimal, range, width},
+    proof::{range, width},
 };
-use std::{borrow, num};
+use std::borrow;
 
 pub(super) const NULL: &str = "null";
 
 /// a value that is written as JSON, most often by `#[derive(sark::Encode)]`
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be written as JSON",
+    label = "it, or a type in it, lacks `#[derive(sark::Encode)]`"
+)]
 pub trait Encode<M = ()> {
     /// how each value of this kind begins, joined with what stands in front when it is compiled
     const OPEN: &'static str = "";
     const CLOSE: &'static str = "";
     /// what a list of these goes out as: JSON, or bytes as they are
-    const LIST: &'static crate::reply::Media = &crate::reply::JSON;
+    const LIST: &'static reply::Media = &reply::JSON;
     /// no value of this kind is shorter
     const LEAST: usize = 0;
 
     /// writes the whole value
-    fn encode(&self, out: &mut json::Writer<'_>);
+    fn encode(&self, out: &mut crate::json::Writer<'_>);
 
     /// this value is no shorter
     #[inline(always)]
@@ -39,7 +43,7 @@ pub trait Encode<M = ()> {
     #[inline(always)]
     fn field<'s, P: write::Phrase>(
         &'s self,
-        out: &mut json::Writer<'_>,
+        out: &mut crate::json::Writer<'_>,
         head: P,
     ) -> impl write::Phrase + use<'s, Self, M, P> {
         const {
@@ -70,82 +74,60 @@ pub trait Encode<M = ()> {
     }
 }
 
+#[diagnostic::do_not_recommend]
+impl<T: width::Bitwidth> Encode for T
+where
+    [T]: reply::Numbers,
+{
+    const LIST: &'static reply::Media = <[T] as reply::Numbers>::MEDIA;
+    const LEAST: usize = 1;
+
+    #[inline(always)]
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
+        out.number(*self);
+    }
+
+    #[inline(always)]
+    fn field<'s, P: write::Phrase>(
+        &'s self,
+        _: &mut crate::json::Writer<'_>,
+        head: P,
+    ) -> impl write::Phrase + use<'s, T, P> {
+        use o3::proof::decimal::Printer;
+        (head, Printer::new(*self))
+    }
+
+    fn bytes(list: &[Self]) -> Option<&[u8]> {
+        <[T] as reply::Numbers>::bytes(list)
+    }
+
+    fn own(list: Vec<Self>) -> Result<Vec<u8>, Vec<Self>> {
+        <[T] as reply::Numbers>::own(list)
+    }
+}
+
 impl Encode for bool {
     const LEAST: usize = 4;
 
     #[inline(always)]
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         out.run(*self);
     }
 
     #[inline(always)]
     fn field<'s, P: write::Phrase>(
         &'s self,
-        _: &mut json::Writer<'_>,
+        _: &mut crate::json::Writer<'_>,
         head: P,
     ) -> impl write::Phrase + use<'s, P> {
         (head, *self)
     }
 }
 
-macro_rules! numbers {
-    ($($t:ty $({ $($extra:item)* })?)*) => {$(
-        impl Encode for $t {
-            const LEAST: usize = 1;
-
-            #[inline(always)]
-            fn encode(&self, out: &mut json::Writer<'_>) {
-                out.number(*self);
-            }
-
-            #[inline(always)]
-            fn field<'s, P: write::Phrase>(
-                &'s self,
-                _: &mut json::Writer<'_>,
-                head: P,
-            ) -> impl write::Phrase + use<'s, P> {
-                (head, decimal::Printer::new(*self))
-            }
-
-            $($($extra)*)?
-        }
-
-        impl Encode for num::NonZero<$t> {
-            const LEAST: usize = 1;
-
-            #[inline(always)]
-            fn encode(&self, out: &mut json::Writer<'_>) {
-                out.number(self.get());
-            }
-
-            #[inline(always)]
-            fn field<'s, P: write::Phrase>(
-                &'s self,
-                _: &mut json::Writer<'_>,
-                head: P,
-            ) -> impl write::Phrase + use<'s, P> {
-                (head, decimal::Printer::new(*self))
-            }
-        }
-    )*};
-}
-
-numbers!(u8 {
-    const LIST: &'static crate::reply::Media = &crate::reply::BYTES;
-
-    fn bytes(list: &[Self]) -> Option<&[u8]> {
-        Some(list)
-    }
-
-    fn own(list: Vec<Self>) -> Result<Vec<u8>, Vec<Self>> {
-        Ok(list)
-    }
-} u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize);
-
 impl<T: width::Bitwidth + Encode, C: range::Clause> Encode for range::Fitted<T, C> {
     const LEAST: usize = <T as Encode>::LEAST;
 
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         self.get().encode(out);
     }
 }
@@ -154,14 +136,14 @@ impl<T: width::Bitwidth, const N: usize> Encode for data::Decimal<T, N> {
     const LEAST: usize = 1;
 
     #[inline(always)]
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         out.run(*self);
     }
 
     #[inline(always)]
     fn field<'s, P: write::Phrase>(
         &'s self,
-        _: &mut json::Writer<'_>,
+        _: &mut crate::json::Writer<'_>,
         head: P,
     ) -> impl write::Phrase + use<'s, T, N, P> {
         (head, *self)
@@ -171,7 +153,7 @@ impl<T: width::Bitwidth, const N: usize> Encode for data::Decimal<T, N> {
 impl Encode for f64 {
     const LEAST: usize = 1;
 
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         out.float(*self);
     }
 }
@@ -179,7 +161,7 @@ impl Encode for f64 {
 impl Encode for f32 {
     const LEAST: usize = 1;
 
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         use o3::proof::decimal::Real;
         out.real(Real::single(*self));
     }
@@ -191,7 +173,7 @@ impl Encode for str {
     const LEAST: usize = 2;
 
     #[inline(always)]
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         out.string(self);
     }
 
@@ -203,7 +185,7 @@ impl Encode for str {
     #[inline(always)]
     fn field<'s, P: write::Phrase>(
         &'s self,
-        _: &mut json::Writer<'_>,
+        _: &mut crate::json::Writer<'_>,
         head: P,
     ) -> impl write::Phrase + use<'s, P> {
         (head, bytes::json::Text(self))
@@ -216,7 +198,7 @@ impl Encode for String {
     const LEAST: usize = 2;
 
     #[inline(always)]
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         out.string(self);
     }
 
@@ -228,7 +210,7 @@ impl Encode for String {
     #[inline(always)]
     fn field<'s, P: write::Phrase>(
         &'s self,
-        _: &mut json::Writer<'_>,
+        _: &mut crate::json::Writer<'_>,
         head: P,
     ) -> impl write::Phrase + use<'s, P> {
         (head, bytes::json::Text(self.as_str()))
@@ -241,7 +223,7 @@ impl<'a> Encode for borrow::Cow<'a, str> {
     const LEAST: usize = 2;
 
     #[inline(always)]
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         out.string(self);
     }
 
@@ -253,7 +235,7 @@ impl<'a> Encode for borrow::Cow<'a, str> {
     #[inline(always)]
     fn field<'s, P: write::Phrase>(
         &'s self,
-        _: &mut json::Writer<'_>,
+        _: &mut crate::json::Writer<'_>,
         head: P,
     ) -> impl write::Phrase + use<'s, 'a, P> {
         (head, bytes::json::Text(&**self))
@@ -266,14 +248,14 @@ impl<'a> Encode for write::Unread<'a> {
     const LEAST: usize = 2;
 
     #[inline(always)]
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         out.run((("\"", bytes::json::Text(*self)), "\""));
     }
 
     #[inline(always)]
     fn field<'s, P: write::Phrase>(
         &'s self,
-        _: &mut json::Writer<'_>,
+        _: &mut crate::json::Writer<'_>,
         head: P,
     ) -> impl write::Phrase + use<'s, 'a, P> {
         (head, bytes::json::Text(*self))
@@ -283,7 +265,7 @@ impl<'a> Encode for write::Unread<'a> {
 impl Encode for () {
     const LEAST: usize = NULL.len();
 
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         out.raw(NULL);
     }
 }
@@ -293,7 +275,7 @@ where
     Self: bytes::json::Lend,
 {
     #[inline(always)]
-    fn encode(&self, out: &mut json::Writer<'_>) {
+    fn encode(&self, out: &mut crate::json::Writer<'_>) {
         use o3::data::bytes::json::Lend as _;
         out.run(self.lend());
     }
@@ -301,7 +283,7 @@ where
     #[inline(always)]
     fn field<'s, P: write::Phrase>(
         &'s self,
-        _: &mut json::Writer<'_>,
+        _: &mut crate::json::Writer<'_>,
         head: P,
     ) -> impl write::Phrase + use<'s, T, P> {
         use o3::data::bytes::json::Lend as _;

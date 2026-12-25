@@ -1,78 +1,25 @@
-use crate::disk;
-use dope_manifold::conn;
-use std::rc;
+use dope_fiber::file::pipe;
+use std::borrow;
 
-/// a file that nobody sees before it is whole
-pub struct Stage {
-    disk: disk::Disk,
-    dir: rc::Rc<dope::file::File>,
-    file: rc::Rc<dope::file::File>,
-    name: std::ffi::CString,
-    /// what is not on the disk yet
-    text: conn::Kept,
-    size: u64,
-}
+/// an upload: a file that nobody sees before it is whole
+pub struct Stage(pub(super) pipe::Out);
 
 impl Stage {
-    pub(super) fn new(
-        disk: disk::Disk,
-        dir: rc::Rc<dope::file::File>,
-        file: dope::file::File,
-        name: std::ffi::CString,
-    ) -> Self {
-        Self {
-            disk,
-            dir,
-            file: file.into(),
-            name,
-            text: conn::Kept::new(),
-            size: 0,
-        }
+    pub fn send<'b>(&mut self, bytes: impl Into<borrow::Cow<'b, [u8]>>) -> pipe::Say<'_> {
+        self.0.send(bytes)
     }
 
-    pub fn write<'a>(
-        &'a mut self,
-        bytes: &[u8],
-    ) -> impl dope_fiber::Op<Output = sark::Result<()>> + use<'a> {
-        use dope_fiber::Turn;
-        let kept = Turn::space(|_space, seen| {
-            let loan = seen.pass.purse.earn(seen.row, bytes.len() as u32, seen.now);
-            self.text.add(loan, bytes);
-        });
-        self.flush(kept.ok_or(sark::Status::CONFLICT), dope_fiber::file::PAGE)
-    }
-
+    /// puts it under its name; 409 for whoever was not the first
     #[dope_fiber::fiber]
-    async fn flush(&mut self, kept: Result<(), sark::Status>, least: usize) -> sark::Result<()> {
-        kept?;
-        while self.text.len() >= least {
-            let count = self.text.len().min(dope_fiber::file::PAGE);
-            let page = &self.text.as_ref()[..count];
-            self.disk.write(&self.file, self.size, page).await?;
-            self.text.leave(count);
-            self.size += count as u64;
+    pub async fn finish(self) -> sark::Result<()> {
+        use dope_fiber::file::{Fault, pipe::Cut};
+        use dope_sys::file::Open;
+        match self.0.finish().await {
+            Err(Cut::File(Fault::File(Open::Exists(_)))) => {
+                use sark::Status;
+                Err(Status::CONFLICT.into())
+            }
+            done => Ok(done?),
         }
-        Ok(())
     }
-
-    #[dope_fiber::fiber]
-    pub async fn publish(mut self) -> sark::Result<u64> {
-        use dope_sys::file;
-        self.flush(Ok(()), 1).await?;
-        self.disk.sync(&self.file, file::Sync::All).await?;
-        let linked = self.disk.link(&self.file, &self.dir, self.name);
-        if let Err(fault) = linked.await {
-            return Err(refused(fault));
-        }
-        self.disk.sync(&self.dir, file::Sync::All).await?;
-        Ok(self.size)
-    }
-}
-
-fn refused(fault: dope_fiber::file::Fault) -> sark::Error {
-    use dope_sys::file::Open;
-    if let dope_fiber::file::Fault::File(Open::Exists(_)) = fault {
-        return sark::Status::CONFLICT.into();
-    }
-    fault.into()
 }

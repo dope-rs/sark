@@ -1,4 +1,5 @@
 use crate::reply;
+use dope_sys::file;
 use std::hash::Hasher as _;
 
 /// an entity tag, from the text of a file or from what the disk says of it: a number, in quotes as 16 digits
@@ -35,6 +36,15 @@ impl Tag {
 
     pub(super) fn is_same(self, text: &[u8]) -> bool {
         self.spell() == text
+    }
+}
+
+impl From<&file::Facts> for Tag {
+    /// of a file that is not read: when it was changed last, and which one it is
+    fn from(facts: &file::Facts) -> Self {
+        let [major, minor] = facts.identity.device.map(u64::from);
+        let own = facts.identity.inode;
+        Self::stamp([facts.size, facts.changed.get(), own, major << 32 | minor])
     }
 }
 

@@ -525,7 +525,7 @@ fn pipeline() {
 #[test]
 fn bodies() {
     use std::io::Write as _;
-    let address = ring::serve();
+    let address = ring::serve::<false>();
     for size in [1, 100, 5000, 10_240, 16_000, 16_384, 40_000, 5_000_000] {
         let mut peer = dope_test::Server::reach(address).expect("connect");
         let body: Vec<u8> = (0..size).map(|at| (at % 251) as u8).collect();
@@ -554,7 +554,7 @@ fn bodies() {
 #[test]
 fn loud() {
     use std::io::Write as _;
-    let address = ring::serve();
+    let address = ring::serve::<false>();
     for size in [20_000, 40_000, 70_000] {
         for step in [size, 10_000, 1_000] {
             let mut peer = dope_test::Server::reach(address).expect("connect");
@@ -575,7 +575,7 @@ fn stalls() {
         io::{Read as _, Write as _},
         time::Instant,
     };
-    let address = ring::serve();
+    let address = ring::serve::<true>();
     let mut slow = dope_test::Server::reach(address).expect("connect");
     let start = Instant::now();
     slow.write_all(b"G").expect("byte");

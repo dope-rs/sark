@@ -13,6 +13,13 @@ pub trait Response<M = ()>: Sized {
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent;
 }
 
+#[diagnostic::do_not_recommend]
+impl<T: reply::Plain> Response for T {
+    fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
+        out.json(&self)
+    }
+}
+
 impl Response for () {
     const MOST: usize = 0;
 

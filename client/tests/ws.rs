@@ -4,16 +4,15 @@ use sark_client::ws;
 use std::{
     io::{self, Read as _, Write as _},
     os::unix::net,
-    path,
+    path, thread,
 };
 
 const MOST: usize = 16 << 20;
 
-/// agrees to the upgrade, says `wire`, and hands on what the client has said behind its request
-fn serve(door: &net::UnixListener, wire: &[u8]) -> io::Result<Vec<u8>> {
+/// agrees to the upgrade, and says `wire`
+fn greet(door: &net::UnixListener, wire: &[u8]) -> io::Result<net::UnixStream> {
     use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
     use o3::data::bytes::text::Base64;
-    use std::net::Shutdown;
     let (mut peer, _) = door.accept()?;
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -33,6 +32,13 @@ fn serve(door: &net::UnixListener, wire: &[u8]) -> io::Result<Vec<u8>> {
     let accept: [u8; 28] = Base64::spell(&hash.as_ref().as_chunks::<20>().0[0]);
     let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ";
     peer.write_all(&[head.as_bytes(), &accept, b"\r\n\r\n", wire].concat())?;
+    Ok(peer)
+}
+
+/// hands on what the client has said behind its request
+fn serve(door: &net::UnixListener, wire: &[u8]) -> io::Result<Vec<u8>> {
+    use std::net::Shutdown;
+    let mut peer = greet(door, wire)?;
     peer.shutdown(Shutdown::Write)?;
     let mut said = Vec::new();
     peer.read_to_end(&mut said)?;
@@ -100,7 +106,6 @@ fn frames() {
         (b"\x82\x01x", &[], Err(ws::Over::Binary)),
     ];
     for (wire, texts, end) in cases {
-        use std::thread;
         let (said, heard) = thread::scope(|scope| {
             let server = scope.spawn(|| serve(&door, wire).expect("a server"));
             let heard = Hear(path.clone()).run::<native::Engine, (), 1>(());
@@ -144,7 +149,6 @@ impl Both {
 /// the server says a long message before it reads, with a ping in its middle: nobody waits for the other
 #[test]
 fn both() {
-    use std::thread::spawn;
     let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "ws-both");
     let path = dir.join("door");
     let door = net::UnixListener::bind(&path).expect("a socket");
@@ -152,11 +156,37 @@ fn both() {
     let body = vec![b'y'; size as usize];
     let part = |first: u8| [&[first, 127][..], &size.to_be_bytes(), &body].concat();
     let wire = [&part(0x01)[..], b"\x89\x04here", &part(0x80)].concat();
-    let server = spawn(move || serve(&door, &wire).expect("a server"));
+    let server = thread::spawn(move || serve(&door, &wire).expect("a server"));
     Both(path)
         .run::<native::Engine, (), 1>(())
         .expect("a service");
     let said = server.join().expect("a server");
     assert!(said.len() > 4 << 20, "{}", said.len());
     assert!(said.windows(2).any(|head| head == b"\x8a\x84"), "a pong");
+}
+
+/// says something to a server that has gone
+struct Late(path::PathBuf);
+
+#[dope_fiber::service]
+impl Late {
+    async fn serve(&mut self, wires: wires::Wires<1>) -> Result<(), ws::Over> {
+        let pipe = wires.dial(&self.0).await.expect("a server");
+        let mut talk = ws::Talk::dial(pipe, "localhost", "/rpc", MOST).await?;
+        assert_eq!(talk.come.text().await, Ok(None));
+        talk.out.text("to nobody").await
+    }
+}
+
+#[test]
+fn gone() {
+    use dope_sys::kernel::Error;
+    let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "ws-gone");
+    let path = dir.join("door");
+    let door = net::UnixListener::bind(&path).expect("a socket");
+    let server = thread::spawn(move || drop(greet(&door, b"").expect("a server")));
+    let end = Late(path).run::<native::Engine, (), 1>(());
+    server.join().expect("a server");
+    let end = end.expect("a service").map_err(|over| over.to_string());
+    assert_eq!(end, Err(Error::EPIPE.to_string()));
 }

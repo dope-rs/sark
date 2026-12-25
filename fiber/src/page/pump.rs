@@ -1,5 +1,8 @@
-use crate::{disk, page};
-use dope_fiber::place;
+use crate::page;
+use dope_fiber::{
+    file::{self, pipe},
+    place,
+};
 use dope_manifold::log;
 use sark::{files, reply};
 use std::{pin, task};
@@ -11,14 +14,17 @@ pub struct Pump(State);
 
 enum State {
     Opens(pin::Pin<Box<place::Cell<'static, Opens, { <Opens as place::Make>::SIZE }>>>),
-    Goes(disk::Copying, u64),
+    Goes(
+        pin::Pin<Box<place::Cell<'static, Goes, { <Goes as place::Make>::SIZE }>>>,
+        u64,
+    ),
 }
 
-/// opens what an answer waits for, once more if a folder on its way is renamed at that moment
+/// opens what an answer waits for
 struct Opens;
 
 impl place::Make for Opens {
-    type Input = (disk::Disk, files::Later);
+    type Input = (file::Disk, files::Later);
     type Output<'l>
         = sark::Result<files::Later>
     where
@@ -31,19 +37,40 @@ impl place::Make for Opens {
     where
         Self: 'l,
     {
-        use dope_fiber::Await as _;
+        use crate::files::folder::missing;
+        use dope_fiber::{Await as _, file::Dir};
         let far = later.far().ok_or(sark::Status::NOT_FOUND)?;
-        loop {
-            use crate::files::folder::missing;
-            use dope_fiber::file::Fault;
-            use dope_sys::{file::Open, kernel::Error};
-            let file = disk.open(&far.root, far.path.clone(), far.how);
-            match file.wait(fiber).await {
-                Ok(file) => return later.open(file),
-                Err(Fault::File(Open::Failed(Error::EAGAIN))) => {}
-                Err(fault) => return Err(missing(fault)),
-            }
+        let own = far.root.clone();
+        let site = Dir { disk, own };
+        let file = site.follow(far.path.lend()).wait(fiber).await;
+        later.open(file.map_err(missing)?.own)
+    }
+}
+
+/// a part of a file, into the connection that has asked for it
+struct Goes;
+
+impl place::Make for Goes {
+    type Input = pipe::Come;
+    type Output<'l>
+        = Result<u64, pipe::Cut>
+    where
+        Self: 'l;
+
+    async fn make<'l>(
+        mut file: pipe::Come,
+        fiber: &'l mut dope_fiber::Frame,
+    ) -> Result<u64, pipe::Cut>
+    where
+        Self: 'l,
+    {
+        use dope_fiber::{Await as _, file::pipe::Out};
+        let (mut out, mut count) = (Out::here(), 0);
+        while let Some(bytes) = file.read().wait(fiber).await? {
+            count += bytes.len() as u64;
+            out.send(bytes).wait(fiber).await?;
         }
+        Ok(count)
     }
 }
 
@@ -60,13 +87,28 @@ impl place::Show<Opens> for Here {
     }
 }
 
+impl place::Show<Goes> for Here {
+    type Out = Result<u64, pipe::Cut>;
+
+    fn show<'l>(self, count: Self::Out, _: &mut dope_fiber::Turn<'_>) -> Self::Out
+    where
+        Goes: 'l,
+    {
+        count
+    }
+}
+
 impl Pump {
-    pub(super) fn new(disk: disk::Disk, rest: &files::Rest) -> Self {
-        let copying = disk.copy(&rest.file, rest.range.clone());
-        Self(State::Goes(copying, rest.size()))
+    pub(super) fn new(disk: file::Disk, rest: &files::Rest) -> Self {
+        use dope_fiber::file::File;
+        let own = rest.file.clone();
+        let mut cell = Box::pin(place::Cell::default());
+        let file = File { disk, own };
+        cell.as_mut().begin(file.come(rest.range.clone()));
+        Self(State::Goes(cell, rest.size()))
     }
 
-    pub(super) fn open(disk: disk::Disk, later: files::Later) -> Self {
+    pub(super) fn open(disk: file::Disk, later: files::Later) -> Self {
         let mut cell = Box::pin(place::Cell::default());
         cell.as_mut().begin((disk, later));
         Self(State::Opens(cell))
@@ -78,22 +120,21 @@ impl Pump {
         ends: E,
     ) -> task::Poll<reply::Sent> {
         use std::task::ready;
-        let (rest, whole) = match &mut self.0 {
+        let (sent, whole) = match &mut self.0 {
             State::Opens(cell) => {
                 let later = ready!(cell.as_mut().poll(turn, Here));
                 return task::Poll::Ready(ends.say(later, turn).told::<L>(NAME));
             }
-            State::Goes(rest, whole) => (rest, *whole),
+            State::Goes(cell, whole) => (ready!(cell.as_mut().poll(turn, Here)), *whole),
         };
-        use dope_fiber::Op as _;
-        let error = match ready!(pin::Pin::new(rest).poll(turn)) {
+        let error = match sent {
             Ok(size) if size == whole => {
                 return task::Poll::Ready(ends.over(reply::Sent::Near(0)));
             }
             Ok(_) => {
                 sark::Status::INTERNAL_SERVER_ERROR.cause("a file became shorter while it was sent")
             }
-            Err(fault) => fault.into(),
+            Err(cut) => cut.into(),
         };
         let sent = reply::Sent::lost(Some(error)).told::<L>(NAME);
         task::Poll::Ready(ends.over(sent))

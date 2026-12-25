@@ -7,7 +7,6 @@ pub extern crate pin_project_lite;
 
 pub mod around;
 mod cache;
-mod disk;
 mod files;
 mod flow;
 mod host;

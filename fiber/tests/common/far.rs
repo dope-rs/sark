@@ -274,8 +274,8 @@ impl<'r, 'd> Far<'r, 'd> {
         use std::time::Instant;
         let begun = Instant::now();
         while self.0.host.talks[at].end.is_none() {
-            use std::time::Duration;
-            assert!(begun.elapsed() < Duration::from_secs(60), "{at} stands");
+            use crate::common::LATE;
+            assert!(begun.elapsed() < LATE, "{at} stands");
             self.turn();
         }
         &self.0.host.talks[at]

@@ -2,4 +2,5 @@
 
 pub(super) mod file;
 pub(super) mod folder;
+mod shelf;
 pub(super) mod stage;

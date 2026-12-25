@@ -1,21 +1,34 @@
+use crate::cache;
 use dope::timer;
 use o3::{
     data::{line, map},
     proof::{outcome, range},
 };
 use sark::reply;
-use std::{hash, rc};
+use std::{borrow, cell, hash};
 
 mod key;
+mod sum;
+mod text;
 
 pub(crate) use key::Key;
+pub(crate) use sum::Seed;
+pub(crate) use text::Text;
 
 const ENDED: usize = 2;
 const LEAST: u32 = 8;
-/// texts that one asker may find on their way and pass by
+/// rows that one asker may pass by of many; of few all of them
 const LOOKS: u32 = 64;
-const HEAD: usize = 16;
-const MORE: usize = size_of::<Vec<u8>>() + 2 * size_of::<usize>() + 2 * HEAD;
+
+/// what is held by its key: a text until its end, a file until something is said of it
+pub(crate) trait Kept {
+    /// is it still what its key stands for
+    fn is_good(&self, now: timer::Tick) -> bool;
+    /// is it on its way to somebody, so that nothing is free when it goes
+    fn is_out(&self) -> bool;
+    /// what it takes of memory beside its texts, which count for themselves
+    fn weight(&self) -> usize;
+}
 
 struct Weight(usize);
 
@@ -29,17 +42,18 @@ impl hash::Hasher for Weight {
     }
 }
 
-struct Row<K> {
+struct Row<K, V> {
     key: K,
-    text: rc::Rc<reply::Made>,
-    end: timer::Due,
+    value: V,
+    /// it was found since the hand came by
+    is_used: cell::Cell<bool>,
     at: line::Key<key::Tag>,
 }
 
-/// texts by their keys, each until its end, the oldest goes first; all of them in so many bytes, wherever they are
-pub(crate) struct Rows<K> {
-    seed: hash::RandomState,
-    chart: map::Chart<key::Tag, Row<K>>,
+/// what is held by its key, all in so many bytes, wherever its texts are; what nobody found again goes first
+pub(crate) struct Rows<K, V> {
+    seed: cache::Seed,
+    chart: map::Chart<key::Tag, Row<K, V>>,
     line: line::Line<key::Tag, 0>,
     free: line::Stack<key::Tag, 0>,
     tags: line::Rows<key::Tag, 1>,
@@ -47,11 +61,11 @@ pub(crate) struct Rows<K> {
     room: reply::Store,
 }
 
-impl<K> Rows<K> {
+impl<K, V> Rows<K, V> {
     pub(crate) fn new(most: usize) -> Self {
         use o3::store::layout::Starved;
         Self {
-            seed: hash::RandomState::new(),
+            seed: cache::Seed::default(),
             chart: Starved::settle(map::Chart::new(range::Fitted::fixed::<0>())),
             line: line::Line::BLANK,
             free: line::Stack::BLANK,
@@ -62,11 +76,11 @@ impl<K> Rows<K> {
     }
 
     const fn index(limit: u32) -> usize {
-        let cell = size_of::<Option<(key::Tag, Row<K>)>>();
+        let cell = size_of::<Option<(key::Tag, Row<K, V>)>>();
         limit as usize * (2 * cell + 2 * size_of::<key::Tag>())
     }
 
-    fn oldest(&mut self) -> Option<map::Occupied<'_, key::Tag, Row<K>>> {
+    fn oldest(&mut self) -> Option<map::Occupied<'_, key::Tag, Row<K, V>>> {
         self.chart.find(&self.tags[self.line.front()?])
     }
 
@@ -94,32 +108,39 @@ impl<K> Rows<K> {
     }
 }
 
-impl<K: Eq + hash::Hash> Rows<K> {
-    pub(crate) fn key(&self, own: K) -> Key<K> {
+impl<K: Eq + hash::Hash, V: Kept> Rows<K, V> {
+    #[inline]
+    pub(crate) fn key<Q: hash::Hash>(&self, own: Q) -> Key<Q> {
         Key::new(&self.seed, own)
     }
 
-    /// what a key takes beside its text
-    fn size(key: &K) -> usize {
+    /// what a row takes beside its texts
+    fn weight(key: &K, value: &V) -> usize {
         use std::mem::needs_drop;
         let mut held = Weight(0);
         if needs_drop::<K>() {
             key.hash(&mut held);
         }
-        held.0 + MORE
+        held.0 + value.weight()
     }
 
-    /// room for so much more: the oldest go, but none that is on its way, for that frees nothing
+    /// room for so much more: the oldest go, but those that were found again or are on their way are passed by once
     fn make(&mut self, more: usize) {
-        let mut looks = 0;
-        while looks < LOOKS
-            && !self.room.is_free(more)
+        let all = self.line.len();
+        let mut left = if all > 4 * LOOKS { LOOKS } else { all };
+        while !self.room.is_free(more)
             && let Some(at) = self.line.front()
         {
-            let oldest = self.oldest();
-            if oldest.is_some_and(|mut row| reply::Made::is_out(&row.get().text)) {
+            let row = self.oldest();
+            let [is_used, is_out] = row.map_or([false; 2], |mut held| {
+                let row = held.get();
+                [row.is_used.take(), row.value.is_out()]
+            });
+            if left > 0 && (is_used || is_out) {
                 self.line.renew(&mut self.tags, at);
-                looks += 1;
+                left -= 1;
+            } else if is_out {
+                break;
             } else {
                 self.drop();
             }
@@ -138,34 +159,44 @@ impl<K: Eq + hash::Hash> Rows<K> {
         text.into()
     }
 
-    pub(crate) fn find(&self, key: &Key<K>, now: timer::Tick) -> Option<&rc::Rc<reply::Made>> {
-        let row = self.chart.seek(&key.tag)?;
-        (row.key == key.own && !row.end.is_past(now)).then_some(&row.text)
+    /// room for a text that is read into it; none if what is on its way leaves none
+    pub(crate) fn room(&mut self, size: usize) -> Option<reply::Made> {
+        self.make(size);
+        let is_free = self.room.is_free(size);
+        is_free.then(|| self.room.shelve(Vec::with_capacity(size)))
     }
 
-    pub(crate) fn keep(
-        &mut self,
-        key: Key<K>,
-        text: rc::Rc<reply::Made>,
-        end: timer::Due,
-        now: timer::Tick,
-    ) {
+    #[inline]
+    pub(crate) fn find<Q>(&self, key: Key<&Q>, now: timer::Tick) -> Option<&V>
+    where
+        K: borrow::Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        let row = self.chart.seek(&key.tag)?;
+        if row.key.borrow() != key.own || !row.value.is_good(now) {
+            return None;
+        }
+        row.is_used.set(true);
+        Some(&row.value)
+    }
+
+    pub(crate) fn keep(&mut self, key: Key<K>, value: V, now: timer::Tick) {
         let Key { own: key, tag } = key;
-        let size = Self::size(&key);
         for _ in 0..ENDED {
             let Some(mut held) = self.oldest() else { break };
-            if !held.get().end.is_past(now) {
+            if held.get().value.is_good(now) {
                 break;
             }
             let (_, row) = held.take();
             self.lose(row);
         }
-        if end.is_past(now) {
+        if !value.is_good(now) {
             return;
         }
         if self.line.len() == self.limit && self.grow().is_err() {
             self.drop();
         }
+        let size = Self::weight(&key, &value);
         self.make(size);
         if !self.room.is_free(size) {
             return;
@@ -174,7 +205,12 @@ impl<K: Eq + hash::Hash> Rows<K> {
             && let Ok(place) = self.chart.entry(tag)
         {
             let at = room.push(tag);
-            let row = Row { key, text, end, at };
+            let row = Row {
+                key,
+                value,
+                is_used: cell::Cell::new(false),
+                at,
+            };
             match place {
                 map::Entry::Vacant(offer) => {
                     offer.insert(row);
@@ -183,7 +219,7 @@ impl<K: Eq + hash::Hash> Rows<K> {
                     use std::mem::replace;
                     let old = replace(held.get(), row);
                     self.free.take(&mut self.line, &mut self.tags, old.at);
-                    self.room.size -= Self::size(&old.key);
+                    self.room.size -= Self::weight(&old.key, &old.value);
                 }
             }
             self.line.push_back(&mut self.tags, at);
@@ -213,8 +249,8 @@ impl<K: Eq + hash::Hash> Rows<K> {
         }
     }
 
-    fn lose(&mut self, row: Row<K>) {
+    fn lose(&mut self, row: Row<K, V>) {
         self.free.take(&mut self.line, &mut self.tags, row.at);
-        self.room.size -= Self::size(&row.key);
+        self.room.size -= Self::weight(&row.key, &row.value);
     }
 }
