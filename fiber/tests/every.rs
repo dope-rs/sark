@@ -1,7 +1,7 @@
 pub mod common;
 
 use dope_fiber::file;
-use sark_fiber::run;
+use fiber::run;
 use std::{cell, io, net, path, time};
 
 #[derive(sark::Server)]
@@ -47,7 +47,7 @@ impl Site {
 
     #[every(seconds = 1)]
     async fn slow(&self) {
-        use sark_fiber::time::sleep;
+        use fiber::time::sleep;
         self.long.set(self.long.get() + 1);
         sleep(time::Duration::from_millis(1500)).await;
     }

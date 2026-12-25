@@ -1,104 +1,116 @@
-use dope::queue;
-use dope_manifold::io;
-use o3::data::bytes::{self, write};
+use crate::flow::left;
+use o3::data::bytes::write;
 use sark::reply;
-use std::{cell, task};
 
-struct Bare<'a>(&'a cell::Cell<Option<reply::Lead>>);
+/// a piece of a body: it has no head, for that of its answer goes out before it
+///
+/// ```
+/// #[dope_fiber::fiber]
+/// async fn squares(count: u32, mut out: fiber::Stream) -> sark::Result<()> {
+///     out.send("number,square\n").await?;
+///     for n in 0..count {
+///         out.send(format!("{n},{}\n", n * n)).await?;
+///     }
+///     Ok(())
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn created(out: &mut fiber::Stream) {
+///     let _sent = out.send((sark::Status::CREATED, "number,square\n"));
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn fresh(events: &mut fiber::Events, headers: impl sark::reply::Headers) {
+///     let _sent = events.send((headers, "news"));
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn missing(peer: fiber::ws::Sender<'_>) {
+///     let _sent = peer.send(sark::Status::NOT_FOUND);
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is no piece of a body",
+    label = "a status, headers and cookies stand in the head of an answer, which goes out before its pieces",
+    note = "a whole answer has them in front of its body: `(status, headers, body)`",
+    note = "a value that may be missing is sent once it is there: `send(value?)`",
+    note = "a type of your own is a piece by `#[derive(sark::Encode)]`, as JSON, or by `impl sark::reply::Body`"
+)]
+pub trait Piece<M>: Sized {
+    fn media(&self) -> &'static reply::Media;
 
-impl<'a> reply::Plan for Bare<'a> {
-    const WIRE: reply::Wire = reply::Wire::One;
+    /// how long it is, if that is known before it is written
+    fn size(&self) -> Option<usize>;
 
+    /// writes it behind `head`; a long text of its own comes back as it is, to go behind the sheet
+    fn write(
+        self,
+        out: &mut reply::Sheet<'_>,
+        head: impl write::Phrase,
+    ) -> sark::Result<Option<reply::Load>>;
+}
+
+#[diagnostic::do_not_recommend]
+impl<M, T: reply::Body<M>> Piece<(M,)> for T {
     #[inline(always)]
-    fn front(&self, _: reply::Lead) -> impl write::Phrase + use<'a> {
-        ""
+    fn media(&self) -> &'static reply::Media {
+        T::MEDIA
     }
 
     #[inline(always)]
-    fn gap(&self, _: reply::Place, _: u64) -> impl write::Phrase + use<'a> {
-        ""
+    fn size(&self) -> Option<usize> {
+        reply::Body::size(self)
     }
 
     #[inline(always)]
-    fn seal(&self, _: &mut reply::Sheet<'_>, lead: reply::Lead, _: reply::Seal) {
-        self.0.set(Some(lead));
+    fn write(
+        self,
+        out: &mut reply::Sheet<'_>,
+        head: impl write::Phrase,
+    ) -> sark::Result<Option<reply::Load>> {
+        match self.own() {
+            Ok(text) => Ok(left::Left::keep(text, out, head)),
+            Err(body) => reply::Body::write(body, out, head).map(|()| None),
+        }
     }
 }
 
-/// the free bytes of a window, if there are any, and who is answered
-pub(crate) type Where<'a, 's> = (Option<&'a mut queue::Space<'s>>, &'a io::Seen<'a, 'a>);
-
-/// what of an answer has found no room yet
-#[derive(Default)]
-pub(crate) struct Piece(Option<bytes::Rest<reply::Owed>>);
-
-impl Piece {
+impl Piece<()> for sark_ws::Message<'_> {
     #[inline(always)]
-    pub(crate) fn lay<M>(
-        value: impl sark::Response<M>,
-        carrier: impl reply::Plan,
-        lead: &cell::Cell<Option<reply::Lead>>,
-        (mut space, seen): Where<'_, '_>,
-    ) -> sark::Result<Option<reply::Owed>> {
-        use sark::reply::{More, Offer, Out, Pen};
-        let pen = Pen {
-            terms: None,
-            press: None,
-            carrier,
-            offer: Offer::default(),
-            seen,
+    fn media(&self) -> &'static reply::Media {
+        use sark::reply::{BYTES, PLAIN};
+        match self {
+            Self::Text(_) => &PLAIN,
+            Self::Binary(_) => &BYTES,
+        }
+    }
+
+    #[inline(always)]
+    fn size(&self) -> Option<usize> {
+        Some(self.bytes().len())
+    }
+
+    #[inline(always)]
+    fn write(
+        self,
+        out: &mut reply::Sheet<'_>,
+        head: impl write::Phrase,
+    ) -> sark::Result<Option<reply::Load>> {
+        use std::borrow::Cow;
+        let text = match self {
+            Self::Text(Cow::Borrowed(text)) => Cow::Borrowed(text.as_bytes()),
+            Self::Text(Cow::Owned(text)) => Cow::Owned(text.into_bytes()),
+            Self::Binary(bytes) => bytes,
         };
-        let mut end = 0;
-        let own = space
-            .as_mut()
-            .map(|space| queue::Space::new(space.lend().rest(), &mut end));
-        let sheet = own.map_or_else(reply::Sheet::default, reply::Sheet::from);
-        let more = More::from(value.send(Out::new(pen, sheet)));
-        if let Some(lead) = lead.get()
-            && lead.status.is_error()
-        {
-            return Err(more.error.unwrap_or_else(|| lead.status.into()));
-        }
-        if more.is_lost {
-            use sark::Refusal;
-            return Err(more.error.unwrap_or_else(|| Refusal::Busy.into()));
-        }
-        if more.then.is_some() {
-            use sark::Status;
-            let cause = "a large file goes out as the answer of a page, not as a piece of one";
-            return Err(Status::INTERNAL_SERVER_ERROR.cause(cause));
-        }
-        if let Some(space) = space {
-            let _counts = space.cut(end as usize);
-        }
-        Ok(more.text)
-    }
-
-    pub(crate) fn write<M>(
-        value: impl sark::Response<M>,
-        place: Where<'_, '_>,
-    ) -> sark::Result<(Self, &'static reply::Media)> {
-        use sark::reply::BLANK;
-        let lead = cell::Cell::new(None);
-        let rest = Self::lay(value, Bare(&lead), &lead, place)?;
-        let media = lead.get().map_or(&BLANK, |lead| lead.media);
-        Ok((Self(rest.map(Into::into)), media))
-    }
-
-    pub(crate) fn text(&self) -> &[u8] {
-        self.0.as_ref().map(AsRef::as_ref).unwrap_or_default()
-    }
-
-    pub(crate) fn pour(&mut self, turn: &mut dope_fiber::Turn<'_>) -> task::Poll<()> {
-        if let Some(rest) = &mut self.0 {
-            let count = turn.io.space.pour(rest.as_ref());
-            rest.take(count);
-            if !rest.as_ref().is_empty() {
-                turn.io.full();
-                return task::Poll::Pending;
+        Ok(match text {
+            Cow::Borrowed(bytes) => {
+                out.run((head, bytes));
+                None
             }
-        }
-        self.0 = None;
-        task::Poll::Ready(())
+            Cow::Owned(bytes) => left::Left::keep(bytes, out, head),
+        })
     }
 }

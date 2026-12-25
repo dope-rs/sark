@@ -5,7 +5,8 @@ use sark::{Response as _, reply};
 use std::{ops, rc};
 
 enum Form {
-    Shut(rc::Rc<sark::Link>),
+    /// a page that writes it itself says through the link how it begins
+    Shut(Option<rc::Rc<sark::Link>>),
     Pieces,
     File(u64),
 }
@@ -13,10 +14,10 @@ enum Form {
 /// the turn ends, or the stream goes on with something else
 type Next<H> = ops::ControlFlow<io::Pause, Option<talk::State<H>>>;
 
-/// a page that reads its request and writes its answer in pieces
+/// a page that reads its body or writes its answer in pieces, or a file on its way
 pub(crate) struct Flow {
     form: Form,
-    body: talk::Body,
+    pub(super) body: talk::Body,
     /// so much of the body has been read
     read: u64,
     room: sark::Room,
@@ -25,7 +26,7 @@ pub(crate) struct Flow {
 
 impl Flow {
     pub(crate) fn new(
-        link: rc::Rc<sark::Link>,
+        link: Option<rc::Rc<sark::Link>>,
         body: talk::Body,
         offer: reply::Offer,
     ) -> Box<Self> {
@@ -41,7 +42,7 @@ impl Flow {
     pub(crate) fn file(size: u64) -> Box<Self> {
         Box::new(Self {
             form: Form::File(size),
-            body: talk::Body::new(None, 0),
+            body: talk::Body::unread(),
             read: 0,
             room: sark::Room::Free,
             offer: reply::Offer::default(),
@@ -72,10 +73,7 @@ impl Flow {
         let ended = wire.seen.ended;
         loop {
             use dope_manifold::io::Step;
-            let joined = match self.form {
-                Form::File(_) => Ok(true),
-                _ => self.body.join(&mut wire.input, ended),
-            };
+            let joined = self.body.join(&mut wire.input, ended);
             let is_last = match joined {
                 Err(fault) if self.body.text.is_empty() => {
                     return self.refuse(host, wire, fault);
@@ -99,7 +97,7 @@ impl Flow {
                     return talk::State::follow(sent).map(ops::ControlFlow::Continue);
                 }
             };
-            if let Form::Shut(link) = &self.form
+            if let Form::Shut(Some(link)) = &self.form
                 && let Some(opening) = link.take()
             {
                 use sark::reply::Opened;

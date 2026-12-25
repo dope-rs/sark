@@ -6,6 +6,8 @@ use std::ops;
 enum Rest {
     Data(u64),
     Skip(u64),
+    /// nobody reads the body, whatever comes of it
+    Never,
 }
 
 /// how far a body has been read: its text lies in front of the input, joined
@@ -44,12 +46,27 @@ impl Body {
         }
     }
 
+    /// one that lies where it is
+    pub(crate) fn unread() -> Self {
+        Self {
+            rest: Rest::Never,
+            ..Self::new(None, 0)
+        }
+    }
+
+    pub(crate) const fn is_unread(&self) -> bool {
+        matches!(self.rest, Rest::Never)
+    }
+
     /// joins all that has come, as far as it is right; was that the end of it
     pub(crate) fn join(
         &mut self,
         input: &mut io::Input<'_>,
         ended: bool,
     ) -> Result<bool, talk::Fault> {
+        if self.is_unread() {
+            return Ok(true);
+        }
         while self.next(input, ended)?.is_continue() {}
         if ended && self.left.is_some_and(|left| left != 0) {
             // less than it said: nobody sees the rest of it
@@ -66,7 +83,7 @@ impl Body {
     pub(crate) fn left(&self) -> u64 {
         let frame = match self.rest {
             Rest::Data(rest) => rest,
-            Rest::Skip(_) => 0,
+            Rest::Skip(_) | Rest::Never => 0,
         };
         self.left.map_or(self.most as u64, |left| {
             left + frame + self.text.len() as u64

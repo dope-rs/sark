@@ -160,7 +160,7 @@ impl<'w, 'd, A: sark::App<'d>, O: io::Out<'w, reply::Owed>> Later<'_, 'w, 'd, A,
                 let whole = Whole {
                     site: &mut site,
                     out: &mut wire.out,
-                    req: &req,
+                    req,
                     offer: gather.offer,
                     refusal,
                 };

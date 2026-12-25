@@ -197,7 +197,7 @@ impl<'d, A: sark::App<'d>> Talk<A> {
                             }
                         },
                         ops::ControlFlow::Break(Pause { step, due }) => {
-                            if let Wire::Shut(link) = &flow.wire
+                            if let Wire::Shut(Some(link)) = &flow.wire
                                 && let Some(opening) = link.take()
                             {
                                 use sark::reply::Opened;

@@ -1,5 +1,5 @@
 use dope_fiber::ask::part;
-use sark_fiber::run;
+use fiber::run;
 use std::{cell, io, net, pin, task, time};
 
 pub mod common;
@@ -53,8 +53,8 @@ impl part::Try for Find<'_> {
 #[derive(sark::Server)]
 #[server(inputs = net::SocketAddr, policy = run::Public, h1 = *inputs, workers = 1)]
 struct Site {
-    #[state(value = sark_fiber::Cache::new(1 << 16, LIFE))]
-    names: sark_fiber::Cache<usize, Name>,
+    #[state(value = fiber::Cache::new(1 << 16, LIFE))]
+    names: fiber::Cache<usize, Name>,
     #[state(value = cell::Cell::new(0))]
     asks: cell::Cell<u32>,
 }
@@ -62,7 +62,7 @@ struct Site {
 #[sark::routes]
 impl Site {
     #[get("/names/:id")]
-    async fn name(&self, id: usize) -> sark::Result<sark_fiber::Entry> {
+    async fn name(&self, id: usize) -> sark::Result<fiber::Entry> {
         use sark::Status;
         let name = self.names.try_get_with(id, Find(id, &self.asks)).await?;
         Ok(name.ok_or(Status::NOT_FOUND)?)

@@ -15,11 +15,11 @@ pub trait Page<'d, A: crate::App<'d>>: Copy {
     /// does it want its head whole
     const KEEPS: bool = {
         use crate::head::Fields;
-        Self::SHAPE.flows || <Self::Asks<'d> as Fields<'d>>::LINES
+        <Self::Asks<'d> as Fields<'d>>::LINES
     };
 
     /// is it called with the letters of its head, or when its body is here
-    const READS: bool = Self::KEEPS || Self::SHAPE.body.is_some() && !Self::HOLDS;
+    const READS: bool = Self::KEEPS || Self::SHAPE.reads || Self::SHAPE.is_whole() && !Self::HOLDS;
 
     /// can its answer be the body that has come
     const ECHOES: bool = false;

@@ -1,19 +1,19 @@
 use dope_test::http2;
-use sark_fiber::run;
+use fiber::run;
+use sark::request;
 use std::{borrow, cell, io, net, time};
 
-const SUM: sark_grpc::Method<u32, u32> = sark_grpc::Method::new("/test.Math/Sum");
-const MARK: sark_grpc::Method<u32, u32> = sark_grpc::Method::new("/test.Math/Mark");
-const WAIT: sark_grpc::Method<u32, u32> = sark_grpc::Method::new("/test.Math/Wait");
-const COUNT: sark_grpc::Method<sark_grpc::Streaming<u32>, u32> =
-    sark_grpc::Method::new("/test.Math/Count");
-const MANY: sark_grpc::Method<u32, sark_grpc::Streaming<u32>> =
-    sark_grpc::Method::new("/test.Math/Many");
-const BOTH: sark_grpc::Method<sark_grpc::Streaming<u32>, sark_grpc::Streaming<u32>> =
-    sark_grpc::Method::new("/test.Math/Both");
-const WIDE: sark_grpc::Method<u32, String> = sark_grpc::Method::new("/test.Math/Wide");
-const ROWS: sark_grpc::Method<u32, sark_grpc::Streaming<String>> =
-    sark_grpc::Method::new("/test.Math/Rows");
+const SUM: grpc::Method<u32, u32> = grpc::Method::new("/test.Math/Sum");
+const MARK: grpc::Method<u32, u32> = grpc::Method::new("/test.Math/Mark");
+const KEPT: grpc::Method<u32, u32> = grpc::Method::new("/test.Math/Kept");
+const WAIT: grpc::Method<u32, u32> = grpc::Method::new("/test.Math/Wait");
+const FIND: grpc::Method<u32, u32> = grpc::Method::new("/test.Math/Find");
+const COUNT: grpc::Method<grpc::Streaming<u32>, u32> = grpc::Method::new("/test.Math/Count");
+const MANY: grpc::Method<u32, grpc::Streaming<u32>> = grpc::Method::new("/test.Math/Many");
+const BOTH: grpc::Method<grpc::Streaming<u32>, grpc::Streaming<u32>> =
+    grpc::Method::new("/test.Math/Both");
+const WIDE: grpc::Method<u32, String> = grpc::Method::new("/test.Math/Wide");
+const ROWS: grpc::Method<u32, grpc::Streaming<String>> = grpc::Method::new("/test.Math/Rows");
 const ONE: &[u8] = b"\0\0\0\0\x02\x08\x01";
 const TWO: &[u8] = b"\0\0\0\0\x02\x08\x02";
 const MEDIA: &str = "application/grpc";
@@ -48,9 +48,22 @@ struct Layered;
 
 #[sark::routes]
 impl Layered {
+    /// has all of a message, as it came
+    #[sark::layer]
+    fn weigh(body: request::Body<'_>) -> sark::Result<usize> {
+        Ok(body.len())
+    }
+
     #[rpc(SUM)]
     fn sum(value: u32) -> u32 {
         value
+    }
+
+    #[rpc(MANY)]
+    #[layer(Self::weigh)]
+    async fn many(size: usize, value: u32, mut out: grpc::Sender<u32>) -> Result<(), grpc::Status> {
+        out.send(size as u32).await?;
+        out.send(value).await
     }
 
     /// what begins as a call does and is none
@@ -76,7 +89,7 @@ impl Site {
     async fn mark(
         #[header("x-id")] id: borrow::Cow<'_, str>,
         value: u32,
-    ) -> Result<(Meta, u32), sark_grpc::Status> {
+    ) -> Result<(Meta, u32), grpc::Status> {
         use sark::Status;
         match value {
             1 => Ok((
@@ -85,23 +98,34 @@ impl Site {
                 },
                 value,
             )),
-            2 => Err(sark_grpc::Status::not_found("%\né").details(vec![255, 0])),
+            2 => Err(grpc::Status::not_found("%\né").details(vec![255, 0])),
             _ => Err(Status::FORBIDDEN.cause("secret").into()),
         }
+    }
+
+    #[rpc(KEPT)]
+    fn kept(#[header("x-api-key")] _key: sark::http::Ticket, value: u32) -> u32 {
+        value
+    }
+
+    #[rpc(FIND)]
+    async fn find(value: u32) -> sark::Result<Option<(Meta, u32)>> {
+        let x_id = "id42".into();
+        Ok((value == 1).then_some((Meta { x_id }, value)))
     }
 
     #[rpc(WAIT)]
     async fn wait(&self, value: u32) -> u32 {
         use dope::timer::Span;
         use dope_test::Live;
-        use sark_fiber::time::sleep;
+        use fiber::time::sleep;
         let _live = Live::new(&self.live);
         sleep(Span::NEVER).await;
         value
     }
 
     #[rpc(COUNT)]
-    async fn count(mut input: sark_grpc::Streaming<u32>) -> Result<u32, sark_grpc::Status> {
+    async fn count(mut input: grpc::Streaming<u32>) -> Result<u32, grpc::Status> {
         let mut total = 0u32;
         while let Some(n) = input.message().await? {
             total = total.wrapping_add(n);
@@ -109,13 +133,13 @@ impl Site {
         Ok(total)
     }
 
-    #[rpc(MANY)]
-    async fn many(n: u32, mut out: sark_grpc::Sender<u32>) -> Result<(), sark_grpc::Status> {
+    #[rpc(MANY, limit = 24)]
+    async fn many(n: u32, mut out: grpc::Sender<u32>) -> Result<(), grpc::Status> {
         for i in 0..n {
             out.send(i).await?;
         }
         if n > 1 {
-            return Err(sark_grpc::Status::aborted("stopped"));
+            return Err(grpc::Status::aborted("stopped"));
         }
         Ok(())
     }
@@ -126,7 +150,7 @@ impl Site {
     }
 
     #[rpc(ROWS)]
-    async fn rows(size: u32, mut out: sark_grpc::Sender<String>) -> Result<(), sark_grpc::Status> {
+    async fn rows(size: u32, mut out: grpc::Sender<String>) -> Result<(), grpc::Status> {
         for _ in 0..3 {
             out.send("x".repeat(size as usize)).await?;
         }
@@ -135,9 +159,9 @@ impl Site {
 
     #[rpc(BOTH, limit = 2)]
     async fn both(
-        mut input: sark_grpc::Streaming<u32>,
-        mut out: sark_grpc::Sender<u32>,
-    ) -> Result<(), sark_grpc::Status> {
+        mut input: grpc::Streaming<u32>,
+        mut out: grpc::Sender<u32>,
+    ) -> Result<(), grpc::Status> {
         while let Some(value) = input.message().await? {
             out.send(value).await?;
         }
@@ -253,10 +277,15 @@ fn unary(server: &dope_test::Server) -> io::Result<()> {
         call.data(ONE, true)?;
         check(&call.take(1, 5)?, b"415");
     }
-    Call::new(server, SUM.path, &[("content-length", "30")])?.end(8)?;
-    let mut call = Call::new(server, SUM.path, &[])?;
-    call.data(&[0; 10], true)?;
-    call.end(12)?;
+    // one message is one message, however many are the answer
+    for path in [SUM.path, MANY.path] {
+        Call::new(server, path, &[("content-length", "30")])?.end(8)?;
+        for (bytes, code) in [(&b""[..], 13), (&[0, 0, 0, 0, 3, 8], 13), (&[0; 10], 12)] {
+            let mut call = Call::new(server, path, &[])?;
+            call.data(bytes, true)?;
+            call.end(code)?;
+        }
+    }
     let mut call = Call::new(server, SUM.path, &[("grpc-encoding", "gzip")])?;
     call.data(
         b"\x01\0\0\0\x16\x1f\x8b\x08\0\0\0\0\0\x02\xff\xe30\x07\0\xf8=\xbd1\x02\0\0\0",
@@ -282,6 +311,20 @@ fn metadata(server: &dope_test::Server) -> io::Result<()> {
     let mut call = marked()?;
     call.data(&[0; 5], true)?;
     assert!(!call.end(7)?.windows(6).any(|part| part == b"secret"));
+    let mut call = Call::new(server, FIND.path, &[])?;
+    call.data(ONE, true)?;
+    check(&call.head()?, b"x-id\x04id42");
+    assert_eq!(call.take(0, 0)?, ONE);
+    call.end(0)?;
+    let mut call = Call::new(server, FIND.path, &[])?;
+    call.data(TWO, true)?;
+    call.end(5)?;
+    for (key, code) in [(None, 16), (Some("short"), 3)] {
+        let key = key.map(|key| ("x-api-key", key));
+        let mut call = Call::new(server, KEPT.path, key.as_slice())?;
+        call.data(ONE, true)?;
+        call.end(code)?;
+    }
     Ok(())
 }
 
@@ -432,6 +475,15 @@ fn layers() -> io::Result<()> {
     let mut call = Call::new(&server, SUM.path, &[])?;
     call.data(ONE, true)?;
     call.says(ONE)?;
+    let mut call = Call::new(&server, MANY.path, &[])?;
+    call.data(ONE, true)?;
+    call.head()?;
+    let mut bytes = Vec::new();
+    while bytes.len() < 2 * ONE.len() {
+        bytes.extend(call.take(0, 0)?);
+    }
+    assert_eq!(bytes, [b"\0\0\0\0\x02\x08\x07", ONE].concat());
+    call.end(0)?;
     for (verb, fields, says) in [
         (2, &[("content-type", MEDIA)][..], &b"expected POST"[..]),
         (3, &[], b"415"),

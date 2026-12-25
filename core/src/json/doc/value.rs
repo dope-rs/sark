@@ -2,6 +2,7 @@ use crate::{
     json::{self, doc::view},
     reply,
 };
+use o3::data::bytes::write;
 
 /// what stands at one place of a [`Document`](json::Document), to match on; its lists and objects are iterators
 ///
@@ -117,6 +118,14 @@ impl crate::Encode for Value<'_> {
                 Print(walk.view).part(walk.open, out);
             }
         }
+    }
+}
+
+impl reply::Body for Value<'_> {
+    const MEDIA: &'static reply::Media = &reply::JSON;
+
+    fn write(self, out: &mut reply::Sheet<'_>, head: impl write::Phrase) -> crate::Result<()> {
+        out.json(&self, head)
     }
 }
 

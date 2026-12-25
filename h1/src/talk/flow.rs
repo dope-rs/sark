@@ -7,16 +7,18 @@ use std::{ops, rc};
 const OPENING: usize = 8 << 10;
 const END: &[u8] = b"0\r\n\r\n";
 
-/// a page that reads its body and writes its answer in pieces
+/// a page that reads its body or writes its answer in pieces, or a file on its way
 pub struct Flow {
     after: crate::After,
     /// what stands open of its body, in front of what nobody has read
     came: io::Joined,
-    link: rc::Rc<sark::Link>,
+    /// for a page that writes its answer itself
+    link: Option<rc::Rc<sark::Link>>,
     wire: Wire,
     /// how long the line in front of its last piece was, and the next one's probably
     lead: usize,
-    room: u64,
+    /// so much more its page takes of the body, if it reads that itself
+    room: Option<u64>,
     is_asked: bool,
     pub(crate) is_slow: bool,
 }
@@ -33,14 +35,19 @@ enum Wire {
 type Next = Result<Option<talk::Owed>, sark::Refusal>;
 
 impl Flow {
-    pub(crate) fn new(after: crate::After, link: rc::Rc<sark::Link>, is_asked: bool) -> Self {
+    /// `room` for a page that reads its body itself, `is_asked` if its peer waits for a word before it sends that
+    pub(crate) fn new(
+        after: crate::After,
+        link: Option<rc::Rc<sark::Link>>,
+        (room, is_asked): (Option<u64>, bool),
+    ) -> Self {
         Self {
             after,
             came: io::Joined::default(),
-            room: link.most as u64,
             link,
             wire: Wire::Shut,
             lead: usize::MAX,
+            room,
             is_asked,
             is_slow: false,
         }
@@ -49,7 +56,7 @@ impl Flow {
     pub(crate) fn rest(after: crate::After, size: u64) -> Self {
         Self {
             wire: Wire::Sized(size),
-            ..Self::new(after, sark::Link::new(reply::Wire::One, 0).into(), false)
+            ..Self::new(after, None, (None, false))
         }
     }
 
@@ -97,7 +104,7 @@ impl Flow {
                 }
                 ops::ControlFlow::Break(pause) => pause,
             };
-            if let Some(opening) = self.link.take() {
+            if let Some(opening) = self.link.as_ref().and_then(|link| link.take()) {
                 if let Some(owed) = self.open(host, opening, wire) {
                     return ops::ControlFlow::Continue(Ok(Some(owed)));
                 }
@@ -130,8 +137,11 @@ impl Flow {
 
     /// joins all that has come of the body, as far as it is right
     fn join(&mut self, input: &mut io::Input<'_>, is_gone: bool) -> Result<(), sark::Refusal> {
+        let Some(room) = self.room else {
+            return Ok(());
+        };
         let left = &mut self.after.left;
-        let joined = left.join(input, &mut self.came, self.room);
+        let joined = left.join(input, &mut self.came, room);
         let is_bare = self.came.is_empty() && left.has_body();
         self.is_asked &= is_bare;
         if joined.is_ok() && is_gone && is_bare {
@@ -173,11 +183,11 @@ impl Flow {
         after.ends(self.is_shut() && self.is_asked);
         after.skip();
         let mut pen = after.pen(ink, &wire.seen);
-        pen.carrier.link = Some(&self.link);
+        pen.carrier.link = self.link.as_deref();
         let from = wire.input.at();
         let mut inner = io::Io {
             seen: Seen {
-                ended: !self.after.left.has_body(),
+                ended: self.room.is_none() || !self.after.left.has_body(),
                 ..wire.seen
             },
             units: &mut *wire.units,
@@ -197,7 +207,7 @@ impl Flow {
             inner.out.close(line, &b"\r\n"[..TAIL]).ok()?;
         }
         self.came.leave(&mut wire.input, read);
-        self.room = self.room.saturating_sub(read as u64);
+        self.room = self.room.map(|room| room.saturating_sub(read as u64));
         Some(step)
     }
 
@@ -240,7 +250,8 @@ impl Flow {
             }
             Wire::Raw => {
                 self.after.ends(true);
-                self.link.last(sent.is_lost())
+                let link = self.link.as_ref();
+                link.map_or(&b""[..], |link| link.last(sent.is_lost()))
             }
             Wire::Chunks if !sent.is_lost() => END,
             Wire::Sized(0) if !sent.is_lost() => b"",

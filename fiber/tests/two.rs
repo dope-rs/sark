@@ -1,8 +1,8 @@
 use dope::timer;
 use dope_fiber::time;
 use dope_test::http2;
+use fiber::{run, ws};
 use sark::request;
-use sark_fiber::{run, ws};
 use std::{
     borrow, cell,
     io::{self, Write as _},
@@ -100,7 +100,7 @@ impl Site {
     #[post("/count", limit = 3_000_000)]
     async fn count(
         #[query(default = false)] stop: bool,
-        mut body: sark_fiber::Upload,
+        mut body: fiber::Upload,
     ) -> sark::Result<usize> {
         let mut size = 0;
         while let Some(part) = body.chunk().await? {
@@ -113,7 +113,7 @@ impl Site {
     }
 
     #[get("/list/:n")]
-    async fn list(n: usize, mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn list(n: usize, mut out: fiber::Stream) -> sark::Result<()> {
         for _ in 0..n {
             out.send("word").await?;
         }
@@ -121,7 +121,7 @@ impl Site {
     }
 
     #[get("/tick")]
-    async fn tick(mut out: sark_fiber::Events) -> sark::Result<()> {
+    async fn tick(mut out: fiber::Events) -> sark::Result<()> {
         for n in 1..=3u32 {
             out.send(n).await?;
         }

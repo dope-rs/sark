@@ -36,3 +36,18 @@ impl<W, R: Reply<M, W>, E: Into<crate::Status>, M> Reply<[M; 1], W> for Result<R
         }
     }
 }
+
+/// `None`: NOT_FOUND
+impl<W, R: Reply<M, W>, M> Reply<(Option<M>,), W> for Option<R> {
+    type Message = R::Message;
+
+    fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
+        match self {
+            Some(reply) => reply.send(out),
+            None => {
+                use sark::{Refusal, Response as _};
+                crate::Status::from(Refusal::Missing).send(out)
+            }
+        }
+    }
+}

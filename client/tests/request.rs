@@ -8,7 +8,7 @@ fn origin() {
         "HTTP://local:80/",
         "https://api.example:443",
     ] {
-        assert!(url.parse::<sark_client::Origin>().is_ok(), "{url}");
+        assert!(url.parse::<client::Origin>().is_ok(), "{url}");
     }
     for url in [
         "file:///path",
@@ -24,26 +24,26 @@ fn origin() {
         "http://local/\n",
         "http://local/%xx",
     ] {
-        assert!(url.parse::<sark_client::Origin>().is_err(), "{url}");
+        assert!(url.parse::<client::Origin>().is_err(), "{url}");
     }
 }
 
 #[test]
 fn target() {
+    use client::Client;
     use dope_dns::Target;
-    use sark_client::Client;
     type Pool = <Client as resource::Remote>::Pool;
-    let origin: sark_client::Origin = "http://example.org:8080/v1".parse().expect("origin");
+    let origin: client::Origin = "http://example.org:8080/v1".parse().expect("origin");
     let to = origin.open::<Pool, ()>(None, None).expect("target");
     let Target::Name(name, port) = to.peer else {
         panic!("expected a DNS target");
     };
     assert_eq!(name.as_str(), "example.org");
     assert_eq!(port.get(), 8080);
-    let origin: sark_client::Origin = "http://[::1]".parse().expect("origin");
+    let origin: client::Origin = "http://[::1]".parse().expect("origin");
     let to = origin.open::<Pool, ()>(None, None).expect("target");
     assert!(matches!(to.peer, Target::Peer(_)));
-    let origin: sark_client::Origin = "https://example.org".parse().expect("origin");
+    let origin: client::Origin = "https://example.org".parse().expect("origin");
     let Err(why) = origin.open::<Pool, ()>(None, None) else {
         panic!("https:// in the clear")
     };
@@ -56,8 +56,8 @@ fn target() {
 
 #[test]
 fn head() {
+    use client::Head;
     use sark::Verb;
-    use sark_client::Head;
     for path in ["http://elsewhere/", "/x\r\nGET /", "x", "/a b", "/%"] {
         assert!(Head::new(Verb::Get, path).is_err(), "{path}");
     }
@@ -80,9 +80,9 @@ fn head() {
 /// what may have arrived is never called unsent
 #[test]
 fn late() {
+    use client::{Error, Fault, Miss};
     use dope::{Away, Unsure};
     use dope_fiber::time::Elapsed;
-    use sark_client::{Error, Fault, Miss};
     use std::error::Error as _;
     let [away, open] = [false, true].map(|sent| Error::from(Elapsed { sent }));
     assert_eq!(away.miss, Miss::Unsent(Fault::Late));

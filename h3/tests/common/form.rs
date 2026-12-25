@@ -153,7 +153,7 @@ impl<'d> sark::Page<'d, common::Site> for File {
 impl<'d> sark::Page<'d, common::Site> for Drip<'_> {
     const ROUTE: &'static str = "/drip/{sizes}";
     const SHAPE: sark::Shape = sark::Shape {
-        flows: true,
+        writes: true,
         ..sark::Shape::BLANK
     };
     const WAITS: bool = true;

@@ -1,11 +1,11 @@
 //! what a build script needs to serve the `.proto` files of a crate with `sark-grpc`
 
-use std::{io, path};
+use std::{collections, io, path};
 
-/// writes the package `shop.v1` into `shop.rs` and `shop/v1.rs` beside its file; all that it imports lies there too
+/// writes the package `shop.v1` as `v1` in `shop.rs` of `OUT_DIR`; what its file imports lies beside that
 ///
 /// ```no_run
-/// // build.rs, and `mod shop;` in src/main.rs
+/// // build.rs; src/shop.rs is one line: include!(concat!(env!("OUT_DIR"), "/shop.rs"));
 /// fn main() -> std::io::Result<()> {
 ///     sark_grpc_build::compile_protos("src/shop.proto")
 /// }
@@ -13,8 +13,13 @@ use std::{io, path};
 pub fn compile_protos(proto: impl AsRef<path::Path>) -> io::Result<()> {
     use proc_macro_crate::{FoundCrate, crate_name};
     use prost_build::{Config, Module};
-    use std::{collections::BTreeMap, io::Error};
+    use protox::compile;
+    use std::{env::var_os, io::Error};
+    let out =
+        var_os("OUT_DIR").ok_or_else(|| Error::other("only a build script has an OUT_DIR"))?;
     let home = match crate_name("sark-grpc").map_err(Error::other)? {
+        // who gives it no name of his own knows it by that of its library
+        FoundCrate::Name(name) if name == "sark_grpc" => Home("::grpc".into()),
         FoundCrate::Name(name) => Home(format!("::{name}")),
         FoundCrate::Itself => Home("crate".into()),
     };
@@ -29,15 +34,15 @@ pub fn compile_protos(proto: impl AsRef<path::Path>) -> io::Result<()> {
         .btree_map(["."])
         .message_attribute(".", front)
         .service_generator(Box::new(home));
-    let files = config.load_fds(&[proto], &[root])?.file.into_iter();
-    let files = files.map(|file| {
+    let files = compile([proto], [root]).map_err(Error::other)?;
+    let files = files.file.into_iter().map(|file| {
         let path = root.join(file.name());
         if path.exists() {
             println!("cargo::rerun-if-changed={}", path.display());
         }
         (Module::from_protobuf_package_name(file.package()), file)
     });
-    let mut texts = BTreeMap::<Vec<String>, String>::new();
+    let mut all = Pack::default();
     for (module, text) in config.generate(files.collect())? {
         let mut parts: Vec<String> = module.parts().map(str::to_owned).collect();
         if parts.is_empty() {
@@ -45,30 +50,38 @@ pub fn compile_protos(proto: impl AsRef<path::Path>) -> io::Result<()> {
             let name = proto.file_stem().and_then(|name| name.to_str());
             parts.push(name.ok_or(ErrorKind::InvalidInput)?.to_owned());
         }
-        for at in 1..parts.len() {
-            let line = format!("pub mod {};\n", parts[at]);
-            let above = texts.entry(parts[..at].to_vec()).or_default();
-            if !above.contains(&line) {
-                above.insert_str(0, &line);
-            }
-        }
-        texts.entry(parts).or_default().push_str(&text);
+        let pack = parts.into_iter().fold(&mut all, Pack::inner);
+        pack.text.push_str(&text);
     }
-    for (parts, text) in texts {
-        use std::fs::{read, write};
-        let mut file = root.to_path_buf();
-        file.extend(&parts);
-        file.set_extension("rs");
-        if read(&file).is_ok_and(|old| old == text.as_bytes()) {
-            continue;
-        }
-        if let Some(dir) = file.parent() {
-            use std::fs::create_dir_all;
-            create_dir_all(dir)?;
-        }
-        write(file, text)?;
+    for (name, pack) in all.inner {
+        use std::fs::write;
+        let mut text = String::new();
+        pack.write(&mut text);
+        write(path::Path::new(&out).join(name + ".rs"), text)?;
     }
     Ok(())
+}
+
+/// a package and those that lie in it; a file that is included can name no other one
+#[derive(Default)]
+struct Pack {
+    text: String,
+    inner: collections::BTreeMap<String, Self>,
+}
+
+impl Pack {
+    fn inner(&mut self, name: String) -> &mut Self {
+        self.inner.entry(name).or_default()
+    }
+
+    fn write(&self, out: &mut String) {
+        out.push_str(&self.text);
+        for (name, pack) in &self.inner {
+            out.extend(["pub mod ", name, " {\n"]);
+            pack.write(out);
+            out.push_str("}\n");
+        }
+    }
 }
 
 /// the path by which the crate that builds knows `sark-grpc`

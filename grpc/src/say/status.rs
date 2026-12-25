@@ -130,11 +130,6 @@ impl Status {
     }
 
     #[cold]
-    pub(crate) fn verb() -> Self {
-        Self::unimplemented("expected POST")
-    }
-
-    #[cold]
     pub fn late() -> Self {
         Self::deadline_exceeded("deadline exceeded")
     }
@@ -158,12 +153,17 @@ impl From<sark::Status> for Status {
 
 impl From<sark::Refusal> for Status {
     fn from(refusal: sark::Refusal) -> Self {
-        match refusal {
-            sark::Refusal::Wrong(wrong) => {
-                Self::invalid_argument(format!("invalid {}", wrong.name))
+        let status = Self::from(refusal.status());
+        let says = match refusal {
+            sark::Refusal::Wrong(wrong) if status.code == crate::Code::InvalidArgument => {
+                format!("invalid {}", wrong.name)
             }
-            refusal => refusal.status().into(),
-        }
+            sark::Refusal::Large => "message too large".into(),
+            sark::Refusal::Often(_) => "too many requests".into(),
+            sark::Refusal::Method(_) => "expected POST".into(),
+            _ => return status,
+        };
+        Self::new(status.code, says)
     }
 }
 

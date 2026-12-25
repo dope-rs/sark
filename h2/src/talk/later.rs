@@ -157,7 +157,7 @@ where
             crate::Held::Asks(held) => match refusal {
                 Some(refusal) => {
                     let req =
-                        &request::Request::new(&head::Head::NONE, request::Body::NONE, site.peer);
+                        request::Request::new(&head::Head::NONE, request::Body::NONE, site.peer);
                     let late = whole::Late { site, asker, req };
                     A::whole(held, whole::Over { late, refusal })
                 }
@@ -213,7 +213,7 @@ where
         let site = &mut *self.site;
         let head = kept.head();
         let body = near.map_or_else(|| (&kept).into(), request::Body::new);
-        let req = &request::Request::new(&head, body.after(age), site.peer);
+        let req = request::Request::new(&head, body.after(age), site.peer);
         let (verb, found) = (head.verb, kept.found());
         let late = whole::Late {
             site: &mut *site,

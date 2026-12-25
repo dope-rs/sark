@@ -1,5 +1,5 @@
 use dope_test::http2;
-use sark_fiber::run;
+use fiber::run;
 use std::{io, net, sync, time};
 
 pub mod common;
@@ -7,8 +7,8 @@ pub mod common;
 #[derive(sark::Server)]
 #[server(inputs = net::SocketAddr, policy = run::Public, h1 = *inputs, workers = 1)]
 struct Site {
-    #[state(value = sark_fiber::Cache::new(1 << 20, time::Duration::from_secs(60)))]
-    kept: sark_fiber::Cache<u32, Vec<Row>>,
+    #[state(value = fiber::Cache::new(1 << 20, time::Duration::from_secs(60)))]
+    kept: fiber::Cache<u32, Vec<Row>>,
 }
 
 #[derive(sark::Encode)]
@@ -45,11 +45,11 @@ impl Site {
     }
 
     #[get("/kept/:count")]
-    async fn page(&self, count: u32) -> sark::Result<sark_fiber::Entry> {
+    async fn page(&self, count: u32) -> sark::Result<fiber::Entry> {
         self.entry(count).await
     }
 
-    async fn entry(&self, count: u32) -> sark::Result<sark_fiber::Entry> {
+    async fn entry(&self, count: u32) -> sark::Result<fiber::Entry> {
         let rows = async {
             use sark::Error;
             Ok::<_, Error>(rows(count))
@@ -72,7 +72,7 @@ impl Site {
     }
 
     #[post("/sent", limit = 1 << 20)]
-    async fn sent(mut body: sark_fiber::Upload) -> sark::Result<String> {
+    async fn sent(mut body: fiber::Upload) -> sark::Result<String> {
         let mut size = 0;
         while let Some(part) = body.chunk().await? {
             size += part.len();

@@ -64,6 +64,7 @@ where
     fn page<P: sark::Page<'d, A>>(self, page: P) -> crate::Result<talk::Went> {
         use sark::{
             Around as _,
+            reply::Wire,
             request::{Body, Request},
         };
         let Self {
@@ -73,7 +74,7 @@ where
             query,
             is_bare,
         } = self;
-        let (kept, stored, far, mut asks, mut link);
+        let (kept, stored, far, link, mut asks);
         let shape = P::SHAPE;
         let near = sound.head();
         let is_asked = const { P::SHAPE.terms } && near.terms().is_some();
@@ -126,14 +127,11 @@ where
             stored.as_ref().unwrap_or(&far)
         };
         let body = kept.as_ref().map_or(Body::new(data), Into::into);
-        let req = Request::new(head, body, peer);
+        let mut req = Request::new(head, body, peer);
+        link = shape.link(Wire::Three);
+        req.link = link.as_ref();
         let asks = asks.unwrap_or_else(|| sound.read::<P::Asks<'_>>(head.target.query));
-        let told = if const { P::SHAPE.flows } {
-            link = None;
-            site.flow(out, page, (req, &mut link), asks, offer)
-        } else {
-            site.run(out, page, &req, asks, offer)
-        };
+        let told = site.run(out, page, &req, asks, offer);
         if let Some(kept) = kept {
             site.spare.give(kept);
         }

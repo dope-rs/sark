@@ -15,6 +15,8 @@ impl Said {
     /// an old connection goes on
     pub(crate) const KEEP: Self = Self(16);
     pub(crate) const UPGRADE: Self = Self(32);
+    /// the first answer under TLS says where HTTP/3 is
+    pub(crate) const ALT: Self = Self(128);
 
     pub(crate) const fn verb(verb: sark::Verb) -> Self {
         Self::SILENT.on(matches!(verb, sark::Verb::Head))

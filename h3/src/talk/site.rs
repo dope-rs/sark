@@ -154,36 +154,6 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
         }
     }
 
-    /// the page reads the body itself
-    pub(super) fn flow<'a, P: sark::Page<'d, A>>(
-        &mut self,
-        out: &mut impl io::Out<'w, reply::Owed>,
-        page: P,
-        (mut req, link): (request::Request<'a>, &'a mut Option<rc::Rc<sark::Link>>),
-        asks: <P::Asks<'a> as sark::head::Fields<'a>>::Slots,
-        offer: reply::Offer,
-    ) -> crate::Result<Went> {
-        let mut space = out.space();
-        if self.is_urged(req.head) {
-            urge(&mut space)?;
-        }
-        let link = link.insert(rc::Rc::new(sark::Link::new(
-            reply::Wire::Three,
-            P::SHAPE.most,
-        )));
-        req.link = Some(link);
-        match self.call(space, page, &req, asks, offer) {
-            ops::ControlFlow::Continue(reply::Sent::Near(_)) => Ok(Went::Over),
-            ops::ControlFlow::Continue(sent) => self.said(out, sent, offer),
-            ops::ControlFlow::Break(_) => {
-                use crate::talk::Flow;
-                let body = talk::Body::new(req.head.body.length, P::SHAPE.most);
-                let flow = Flow::new(rc::Rc::clone(link), body, offer);
-                Ok(self.stay(Some(talk::State::Flows(flow))))
-            }
-        }
-    }
-
     pub(super) fn run<'a, P: sark::Page<'d, A>>(
         &mut self,
         out: &mut impl io::Out<'w, reply::Owed>,
@@ -192,9 +162,22 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
         asks: <P::Asks<'a> as sark::head::Fields<'a>>::Slots,
         offer: reply::Offer,
     ) -> crate::Result<Went> {
+        if const { P::SHAPE.reads } && self.is_urged(req.head) {
+            urge(&mut out.space())?;
+        }
         match self.call(&mut *out, page, req, asks, offer) {
             ops::ControlFlow::Continue(reply::Sent::Near(_)) => Ok(Went::Over),
             ops::ControlFlow::Continue(sent) => self.said(out, sent, offer),
+            ops::ControlFlow::Break(_) if const { P::SHAPE.has_flow() } => {
+                use crate::talk::Flow;
+                let body = if P::SHAPE.reads {
+                    talk::Body::new(req.head.body.length, P::SHAPE.most)
+                } else {
+                    talk::Body::unread()
+                };
+                let flow = Flow::new(req.link.cloned(), body, offer);
+                Ok(self.stay(Some(talk::State::Flows(flow))))
+            }
             ops::ControlFlow::Break(sark::Wait { due, kept }) => {
                 use crate::talk::Run;
                 let stay = talk::State::Runs(Run { offer, kept });
@@ -268,7 +251,7 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
                 return Err(self.refuse::<P>(out, bare, sark::Refusal::Large, offer));
             }
             data = self.input.take(size).ok_or(Err(crate::Code::Internal))?;
-        } else if !shape.flows
+        } else if !shape.reads
             && let Err(fault) = self.discard(head.body.length)
         {
             return Err(self.fault(out, fault, offer));
@@ -290,7 +273,8 @@ impl<'w, 'd, A: sark::App<'d>> Site<'_, 'w, 'd, A> {
 fn urge(space: &mut queue::Space<'_>) -> crate::Result<()> {
     use o3::data::bytes::write::Fixed;
     static HEAD: Fixed<16> = {
-        let line: Fixed<16> = reply::Wire::Three.line(":status", b"100");
+        use sark::reply::Wire;
+        let line: Fixed<16> = Wire::Three.line(":status", b"100");
         Fixed::new(&[1, 2 + line.len() as u8, 0, 0]).join(&line)
     };
     let put = space.put(HEAD.as_bytes());

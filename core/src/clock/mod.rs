@@ -1,3 +1,4 @@
+use crate::reply;
 use dope::timer;
 
 pub(super) mod date;
@@ -8,6 +9,8 @@ pub struct Clock {
     second: u64,
     until: timer::Tick,
     date: crate::Date,
+    /// `alt-svc`, for who came under TLS: every name of the server hears of HTTP/3, nobody twice without need
+    pub alt: Option<&'static reply::Line>,
 }
 
 impl Clock {
@@ -22,6 +25,7 @@ impl Clock {
             second,
             until: now + Duration::from_nanos(SECOND - day.get() % SECOND),
             date: crate::Date::new(second),
+            alt: None,
         }
     }
 
@@ -29,7 +33,10 @@ impl Clock {
     #[inline]
     pub fn stamp(&mut self, now: timer::Tick) -> u64 {
         if now >= self.until {
-            *self = Self::new(now);
+            *self = Self {
+                alt: self.alt,
+                ..Self::new(now)
+            };
         }
         self.second
     }

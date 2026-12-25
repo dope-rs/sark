@@ -12,8 +12,9 @@ exclude.workspace = true
 [dependencies]
 proc-macro-crate.workspace = true
 prost-build.workspace = true
+protox.workspace = true
 
 [dev-dependencies]
 dope-test.workspace = true
-# no test names it: what is written for a crate says `::sark_grpc` if its manifest has it
+# no test names it: what is written for a crate says `::grpc` if its manifest has it
 sark-grpc.workspace = true

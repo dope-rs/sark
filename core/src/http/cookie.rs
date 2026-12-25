@@ -47,7 +47,6 @@ impl reply::Headers for Cookie<'_> {
 
 impl reply::Response for Cookie<'_> {
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
-        use crate::Status;
-        out.status(Status::NO_CONTENT).with(self).blank()
+        ().send(out.with(self))
     }
 }

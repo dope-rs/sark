@@ -4,7 +4,7 @@ use std::cell;
 
 /// how an answer is spelled on HTTP/1.1
 pub(crate) struct Plan<'a> {
-    date: &'a sark::Date,
+    clock: &'a sark::Clock,
     said: crate::Said,
     /// the body that its page may send back as it came
     pub(crate) echo: Option<&'a crate::Echo<'a>>,
@@ -23,9 +23,9 @@ const END: &str = "\r\n";
 const ENDS: &str = "\r\n\r\n";
 
 impl<'a> Plan<'a> {
-    pub(crate) const fn new(date: &'a sark::Date, said: crate::Said) -> Self {
+    pub(crate) const fn new(clock: &'a sark::Clock, said: crate::Said) -> Self {
         Self {
-            date,
+            clock,
             said,
             echo: None,
             link: None,
@@ -55,7 +55,7 @@ impl<'a> Plan<'a> {
             reply::Size::Open | reply::Size::None => (None, None),
         };
         let kind = (lead.one(), (known, later));
-        ((ok, other), (self.date.as_bytes(), kind))
+        ((ok, other), (self.clock.date().as_bytes(), kind))
     }
 
     /// what this head has kept; an error's page is laid with the pen of the one that broke off
@@ -82,9 +82,14 @@ impl<'a> reply::Plan for Plan<'a> {
         let is_old = self.said.contains(crate::Said::OLD);
         let is_last = self.said.contains(crate::Said::LAST);
         let chunks = (place == reply::Place::Open && !is_old).then_some(CHUNKS);
-        let close = is_last.then_some(CLOSE);
-        let keep = (is_old && !is_last).then_some(KEEP);
-        (chunks, ((close, keep), END))
+        let link = match (is_last, is_old) {
+            (true, _) => Some(CLOSE),
+            (false, true) => Some(KEEP),
+            (false, false) => None,
+        };
+        let alt = self.clock.alt;
+        let alt = alt.filter(|_line| self.said.contains(crate::Said::ALT));
+        (chunks, ((link, alt.map(|line| line.on(Self::WIRE))), END))
     }
 
     fn echo(&self, bytes: &[u8]) -> Option<u64> {
@@ -116,7 +121,7 @@ impl<'a> reply::Plan for Plan<'a> {
     #[inline(always)]
     fn whole(&self, whole: &'static reply::Whole) -> Option<impl write::Phrase + use<'a>> {
         let text = whole.one()?;
-        Some((OK, (self.date.as_bytes(), text)))
+        Some((OK, (self.clock.date().as_bytes(), text)))
     }
 
     #[inline(always)]
@@ -133,7 +138,10 @@ impl<'a> reply::Plan for Plan<'a> {
 
     #[inline(always)]
     fn is_plain(&self) -> bool {
-        !self.said.contains(crate::Said::LAST.with(crate::Said::OLD))
+        const ODD: crate::Said = crate::Said::LAST
+            .with(crate::Said::OLD)
+            .with(crate::Said::ALT);
+        !self.said.contains(ODD)
     }
 
     #[inline(always)]

@@ -21,6 +21,8 @@ pub trait App<'d>: Sized {
     type Around: crate::Around<'d, Self>;
 
     const PATHS: &'static head::Paths = &head::Paths::NONE;
+    /// can a door of HTTP/3 stand beside one under TLS
+    const ALT: bool = false;
 
     fn route<V: crate::Visit<'d, Self>>(
         verb: crate::Verb,

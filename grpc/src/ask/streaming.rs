@@ -2,9 +2,34 @@ use crate::wire;
 use dope_manifold::{conn, io};
 use std::{marker, task};
 
-/// the messages of a request as they come, one by one
+/// the messages of a request as they come, one by one, by one reader: no layer takes the body before it
+///
+/// ```compile_fail,E0080
+/// # use grpc::*;
+/// const COUNT: grpc::Method<grpc::Streaming<u32>, u32> =
+///     grpc::Method::new("/shop.Shop/Count");
+///
+/// #[derive(sark::Server)]
+/// #[server(inputs = std::net::SocketAddr, h2c = *inputs)]
+/// struct Shop;
+///
+/// #[sark::routes]
+/// impl Shop {
+///     #[sark::layer]
+///     fn signed(body: sark::request::Body<'_>) -> sark::Result<()> {
+///         Ok(())
+///     }
+///
+///     #[rpc(COUNT)]
+///     #[layer(Self::signed)]
+///     async fn count(parts: grpc::Streaming<u32>) -> u32 {
+///         0
+///     }
+/// }
+/// # fn main() {}
+/// ```
 pub struct Streaming<T> {
-    upload: sark_fiber::Upload,
+    upload: fiber::Upload,
     call: crate::Call,
     pending: Option<wire::frame::Frame>,
     /// a message that is longer than what came at once
@@ -15,7 +40,7 @@ pub struct Streaming<T> {
 }
 
 impl<T: prost::Message + Default> Streaming<T> {
-    pub(super) fn new(upload: sark_fiber::Upload, call: crate::Call) -> Self {
+    pub(super) fn new(upload: fiber::Upload, call: crate::Call) -> Self {
         Self {
             upload,
             call,
@@ -45,15 +70,6 @@ impl<T: prost::Message + Default> Streaming<T> {
             self.loan = Some(seen.lend(size as u32).ok_or(Refusal::Busy)?);
         }
         Ok(Some(Any::read(&text)?))
-    }
-
-    #[dope_fiber::body]
-    pub async fn unary(mut self, fiber: &mut dope_fiber::Frame) -> Result<T, crate::Status> {
-        let value = self.message().await?.ok_or_else(crate::Status::short)?;
-        if self.upload.chunk().await?.is_some() {
-            return Err(crate::Status::extra());
-        }
-        Ok(value)
     }
 }
 

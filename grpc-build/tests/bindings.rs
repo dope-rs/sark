@@ -19,28 +19,54 @@ package google.protobuf;
 message Timestamp { int64 seconds = 1; }
 "#;
 
+/// what a build script does, in a process that has its `OUT_DIR`
+#[test]
+#[ignore = "`bindings` runs it"]
+fn script() {
+    use std::env::var;
+    sark_grpc_build::compile_protos(var("PROTO").expect("a file")).expect("bindings");
+}
+
 #[test]
 fn bindings() {
     use dope_test::Dir;
-    use std::fs::{create_dir_all, read_to_string, write};
+    use std::{
+        env::current_exe,
+        fs::{create_dir_all, read_to_string, write},
+        process::Command,
+    };
     let dir = Dir::new(env!("CARGO_TARGET_TMPDIR"), "bindings");
     let proto = dir.join("orders.proto");
     write(&proto, PROTO).expect("proto");
     let some = dir.join("google/protobuf");
     create_dir_all(&some).expect("directory");
     write(some.join("some.proto"), SOME).expect("proto");
-    sark_grpc_build::compile_protos(&proto).expect("bindings");
-    let above = read_to_string(dir.join("shop.rs")).expect("package");
-    assert_eq!(above, "pub mod v1;\n");
-    let text = read_to_string(dir.join("shop/v1.rs")).expect("module");
+    let out = dir.join("out");
+    create_dir_all(&out).expect("directory");
+    let done = Command::new(current_exe().expect("this program"))
+        .args(["--exact", "script", "--ignored", "--nocapture"])
+        .env("OUT_DIR", &out)
+        .env("PROTO", &proto)
+        .output();
+    let done = done.expect("a process");
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(done.status.success(), "{said}");
+    let told = format!("cargo::rerun-if-changed={}", proto.display());
+    assert!(said.contains(&told), "{said}");
+    let text = read_to_string(out.join("shop.rs")).expect("package");
     let text: String = text.split_whitespace().collect();
+    let text = text.replace(",>", ">");
+    assert!(
+        text.starts_with("pubmodv1{") && text.ends_with('}'),
+        "{text}"
+    );
     for line in [
         "pubstructOrders;",
-        r#"GET_ORDER:::sark_grpc::Method<Key,Order,::sark_grpc::Known,::sark_grpc::Known,>=::sark_grpc::Method::new("/shop.v1.Orders/GetOrder""#,
-        "FOLLOW:::sark_grpc::Method<Key,::sark_grpc::Streaming<Order>,::sark_grpc::Known,::sark_grpc::Any,>",
-        "LOAD:::sark_grpc::Method<::sark_grpc::Streaming<Order>,Key,::sark_grpc::Any,::sark_grpc::Known,>",
-        "SINCE:::sark_grpc::Method<::prost_types::Timestamp,Order,::sark_grpc::Any,::sark_grpc::Known,>",
-        "#[derive(::sark_grpc::Front)]",
+        r#"GET_ORDER:::grpc::Method<Key,Order,::grpc::Known,::grpc::Known>=::grpc::Method::new("/shop.v1.Orders/GetOrder""#,
+        "FOLLOW:::grpc::Method<Key,::grpc::Streaming<Order>,::grpc::Known,::grpc::Any>",
+        "LOAD:::grpc::Method<::grpc::Streaming<Order>,Key,::grpc::Any,::grpc::Known>",
+        "SINCE:::grpc::Method<::prost_types::Timestamp,Order,::grpc::Any,::grpc::Known>",
+        "#[derive(::grpc::Front)]",
         "pubname:::prost::alloc::string::String",
     ] {
         assert!(text.contains(line), "{line}: {text}");
@@ -50,6 +76,6 @@ fn bindings() {
 #[test]
 fn missing() {
     let error = sark_grpc_build::compile_protos("missing.proto").err();
-    let error = error.expect("no such file");
-    assert!(error.to_string().contains("missing.proto"), "{error}");
+    let error = error.expect("no build script");
+    assert!(error.to_string().contains("OUT_DIR"), "{error}");
 }

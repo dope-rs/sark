@@ -1,7 +1,7 @@
 mod parse;
 
 pub(super) use parse::Parse;
-use std::{net, path};
+use std::{fmt, net, path};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Listener {
@@ -23,6 +23,22 @@ impl Listener {
             Self::H3(_) => &[b"h3"],
             Self::Http(_) | Self::H2c(_) | Self::Unix(_) => &[],
         }
+    }
+}
+
+/// as it is read
+impl fmt::Display for Listener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (scheme, addr) = match self {
+            Self::Http(addr) => ("http", addr),
+            Self::Https(addr) => ("https", addr),
+            Self::H1(addr) => ("h1-tls", addr),
+            Self::H2(addr) => ("h2", addr),
+            Self::H2c(addr) => ("h2c", addr),
+            Self::H3(addr) => ("h3", addr),
+            Self::Unix(path) => return write!(f, "unix:{}", path.display()),
+        };
+        write!(f, "{scheme}://{addr}")
     }
 }
 

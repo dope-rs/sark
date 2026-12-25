@@ -24,6 +24,8 @@ impl Next {
 
 /// writes the heads of answers by what the table of their peer holds
 pub(crate) struct Encoder {
+    /// said beside the date whenever that goes in letters: a connection may serve more than one name
+    pub(crate) alt: Option<&'static reply::Line>,
     pub(crate) far: hpack::Far,
     /// how the last length went that only its body told: the next such is laid so
     pub(crate) last: cell::Cell<hpack::Way>,
@@ -33,6 +35,7 @@ pub(crate) struct Encoder {
 impl Default for Encoder {
     fn default() -> Self {
         Self {
+            alt: None,
             far: hpack::Far::default(),
             last: cell::Cell::new(hpack::Way::Keep),
             next: cell::Cell::default(),

@@ -3,8 +3,9 @@ use crate::{head, request};
 /// a page argument taken from the request and the fields it asked for
 pub trait Argument<'a, M = ()>: head::Fields<'a> + Sized {
     const BODY: Option<request::Media> = None;
-    const FLOWS: bool = false;
-    /// it writes the answer, as one part of a message may
+    /// it reads the body itself as it comes
+    const READS: bool = false;
+    /// it writes the answer itself, as one part of a message may
     const WRITES: bool = false;
     const PIPES: bool = false;
 

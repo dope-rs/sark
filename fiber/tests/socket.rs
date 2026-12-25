@@ -3,9 +3,9 @@ pub mod common;
 use dope::timer;
 use dope_fiber::several;
 use dope_test::http;
+use fiber::run;
 use o3::data::bytes::write;
 use sark::reply;
-use sark_fiber::run;
 use std::{
     cell,
     io::{self, Read as _, Write as _},
@@ -26,6 +26,9 @@ struct Site {
     guests: cell::Cell<u32>,
 }
 
+/// a list of them has two letters for each and one more: 125, 127, 65,535 and 65,537 among them
+const SIZES: [usize; 8] = [1, 62, 63, 400, 32_767, 32_768, 70_000, 1_000_000];
+
 struct Half;
 
 impl reply::Body for Half {
@@ -34,12 +37,6 @@ impl reply::Body for Half {
     fn write(self, out: &mut reply::Sheet<'_>, head: impl write::Phrase) -> sark::Result<()> {
         out.run((head, "half"));
         Err(sark::Status::BAD_GATEWAY.cause("a row is missing"))
-    }
-}
-
-impl sark::Response for Half {
-    fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
-        out.write(self)
     }
 }
 
@@ -73,7 +70,7 @@ impl dope_fiber::Op for Bell {
 #[sark::routes]
 impl Site {
     #[get("/ws", limit = 3_000_000)]
-    async fn echo(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn echo(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, mut inbox) = ws.open().await?;
         while let Some(message) = inbox.receive().await? {
             peer.send(message).await?;
@@ -83,7 +80,7 @@ impl Site {
 
     /// an echo that says what is long behind a bell, and what is short at once
     #[get("/bell", limit = 60_000)]
-    async fn bell(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn bell(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, mut inbox) = ws.open().await?;
         while let Some(message) = inbox.receive().into_owned().await? {
             if message.bytes().len() > 125 {
@@ -95,19 +92,19 @@ impl Site {
     }
 
     #[get("/fine")]
-    async fn fine(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn fine(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         ws.open().await?;
         Ok(())
     }
 
     #[get("/fails")]
-    async fn fails(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn fails(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         ws.open().await?;
         Err(sark::Status::BAD_GATEWAY.into())
     }
 
     #[get("/closes")]
-    async fn closes(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn closes(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, _inbox) = ws.open().await?;
         assert!(peer.close(1005, "").await.is_err());
         assert!(peer.close(1000, &"a".repeat(124)).await.is_err());
@@ -117,7 +114,7 @@ impl Site {
     }
 
     #[get("/limit")]
-    async fn limit(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn limit(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, mut inbox) = ws.open().await?;
         if inbox.receive().timeout(timer::Span::ms(50)).await.is_err() {
             peer.send("timeout").await?;
@@ -127,7 +124,7 @@ impl Site {
 
     /// a message that is half there when something else is ready
     #[get("/either")]
-    async fn either(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn either(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, mut inbox) = ws.open().await?;
         let read = inbox.receive().into_owned();
         match read
@@ -145,7 +142,7 @@ impl Site {
 
     /// how often it is asked while nothing comes
     #[get("/turns")]
-    async fn turns(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn turns(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, mut inbox) = ws.open().await?;
         let turns = cell::Cell::new(0);
         inbox.receive().into_owned().select(Turns(&turns)).await;
@@ -154,7 +151,7 @@ impl Site {
 
     /// says and hears at once
     #[get("/both")]
-    async fn both(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn both(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, mut inbox) = ws.open().await?;
         let both = (peer.send(vec![42u8; 3_000_000]), inbox.receive());
         let (_, reply) = both.try_join().await?;
@@ -165,7 +162,7 @@ impl Site {
     }
 
     #[get("/speaks")]
-    async fn speaks(&self, ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn speaks(&self, ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, _inbox) = ws.open().await?;
         let _guest = dope_test::Live::new(&self.guests);
         loop {
@@ -175,7 +172,7 @@ impl Site {
     }
 
     #[get("/sleeps")]
-    async fn sleeps(&self, ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn sleeps(&self, ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, _inbox) = ws.open().await?;
         let _guest = dope_test::Live::new(&self.guests);
         peer.send("tick").await?;
@@ -188,20 +185,29 @@ impl Site {
         self.guests.get()
     }
 
+    /// a text, bytes, and numbers whose length nobody knows before they are written
+    #[get("/kinds")]
+    async fn kinds(ws: fiber::ws::Upgrade) -> sark::Result<()> {
+        let (peer, _inbox) = ws.open().await?;
+        for size in SIZES {
+            peer.send("t".repeat(size)).await?;
+            peer.send(vec![7u8; size]).await?;
+            peer.send(vec![7u32; size]).await?;
+        }
+        Ok(())
+    }
+
     #[get("/half")]
-    async fn half(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn half(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, _inbox) = ws.open().await?;
         let why = peer.send(Half).await.err().expect("half an answer");
         assert!(why.to_string().contains("a row is missing"), "{why}");
-        let gone = Err::<&str, _>(sark::Status::GONE);
-        assert!(peer.send(gone).await.is_err());
-        assert!(peer.send(sark::Status::NOT_FOUND).await.is_err());
         peer.send("whole").await
     }
 
     /// an echo that does something else every 300 ms
     #[get("/busy")]
-    async fn busy(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn busy(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         let (peer, mut inbox) = ws.open().await?;
         loop {
             let read = inbox.receive().into_owned();
@@ -218,7 +224,7 @@ impl Site {
     }
 
     #[get("/chat")]
-    async fn chat(ws: sark_fiber::ws::Upgrade) -> sark::Result<()> {
+    async fn chat(ws: fiber::ws::Upgrade) -> sark::Result<()> {
         assert!(ws.protocols().eq(["chat", "superchat"]));
         let (peer, mut inbox) = ws.protocol("chat")?.open().await?;
         if let Some(message) = inbox.receive().await? {
@@ -629,6 +635,18 @@ fn cases() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn kinds() -> io::Result<()> {
+    let mut peer = open("/kinds")?;
+    for size in SIZES {
+        check(&mut peer, 0x81, "t".repeat(size).as_bytes())?;
+        check(&mut peer, 0x82, &vec![7; size])?;
+        let list = format!("[{}]", vec!["7"; size].join(","));
+        check(&mut peer, 0x81, list.as_bytes())?;
+    }
+    check(&mut peer, 0x88, b"\x03\xe8")
 }
 
 #[test]

@@ -1,7 +1,9 @@
 use dope::timer;
 use dope_fiber::time;
 use dope_test::http;
-use sark_fiber::run;
+use fiber::run;
+use o3::data::bytes::write;
+use sark::reply;
 use std::{
     borrow,
     io::{self, Read as _, Write as _},
@@ -17,9 +19,39 @@ impl run::Policy for Quick {
     const READ: timer::Span = timer::Span::ms(500);
 }
 
+/// a piece, or half of one
+struct Torn(bool);
+
+impl reply::Body for Torn {
+    const MEDIA: &'static reply::Media = &reply::PLAIN;
+
+    fn write(self, out: &mut reply::Sheet<'_>, head: impl write::Phrase) -> sark::Result<()> {
+        out.run((head, "a"));
+        if self.0 {
+            return Err(sark::Status::BAD_GATEWAY.cause("torn"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(sark::Encode)]
+struct Row {
+    id: u32,
+}
+
 #[derive(sark::Server)]
 #[server(inputs = net::SocketAddr, policy = Quick, h1 = *inputs, workers = 2)]
-struct Site;
+struct Site {
+    #[state(value = fiber::Cache::new(1 << 16, std::time::Duration::from_secs(60)))]
+    rows: fiber::Cache<u32, Row>,
+}
+
+impl Site {
+    #[dope_fiber::fiber]
+    async fn row(id: u32) -> sark::Result<Row> {
+        Ok(Row { id })
+    }
+}
 
 #[sark::routes]
 impl Site {
@@ -39,7 +71,7 @@ impl Site {
     }
 
     #[get("/stream/:n")]
-    async fn stream(n: usize, mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn stream(n: usize, mut out: fiber::Stream) -> sark::Result<()> {
         for i in 0..n {
             out.send(format!("chunk {i}\n")).await?;
         }
@@ -47,21 +79,16 @@ impl Site {
     }
 
     #[get("/broken")]
-    async fn broken(mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn broken(mut out: fiber::Stream) -> sark::Result<()> {
         out.send("half").await?;
         time::sleep(timer::Span::ms(5)).await;
         Err(sark::Status::BAD_GATEWAY.into())
     }
 
     #[get("/torn/:at")]
-    async fn torn(at: u8, mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn torn(at: u8, mut out: fiber::Stream) -> sark::Result<()> {
         for n in 0..3 {
-            let piece = if n == at {
-                Err(sark::Status::BAD_GATEWAY.cause("torn"))
-            } else {
-                Ok("a")
-            };
-            let sent = out.send(piece).await;
+            let sent = out.send(Torn(n == at)).await;
             assert_eq!(sent.is_err(), n == at);
             if at == 0 {
                 sent?;
@@ -70,18 +97,47 @@ impl Site {
         Ok(())
     }
 
+    /// all that a body can be is a piece of one
+    #[get("/kinds/:long")]
+    async fn kinds(&self, long: usize, mut out: fiber::Stream) -> sark::Result<()> {
+        use sark::{
+            Text,
+            json::{Document, Reader},
+            request::Body,
+        };
+        let row = Row { id: 7 };
+        let list: Document = Reader::parse(br#"[1,{"a":null}]"#)?;
+        out.send(&row).await?;
+        out.send(row).await?;
+        let entry = self.rows.try_get_with(1, Self::row(8)).await?;
+        out.send(entry).await?;
+        out.send([1u8, 2]).await?;
+        out.send([3u32, 4]).await?;
+        out.send(vec![5u64]).await?;
+        out.send(true).await?;
+        out.send(1.5).await?;
+        out.send(Text(("n", 6u8))).await?;
+        out.send(borrow::Cow::Borrowed("cow")).await?;
+        out.send(list.get("/1").expect("a place")).await?;
+        out.send(list).await?;
+        out.send(Body::new(b"\0\xff body")).await?;
+        out.send("b".repeat(long)).await?;
+        out.send(borrow::Cow::<str>::Owned("o".repeat(long)))
+            .await?;
+        out.send(vec![b'v'; long]).await
+    }
+
     #[get("/events")]
-    async fn events(mut events: sark_fiber::Events) -> sark::Result<()> {
+    async fn events(mut events: fiber::Events) -> sark::Result<()> {
         events.send("one\ntwo").await?;
         time::sleep(timer::Span::ms(5)).await;
         events.send(vec![1, 2]).await?;
-        let torn: sark::Result<u8> = Err(sark::Status::BAD_GATEWAY.into());
-        assert!(events.send(torn).await.is_err());
+        assert!(events.send(Torn(true)).await.is_err());
         events.send("3").await
     }
 
     #[post("/upload", limit = 4 << 20)]
-    async fn upload(#[query] pause: u32, mut upload: sark_fiber::Upload) -> sark::Result<[u64; 2]> {
+    async fn upload(#[query] pause: u32, mut upload: fiber::Upload) -> sark::Result<[u64; 2]> {
         let (mut size, mut sum) = (0, 0);
         while let Some(chunk) = upload.chunk().await? {
             size += chunk.len() as u64;
@@ -94,10 +150,7 @@ impl Site {
     }
 
     #[post("/early", limit = 100)]
-    async fn early(
-        mut upload: sark_fiber::Upload,
-        mut out: sark_fiber::Stream,
-    ) -> sark::Result<()> {
+    async fn early(mut upload: fiber::Upload, mut out: fiber::Stream) -> sark::Result<()> {
         out.send("first ").await?;
         while let Some(chunk) = upload.chunk().await? {
             let text = String::from_utf8_lossy(chunk).into_owned();
@@ -107,7 +160,7 @@ impl Site {
     }
 
     #[post("/closed", limit = 4 << 20)]
-    async fn closed(_upload: sark_fiber::Upload) -> sark::Status {
+    async fn closed(_upload: fiber::Upload) -> sark::Status {
         sark::Status::FORBIDDEN
     }
 }
@@ -128,6 +181,24 @@ fn chunked(peer: &mut net::TcpStream, path: &str) -> io::Result<http::Answer> {
     let answer = http::Answer::ask(peer, &format!("GET {path}"), "")?;
     assert_eq!(answer.head.field("transfer-encoding"), Some("chunked"));
     Ok(answer)
+}
+
+#[test]
+fn kinds() -> io::Result<()> {
+    let mut peer = SITE.dial()?;
+    for long in [0, 10, 5000, 100_000, 3_000_000] {
+        let answer = chunked(&mut peer, &format!("/kinds/{long}"))?;
+        assert_eq!(answer.head.field("content-type"), Some("application/json"));
+        let mut want = br#"{"id":7}{"id":7}{"id":8}"#.to_vec();
+        want.extend(b"\x01\x02[3,4][5]true1.5n6cow");
+        want.extend(br#"{"a":null}[1,{"a":null}]"#);
+        want.extend(b"\0\xff body");
+        for letter in *b"bov" {
+            want.extend(vec![letter; long]);
+        }
+        answer.check(200, &want);
+    }
+    Ok(())
 }
 
 #[test]

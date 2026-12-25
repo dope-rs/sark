@@ -1,4 +1,4 @@
-use crate::flow::piece;
+use crate::flow::left;
 use o3::data::bytes::write;
 use sark::{head, reply, request};
 use std::{marker, pin, task};
@@ -26,7 +26,6 @@ impl<'a> head::Fields<'a> for Events {
 }
 
 impl<'a> request::Argument<'a> for Events {
-    const FLOWS: bool = true;
     const WRITES: bool = true;
 
     fn take(request: &request::Request<'a>, (): ()) -> Result<Self, sark::Refusal> {
@@ -35,14 +34,14 @@ impl<'a> request::Argument<'a> for Events {
 }
 
 impl Events {
-    pub fn send<M, T: sark::Response<M>>(
+    pub fn send<M, T: crate::Piece<M>>(
         &mut self,
         data: T,
     ) -> impl dope_fiber::Op<Output = sark::Result<()>> {
         Send {
             events: self,
             data: Some(data),
-            piece: piece::Piece::default(),
+            left: left::Left::default(),
             kind: marker::PhantomData,
         }
     }
@@ -51,13 +50,13 @@ impl Events {
 struct Send<'a, T, M> {
     events: &'a mut Events,
     data: Option<T>,
-    piece: piece::Piece,
+    left: left::Left,
     kind: marker::PhantomData<fn(M)>,
 }
 
 impl<T, M> Unpin for Send<'_, T, M> {}
 
-impl<M, T: sark::Response<M>> dope_fiber::Op for Send<'_, T, M> {
+impl<M, T: crate::Piece<M>> dope_fiber::Op for Send<'_, T, M> {
     type Output = sark::Result<()>;
 
     fn poll(
@@ -72,15 +71,15 @@ impl<M, T: sark::Response<M>> dope_fiber::Op for Send<'_, T, M> {
             return task::Poll::Pending;
         }
         if let Some(data) = this.data.take() {
-            let (data, _) = piece::Piece::write(data, (None, turn.seen))?;
+            let data = left::Left::lay(data, (None, turn.seen))?;
             let place = (Some(&mut turn.io.space), turn.seen);
-            (this.piece, _) = piece::Piece::write(Event(data), place)?;
+            this.left = left::Left::lay(Event(data), place)?;
         }
-        this.piece.pour(turn).map(Ok)
+        this.left.pour(turn).map(Ok)
     }
 }
 
-struct Event(piece::Piece);
+struct Event(left::Left);
 
 impl reply::Body for Event {
     const MEDIA: &'static reply::Media = &MEDIA;
@@ -95,11 +94,5 @@ impl reply::Body for Event {
         }
         out.run("\n");
         Ok(())
-    }
-}
-
-impl sark::Response for Event {
-    fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
-        out.write(self)
     }
 }

@@ -165,6 +165,7 @@ impl fmt::Display for Status {
 
 impl reply::Response for Status {
     const MOST: usize = 0;
+    const SAYS: bool = true;
 
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
         out.status(self).blank()

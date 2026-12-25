@@ -7,31 +7,31 @@ type Step = ops::ControlFlow<sark::Pause, reply::Sent>;
 
 /// how far an answer in pieces has come
 pub(crate) enum Wire {
-    /// it has not begun; its page says through the link how it does
-    Shut(rc::Rc<sark::Link>),
+    /// it has not begun; a page that writes it itself says through the link how it does
+    Shut(Option<rc::Rc<sark::Link>>),
     /// what of its head has still to go, and how much of its body if the size was said
     Open(Option<talk::Send>, Option<u64>),
 }
 
-/// a page that reads its body as it comes and writes its answer in pieces, or a file on its way
+/// a page that reads its body as it comes or writes its answer in pieces, or a file on its way
 pub(crate) struct Flow {
     pub(crate) wire: Wire,
-    /// so much more its page takes
-    pub(crate) room: usize,
+    /// so much more its page takes of the body, if it reads that itself
+    pub(crate) room: Option<usize>,
     /// what has come of it and is not read
     pub(crate) bytes: conn::Kept,
 }
 
 impl Flow {
-    pub(crate) fn new(link: rc::Rc<sark::Link>) -> Self {
-        Self::on(link.most, Wire::Shut(link))
+    pub(crate) const fn new(link: Option<rc::Rc<sark::Link>>, room: Option<usize>) -> Self {
+        Self::on(room, Wire::Shut(link))
     }
 
     pub(crate) const fn rest(size: u64, head: Option<talk::Send>) -> Self {
-        Self::on(0, Wire::Open(head, Some(size)))
+        Self::on(None, Wire::Open(head, Some(size)))
     }
 
-    const fn on(room: usize, wire: Wire) -> Self {
+    const fn on(room: Option<usize>, wire: Wire) -> Self {
         Self {
             wire,
             room,
@@ -48,13 +48,16 @@ impl Flow {
         (seen, input): (&io::Seen<'_, '_>, &io::Input<'w>),
         body: &'w [u8],
     ) -> Result<Result<(), sark::Refusal>, crate::Code> {
-        let Some(room) = self.room.checked_sub(body.len()) else {
+        let Some(room) = self.room else {
+            return Ok(Ok(()));
+        };
+        let Some(room) = room.checked_sub(body.len()) else {
             return match self.wire {
                 Wire::Open(..) => Err(crate::Code::Cancel),
                 Wire::Shut(_) => Ok(Err(sark::Refusal::Large)),
             };
         };
-        self.room = room;
+        self.room = Some(room);
         self.bytes.push(seen, input, body);
         Ok(Ok(()))
     }
@@ -74,7 +77,7 @@ impl Flow {
         const HEAD: usize = crate::Frame::HEAD;
         let (stream, most) = (pen.carrier.stream, pen.carrier.most);
         let seen = io::Seen {
-            ended: is_last,
+            ended: self.room.is_none() || is_last,
             ..wire.seen
         };
         let units = &mut *wire.units;

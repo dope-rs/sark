@@ -4,7 +4,7 @@ use sark::head;
 /// the front of a head, and its lines, that nobody has read
 pub(crate) struct Front<'a> {
     pub(crate) head: head::Head<'a>,
-    said: crate::Said,
+    pub(crate) said: crate::Said,
     coding: body::Coding,
     /// has a line said the host
     is_named: bool,

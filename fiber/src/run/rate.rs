@@ -3,7 +3,7 @@ use std::time;
 /// How often one address may ask one worker: eight let through up to eight times that, a count for all is Redis' work.
 ///
 /// ```
-/// use sark_fiber::run;
+/// use fiber::run;
 /// use std::time;
 ///
 /// const _: run::Rate = run::Rate::new(60, time::Duration::from_mins(1));
@@ -18,7 +18,7 @@ impl Rate {
     /// So many requests in so much time; nothing, or no time for it, does not compile.
     ///
     /// ```compile_fail,E0080
-    /// use sark_fiber::run;
+    /// use fiber::run;
     /// use std::time;
     ///
     /// const _: run::Rate = run::Rate::new(0, time::Duration::from_mins(1));

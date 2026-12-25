@@ -17,10 +17,10 @@ fn asked(lines: &[u8]) -> head::Head<'_> {
 fn open(
     head: &head::Head<'_>,
     limit: usize,
-) -> Result<(sark_grpc::Call, Option<time::Duration>), sark_grpc::Status> {
-    use sark_grpc::Refused;
-    let slots = head.read::<sark_grpc::Call>();
-    let open = sark_grpc::Call::open(reply::Wire::Two, request::Body::new(b""), slots, limit);
+) -> Result<(grpc::Call, Option<time::Duration>), grpc::Status> {
+    use grpc::Refused;
+    let slots = head.read::<grpc::Call>();
+    let open = grpc::Call::open(reply::Wire::Two, request::Body::new(b""), slots, limit);
     open.map_err(|refused| match refused {
         Refused::Call(status) => status,
         Refused::Page(refusal) => refusal.into(),
@@ -32,7 +32,7 @@ fn take<T: prost::Message + Default>(lines: &[u8], limit: usize, body: &[u8]) ->
     let head = asked(lines);
     let taken = open(&head, limit).and_then(|(call, _)| {
         let ask = request::Request::new(&head, request::Body::new(body), &None);
-        sark_grpc::Method::<T, T>::new("/").take(call, &ask)
+        grpc::Method::<T, T>::new("/").take(call, &ask)
     });
     taken.map_err(|status| status.code() as u8)
 }
@@ -93,7 +93,7 @@ fn room() {
         let mut ask = request::Request::new(&head, request::Body::new(body), &None);
         ask.room = room.into();
         let taken = open(&head, 1000)
-            .and_then(|(call, _)| sark_grpc::Method::<String, String>::new("/").take(call, &ask));
+            .and_then(|(call, _)| grpc::Method::<String, String>::new("/").take(call, &ask));
         let left = taken.map(|_text| ask.room.get());
         let left = left.map_err(|status| status.code() as u8);
         assert_eq!(left, want, "{} in {room}", body.len());

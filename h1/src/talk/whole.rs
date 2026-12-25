@@ -83,9 +83,11 @@ impl<'d, A: sark::App<'d>, T: io::Pace> sark::Visit<'d, A> for Late<'_, '_, '_, 
             return self.miss(sark::Refusal::Bad);
         }
         let head = self.kept.head();
+        let link = self.site.link::<P>();
         let asks = head.read::<P::Asks<'_>>();
         let body = request::Body::from(self.kept).after(self.age);
-        let req = request::Request::new(&head, body, self.site.peer);
+        let mut req = request::Request::new(&head, body, self.site.peer);
+        req.link = link.as_ref();
         self.site.again(self.space, page, (&req, asks), self.after)
     }
 
@@ -117,7 +119,9 @@ impl<'d, A: sark::App<'d>, T: io::Pace> sark::Again<'d, A> for Whole<'_, '_, '_,
             }
             (&*kept).into()
         };
-        let req = request::Request::new(&Head::NONE, body.after(age), site.peer);
+        let link = site.link::<P>();
+        let mut req = request::Request::new(&Head::NONE, body.after(age), site.peer);
+        req.link = link.as_ref();
         site.again(space, page, (&req, P::Asks::give(held)), after)
     }
 }

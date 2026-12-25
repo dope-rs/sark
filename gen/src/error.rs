@@ -52,7 +52,11 @@ pub(super) fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<proc_macr
     let code: LitInt = input.parse()?;
     let status = quote::quote!(#root::Status::fixed::<#code>());
     let text = if input.parse::<Option<Token![,]>>()?.is_some() && !input.is_empty() {
+        use crate::text::open;
         use syn::Expr;
+        if let Some(text) = open(input)? {
+            return Ok(quote::quote!(#root::Error::text(#status, #text)));
+        }
         let text: Expr = input.parse()?;
         input.parse::<Option<Token![,]>>()?;
         quote::quote!(Some(#text))

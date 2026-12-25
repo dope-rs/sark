@@ -187,7 +187,7 @@ impl Rpc {
             }
         };
         let most = quote::quote! {
-            if <#input as #grpc::Input>::FLOWS { usize::MAX } else { #limit + #grpc::Call::HEAD }
+            if <#input as #grpc::Input>::READS { usize::MAX } else { #limit + #grpc::Call::HEAD }
         };
         (open, refuse, most)
     }

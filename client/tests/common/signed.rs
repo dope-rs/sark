@@ -4,15 +4,12 @@ use std::{num, rc};
 
 #[derive(Clone)]
 pub(crate) struct Order {
-    pub(crate) head: rc::Rc<sark_client::Head>,
+    pub(crate) head: rc::Rc<client::Head>,
     pub(crate) text: &'static [u8],
 }
 
-impl sark_client::Request for Order {
-    fn write(
-        &self,
-        out: sark_client::Out<'_>,
-    ) -> Result<sark_client::Whole<'_>, sark_client::Wrong> {
+impl client::Request for Order {
+    fn write(&self, out: client::Out<'_>) -> Result<client::Whole<'_>, client::Wrong> {
         if self.text.is_empty() {
             use sark::Verb;
             return out.head(Verb::Get, "/time")?.end();
@@ -27,19 +24,19 @@ impl sark_client::Request for Order {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Signed(pub(crate) ask::Handle<sark_client::Pool<Order>>);
+pub(crate) struct Signed(pub(crate) ask::Handle<client::Pool<Order>>);
 
-impl From<ask::Handle<sark_client::Pool<Order>>> for Signed {
-    fn from(handle: ask::Handle<sark_client::Pool<Order>>) -> Self {
+impl From<ask::Handle<client::Pool<Order>>> for Signed {
+    fn from(handle: ask::Handle<client::Pool<Order>>) -> Self {
         Self(handle)
     }
 }
 
 impl resource::Remote for Signed {
-    type Config = sark_client::Origin;
-    type Error = sark_client::Start;
-    type Pool = sark_client::Pool<Order>;
-    type Link<'d, H, I, T: layer::Client> = sark_client::Lane<'d, Order, H, I, T>;
+    type Config = client::Origin;
+    type Error = client::Start;
+    type Pool = client::Pool<Order>;
+    type Link<'d, H, I, T: layer::Client> = client::Lane<'d, Order, H, I, T>;
 
     fn most(_: &Self::Config) -> Option<num::NonZeroU32> {
         None

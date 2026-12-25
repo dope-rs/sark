@@ -85,7 +85,8 @@ impl<'d, const BODY: bool, const FLOW: bool, const WAIT: bool> sark::Page<'d, Ha
             None
         },
         most: 128 << 10,
-        flows: FLOW,
+        reads: FLOW,
+        writes: FLOW,
         ..sark::Shape::BLANK
     };
 
@@ -273,7 +274,7 @@ impl<'d> sark::Page<'d, Hand> for Pour {
     const SHAPE: sark::Shape = sark::Shape {
         body: Some(request::Media::Any),
         most: 64 << 20,
-        flows: true,
+        reads: true,
         ..sark::Shape::BLANK
     };
     const ROUTE: &'static str = "pour";

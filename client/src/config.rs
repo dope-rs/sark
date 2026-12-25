@@ -1,7 +1,7 @@
 use dope_fiber::resource;
 use std::{num, path, time};
 
-/// `https://` wants a TLS that the pool names, as in `fiber::Over<sark_client::Client, dope_tls::Rustls>`
+/// `https://` wants a TLS that the pool names, as in `fiber::Over<client::Client, dope_tls::Rustls>`
 #[derive(Clone)]
 pub struct Config {
     pub(crate) origin: crate::Origin,
@@ -30,12 +30,15 @@ impl std::str::FromStr for Config {
 }
 
 impl Config {
-    pub fn run<S>(&self, service: S) -> Result<S::Output, resource::Error<crate::Start>>
+    /// runs it for a `main`: a start that failed and a program that failed are one `Exit`
+    pub fn run<S, T, E>(&self, service: S) -> Result<T, dope_fiber::Exit>
     where
-        S: dope_fiber::Service<Input: resource::Reach<Pool = crate::Client>>,
+        S: dope_fiber::Service<Input: resource::Reach<Pool = crate::Client>, Output = Result<T, E>>,
+        E: Into<dope_fiber::Exit>,
     {
         use dope::native::Engine;
         use dope_manifold::log::Stderr;
-        service.run::<Engine, Stderr, 2>(self)
+        let end = service.run::<Engine, Stderr, 2>(self)?;
+        end.map_err(Into::into)
     }
 }

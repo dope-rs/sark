@@ -4,9 +4,9 @@ use common::signed;
 use dope::native;
 use dope_fiber::resource;
 use dope_manifold::log;
+use fiber::run;
 use sark::press;
-use sark_fiber::run;
-use std::{io, net, path};
+use std::{io, net, num, path};
 
 #[derive(clap::Parser)]
 struct Args {
@@ -29,6 +29,8 @@ enum Role {
     Site,
     /// the same over TLS, for both versions of HTTP
     Twin,
+    /// and for the third
+    Near,
     Gate,
 }
 
@@ -43,9 +45,9 @@ struct Pair {
 #[derive(clap::Args)]
 struct Ways {
     #[arg(long, default_value = "http://localhost")]
-    left: sark_client::Config,
+    left: client::Config,
     #[arg(long, default_value = "http://localhost")]
-    right: sark_client::Config,
+    right: client::Config,
 }
 
 #[derive(sark::Server)]
@@ -78,7 +80,7 @@ impl Site {
 struct Many;
 
 #[dope_fiber::fiber]
-async fn echo(client: sark_client::Client<sark_client::H2>, size: usize) {
+async fn echo(client: client::Client<client::H2>, size: usize) {
     let body: String = (0..size)
         .map(|at| char::from(b'a' + (at % 23) as u8))
         .collect();
@@ -92,7 +94,7 @@ async fn echo(client: sark_client::Client<sark_client::H2>, size: usize) {
 impl Many {
     async fn serve(
         &mut self,
-        client: resource::Over<sark_client::Client<sark_client::H2>, dope_tls::Rustls>,
+        client: resource::Over<client::Client<client::H2>, dope_tls::Rustls>,
     ) {
         for _ in 0..3 {
             use dope_fiber::several::Group;
@@ -117,7 +119,7 @@ impl Many {
         let bomb = client.get("/large").await.err().expect("bomb");
         assert_eq!(
             bomb.miss,
-            sark_client::Miss::Open(sark_client::Fault::Gzip(press::Fault::Long))
+            client::Miss::Open(client::Fault::Gzip(press::Fault::Long))
         );
     }
 }
@@ -129,7 +131,7 @@ struct Alien;
 impl Alien {
     async fn serve(
         &mut self,
-        client: resource::Over<sark_client::Client<sark_client::H2>, dope_tls::Rustls>,
+        client: resource::Over<client::Client<client::H2>, dope_tls::Rustls>,
     ) -> String {
         let error = client.get("/item").await.err();
         error.expect("no HTTP/2").to_string()
@@ -140,9 +142,9 @@ impl Alien {
 #[server(inputs = Args, policy = run::Public, h1 = inputs.door.expect("door"), workers = 1, peers = 8)]
 struct Gate {
     #[resource(from = inputs.ways.left, join = 2)]
-    left: sark_client::Client,
+    left: client::Client,
     #[resource(from = inputs.ways.right)]
-    right: resource::Over<sark_client::Client, dope_tls::Rustls>,
+    right: resource::Over<client::Client, dope_tls::Rustls>,
 }
 
 #[sark::routes]
@@ -157,7 +159,7 @@ impl Gate {
         let error = self.left.get("/large").await.err().expect("bomb");
         assert_eq!(
             error.miss,
-            sark_client::Miss::Open(sark_client::Fault::Gzip(press::Fault::Long))
+            client::Miss::Open(client::Fault::Gzip(press::Fault::Long))
         );
         Ok(text)
     }
@@ -185,8 +187,8 @@ fn two(dir: &path::Path, (plain, old): (net::SocketAddr, net::SocketAddr)) -> io
     use dope_fiber::Service as _;
     let [cert, key] = ["cert", "key"].map(|name| dir.join(name).display().to_string());
     let twin = dope_test::Server::new(&["--role", "twin", "--cert", &cert, "--key", &key])?;
-    let config = |origin: String| -> sark_client::Config {
-        let mut config: sark_client::Config = origin.parse().expect("origin");
+    let config = |origin: String| -> client::Config {
+        let mut config: client::Config = origin.parse().expect("origin");
         config.ca = Some(cert.clone().into());
         config
     };
@@ -197,6 +199,7 @@ fn two(dir: &path::Path, (plain, old): (net::SocketAddr, net::SocketAddr)) -> io
         Many.run::<native::Engine, log::Stderr, 16>(&config(origin))
             .expect("over HTTP/2");
     }
+    near(dir)?;
     let old = config(format!("https://{old}/first"));
     let why = Alien
         .run::<native::Engine, log::Stderr, 1>(&old)
@@ -205,37 +208,109 @@ fn two(dir: &path::Path, (plain, old): (net::SocketAddr, net::SocketAddr)) -> io
     Ok(())
 }
 
+type Heard = Vec<Option<String>>;
+
+const SECOND: std::time::Duration = std::time::Duration::from_millis(1_100);
+/// five in a row, and one when a second is new
+const ASKS: [&str; 7] = ["/none", "/item", "/item", "/item", "/item", "", "/item"];
+
+/// a connection of HTTP/1.1 has one name: it hears of HTTP/3 once
+struct Near;
+
+#[dope_fiber::service]
+impl Near {
+    async fn serve(&mut self, client: resource::Over<client::Client, dope_tls::Rustls>) -> Heard {
+        let mut heard = Vec::new();
+        for path in ASKS {
+            if path.is_empty() {
+                dope_fiber::time::sleep(SECOND).await;
+                continue;
+            }
+            let answer = client.get(path).await.expect("an answer");
+            heard.push(answer.header("alt-svc").map(str::to_owned));
+        }
+        heard
+    }
+}
+
+/// one of HTTP/2 may have several: it hears it beside the date
+struct Nears;
+
+#[dope_fiber::service]
+impl Nears {
+    async fn serve(
+        &mut self,
+        client: resource::Over<client::Client<client::H2>, dope_tls::Rustls>,
+    ) -> Heard {
+        let mut heard = Vec::new();
+        for path in ASKS {
+            if path.is_empty() {
+                dope_fiber::time::sleep(SECOND).await;
+                continue;
+            }
+            let answer = client.get(path).await.expect("an answer");
+            heard.push(answer.header("alt-svc").map(str::to_owned));
+        }
+        heard
+    }
+}
+
+/// every name hears where HTTP/3 is, if there is a door for it, and nobody twice without need
+fn near(dir: &path::Path) -> io::Result<()> {
+    use dope_fiber::Service as _;
+    let [cert, key] = ["cert", "key"].map(|name| dir.join(name).display().to_string());
+    for role in ["near", "twin"] {
+        let server = dope_test::Server::new(&["--role", role, "--cert", &cert, "--key", &key])?;
+        let origin = format!("https://{}/first", server.addr);
+        let mut config: client::Config = origin.parse().expect("origin");
+        config.ca = Some(cert.clone().into());
+        config.max_connections = num::NonZeroU32::new(1);
+        let one = Near.run::<native::Engine, log::Stderr, 1>(&config);
+        let two = Nears.run::<native::Engine, log::Stderr, 1>(&config);
+        let [one, two] = [one, two].map(|heard| heard.expect("answers"));
+        let line = (role == "near").then(|| format!("h3=\":{}\"", server.addr.port()));
+        let mut want = vec![None; 6];
+        want[0].clone_from(&line);
+        assert_eq!(one, want, "{role} over HTTP/1.1");
+        assert_eq!([&two[0], &two[5]], [&line; 2], "{role} over HTTP/2");
+        // a second may end among five in a row
+        let more = two[1..5].iter().flatten().count();
+        assert!(more <= 1, "{role}: {two:?}");
+    }
+    Ok(())
+}
+
 struct Once;
 
 #[dope_fiber::service]
 impl Once {
     async fn serve(&mut self, api: signed::Signed) {
+        use client::{Head, Wrong};
         use sark::Verb;
-        use sark_client::{Head, Wrong};
         use std::rc::Rc;
         let mut head = Head::new(Verb::Post, "/buy").expect("path");
         head.header("id", 7).expect("id");
         let head = Rc::new(head);
         let order = |text| {
+            use client::Act;
             use common::signed::Order;
-            use sark_client::Act;
             let head = head.clone();
             api.0.ask(Order { head, text }, Act::from(Verb::Post))
         };
         let error = order(&[b' '; 64 << 10]).await.err().expect("no room");
-        let full = sark_client::Fault::Ask(Wrong::Space);
-        assert_eq!(error.miss, sark_client::Miss::Unsent(full));
+        let full = client::Fault::Ask(Wrong::Space);
+        assert_eq!(error.miss, client::Miss::Unsent(full));
         let reply = order(b"buy").await.expect("buy");
         assert_eq!(reply.body, b"ok");
         let lost = order(b"").await.err().expect("lost");
         assert!(matches!(
             lost.miss,
-            sark_client::Miss::Open(sark_client::Fault::Link(_))
+            client::Miss::Open(client::Fault::Link(_))
         ));
     }
 }
 
-fn status(error: sark_client::Error) -> u16 {
+fn status(error: client::Error) -> u16 {
     sark::Error::from(error).parts().0.code().get()
 }
 
@@ -263,7 +338,7 @@ struct Cases;
 
 #[dope_fiber::service]
 impl Cases {
-    async fn serve(&mut self, client: sark_client::Client) {
+    async fn serve(&mut self, client: client::Client) {
         use dope_fiber::{
             Op,
             ask::Asked,
@@ -318,15 +393,12 @@ impl Cases {
         assert_eq!(end.body, b"tail");
         for (bad, why) in BAD {
             let error = client.get("/bad").limit(5).await.err().expect(bad);
-            assert_eq!(error.miss, sark_client::Miss::Open(*why), "{bad}");
+            assert_eq!(error.miss, client::Miss::Open(*why), "{bad}");
             assert_eq!(error.attempts, 1);
         }
         let loss = client.get("/first").await.err().expect("lost");
         assert!(
-            matches!(
-                loss.miss,
-                sark_client::Miss::Open(sark_client::Fault::Link(_))
-            ),
+            matches!(loss.miss, client::Miss::Open(client::Fault::Link(_))),
             "{loss}"
         );
         assert_eq!(loss.attempts, 1);
@@ -338,10 +410,7 @@ impl Cases {
             client.get("/warm").await.expect("warm");
             let err = call.await.err().expect("open");
             assert!(
-                matches!(
-                    err.miss,
-                    sark_client::Miss::Open(sark_client::Fault::Link(_))
-                ),
+                matches!(err.miss, client::Miss::Open(client::Fault::Link(_))),
                 "{err}"
             );
             assert_eq!(err.attempts, 1);
@@ -359,10 +428,7 @@ impl Cases {
             .expect("twice");
         assert_eq!(twice.attempts, 2);
         assert!(
-            matches!(
-                twice.miss,
-                sark_client::Miss::Open(sark_client::Fault::Link(_))
-            ),
+            matches!(twice.miss, client::Miss::Open(client::Fault::Link(_))),
             "{twice}"
         );
         assert_eq!(status(twice), 503);
@@ -379,7 +445,7 @@ impl Cases {
             .expect("late");
         assert_eq!(
             (late.attempts, late.miss),
-            (1, sark_client::Miss::Open(sark_client::Fault::Late))
+            (1, client::Miss::Open(client::Fault::Late))
         );
         assert_eq!(status(late), 502);
         client.get("/warm").await.expect("warm");
@@ -400,7 +466,7 @@ impl Cases {
         };
         assert_eq!(
             error.miss,
-            sark_client::Miss::Open(sark_client::Fault::Status(status))
+            client::Miss::Open(client::Fault::Status(status))
         );
         let text = error.to_string();
         let end = " failed, the answer was 413 Content Too Large";
@@ -422,7 +488,7 @@ struct Down;
 
 #[dope_fiber::service]
 impl Down {
-    async fn serve(&mut self, client: sark_client::Client) {
+    async fn serve(&mut self, client: client::Client) {
         use std::error::Error as _;
         let error = client
             .post("/secret")
@@ -434,10 +500,7 @@ impl Down {
         assert!(text.contains("http://127.0.0.1:"), "{text}");
         assert!(!text.contains("secret") && !text.contains("hidden"));
         assert!(
-            matches!(
-                error.miss,
-                sark_client::Miss::Unsent(sark_client::Fault::Link(_))
-            ),
+            matches!(error.miss, client::Miss::Unsent(client::Fault::Link(_))),
             "{text}"
         );
         assert_eq!(error.attempts, 2);
@@ -453,7 +516,7 @@ struct Quiet;
 
 #[dope_fiber::service]
 impl Quiet {
-    async fn serve(&mut self, _client: sark_client::Client) {
+    async fn serve(&mut self, _client: client::Client) {
         dope_fiber::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
@@ -462,7 +525,7 @@ struct Idle;
 
 #[dope_fiber::service]
 impl Idle {
-    async fn serve(&mut self, client: sark_client::Client) {
+    async fn serve(&mut self, client: client::Client) {
         use dope_fiber::several::TryJoin;
         for path in ["/idle", "/ready"] {
             let wait = std::time::Duration::from_secs(2);
@@ -501,31 +564,31 @@ fn idle(door: net::SocketAddr) -> io::Result<()> {
 
 const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-const BAD: &[(&str, sark_client::Fault)] = &[
-    ("101 Switch\r\n\r\n", sark_client::Fault::Switch),
+const BAD: &[(&str, client::Fault)] = &[
+    ("101 Switch\r\n\r\n", client::Fault::Switch),
     (
         "200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
-        sark_client::Fault::Wire(sark::Refusal::Bad),
+        client::Fault::Wire(sark::Refusal::Bad),
     ),
     (
         "200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n",
-        sark_client::Fault::Wire(sark::Refusal::Bad),
+        client::Fault::Wire(sark::Refusal::Bad),
     ),
     (
         "200 OK\r\nTransfer-Encoding: chunked\r\n\r\nz\r\n",
-        sark_client::Fault::Wire(sark::Refusal::Bad),
+        client::Fault::Wire(sark::Refusal::Bad),
     ),
     (
         "200 OK\r\nContent-Length: 100000000\r\n\r\n",
-        sark_client::Fault::Limit(5),
+        client::Fault::Limit(5),
     ),
     (
         "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n",
-        sark_client::Fault::Limit(5),
+        client::Fault::Limit(5),
     ),
     (
         "200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nxx",
-        sark_client::Fault::Gzip(press::Fault::Broken),
+        client::Fault::Gzip(press::Fault::Broken),
     ),
 ];
 
@@ -662,28 +725,35 @@ fn serve(door: net::SocketAddr) -> io::Result<()> {
 
 fn calls() -> io::Result<()> {
     use dope_fiber::Service as _;
-    use std::num::NonZeroU32;
     let bank = dope_test::Server::new(&["--role", "sign"])?;
     let origin = format!("http://{}/v1", bank.addr).parse().expect("bank");
     Once.run::<native::Engine, log::Stderr, 1>(&origin)
         .expect("signed");
-    let config = |addr: net::SocketAddr, path: &str| -> sark_client::Config {
+    let config = |addr: net::SocketAddr, path: &str| -> client::Config {
         format!("http://{addr}{path}").parse().expect("origin")
     };
     let peer = dope_test::Server::new(&[])?;
     let mut one = config(peer.addr, "/v1");
-    one.max_connections = Some(NonZeroU32::MIN);
-    one.run(Cases).expect("client");
+    one.max_connections = Some(num::NonZeroU32::MIN);
+    Cases
+        .run::<native::Engine, log::Stderr, 2>(&one)
+        .expect("client");
     let lanes = dope_test::Server::new(&["--role", "idle"])?;
     let mut two = config(lanes.addr, "");
-    two.max_connections = NonZeroU32::new(2);
-    two.run(Idle).expect("idle");
+    two.max_connections = num::NonZeroU32::new(2);
+    Idle.run::<native::Engine, log::Stderr, 2>(&two)
+        .expect("idle");
     let door = net::TcpListener::bind(("127.0.0.1", 0))?;
     door.set_nonblocking(true)?;
-    config(door.local_addr()?, "").run(Quiet).expect("quiet");
+    let quiet = config(door.local_addr()?, "");
+    Quiet
+        .run::<native::Engine, log::Stderr, 2>(&quiet)
+        .expect("quiet");
     assert!(door.accept().is_err(), "a connection that nobody asked for");
     let [nobody] = dope_test::Server::free()?;
-    config(nobody, "").run(Down).expect("down");
+    let down = config(nobody, "");
+    Down.run::<native::Engine, log::Stderr, 2>(&down)
+        .expect("down");
     Ok(())
 }
 
@@ -702,6 +772,11 @@ fn main() {
             Some(Role::Twin) => {
                 args.listen.push(sark::Listener::Https(door));
                 Site::run(args).expect("twin");
+            }
+            Some(Role::Near) => {
+                args.listen
+                    .extend([sark::Listener::Https(door), sark::Listener::H3(door)]);
+                Site::run(args).expect("near");
             }
             Some(Role::Sign) => sign(door).expect("sign"),
             Some(Role::Idle) => idle(door).expect("idle"),

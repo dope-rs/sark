@@ -9,6 +9,9 @@ license.workspace = true
 authors.workspace = true
 exclude.workspace = true
 
+[lib]
+name = "fiber"
+
 [dependencies]
 dope.workspace = true
 dope-fiber.workspace = true

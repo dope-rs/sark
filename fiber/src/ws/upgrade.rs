@@ -26,7 +26,6 @@ impl<'a> head::Fields<'a> for Upgrade {
 }
 
 impl<'a> request::Argument<'a> for Upgrade {
-    const FLOWS: bool = true;
     const WRITES: bool = true;
     const PIPES: bool = true;
 

@@ -5,8 +5,9 @@ pub(in crate::routes) struct Body {
     most: proc_macro2::TokenStream,
     /// the kinds that are taken, those of the layers in front
     media: Vec<proc_macro2::TokenStream>,
+    /// for each of them whether it reads the body itself
+    reads: Vec<proc_macro2::TokenStream>,
     layers: usize,
-    flows: Vec<proc_macro2::TokenStream>,
     writes: Vec<proc_macro2::TokenStream>,
     pipes: Vec<proc_macro2::TokenStream>,
     /// the attribute that has said it
@@ -18,8 +19,8 @@ impl Body {
         Self {
             most: most.clone(),
             media: Vec::new(),
+            reads: Vec::new(),
             layers: 0,
-            flows: Vec::new(),
             writes: Vec::new(),
             pipes: Vec::new(),
             explicit: None,
@@ -31,10 +32,6 @@ impl Body {
         self.layers = self.media.len();
     }
 
-    pub(super) fn flow(&mut self, flows: proc_macro2::TokenStream) {
-        self.flows.push(flows);
-    }
-
     pub(super) fn write(&mut self, writes: proc_macro2::TokenStream) {
         self.writes.push(writes);
     }
@@ -43,8 +40,13 @@ impl Body {
         self.pipes.push(pipes);
     }
 
-    pub(super) fn take(&mut self, media: proc_macro2::TokenStream) {
+    pub(super) fn take(
+        &mut self,
+        media: proc_macro2::TokenStream,
+        reads: proc_macro2::TokenStream,
+    ) {
         self.media.push(media);
+        self.reads.push(reads);
     }
 
     /// `body`, `json` or `form` at an argument; only a form may be read twice
@@ -71,7 +73,10 @@ impl Body {
                 "form" => quote::quote!(Form),
                 _ => quote::quote!(Any),
             };
-            self.media.push(quote::quote!(Some(#req::Media::#media)));
+            self.take(
+                quote::quote!(Some(#req::Media::#media)),
+                quote::quote!(false),
+            );
         }
         Ok(())
     }
@@ -98,24 +103,43 @@ impl Body {
         }
     }
 
-    pub(in crate::routes) fn flows(&self, waits: bool, guarded: bool) -> proc_macro2::TokenStream {
-        let (flows, writes) = (&self.flows, &self.writes);
-        if waits {
-            let takes = self.takes(guarded);
-            return quote::quote!(
-                const {
-                    let writes = 0 #(+ #writes as usize)*;
-                    assert!(writes <= 1, "Take only one part of the message that writes its answer.");
-                    false #(|| #flows)* || #takes
-                }
-            );
-        }
-        quote::quote!(
-            const {
-                assert!(!(false #(|| #flows)*), "Make a handler async that takes a part of the message.");
-                false
-            }
-        )
+    /// is the body read as it comes: then by one alone
+    ///
+    /// ```compile_fail,E0080
+    /// #[derive(sark::Server)]
+    /// #[server(inputs = std::net::SocketAddr, h1 = *inputs)]
+    /// struct Shop;
+    ///
+    /// #[sark::routes]
+    /// impl Shop {
+    ///     #[sark::layer]
+    ///     fn signed(body: sark::request::Body<'_>) -> sark::Result<()> {
+    ///         Ok(())
+    ///     }
+    ///
+    ///     #[post("/")]
+    ///     #[layer(Self::signed)]
+    ///     async fn parts(parts: fiber::Upload) {}
+    /// }
+    /// ```
+    pub(in crate::routes) fn reads(&self, guarded: bool) -> proc_macro2::TokenStream {
+        let (media, reads) = (&self.media, &self.reads);
+        let takes = self.takes(guarded);
+        quote::quote!(const {
+            let all = 0 #(+ (#media.is_some() || #reads) as usize)*;
+            let reads = false #(|| #reads)*;
+            assert!(!reads || all == 1, "Take the body only once where it is read as it comes.");
+            reads || #takes
+        })
+    }
+
+    pub(in crate::routes) fn writes(&self) -> proc_macro2::TokenStream {
+        let writes = &self.writes;
+        quote::quote!(const {
+            let writes = 0 #(+ #writes as usize)*;
+            assert!(writes <= 1, "Take only one part of the message that writes its answer.");
+            writes != 0
+        })
     }
 
     pub(in crate::routes) fn pipes(&self) -> proc_macro2::TokenStream {
@@ -129,9 +153,9 @@ impl Body {
             return quote::quote!(false);
         }
         let (layers, own) = self.media.split_at(self.layers);
-        let flows = &self.flows;
+        let reads = &self.reads;
         quote::quote! {
-            (false #(|| (#own).is_some())*) && !(false #(|| (#layers).is_some())* #(|| #flows)*)
+            (false #(|| (#own).is_some())*) && !(false #(|| (#layers).is_some())* #(|| #reads)*)
         }
     }
 

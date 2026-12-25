@@ -176,8 +176,8 @@ impl Read<'_> {
             ("argument", None) => {
                 plan.facts.peer |= late;
                 let kind = quote::quote!(<#ty as #req::Argument<'_, _>>);
-                plan.body.take(quote::quote!(#kind::BODY));
-                plan.body.flow(quote::quote!(#kind::FLOWS));
+                let reads = quote::quote!(#kind::READS);
+                plan.body.take(quote::quote!(#kind::BODY), reads);
                 plan.body.write(quote::quote!(#kind::WRITES));
                 plan.body.pipe(quote::quote!(#kind::PIPES));
                 error = quote::quote!(cause);

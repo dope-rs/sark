@@ -49,9 +49,3 @@ impl<T: prost::Message> reply::Body for Message<T> {
         Ok(())
     }
 }
-
-impl<T: prost::Message> sark::Response for Message<T> {
-    fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
-        self.lay(out, ())
-    }
-}

@@ -83,7 +83,10 @@ impl Stream {
             return None;
         }
         let near = match &self.state {
-            crate::State::Flows(flow) => (flow.held() as u64, flow.room as u64),
+            crate::State::Flows(flow) => {
+                let room = flow.room.unwrap_or_default();
+                (flow.held() as u64, room as u64)
+            }
             _ => (0, 0),
         };
         self.come.lacks((&mut self.room, pile), near)

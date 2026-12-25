@@ -22,7 +22,7 @@ pub use say::Say;
 ///
 /// ```
 /// use dope_fiber::file::wires::Wires;
-/// use sark_client::ws::{Over, Talk};
+/// use client::ws::{Over, Talk};
 /// use std::path::Path;
 ///
 /// /// one question, and the first message behind it

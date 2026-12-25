@@ -1,3 +1,4 @@
+use o3::data::bytes::write;
 use sark::{json, reply};
 use std::fmt;
 
@@ -40,6 +41,25 @@ impl fmt::Debug for Entry {
             .field("size", &self.text.as_ref().len())
             .field("is_fresh", &self.is_fresh)
             .finish_non_exhaustive()
+    }
+}
+
+impl crate::Piece<()> for Entry {
+    fn media(&self) -> &'static reply::Media {
+        self.media
+    }
+
+    fn size(&self) -> Option<usize> {
+        Some(self.text.as_ref().len())
+    }
+
+    fn write(
+        self,
+        out: &mut reply::Sheet<'_>,
+        head: impl write::Phrase,
+    ) -> sark::Result<Option<reply::Load>> {
+        use crate::flow::left::Left;
+        Ok(Left::keep(self.text, out, head))
     }
 }
 

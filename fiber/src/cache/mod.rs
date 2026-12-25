@@ -26,7 +26,7 @@ type Found<'l, L, M, T = entry::Entry> = <Good<'l, L> as Maybe<M>>::Of<T>;
 /// answers kept by their key, each loaded once however many ask; a store alone takes changes
 ///
 /// ```compile_fail,E0599
-/// fn change(pages: &sark_fiber::Cache<i64, String>) {
+/// fn change(pages: &fiber::Cache<i64, String>) {
 ///     pages.invalidate(&1, ());
 /// }
 /// ```

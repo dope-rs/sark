@@ -34,7 +34,7 @@ struct Asker;
 
 #[dope_fiber::service]
 impl Asker {
-    async fn serve(&mut self, client: sark_client::Client) -> Vec<String> {
+    async fn serve(&mut self, client: client::Client) -> Vec<String> {
         let mut wrong = Vec::new();
         for &(path, asked, want) in TABLE {
             let text;
@@ -95,7 +95,10 @@ fn serve(mut peer: net::TcpStream) -> io::Result<()> {
 /// the lines say what the body is, and the limit is his who asks
 #[test]
 fn table() -> io::Result<()> {
-    use sark_client::Config;
+    use client::Config;
+    use dope::native::Engine;
+    use dope_fiber::Service as _;
+    use dope_manifold::log::Stderr;
     use std::{net::TcpListener, thread::spawn};
     let door = TcpListener::bind(("127.0.0.1", 0))?;
     let origin = format!("http://{}", door.local_addr()?);
@@ -105,7 +108,7 @@ fn table() -> io::Result<()> {
         }
     });
     let config: Config = origin.parse().expect("origin");
-    let wrong = config.run(Asker).expect("asked");
+    let wrong = Asker.run::<Engine, Stderr, 2>(&config).expect("asked");
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }

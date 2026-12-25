@@ -1,6 +1,6 @@
 use dope_test::http;
+use fiber::run;
 use sark::request;
-use sark_fiber::run;
 use std::{borrow, io, net, sync};
 
 pub mod common;

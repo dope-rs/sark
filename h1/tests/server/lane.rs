@@ -81,6 +81,17 @@ impl Lane {
 
     /// the wire takes so many bytes at a time
     pub(super) fn with(room: usize) -> Self {
+        Self::open(room, None)
+    }
+
+    /// under TLS, and beside a door of HTTP/3
+    pub(super) fn near() -> Self {
+        use sark::head::Name;
+        let line = reply::Line::new(Name::new("alt-svc"), "h3=\":443\"");
+        Self::open(WINDOW, Some(Box::leak(Box::new(line))))
+    }
+
+    fn open(room: usize, alt: Option<&'static reply::Line>) -> Self {
         use dope_manifold::io::Origin;
         use sark::{Clock, press::Press};
         let mut host = sark::Host::new(
@@ -89,11 +100,12 @@ impl Lane {
             Clock::new(dope_test::Clock::tick(0)),
             1 << 20,
         );
+        host.ink.clock.alt = alt;
         let from = Origin {
             leaf: None,
             door: 0,
             peer: None,
-            alpn: None,
+            alpn: alt.map(|_line| b"http/1.1".as_slice()),
         };
         Self {
             server: Server::open(&mut host, &mut (), from),

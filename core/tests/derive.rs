@@ -21,6 +21,8 @@ fn macros() {
     assert_eq!(header!("X-Key").as_str(), "x-key");
     let mut out = Sheet::default();
     let who = "user";
+    let lost = sark::error!(404, "no {who} {}", 7,);
+    assert_eq!(lost.parts(), (Status::NOT_FOUND, Some("no user 7")));
     sark::text!("{who} visits: {}\n", 1 + 2)
         .write(&mut out, "")
         .expect("text");

@@ -2,7 +2,7 @@
 
 pub mod common;
 
-use sark_fiber::{run, ws};
+use fiber::{run, ws};
 use std::{
     io::{self, Write as _},
     net, path, sync,
@@ -44,8 +44,33 @@ impl Site {
         (status(code), "body".into())
     }
 
+    #[get("/made/:n", status = 201)]
+    async fn made(n: u16) -> sark::Result<Option<String>> {
+        match n {
+            0 => Err(sark::error!(409)),
+            1 => Ok(None),
+            _ => Ok(Some("body".into())),
+        }
+    }
+
+    #[get("/lent/:n", status = 203)]
+    fn lent(n: u16) -> Option<&'static str> {
+        (n != 0).then_some("body")
+    }
+
+    #[get("/taken", status = 202)]
+    async fn taken() -> sark::Result<()> {
+        Ok(())
+    }
+
+    #[get("/gone", status = 410)]
+    const GONE: &str = "body";
+
+    #[get("/none", status = 204)]
+    fn none() {}
+
     #[get("/parts/:n")]
-    async fn parts(n: u16, mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn parts(n: u16, mut out: fiber::Stream) -> sark::Result<()> {
         for _ in 0..n {
             out.send("part").await?;
         }
@@ -180,6 +205,31 @@ fn table() {
             }
         },
         &lines,
+    );
+}
+
+/// the status of a route is that of an answer that went well: an error has its own, and `None` is 404
+#[test]
+fn route() {
+    let says = [
+        ("GET /made/0", 409, ""),
+        ("GET /made/1", 404, ""),
+        ("GET /made/2", 201, "body"),
+        ("GET /lent/0", 404, ""),
+        ("GET /lent/1", 203, "body"),
+        ("GET /taken", 202, ""),
+        ("GET /gone", 410, "body"),
+        ("GET /none", 204, ""),
+    ];
+    let mut wants = says.iter();
+    each(
+        |line, said| {
+            let (_, code, body) = wants.next().expect("a line");
+            for (status, _, text) in said {
+                assert_eq!((status, &text[..]), (*code, body.as_bytes()), "{line}");
+            }
+        },
+        &says.map(|says| says.0),
     );
 }
 

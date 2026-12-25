@@ -26,7 +26,7 @@ impl<'a> head::Fields<'a> for Multipart {
 
 impl<'a> request::Argument<'a> for Multipart {
     const BODY: Option<request::Media> = Some(request::Media::Any);
-    const FLOWS: bool = true;
+    const READS: bool = true;
 
     fn take(_: &request::Request<'a>, slot: Self::Slots) -> Result<Self, sark::Refusal> {
         match slot {

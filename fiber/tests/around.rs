@@ -1,7 +1,7 @@
 use dope::timer;
 use dope_test::http;
+use fiber::run;
 use sark::files;
-use sark_fiber::run;
 use std::{
     io::{self, Write as _},
     net, num, path, thread, time,
@@ -27,7 +27,7 @@ struct Args {
 #[http(access = true, uncached = true, cors = APP, body = 8)]
 struct Told {
     #[resource(from = inputs.root)]
-    files: sark_fiber::Folder,
+    files: fiber::Folder,
 }
 
 #[sark::routes]
@@ -46,13 +46,13 @@ impl Told {
     }
 
     #[get("/file/*name")]
-    async fn file(&self, name: files::Name) -> sark::Result<sark_fiber::File> {
+    async fn file(&self, name: files::Name) -> sark::Result<fiber::File> {
         self.files.open(&name).await
     }
 
     #[get("/late/:n")]
     async fn late(n: u32) -> sark::Result<u32> {
-        sark_fiber::time::sleep(timer::Span::ms(20)).await;
+        fiber::time::sleep(timer::Span::ms(20)).await;
         if n == 0 {
             use sark::Status;
             return Err(Status::BAD_GATEWAY.cause("no answer behind us"));
@@ -61,10 +61,10 @@ impl Told {
     }
 
     #[get("/stream/:n")]
-    async fn stream(n: usize, mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn stream(n: usize, mut out: fiber::Stream) -> sark::Result<()> {
         for i in 0..n {
             out.send(format!("chunk {i}\n")).await?;
-            sark_fiber::time::sleep(timer::Span::ms(5)).await;
+            fiber::time::sleep(timer::Span::ms(5)).await;
         }
         Ok(())
     }

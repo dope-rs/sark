@@ -1,8 +1,17 @@
+/// the text that stands next, if it has braces to fill
+pub(super) fn open(
+    input: syn::parse::ParseStream<'_>,
+) -> syn::Result<Option<proc_macro2::TokenStream>> {
+    let next = input.fork().parse::<syn::LitStr>();
+    let is_open = next.is_ok_and(|text| text.value().contains(['{', '}']));
+    is_open.then(|| parse(input)).transpose()
+}
+
 pub(super) fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<proc_macro2::TokenStream> {
     use crate::paths;
-    use syn::{Error, LitStr, Token};
+    use syn::{Error, Token};
     let root = paths::sark()?;
-    let fmt: LitStr = input.parse()?;
+    let fmt: syn::LitStr = input.parse()?;
     let text = fmt.value();
     let mut rest = text.as_str();
     let mut parts = Vec::new();

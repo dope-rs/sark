@@ -1,5 +1,5 @@
+use fiber::run;
 use sark::{head, reply, request};
-use sark_fiber::run;
 use std::ops;
 
 #[derive(Clone, Copy)]
@@ -14,7 +14,7 @@ impl<'d, A: run::Server> sark::Page<'d, A> for Missing {
 
     fn call<'w, 'a, 'o, C: reply::Carrier>(
         self,
-        _: &mut sark_fiber::Host<'d, A>,
+        _: &mut fiber::Host<'d, A>,
         _: impl Into<Option<sark::Seat<'w, 'd, <A as sark::App<'d>>::Work>>>,
         request: &request::Request<'a>,
         (): (),

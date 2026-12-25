@@ -21,6 +21,8 @@ pub trait Server: for<'d> sark::App<'d, Host = crate::Host<'d, Self>> + 'static 
     const RATE: Option<run::Rate> = None;
     const CORS: Option<around::Origin> = None;
     const UNCACHED: bool = false;
+    /// can a door of HTTP/3 stand beside one under TLS
+    const ALT: bool = false;
     const AROUND: bool = Self::RATE.is_some()
         || Self::CORS.is_some()
         || Self::UNCACHED

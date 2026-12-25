@@ -9,6 +9,9 @@ license.workspace = true
 authors.workspace = true
 exclude.workspace = true
 
+[lib]
+name = "client"
+
 [dependencies]
 dope.workspace = true
 dope-dns.workspace = true

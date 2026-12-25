@@ -1,8 +1,8 @@
 //! gRPC whose methods are fibers; `sark-grpc-build` writes each `Method` of a `.proto`
 //!
 //! ```
-//! # use sark_grpc::*;
-//! use sark_grpc::{Method, Sender, Status, Streaming};
+//! # use grpc::*;
+//! use grpc::{Method, Sender, Status, Streaming};
 //!
 //! const HELLO: Method<String, String> = Method::new("/greeting.Greeter/Hello");
 //! const GREET: Method<Streaming<String>, Streaming<String>> =

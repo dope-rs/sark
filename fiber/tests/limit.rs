@@ -4,7 +4,7 @@ pub mod common;
 
 use dope::timer;
 use dope_fiber::file;
-use sark_fiber::run;
+use fiber::run;
 use std::{cell, io, net, path};
 
 struct Inputs {

@@ -4,7 +4,7 @@ use dope_manifold::conn;
 use sark::{head, request};
 use std::task;
 
-/// a body read as it comes
+/// a body read as it comes, by one reader: a layer that takes the body leaves nothing for a page that reads it
 pub struct Upload(());
 
 impl<'a> head::Fields<'a> for Upload {
@@ -14,7 +14,7 @@ impl<'a> head::Fields<'a> for Upload {
 
 impl<'a> request::Argument<'a> for Upload {
     const BODY: Option<request::Media> = Some(request::Media::Any);
-    const FLOWS: bool = true;
+    const READS: bool = true;
 
     fn take(_: &request::Request<'a>, (): ()) -> Result<Self, sark::Refusal> {
         Ok(Self(()))

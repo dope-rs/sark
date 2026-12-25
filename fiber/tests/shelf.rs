@@ -1,7 +1,7 @@
 //! what a served folder keeps at hand, seen by the files that it wants to be told of
 
+use fiber::run;
 use sark::files;
-use sark_fiber::run;
 use std::{collections, fs, io, net, os::unix::fs::MetadataExt as _, path};
 
 pub mod common;
@@ -15,13 +15,13 @@ struct Inputs {
 #[server(inputs = Inputs, policy = run::Public, h1 = inputs.door, workers = 1)]
 struct Site {
     #[resource(from = inputs.root)]
-    root: sark_fiber::Folder,
+    root: fiber::Folder,
 }
 
 #[sark::routes]
 impl Site {
     #[get("/*name")]
-    async fn file(&self, name: files::Name) -> sark::Result<sark_fiber::File> {
+    async fn file(&self, name: files::Name) -> sark::Result<fiber::File> {
         self.root.open(&name).await
     }
 }

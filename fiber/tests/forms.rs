@@ -1,5 +1,5 @@
 use dope_test::http;
-use sark_fiber::run;
+use fiber::run;
 use std::{io, net, sync};
 
 pub mod common;
@@ -16,7 +16,7 @@ impl Site {
     const HOME: &str = "ok";
 
     #[post("/all", limit = LIMIT)]
-    async fn all(mut form: sark_fiber::Multipart) -> sark::Result<String> {
+    async fn all(mut form: fiber::Multipart) -> sark::Result<String> {
         let mut said = String::new();
         while let Some(mut field) = form.next_field().await? {
             let (mut size, mut sum) = (0, 0);
@@ -35,7 +35,7 @@ impl Site {
     }
 
     #[post("/second")]
-    async fn second(mut form: sark_fiber::Multipart) -> sark::Result<String> {
+    async fn second(mut form: fiber::Multipart) -> sark::Result<String> {
         use sark::Status;
         form.next_field().await?;
         let second = form.next_field().await?.ok_or(Status::BAD_REQUEST)?;

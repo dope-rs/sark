@@ -6,7 +6,7 @@ use std::rc;
 pub(crate) enum State {
     /// its page waits
     Runs(Option<rc::Rc<head::Kept>>),
-    /// its page reads its body and writes its answer in pieces
+    /// its page reads its body or writes its answer in pieces
     Flows(talk::Flow),
     /// its answer goes out
     Sends(talk::Send),

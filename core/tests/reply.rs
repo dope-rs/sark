@@ -45,6 +45,13 @@ fn responses() {
     check((sark::Status::CREATED, READ, "a"), header, b"a");
     check(Refusal::Method(READ), "405|||0|allow: GET, HEAD\r\n|", b"");
     check(Ok::<_, sark::Error>("x"), plain, b"x");
+    check(Some((READ, "a")), &header.replace("201", "200"), b"a");
+    check(
+        Ok::<_, sark::Error>(None::<(sark::Allow, &str)>),
+        "404|||0||",
+        b"",
+    );
+    check((sark::Status::ACCEPTED, ()), "202|||0||", b"");
     check(Err::<(), _>(sark::Status::FORBIDDEN), "403|||0||", b"");
     check(
         sark::Error::literal(sark::Status::UNAUTHORIZED, "x"),

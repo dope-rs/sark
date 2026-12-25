@@ -186,7 +186,7 @@ impl<'d, const READ: bool, const FLOW: bool> sark::Page<'d, Site> for Page<'_, R
     const SHAPE: sark::Shape = sark::Shape {
         body: if READ { MEDIA } else { None },
         most: 12,
-        flows: FLOW,
+        reads: FLOW,
         ..sark::Shape::BLANK
     };
     const WAITS: bool = false;
@@ -225,7 +225,7 @@ impl<'d, const READ: bool, const FLOW: bool> sark::Page<'d, Site> for Page<'_, R
         };
         host.log.calls += 1;
         assert_eq!(self.0, req.head.target.path);
-        assert_eq!(req.link.is_some(), FLOW);
+        assert!(req.link.is_none(), "it does not write by itself");
         if self.0 == b"/four" {
             return ops::ControlFlow::Break(sark::Wait::NONE);
         }

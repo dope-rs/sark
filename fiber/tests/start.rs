@@ -1,7 +1,7 @@
 use dope_test::http;
 use dope_tls::rustls;
+use fiber::run;
 use sark::request;
-use sark_fiber::run;
 use std::{
     cell, fs,
     io::{self, BufRead as _},
@@ -51,7 +51,7 @@ impl Drop for Counter {
 impl Counter {
     #[get("/")]
     fn count(&self) -> u64 {
-        use sark_fiber::log::info;
+        use fiber::log::info;
         let visits = self.visits.get() + 1;
         self.visits.set(visits);
         info!("visit {visits}");
@@ -88,7 +88,7 @@ struct Keeper {
     #[state(value = inputs.data.as_ref().map(fs::metadata).transpose()?)]
     _facts: Option<fs::Metadata>,
     #[resource(from = inputs.root)]
-    _site: sark_fiber::Folder,
+    _site: fiber::Folder,
 }
 
 #[sark::routes]
@@ -298,11 +298,8 @@ fn limits(dir: &path::Path) -> io::Result<Vec<Row>> {
         let shut = dir.join("shut");
         DirBuilder::new().mode(0o555).create(&shut)?;
         let shut = shut.join("sock").display().to_string();
-        let locked =
-            "cannot open the ring of a worker: this user has reached the limit on locked memory";
         rows.extend([
             Row::door("unix:", &shut, DENIED)?,
-            Row::new(&["prlimit", "--memlock=0"], &[ANY], locked)?,
             Row::new(
                 &["prlimit", "--nproc=1"],
                 &[ANY],
@@ -505,7 +502,9 @@ fn says() -> io::Result<()> {
     let text = String::from_utf8(stop(child)).expect("text");
     told?;
     let lines: Vec<_> = text.lines().filter_map(|line| line.get(24..)).collect();
+    let stands = format!("  INFO [main] listening on http://{addr} (1 worker, 3 connections)");
     let want = [
+        &stands,
         "  INFO [0] visit 1",
         "  INFO [0] visit 2",
         "  INFO [0] visit 3",

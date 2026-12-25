@@ -1,5 +1,6 @@
 use crate::{head, reply};
 use dope::timer;
+use o3::data::bytes::write;
 use std::{ops, rc};
 
 #[derive(Clone, Copy)]
@@ -56,13 +57,25 @@ impl ops::Deref for Body<'_> {
     }
 }
 
+impl reply::Body for Body<'_> {
+    const MEDIA: &'static reply::Media = &reply::BYTES;
+
+    fn write(self, out: &mut reply::Sheet<'_>, head: impl write::Phrase) -> crate::Result<()> {
+        self.bytes.write(out, head)
+    }
+
+    fn size(&self) -> Option<usize> {
+        Some(self.bytes.len())
+    }
+}
+
 impl reply::Response for Body<'_> {
     const ECHOES: bool = true;
 
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
-        use crate::reply::{BYTES, Load};
+        use crate::reply::Load;
         match self.kept {
-            Some(kept) => out.load(&BYTES, Load::Kept(kept.clone())),
+            Some(kept) => out.load(&reply::BYTES, Load::Kept(kept.clone())),
             None => out.page().echo(self.bytes),
         }
     }

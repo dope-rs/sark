@@ -19,7 +19,10 @@ pub(super) fn find(package: &str) -> syn::Result<proc_macro2::TokenStream> {
         FoundCrate::Itself => Ok(quote::quote!(crate)),
         FoundCrate::Name(name) => {
             use syn::Ident;
-            let name = Ident::new(&name, span);
+            let own = package.strip_prefix("sark-");
+            // who gives it no name of his own knows it by that of its library
+            let own = own.filter(|_own| name == package.replace('-', "_"));
+            let name = Ident::new(own.unwrap_or(&name), span);
             Ok(quote::quote!(::#name))
         }
     }

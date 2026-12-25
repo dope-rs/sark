@@ -11,11 +11,11 @@ use std::marker;
 /// #[sark::routes]
 /// impl Shop {
 ///     #[get("/")]
-///     async fn both(one: sark_grpc::Sender<u32>, two: sark_fiber::Stream) {}
+///     async fn both(one: grpc::Sender<u32>, two: fiber::Stream) {}
 /// }
 /// ```
 pub struct Sender<T> {
-    stream: sark_fiber::Stream,
+    stream: fiber::Stream,
     item: marker::PhantomData<fn(T)>,
 }
 
@@ -25,12 +25,11 @@ impl<T> head::Fields<'_> for Sender<T> {
 }
 
 impl<'a, T> request::Argument<'a> for Sender<T> {
-    const FLOWS: bool = true;
     const WRITES: bool = true;
 
     fn take(request: &request::Request<'a>, (): ()) -> Result<Self, sark::Refusal> {
         Ok(Self {
-            stream: sark_fiber::Stream::take(request, ())?,
+            stream: fiber::Stream::take(request, ())?,
             item: marker::PhantomData,
         })
     }

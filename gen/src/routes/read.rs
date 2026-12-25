@@ -64,7 +64,7 @@ fn word(slot: &mut bool, attr: &syn::Attribute) -> syn::Result<()> {
 ///
 ///     #[layer(Self::member)]
 ///     #[coding(Plain)]
-///     #[post("/", limit = 1024)]
+///     #[post("/", limit = 1024, status = 201)]
 ///     fn save(id: i64, #[body] text: String) -> String { format!("{id} {text}") }
 ///
 ///     #[fallback]
@@ -130,7 +130,7 @@ pub(super) fn pages(
         let case = parse_str(&case).map_err(|_error| {
             syn::Error::new(id.span(), format!("invalid name `{id}`, use a name starting with a letter after leading underscores"))
         })?;
-        use crate::routes::{Kind, Place, Reply};
+        use crate::routes::{Kind, Place, reply::Reply};
         let kind = Kind {
             fixed: method.is_none(),
             method: method.as_ref().is_some_and(|sig| sig.receiver().is_some()),
@@ -147,6 +147,7 @@ pub(super) fn pages(
             ty: reply,
             still: None,
             made: None,
+            status: None,
             plain: false,
         };
         let mut page = routes::Page {
@@ -336,6 +337,16 @@ fn path(page: &mut routes::Page, attr: &syn::Attribute, name: &syn::Ident) -> sy
                 page.limit = Some(*pair.right.clone());
                 continue;
             }
+            if key.path.is_ident("status") {
+                if page.reply.status.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        key,
+                        "expected only one status per handler",
+                    ));
+                }
+                page.reply.status = Some(*pair.right.clone());
+                continue;
+            }
             if key.path.is_ident("methods") {
                 if !verbs.is_empty() {
                     return Err(syn::Error::new_spanned(
@@ -376,9 +387,9 @@ fn path(page: &mut routes::Page, attr: &syn::Attribute, name: &syn::Ident) -> sy
         return Err(syn::Error::new_spanned(
             arg,
             if name == "route" {
-                "expected a path string, limit = bytes or methods = [...]"
+                "expected a path string, limit = bytes, status = 201 or methods = [...]"
             } else {
-                "expected a path string or limit = bytes"
+                "expected a path string, limit = bytes or status = 201"
             },
         ));
     }

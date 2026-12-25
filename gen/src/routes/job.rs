@@ -15,7 +15,7 @@ impl Jobs {
         (page, case): (&routes::Page, &syn::Ident),
         plan: &routes::plan::Plan<'_>,
         mut run: proc_macro2::TokenStream,
-        (flows, asks): (&proc_macro2::TokenStream, &proc_macro2::TokenStream),
+        asks: &proc_macro2::TokenStream,
     ) -> [proc_macro2::TokenStream; 2] {
         use quote::format_ident;
         let crate::routes::Names {
@@ -27,6 +27,8 @@ impl Jobs {
             ..
         } = names;
         let view = names.view();
+        let shape = names.page(case);
+        let shape = quote::quote!(<#shape as #sark::Page<'static, #app>>::SHAPE);
         let id = format_ident!("{job}{case}");
         let routes::plan::Plan {
             route, code, facts, ..
@@ -131,7 +133,10 @@ impl Jobs {
         let value = quote::quote!(reply);
         let last = match &plan.rpc {
             Some(rpc) => rpc.reply(sark, &value, &quote::quote!(out)),
-            None => quote::quote!(#sark::Response::send(reply, out)),
+            None => {
+                let out = page.reply.out(sark, &quote::quote!(out));
+                quote::quote!(#sark::Response::send(reply, #out))
+            }
         };
         let is_bare = late.is_empty() && !(facts.keeps || facts.refuses || facts.errors);
         let own = code.own.as_ref().filter(|_own| is_bare);
@@ -179,7 +184,7 @@ impl Jobs {
         let limit = limit.as_slice();
         let arm = quote::quote! {
             #view::#case { slot, debt, #(#limit,)* } => {
-                if const { E::WIRE && !#flows } {
+                if const { E::WIRE && !#shape.has_flow() } {
                     return Poll::Pending;
                 }
                 #(
@@ -232,7 +237,7 @@ impl Jobs {
             };
             #(*#limit = __time.map_or(#sark::Due::NONE, |left| __seen.now.after(left.into()));)*
             let __input = (__app, #values #save);
-            if #flows {
+            if const { #shape.has_flow() } {
                 slot.begin(__input);
                 debt.set(__loan);
                 *__used = #fiber::dope_manifold::keep::Use::Live;

@@ -1,6 +1,6 @@
 use dope_test::{http, http2};
+use fiber::run;
 use sark::files;
-use sark_fiber::run;
 use std::{fs, io, net, path};
 
 #[derive(clap::Parser)]
@@ -18,9 +18,9 @@ struct Args {
 #[server(inputs = Args, policy = run::Public, h1 = inputs.door.expect("door"), workers = 1)]
 struct Site {
     #[resource(from = inputs.left)]
-    left: sark_fiber::Folder,
+    left: fiber::Folder,
     #[resource(from = inputs.right, join = 2)]
-    right: sark_fiber::Folder,
+    right: fiber::Folder,
 }
 
 #[derive(sark::Headers)]
@@ -32,12 +32,12 @@ struct Keep {
 #[sark::routes]
 impl Site {
     #[get("/left/*name")]
-    async fn left(&self, name: files::Name) -> sark::Result<sark_fiber::File> {
+    async fn left(&self, name: files::Name) -> sark::Result<fiber::File> {
         self.left.open(&name).await
     }
 
     #[get("/right/*name")]
-    async fn right(&self, name: files::Name) -> sark::Result<(Keep, sark_fiber::File)> {
+    async fn right(&self, name: files::Name) -> sark::Result<(Keep, fiber::File)> {
         let cache = "max-age=60";
         Ok((Keep { cache }, self.right.open(&name).await?))
     }

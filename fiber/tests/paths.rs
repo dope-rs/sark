@@ -1,4 +1,4 @@
-use sark_fiber::run;
+use fiber::run;
 use std::net;
 
 struct Pick;

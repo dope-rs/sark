@@ -1,5 +1,5 @@
 use crate::talk::{self, pipe};
-use dope::queue;
+use dope::{queue, timer};
 use dope_manifold::{io, keep};
 use sark::{head, reply};
 use std::{convert, marker, net, ops};
@@ -8,12 +8,53 @@ use std::{convert, marker, net, ops};
 const ROOM: usize = 1024;
 const WINDOW: usize = 16 << 10;
 
+/// whose clock runs while a connection waits
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    /// that of its page, which wants to go on then
+    Page,
+    /// a limit of the wire
+    Wire,
+}
+
+impl From<timer::Due> for Clock {
+    fn from(due: timer::Due) -> Self {
+        if due.is_none() {
+            Self::Wire
+        } else {
+            Self::Page
+        }
+    }
+}
+
+/// what is known of the next head
+#[derive(Clone, Copy)]
+enum Next {
+    /// nothing, as of nearly every one
+    Usual,
+    /// so much of it has come without its end
+    Part(u32),
+    /// the same of the first under TLS, whose answer says where HTTP/3 is
+    First(u32),
+}
+
+impl Next {
+    const fn new(seen: usize, is_first: bool) -> Self {
+        match seen as u32 {
+            seen if is_first => Self::First(seen),
+            0 => Self::Usual,
+            seen => Self::Part(seen),
+        }
+    }
+}
+
 /// one connection of HTTP/1.1 to the pages of `A`, with the limits of time of `T`
 pub struct Server<A, T> {
     peer: Option<net::SocketAddr>,
-    seen: usize,
+    next: Next,
+    clock: Clock,
+    /// a limit of the wire is over
     is_late: bool,
-    is_due: bool,
     is_pipe: bool,
     app: marker::PhantomData<fn(A, T)>,
 }
@@ -62,16 +103,20 @@ impl<'d, A: sark::App<'d>, T: io::Pace> sark::Visit<'d, A> for Ask<'_, '_, '_, '
 
 impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
     #[inline(never)]
-    fn ask(
+    fn ask<const FIRST: bool>(
         site: &mut crate::Site<'_, '_, 'd, A, T>,
         window: &[u8],
         space: &mut queue::Space<'_>,
     ) -> (crate::Went, usize) {
         use sark::head::Found;
-        let mut usual = crate::Front::usual(window);
+        let mut usual = if FIRST {
+            None
+        } else {
+            crate::Front::usual(window)
+        };
         let front = match &mut usual {
             Some(front) => front,
-            None => match Self::odd(site, window, space) {
+            None => match Self::odd::<FIRST>(site, window, space) {
                 Ok(front) => usual.insert(front),
                 Err(went) => return went,
             },
@@ -90,7 +135,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
 
     #[cold]
     #[inline(never)]
-    fn odd<'w>(
+    fn odd<'w, const FIRST: bool>(
         site: &mut crate::Site<'_, '_, 'd, A, T>,
         window: &'w [u8],
         space: &mut queue::Space<'_>,
@@ -102,6 +147,10 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
             Err(crate::Short::Refused(refusal)) => {
                 return Err((site.stop(space, refusal).0, window.len()));
             }
+        };
+        front.said = {
+            use crate::Said;
+            front.said.with(Said::ALT.on(FIRST))
         };
         if front.head.target.path != b"*" {
             return Ok(front);
@@ -165,7 +214,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
     fn resume<'w, O: io::Out<'w, reply::Owed>>(
         &mut self,
         (host, mut own): Mine<'_, 'd, A>,
-        is_late: bool,
+        mut is_late: bool,
         wire: &mut io::Io<'w, 'd, O>,
     ) -> io::Pause {
         loop {
@@ -220,15 +269,15 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
                         let mine = (&mut *host, own.lend());
                         let mut site =
                             crate::Site::<A, T>::new(mine, &self.peer, &wire.seen, is_late);
-                        let went = call(&mut site, &mut wire.out.space(), near);
-                        if went == crate::Went::Waits {
-                            self.is_due = !site.due.is_none();
-                            return io::Step::Wait.by(site.due);
+                        match call(&mut site, &mut wire.out.space(), near) {
+                            crate::Went::Waits => {
+                                self.clock = site.due.into();
+                                return io::Step::Wait.by(site.due);
+                            }
+                            crate::Went::Stays => is_late = false,
+                            _ if site.owed.is_none() => return io::Step::Rest.into(),
+                            _ => site.keep(),
                         }
-                        if site.owed.is_none() {
-                            return io::Step::Rest.into();
-                        }
-                        site.keep();
                         continue;
                     }
                 }
@@ -237,7 +286,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
                     after.ends(true);
                     (sark::Refusal::Busy, after)
                 }
-                Some(crate::State::Flows(flow)) if is_late && !self.is_due && flow.is_shut() => {
+                Some(crate::State::Flows(flow)) if is_late && flow.is_shut() => {
                     let refusal = if flow.is_slow {
                         sark::Refusal::Slow
                     } else {
@@ -245,17 +294,20 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Server<A, T> {
                     };
                     (refusal, After::LAST)
                 }
-                Some(crate::State::Flows(flow)) => match flow.turn::<A, O>(host, work, wire) {
-                    ops::ControlFlow::Break(pause) => {
-                        self.is_due = !pause.due.is_none();
-                        return pause;
+                Some(crate::State::Flows(flow)) => {
+                    self.clock = Clock::Wire;
+                    match flow.turn::<A, O>(host, work, wire) {
+                        ops::ControlFlow::Break(pause) => {
+                            self.clock = pause.due.into();
+                            return pause;
+                        }
+                        ops::ControlFlow::Continue(Ok(owed)) => {
+                            *state = owed.map(crate::State::Owes);
+                            continue;
+                        }
+                        ops::ControlFlow::Continue(Err(refusal)) => (refusal, After::LAST),
                     }
-                    ops::ControlFlow::Continue(Ok(owed)) => {
-                        *state = owed.map(crate::State::Owes);
-                        continue;
-                    }
-                    ops::ControlFlow::Continue(Err(refusal)) => (refusal, After::LAST),
-                },
+                }
                 Some(crate::State::Pipe(..)) => {
                     if let Some(pause) = pipe::turn::<A, O>(state, host, work, wire) {
                         self.is_pipe = true;
@@ -284,12 +336,13 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
     const DUPLEX: bool = false;
     const FIRST: bool = false;
 
-    fn open(_: &mut Self::Host, (): &mut (), from: io::Origin) -> Self {
+    fn open(host: &mut Self::Host, (): &mut (), from: io::Origin) -> Self {
+        let is_safe = const { A::ALT } && from.alpn.is_some();
         Self {
             peer: from.peer.map(|peer| peer.into_std()),
-            seen: 0,
+            next: Next::new(0, is_safe && host.ink.clock.alt.is_some()),
+            clock: Clock::Wire,
             is_late: false,
-            is_due: false,
             is_pipe: false,
             app: marker::PhantomData,
         }
@@ -304,7 +357,6 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
             ..
         }: io::Turn<'_, 'w, 'd, Self, O>,
     ) -> Result<io::Pause, convert::Infallible> {
-        use std::mem::take;
         host.ink.clock.stamp(wire.seen.now);
         let mut own = work;
         if let keep::Work::Kept((state, work)) = &mut own
@@ -317,12 +369,16 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
             }
             self.is_pipe = false;
         }
-        let is_late = take(&mut self.is_late);
+        let is_late = {
+            use std::mem::take;
+            take(&mut self.is_late)
+        };
         if let keep::Work::Kept((state, work)) = &mut own {
             if let Some(crate::State::Runs(after, kept)) = state
-                && (self.is_due || !is_late)
+                && !is_late
             {
                 use sark::{Seat, reply::Out};
+                self.clock = Clock::Wire;
                 let sark::Host { app, ink, .. } = &mut *host;
                 let mut pen = after.pen(ink, &wire.seen);
                 pen.terms = kept.as_ref().and_then(|kept| kept.terms());
@@ -332,9 +388,8 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
                 };
                 match A::poll(app, seat, Out::new(pen, wire.out.space())) {
                     ops::ControlFlow::Break(due) => {
-                        use dope::timer::Due;
-                        let due = due.unwrap_or(Due::NONE);
-                        self.is_due = !due.is_none();
+                        let due = due.unwrap_or(timer::Due::NONE);
+                        self.clock = due.into();
                         return Ok(io::Step::Wait.by(due));
                     }
                     ops::ControlFlow::Continue(sent) if sent.is_out() && after.is_over() => {
@@ -367,16 +422,22 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
         }
         let mut site = crate::Site::<A, T>::new((host, own), &self.peer, &wire.seen, is_late);
         let size = wire.input.bytes().len();
-        if self.seen != 0 {
+        let mut is_first = false;
+        if let Next::Part(seen) | Next::First(seen) = self.next {
             use crate::Reader;
-            let is_open = size < head::LIMIT && !site.is_dry();
-            if is_open && !Reader::has_end(wire.input.bytes(), self.seen) {
-                self.seen = size;
+            is_first = matches!(self.next, Next::First(_));
+            let is_open = seen != 0 && size < head::LIMIT && !site.is_dry();
+            if is_open && !Reader::has_end(wire.input.bytes(), seen as usize) {
+                self.next = Next::new(size, is_first);
                 return Ok(io::Step::Read.into());
             }
-            self.seen = 0;
+            self.next = Next::Usual;
         }
-        let (went, used) = Self::ask(&mut site, wire.input.bytes(), &mut space);
+        let (went, used) = if const { A::ALT } && is_first {
+            Self::ask::<true>(&mut site, wire.input.bytes(), &mut space)
+        } else {
+            Self::ask::<false>(&mut site, wire.input.bytes(), &mut space)
+        };
         wire.input.take(used);
         let crate::Site {
             host,
@@ -391,8 +452,9 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
                 Some(owed) => self.settle((host, own), owed, is_late, wire),
             },
             crate::Went::More => {
-                self.seen = size - used;
-                let step = if self.seen == 0 {
+                let seen = size - used;
+                self.next = Next::new(seen, is_first);
+                let step = if seen == 0 {
                     io::Step::Rest
                 } else {
                     io::Step::Read
@@ -400,7 +462,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
                 step.into()
             }
             crate::Went::Waits => {
-                self.is_due = !due.is_none();
+                self.clock = due.into();
                 io::Step::Wait.by(due)
             }
             crate::Went::Stays => self.resume((host, own), is_late, wire),
@@ -429,7 +491,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> io::Protocol<'d> for Server<A, T> {
     }
 
     fn late(&mut self, work: Option<&mut Self::Work>) -> ops::ControlFlow<()> {
-        self.is_late = work.is_some();
+        self.is_late = work.is_some() && self.clock == Clock::Wire;
         match work {
             Some(_) => ops::ControlFlow::Continue(()),
             None => ops::ControlFlow::Break(()),

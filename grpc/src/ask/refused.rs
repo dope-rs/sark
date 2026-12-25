@@ -11,11 +11,9 @@ impl Refused {
             return Self::Page(sark::Refusal::Version);
         }
         match refusal {
-            sark::Refusal::Large => Self::Call(crate::Status::large()),
-            sark::Refusal::Often(_) => {
-                Self::Call(crate::Status::resource_exhausted("too many requests"))
+            sark::Refusal::Large | sark::Refusal::Often(_) | sark::Refusal::Method(_) => {
+                Self::Call(refusal.into())
             }
-            sark::Refusal::Method(_) => Self::Call(crate::Status::verb()),
             refusal => Self::Page(refusal),
         }
     }

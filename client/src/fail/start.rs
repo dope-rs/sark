@@ -41,7 +41,7 @@ impl fmt::Display for Start {
             Self::Ask(why) => return why.fmt(f),
             Self::Tls(error) => return error.fmt(f),
             Self::Bare => {
-                "https:// needs a TLS at its pool, as in fiber::Over<sark_client::Client, dope_tls::Rustls>"
+                "https:// needs a TLS at its pool, as in fiber::Over<client::Client, dope_tls::Rustls>"
             }
             Self::Resolve(error) => return write!(f, "cannot resolve the HTTP host ({error})"),
             Self::Native(error) => return error.fmt(f),

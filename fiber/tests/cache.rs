@@ -1,7 +1,7 @@
 use dope::timer;
 use dope_fiber::resource::store;
 use dope_test::http;
-use sark_fiber::run;
+use fiber::run;
 use std::{
     cell, collections, fmt, io, net,
     sync::{self, atomic},
@@ -74,8 +74,8 @@ impl Book {
     }
 }
 
-fn trip() -> sark_fiber::time::Sleep {
-    sark_fiber::time::sleep(TRIP * book().roll())
+fn trip() -> fiber::time::Sleep {
+    fiber::time::sleep(TRIP * book().roll())
 }
 
 #[derive(Clone, Copy)]
@@ -180,12 +180,12 @@ impl<K: fmt::Display + std::str::FromStr> store::Store<K> for Stand {
 #[derive(sark::Server)]
 #[server(inputs = net::SocketAddr, policy = run::Public, h1 = *inputs, workers = 2)]
 struct Site {
-    #[state(value = sark_fiber::Cache::on(Stand, "cell", 1 << 20, LIFE))]
-    cells: sark_fiber::Cache<usize, u32, Stand>,
-    #[state(value = sark_fiber::Cache::new(1 << 16, LIFE))]
-    near: sark_fiber::Cache<usize, u32>,
-    #[state(value = sark_fiber::Cache::new(1 << 16, LIFE))]
-    pages: sark_fiber::Cache<usize, String>,
+    #[state(value = fiber::Cache::on(Stand, "cell", 1 << 20, LIFE))]
+    cells: fiber::Cache<usize, u32, Stand>,
+    #[state(value = fiber::Cache::new(1 << 16, LIFE))]
+    near: fiber::Cache<usize, u32>,
+    #[state(value = fiber::Cache::new(1 << 16, LIFE))]
+    pages: fiber::Cache<usize, String>,
 }
 
 #[derive(sark::Headers)]
@@ -198,8 +198,8 @@ struct Where {
     x_worker: String,
 }
 
-impl From<&sark_fiber::Entry> for Seen {
-    fn from(entry: &sark_fiber::Entry) -> Self {
+impl From<&fiber::Entry> for Seen {
+    fn from(entry: &fiber::Entry) -> Self {
         Self {
             x_cache: if entry.is_fresh() { "MISS" } else { "HIT" },
         }
@@ -216,7 +216,7 @@ impl Site {
     }
 
     #[get("/cells/:at")]
-    async fn cell(&self, at: usize) -> sark::Result<(Seen, sark_fiber::Entry)> {
+    async fn cell(&self, at: usize) -> sark::Result<(Seen, fiber::Entry)> {
         let cell = self.cells.try_get_with(at, self.load(at)).await?;
         Ok((Seen::from(&cell), cell))
     }
@@ -228,13 +228,13 @@ impl Site {
     }
 
     #[get("/near/:at")]
-    async fn near(&self, at: usize) -> sark::Result<(Seen, sark_fiber::Entry)> {
+    async fn near(&self, at: usize) -> sark::Result<(Seen, fiber::Entry)> {
         let cell = self.near.try_get_with(at, self.load(at)).await?;
         Ok((Seen::from(&cell), cell))
     }
 
     #[get("/pages/:at")]
-    async fn page(&self, at: usize) -> sark::Result<sark_fiber::Entry> {
+    async fn page(&self, at: usize) -> sark::Result<fiber::Entry> {
         self.pages.try_get_with(at, self.print(at)).await
     }
 
@@ -293,7 +293,7 @@ impl Site {
             (WILD.., _) => TRIP * book().roll(),
             _ => SLOW,
         };
-        sark_fiber::time::sleep(span).await;
+        fiber::time::sleep(span).await;
         if value == 0 {
             return Err(sark::error!(404, "no such cell"));
         }

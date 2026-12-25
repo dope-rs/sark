@@ -20,6 +20,7 @@ pub use dope_fiber::{resource::Over, time};
 pub use dope_manifold::log;
 pub use files::{file::File, folder::Folder, stage::Stage};
 pub use flow::{
-    events::Events, field::Field, multipart::Multipart, stream::Stream, upload::Upload,
+    events::Events, field::Field, multipart::Multipart, piece::Piece, stream::Stream,
+    upload::Upload,
 };
 pub use host::Host;

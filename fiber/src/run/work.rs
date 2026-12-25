@@ -65,6 +65,8 @@ struct Tls<S: run::Server> {
 pub(super) struct Work<'run, S: run::Server, const N: usize> {
     inputs: &'run S::Inputs,
     doors: Vec<Door>,
+    /// where it speaks HTTP/3, if it does
+    near: Option<u16>,
     tls: Option<Tls<S>>,
     rows: num::NonZeroU32,
     files: num::NonZeroU32,
@@ -120,10 +122,16 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
         let table = Table::claim(doors as u32 + N as u32 + 1 + more, most - N as u32)
             .map_err(|cause| run::Error::new("cannot get the file descriptors", cause))?;
         let rows = num::NonZeroU32::MIN.saturating_add(table.more + N as u32 - 1);
-        if rows.get() < peers {
+        let is_short = table.more < table.all;
+        // a number that nobody has asked for is no news
+        let is_asked = {
+            use crate::run::Public;
+            peers != <Public as run::Policy>::PEERS
+        };
+        if rows.get() < peers && (is_short || is_asked) {
             use dope_manifold::log::Log as _;
             use std::fmt::from_fn;
-            let why = from_fn(|f| match table.more < table.all {
+            let why = from_fn(|f| match is_short {
                 true => write!(f, "this process may have {} descriptors", table.places),
                 false => f.write_str("there is no memory for more"),
             });
@@ -147,6 +155,7 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
         let crew = || Vec::with_capacity(doors);
         let mut crews: Vec<Vec<Door>> = repeat_with(crew).take(count).collect();
         let mut ready = None;
+        let mut stands = ports.clone();
         let mut tcp = Vec::with_capacity(doors);
         let mut kinds = Vec::with_capacity(doors);
         for (at, door) in ports.into_iter().enumerate() {
@@ -192,6 +201,7 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
                     for (tls, quic) in tls.iter_mut().zip(files) {
                         tls.quic = Some(quic);
                     }
+                    stands[at] = Listener::H3(local);
                     if at == 0 {
                         ready = Some(S::ready(inputs, local)?);
                     }
@@ -209,21 +219,38 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
         for ((at, alpn, is_two), (mut doors, local)) in kinds.into_iter().zip(open) {
             Door::deal(&mut crews, &mut doors, alpn, is_two)
                 .map_err(|cause| run::Error::door(local, cause))?;
+            if let Listener::Http(addr)
+            | Listener::Https(addr)
+            | Listener::H1(addr)
+            | Listener::H2(addr)
+            | Listener::H2c(addr) = &mut stands[at]
+            {
+                *addr = local;
+            }
             if at == 0 {
                 ready = Some(S::ready(inputs, local)?);
             }
         }
+        let mut near = stands.iter().filter_map(|door| match door {
+            Listener::H3(addr) => Some(addr.port()),
+            _ => None,
+        });
+        let near = near
+            .next()
+            .filter(|_port| const { <S as run::Server>::ALT });
         let mut tls = tls.into_iter();
         let jobs = crews.into_iter().map(|doors| Self {
             inputs,
             doors,
+            near,
             tls: tls.next(),
             rows,
             files: table.places,
             cut,
         });
+        use crate::run::ready::Stands;
         process
-            .run(jobs, ready)
+            .run(jobs, Stands::<S::Log>::new(stands, (count, rows), ready))
             .map_err(|cause| run::Error::new("cannot start the workers", cause))
     }
 }
@@ -319,6 +346,7 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
         let Work {
             inputs,
             doors,
+            near,
             tls,
             cut,
             ..
@@ -378,6 +406,12 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
             level
         };
         let _coder = purse.buy(Press::ROOM as u64);
+        let mut clock = Clock::new(ring.now());
+        clock.alt = near.map(|port| {
+            use sark::{head::Name, reply::Line};
+            let line = Line::new(Name::new("alt-svc"), &format!("h3=\":{port}\""));
+            &*Box::leak(Box::new(line))
+        });
         let mut host = sark::Host::new(
             crate::Host::new(
                 app,
@@ -387,7 +421,7 @@ impl<S: for<'x> run::Opens<'x, N>, const N: usize> queue::Start for Start<'_, S,
                 &seed,
             ),
             Press::new(level).ok_or_else(|| run::Error::worker("no memory to pack its answers"))?,
-            Clock::new(ring.now()),
+            clock,
             purse.buy(Spare::ROOM as u64) as usize,
         );
         let rows = rooms

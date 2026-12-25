@@ -248,6 +248,13 @@ impl Own {
             Some(tls) => quote::quote!(#tls),
             None => quote::quote!(()),
         };
+        let has = |words: &[&str]| said.word(words).is_some();
+        let alt = has(&["tls"]) && (has(&["listen"]) || has(&["h3"]) && has(&["https", "h2"]));
+        let alt = alt.then(|| {
+            quote::quote!(
+                const ALT: bool = true;
+            )
+        });
         let [log, logger] = logger(name, said.log.as_ref(), fiber);
         let access = if said.logs {
             quote::quote!(Option<#fiber::around::Record<#log>>)
@@ -265,6 +272,7 @@ impl Own {
                 type Access = #access;
                 type Pools = #types;
                 type Asks<'d> = #asks;
+                #alt
                 #options
 
                 fn doors(inputs: &Self::Inputs) -> ::std::vec::Vec<#sark::Listener> {

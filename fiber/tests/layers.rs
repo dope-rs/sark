@@ -1,6 +1,6 @@
 use dope_test::http;
+use fiber::run;
 use sark::request;
-use sark_fiber::run;
 use std::{
     io::{self, Read as _, Write as _},
     net, sync,
@@ -19,7 +19,7 @@ impl Site {
     #[sark::layer]
     async fn known(#[header("x-key")] key: Option<u32>) -> sark::Result<Key> {
         use dope::timer::Span;
-        use sark_fiber::time::sleep;
+        use fiber::time::sleep;
         sleep(Span::ms(2)).await;
         Ok(Key(key.ok_or(sark::Status::UNAUTHORIZED)?))
     }
@@ -59,8 +59,8 @@ impl Site {
     #[layer(Self::known)]
     async fn upload(
         key: Key,
-        mut upload: sark_fiber::Upload,
-        mut out: sark_fiber::Stream,
+        mut upload: fiber::Upload,
+        mut out: fiber::Stream,
     ) -> sark::Result<()> {
         let mut size = 0;
         while let Some(chunk) = upload.chunk().await? {

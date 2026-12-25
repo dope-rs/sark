@@ -2,7 +2,7 @@ use crate::{frame, shared, talk};
 use dope::queue;
 use dope_manifold::{io, keep};
 use sark::{head, pack::rows, reply, request};
-use std::{marker, net, num, rc};
+use std::{marker, net, num};
 
 /// the room of an answer, opened when that is written: until then its page carries one word and not three
 struct Lazy<'r, 's>(&'r mut queue::Space<'s>);
@@ -203,10 +203,13 @@ where
                 self.finish(sent, asker, Some(req.head))
             }
             ControlFlow::Break(wait) => {
-                use crate::talk::{Flow, Stream};
-                let state = match req.link {
-                    Some(link) => crate::State::Flows(Flow::new(rc::Rc::clone(link))),
-                    None => crate::State::Runs(wait.kept),
+                use crate::talk::Stream;
+                let state = if const { P::SHAPE.has_flow() } {
+                    use crate::talk::Flow;
+                    let room = P::SHAPE.reads.then_some(P::SHAPE.most);
+                    crate::State::Flows(Flow::new(req.link.cloned(), room))
+                } else {
+                    crate::State::Runs(wait.kept)
                 };
                 let Some(stream) = stream else {
                     return crate::Went::Cut(crate::Code::Internal);
@@ -215,7 +218,7 @@ where
                 let left = req.head.body.length;
                 let own = Stream::new(asker, (left, shared.settings.window), state);
                 let mut row = shared.enter(stream, own);
-                if req.link.is_some() {
+                if const { P::SHAPE.has_flow() } {
                     row.live.call();
                     shared.is_fed = true;
                     return crate::Went::Done;
@@ -236,9 +239,9 @@ where
         asker: talk::Asker,
         all: bool,
     ) -> crate::Went {
-        use sark::{Link, reply::Wire, request::Body};
+        use sark::{reply::Wire, request::Body};
         let (shape, whole) = (P::SHAPE, req.head);
-        if shape.flows
+        if shape.reads
             && !asker.is_last
             && whole.body.expect
             && let Err(code) = self.urge(asker.stream)
@@ -251,9 +254,7 @@ where
             Ok(kept) => kept,
             Err(error) => return self.send(error, asker),
         };
-        let link = shape
-            .flows
-            .then(|| rc::Rc::new(Link::new(Wire::Two, shape.most)));
+        let link = shape.link(Wire::Two);
         let stored = kept.as_ref().map(|kept| head::Head {
             target: whole.target,
             ..kept.head()

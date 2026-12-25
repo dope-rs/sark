@@ -3,8 +3,8 @@ pub mod common;
 use dope::timer;
 use dope_fiber::time;
 use dope_test::http3;
+use fiber::run;
 use sark::files;
-use sark_fiber::run;
 use std::{borrow, cell, io, net, path, sync};
 
 const FORM: &[u8] = b"--XX\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\none\r\n\
@@ -24,7 +24,7 @@ struct Site {
     #[state(value = cell::Cell::new(0))]
     live: cell::Cell<u32>,
     #[resource(from = inputs.dir)]
-    files: sark_fiber::Folder,
+    files: fiber::Folder,
 }
 
 #[sark::routes]
@@ -51,7 +51,7 @@ impl Site {
     }
 
     #[post("/count", limit = 3_000_000)]
-    async fn count(mut body: sark_fiber::Upload) -> sark::Result<usize> {
+    async fn count(mut body: fiber::Upload) -> sark::Result<usize> {
         let mut n = 0;
         while let Some(bytes) = body.chunk().await? {
             assert!(bytes.iter().all(|byte| *byte == 42));
@@ -62,7 +62,7 @@ impl Site {
 
     /// says of each part how long it is
     #[post("/parts", limit = 40)]
-    async fn parts(mut body: sark_fiber::Upload, mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn parts(mut body: fiber::Upload, mut out: fiber::Stream) -> sark::Result<()> {
         while let Some(bytes) = body.chunk().await? {
             let size = bytes.len();
             out.send(format!("{size};")).await?;
@@ -71,7 +71,7 @@ impl Site {
     }
 
     #[post("/form")]
-    async fn form(mut form: sark_fiber::Multipart) -> sark::Result<String> {
+    async fn form(mut form: fiber::Multipart) -> sark::Result<String> {
         let mut said = String::new();
         while let Some(field) = form.next_field().await? {
             said += &format!("{}=", field.name());
@@ -81,7 +81,7 @@ impl Site {
     }
 
     #[get("/list")]
-    async fn list(mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn list(mut out: fiber::Stream) -> sark::Result<()> {
         for _ in 0..20000 {
             out.send("word").await?;
         }
@@ -89,7 +89,7 @@ impl Site {
     }
 
     #[get("/tick")]
-    async fn tick(mut out: sark_fiber::Events) -> sark::Result<()> {
+    async fn tick(mut out: fiber::Events) -> sark::Result<()> {
         for n in 1..=3u32 {
             out.send(n).await?;
         }
@@ -97,7 +97,7 @@ impl Site {
     }
 
     #[get("/file/*name")]
-    async fn file(&self, name: files::Name) -> sark::Result<sark_fiber::File> {
+    async fn file(&self, name: files::Name) -> sark::Result<fiber::File> {
         self.files.open(&name).await
     }
 
@@ -107,7 +107,7 @@ impl Site {
     }
 
     #[get("/late")]
-    async fn late(mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn late(mut out: fiber::Stream) -> sark::Result<()> {
         out.send("first").await?;
         time::sleep(timer::Span::ms(5)).await;
         Err(sark::Status::INTERNAL_SERVER_ERROR.cause("after"))

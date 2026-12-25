@@ -23,21 +23,22 @@ pub enum Code {
     Unauthenticated = 16,
 }
 
+/// as `google/rpc/code.proto` pairs them; the table of gRPC itself is for a client that got no code
 impl From<sark::Status> for Code {
     fn from(status: sark::Status) -> Self {
         match status.code().get() {
-            400 => Self::InvalidArgument,
+            400 | 422 => Self::InvalidArgument,
             401 => Self::Unauthenticated,
             403 => Self::PermissionDenied,
             404 => Self::NotFound,
+            405 | 501 => Self::Unimplemented,
+            408 | 504 => Self::DeadlineExceeded,
             409 => Self::Aborted,
-            412 => Self::FailedPrecondition,
+            413 | 429 | 431 => Self::ResourceExhausted,
             416 => Self::OutOfRange,
-            429 => Self::ResourceExhausted,
             499 => Self::Cancelled,
-            501 => Self::Unimplemented,
+            400..=499 => Self::FailedPrecondition,
             503 => Self::Unavailable,
-            504 => Self::DeadlineExceeded,
             _ => Self::Internal,
         }
     }

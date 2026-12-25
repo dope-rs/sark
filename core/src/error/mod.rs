@@ -54,6 +54,21 @@ impl Error {
         .into()
     }
 
+    /// a text that is filled when the error happens
+    #[cold]
+    pub fn text(status: crate::Status, text: crate::Text<impl reply::Phrase>) -> Self {
+        use crate::reply::Sheet;
+        let mut sheet = Sheet::default();
+        sheet.run(text.0.text());
+        let bytes = Vec::from(sheet);
+        Told {
+            status,
+            text: Some(String::from_utf8_lossy(&bytes).into_owned().into()),
+            cause: None,
+        }
+        .into()
+    }
+
     pub fn parts(&self) -> (crate::Status, Option<&str>) {
         match &self.0 {
             Kind::Blank(status) => ((*status).into(), None),
@@ -148,6 +163,8 @@ impl<E: std::error::Error + 'static> From<E> for Error {
 }
 
 impl reply::Response for Error {
+    const SAYS: bool = true;
+
     #[inline(always)]
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
         Self::say((self, out))

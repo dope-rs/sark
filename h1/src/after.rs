@@ -56,7 +56,7 @@ impl After {
         reply::Pen {
             terms: None,
             press: Some(press),
-            carrier: crate::Plan::new(clock.date(), self.said),
+            carrier: crate::Plan::new(clock, self.said),
             offer: Offer {
                 packs: self.packs,
                 accept: self.accept,

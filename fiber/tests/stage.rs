@@ -1,6 +1,6 @@
 use dope_test::http;
+use fiber::run;
 use sark::files;
-use sark_fiber::run;
 use std::{fs, io, net, path};
 
 pub mod common;
@@ -16,17 +16,13 @@ struct Inputs {
 #[server(inputs = Inputs, policy = run::Public, h1 = inputs.door, workers = 1)]
 struct Site {
     #[resource(from = inputs.root)]
-    root: sark_fiber::Folder,
+    root: fiber::Folder,
 }
 
 #[sark::routes]
 impl Site {
     #[post("/files/*name", limit = LIMIT)]
-    async fn store(
-        &self,
-        name: files::Name,
-        mut upload: sark_fiber::Upload,
-    ) -> sark::Result<String> {
+    async fn store(&self, name: files::Name, mut upload: fiber::Upload) -> sark::Result<String> {
         let (mut stage, mut size) = (self.root.stage(&name).await?, 0);
         while let Some(chunk) = upload.chunk().await? {
             size += chunk.len();
@@ -37,11 +33,7 @@ impl Site {
     }
 
     #[post("/forms/*name", limit = LIMIT)]
-    async fn form(
-        &self,
-        name: files::Name,
-        mut form: sark_fiber::Multipart,
-    ) -> sark::Result<String> {
+    async fn form(&self, name: files::Name, mut form: fiber::Multipart) -> sark::Result<String> {
         use sark::Status;
         let mut field = form.next_field().await?.ok_or(Status::BAD_REQUEST)?;
         let mut stage = self.root.stage(&name).await?;
@@ -53,7 +45,7 @@ impl Site {
     }
 
     #[get("/files/*name")]
-    async fn load(&self, name: files::Name) -> sark::Result<sark_fiber::File> {
+    async fn load(&self, name: files::Name) -> sark::Result<fiber::File> {
         self.root.open(&name).await
     }
 
@@ -66,7 +58,7 @@ impl Site {
     }
 
     #[get("/made/:n")]
-    async fn made(&self, n: i32) -> sark::Result<sark_fiber::File> {
+    async fn made(&self, n: i32) -> sark::Result<fiber::File> {
         self.root.open(format!("sub/{n}")).await
     }
 
@@ -77,7 +69,7 @@ impl Site {
     }
 
     #[get("/out")]
-    async fn out(&self) -> sark::Result<sark_fiber::File> {
+    async fn out(&self) -> sark::Result<fiber::File> {
         self.root.open("../files/a").await
     }
 }

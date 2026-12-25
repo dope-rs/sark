@@ -89,7 +89,7 @@ pub fn derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     emit(error::derive(syn::parse_macro_input!(input)))
 }
 
-/// Builds a fixed HTTP error from a status code and optional text.
+/// Builds an HTTP error from a status code and an optional text: fixed, or filled as `text!` does when it has braces.
 #[proc_macro]
 pub fn error(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     use syn::parse::Parser;
@@ -124,13 +124,13 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///     }
 /// }
 ///
-/// fn main() -> Result<(), sark_fiber::run::Error> {
+/// fn main() -> Result<(), fiber::run::Error> {
 ///     Hello::run()
 /// }
 /// ```
 ///
 /// ```no_run
-/// use sark_fiber::run;
+/// use fiber::run;
 /// use std::{net, num};
 ///
 /// struct Inputs {
@@ -171,13 +171,13 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// ```
 ///
 /// ```no_run
-/// use sark_fiber::run;
+/// use fiber::run;
 /// use std::path;
 ///
 /// struct Inputs {
 ///     cert: path::PathBuf,
 ///     key: path::PathBuf,
-///     bank: sark_client::Config,
+///     bank: client::Config,
 /// }
 ///
 /// #[derive(sark::Server)]
@@ -196,9 +196,9 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///     key = inputs.key,
 /// )]
 /// struct Town {
-///     // the same for a pool: `https://` wants it here, `sark_client::Client` alone goes in the clear
+///     // the same for a pool: `https://` wants it here, `client::Client` alone goes in the clear
 ///     #[resource(from = inputs.bank)]
-///     bank: sark_fiber::Over<sark_client::Client, dope_tls::Rustls>,
+///     bank: fiber::Over<client::Client, dope_tls::Rustls>,
 /// }
 ///
 /// #[sark::routes]
@@ -215,7 +215,7 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// ```
 ///
 /// ```no_run
-/// use sark_fiber::{log, run};
+/// use fiber::{log, run};
 /// use std::fmt;
 ///
 /// /// gzip at its sixth level, all else as in `Public`
@@ -266,7 +266,7 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// ```
 ///
 /// ```no_run
-/// use sark_fiber::run;
+/// use fiber::run;
 /// use std::{net, path, time};
 ///
 /// struct Inputs {
@@ -297,7 +297,7 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///     start: time::Instant,
 ///     // opened by each worker; `join`: how many questions a page may have out at once, left out: 1
 ///     #[resource(from = inputs.root, join = 2)]
-///     maps: sark_fiber::Folder,
+///     maps: fiber::Folder,
 /// }
 ///
 /// #[sark::routes]
@@ -308,7 +308,7 @@ pub fn header(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///     }
 ///
 ///     #[get("/maps/*name")]
-///     async fn map(&self, name: sark::files::Name) -> sark::Result<sark_fiber::File> {
+///     async fn map(&self, name: sark::files::Name) -> sark::Result<fiber::File> {
 ///         self.maps.open(&name).await
 ///     }
 /// }

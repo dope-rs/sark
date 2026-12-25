@@ -1,4 +1,4 @@
-use sark_fiber::run;
+use fiber::run;
 use std::{io, net};
 
 pub mod common;
@@ -50,7 +50,7 @@ impl Town {
 
 #[test]
 fn letters() {
-    use sark_fiber::run::Server as _;
+    use fiber::run::Server as _;
     let doors = [
         "http://127.0.0.1:0",
         "h2c://[::1]:65535",

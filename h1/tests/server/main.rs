@@ -24,6 +24,29 @@ fn check(ask: &str, want: &str) {
     }
 }
 
+/// the first answer under TLS says where HTTP/3 is, however its head came, and no other does
+#[test]
+fn near() {
+    const ASK: &str = "GET /bare HTTP/1.1\r\nHost: a\r\n\r\n";
+    const LINE: &str = "alt-svc: h3=\":443\"\r\n";
+    let firsts = [
+        ASK.to_owned(),
+        format!("\r\n\r\n{ASK}"),
+        "OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n".to_owned(),
+        "GET /none HTTP/1.1\r\nHost: a\r\n\r\n".to_owned(),
+    ];
+    for first in firsts {
+        let asks = format!("{first}{ASK}{ASK}");
+        for step in [asks.len(), first.len(), 7, 1] {
+            let [near, bare] = [lane::Lane::near(), lane::Lane::new()]
+                .map(|lane| lane.run(asks.as_bytes(), &[step]).text);
+            let (head, rest) = near.split_once(LINE).expect("the first says it");
+            assert_eq!(head.matches("HTTP/1.1 ").count(), 1, "{near} by {step}");
+            assert_eq!(format!("{head}{rest}"), bare, "by {step}");
+        }
+    }
+}
+
 fn whole((kind, size): (&str, usize), link: &str, body: &str) -> String {
     format!("HTTP/1.1 200 OK\r\n{kind}content-length: {size}\r\n{link}\r\n{body}")
 }

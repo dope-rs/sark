@@ -1,4 +1,4 @@
-use sark_fiber::run;
+use fiber::run;
 use std::{io, net, path};
 
 /// a server in a thread of this program, which can hold one

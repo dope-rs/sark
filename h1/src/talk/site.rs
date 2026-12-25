@@ -2,7 +2,7 @@ use crate::talk;
 use dope::{queue, timer};
 use dope_manifold::{io, keep};
 use sark::{head, reply, request};
-use std::{marker, net, ops};
+use std::{marker, net, ops, rc};
 
 /// what one turn lends to a message: `'t` to write on, `'s` to look at
 pub(crate) struct Site<'t, 's, 'd, A: sark::App<'d>, T> {
@@ -86,7 +86,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
         use crate::Short;
         use sark::{Around as _, head::Fields as _, request::Entries};
         let shape = P::SHAPE;
-        let mut link = None;
+        let link;
         let mut asks = Entries::new(front.head.target.query).fill::<P::Asks<'_>>();
         let (mut after, mut rest) = match front.ask::<A, P>(&mut asks) {
             Ok(read) => read,
@@ -109,16 +109,11 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
         if shape.terms || shape.packs {
             after.accept = head.accept;
         }
-        if shape.flows {
-            use sark::{Link, reply::Wire};
-            let mut fresh = Link::new(Wire::One, shape.most);
-            fresh.read = T::READ;
-            req.link = Some(link.insert(self.host.links.take(fresh)));
-            after.ends(is_asked && shape.body.is_none());
-        } else if has_body && shape.body.is_none() {
+        let is_ours = has_body && !shape.reads;
+        if is_ours && shape.body.is_none() {
             after.ends(is_asked);
             after.skip();
-        } else if has_body {
+        } else if is_ours {
             if is_asked {
                 use crate::talk::CONTINUE;
                 after.ends(space.put(CONTINUE).is_err());
@@ -142,6 +137,8 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
             }
             req.body = request::Body::new(near);
         }
+        link = self.link::<P>();
+        req.link = link.as_ref();
         let echo = echo.as_ref();
         let went = match self.call::<P>(space, page, &req, asks, (&after, echo)) {
             ops::ControlFlow::Continue(sent) => {
@@ -154,21 +151,44 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
                 }
                 self.leave(sent, &after)
             }
-            ops::ControlFlow::Break(wait) => match link {
-                Some(link) if P::SHAPE.pipes && !after.left.has_body() => {
-                    self.stay(crate::State::Pipe(after, link));
-                    Went::Stays
-                }
-                Some(link) => {
-                    use crate::talk::Flow;
-                    let flow = Flow::new(after, link, is_asked && shape.body.is_some());
-                    self.stay(crate::State::Flows(flow.into()));
-                    Went::Stays
-                }
-                None => self.wait(wait, after),
-            },
+            ops::ControlFlow::Break(wait) => self.goes::<P>(wait, (after, is_asked), link.as_ref()),
         };
         (went, rest.len())
+    }
+
+    /// what a page that writes its answer itself shares with its wire
+    pub(crate) fn link<P: sark::Page<'d, A>>(&mut self) -> Option<rc::Rc<sark::Link>> {
+        if const { !P::SHAPE.writes } {
+            return None;
+        }
+        use sark::reply::Wire;
+        let mut link = sark::Link::new(Wire::One, P::SHAPE.most);
+        link.read = T::READ;
+        Some(self.host.links.take(link))
+    }
+
+    /// a page that has not answered yet: it reads and writes itself, or its wait has an end
+    fn goes<P: sark::Page<'d, A>>(
+        &mut self,
+        wait: sark::Wait,
+        (after, is_asked): (crate::After, bool),
+        link: Option<&rc::Rc<sark::Link>>,
+    ) -> Went {
+        if const { !P::SHAPE.has_flow() } {
+            return self.wait(wait, after);
+        }
+        let (shape, link) = (P::SHAPE, link.cloned());
+        let state = match link {
+            Some(link) if shape.pipes && !after.left.has_body() => crate::State::Pipe(after, link),
+            link => {
+                use crate::talk::Flow;
+                let room = shape.reads.then_some(shape.most as u64);
+                let flow = Flow::new(after, link, (room, is_asked && shape.reads));
+                crate::State::Flows(flow.into())
+            }
+        };
+        self.stay(state);
+        Went::Stays
     }
 
     /// calls a page whose request has waited for its body
@@ -187,7 +207,7 @@ impl<'d, A: sark::App<'d>, T: io::Pace> Site<'_, '_, 'd, A, T> {
     {
         match self.call::<P>(space, page, req, asks, (&after, None)) {
             ops::ControlFlow::Continue(sent) => self.leave(sent, &after),
-            ops::ControlFlow::Break(wait) => self.wait(wait, after),
+            ops::ControlFlow::Break(wait) => self.goes::<P>(wait, (after, false), req.link),
         }
     }
 

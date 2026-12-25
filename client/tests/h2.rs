@@ -153,11 +153,7 @@ impl Default for Asks {
 }
 
 impl Asks {
-    fn call(
-        &self,
-        client: sark_client::Client<sark_client::H2>,
-        path: &str,
-    ) -> sark_client::Call<sark_client::H2> {
+    fn call(&self, client: client::Client<client::H2>, path: &str) -> client::Call<client::H2> {
         let call = if self.body == 0 {
             client.get(path)
         } else {
@@ -168,7 +164,7 @@ impl Asks {
 }
 
 #[dope_fiber::fiber]
-async fn one(call: sark_client::Call<sark_client::H2>, path: &'static str) -> (usize, Seen) {
+async fn one(call: client::Call<client::H2>, path: &'static str) -> (usize, Seen) {
     let at = usize::from(path.as_bytes()[1] - b'a');
     let seen = match call.await {
         Ok(answer) => {
@@ -183,7 +179,7 @@ async fn one(call: sark_client::Call<sark_client::H2>, path: &'static str) -> (u
 
 #[dope_fiber::service]
 impl Asks {
-    async fn serve(&mut self, client: sark_client::Client<sark_client::H2>) -> Vec<Seen> {
+    async fn serve(&mut self, client: client::Client<client::H2>) -> Vec<Seen> {
         let mut group = pin::pin!(several::Group::<_, 16>::default());
         for path in self.paths {
             let place = group.as_mut().vacant().expect("sixteen at once");
@@ -200,12 +196,12 @@ impl Asks {
 /// what `asker` sees of a peer that does as it is told
 fn script<S, F>(asker: S, peer: F) -> Vec<Seen>
 where
-    S: dope_fiber::Service<Input = sark_client::Client<sark_client::H2>, Output = Vec<Seen>>,
+    S: dope_fiber::Service<Input = client::Client<client::H2>, Output = Vec<Seen>>,
     F: FnOnce(net::TcpListener) -> io::Result<()> + Send + 'static,
 {
+    use client::Config;
     use dope::native::Engine;
     use dope_manifold::log::Stderr;
-    use sark_client::Config;
     let door = net::TcpListener::bind(("127.0.0.1", 0)).expect("door");
     let origin = format!("http://{}", door.local_addr().expect("address"));
     let peer = thread::spawn(move || peer(door));
@@ -226,8 +222,8 @@ struct Head;
 
 #[dope_fiber::service]
 impl Head {
-    async fn serve(&mut self, client: sark_client::Client<sark_client::H2>) -> Vec<Seen> {
-        use sark_client::{Fault, Miss, Secret, Wrong};
+    async fn serve(&mut self, client: client::Client<client::H2>) -> Vec<Seen> {
+        use client::{Fault, Miss, Secret, Wrong};
         // with its frame that is one byte more than 16 KB
         let wide = "v".repeat(16_337);
         let error = client.get("/a").header("wide", &wide).await.err();
@@ -596,7 +592,7 @@ struct Late;
 
 #[dope_fiber::service]
 impl Late {
-    async fn serve(&mut self, client: sark_client::Client<sark_client::H2>) -> Vec<Seen> {
+    async fn serve(&mut self, client: client::Client<client::H2>) -> Vec<Seen> {
         let short = time::Duration::from_millis(100);
         client.get("/a").await.expect("a peer that is there");
         let (_, first) = one(client.get("/a").timeout(short), "/a").await;
@@ -633,7 +629,7 @@ struct Aside;
 
 #[dope_fiber::service]
 impl Aside {
-    async fn serve(&mut self, client: sark_client::Client<sark_client::H2>) -> Vec<Seen> {
+    async fn serve(&mut self, client: client::Client<client::H2>) -> Vec<Seen> {
         client.get("/a").await.expect("a peer that is there");
         let short = time::Duration::from_millis(100);
         let mut group = pin::pin!(several::Group::<_, 3>::default());

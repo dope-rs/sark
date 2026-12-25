@@ -72,8 +72,12 @@ impl<H> State<H> {
         })
     }
 
-    /// has the answer begun, whatever the peer still sends
+    /// does nobody read its request, whatever the peer still sends
     pub(crate) const fn is_said(&self) -> bool {
-        !matches!(self, Self::Comes(_) | Self::Flows(_))
+        match self {
+            Self::Comes(_) => false,
+            Self::Flows(flow) => flow.body.is_unread(),
+            _ => true,
+        }
     }
 }

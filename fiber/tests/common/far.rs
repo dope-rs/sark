@@ -133,6 +133,18 @@ impl<'d> app::App<'d> for Link {
         Ok(())
     }
 
+    /// a server that reads no more: this client lets go of its answer too
+    fn stop(
+        &mut self,
+        host: &mut Host,
+        _: timer::Tick,
+        id: stream::Id,
+        code: codec::Varint,
+    ) -> Result<(), Self::Error> {
+        host.talks[id.index() as usize].end = Some(Err(code.get()));
+        Ok(())
+    }
+
     fn code(_: io::Cause<&Self::Error>) -> codec::Varint {
         256u16.into()
     }

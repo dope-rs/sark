@@ -235,12 +235,13 @@ where
 
     #[inline(never)]
     fn page<P: sark::Page<'d, A>>(self, page: P) -> crate::Went {
-        use sark::Around as _;
+        use sark::{Around as _, reply::Wire};
         if const { P::READS } {
             return self.late(page);
         }
         let (sound, fresh) = (self.heard.sound, self.heard.stream);
         let head = sound.head();
+        let link = P::SHAPE.link(Wire::Two);
         if const { P::SHAPE.terms } && head.terms().is_some() {
             return self.late(page);
         }
@@ -250,7 +251,7 @@ where
             Ok(asks) => asks,
             Err(fault) => return site.wrong(asker.stream, asker.is_last, (fault, 0)),
         };
-        let req = request::Request::new(&head, request::Body::NONE, site.peer);
+        let mut req = request::Request::new(&head, request::Body::NONE, site.peer);
         let has_body = !asker.is_last;
         if let Err(refusal) =
             A::Around::admit::<P>(&mut site.host.app, &req, has_body, site.seen.now)
@@ -265,6 +266,7 @@ where
             let head = (sound, asks, &head.body);
             return Self::keeps(self.wave, page, head, (fresh, asker));
         }
+        req.link = link.as_ref();
         site.call(page, (&req, None), asks, asker)
     }
 

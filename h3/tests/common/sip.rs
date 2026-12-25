@@ -83,7 +83,7 @@ impl<'d> sark::Page<'d, common::Site> for Sip {
     const SHAPE: sark::Shape = sark::Shape {
         body: Some(request::Media::Json),
         most: 64 << 20,
-        flows: true,
+        reads: true,
         ..sark::Shape::BLANK
     };
     const WAITS: bool = true;

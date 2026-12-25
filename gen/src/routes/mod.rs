@@ -3,6 +3,7 @@ mod held;
 mod job;
 mod plan;
 mod read;
+mod reply;
 mod rpc;
 mod spell;
 mod tree;
@@ -24,14 +25,6 @@ struct Place {
     layers: Vec<syn::Ident>,
 }
 
-/// what it gives back, `still` for as long as the program lives, `made` by a layer
-struct Reply {
-    ty: syn::Type,
-    still: Option<syn::Type>,
-    made: Option<syn::Type>,
-    plain: bool,
-}
-
 /// one method or constant of the author that answers
 struct Page {
     name: syn::Ident,
@@ -39,7 +32,7 @@ struct Page {
     kind: Kind,
     args: Vec<Arg>,
     place: Place,
-    reply: Reply,
+    reply: reply::Reply,
     limit: Option<syn::Expr>,
 }
 
@@ -58,7 +51,7 @@ impl Page {
     }
 
     fn is_text(&self) -> bool {
-        self.kind.fixed && is_str(&self.reply.ty)
+        self.kind.fixed && is_str(&self.reply.ty) && self.reply.status.is_none()
     }
 
     /// a route, a fallback or an RPC, no layer and no job
@@ -197,7 +190,7 @@ impl Names {
         let mut plan = Plan::new(log, &id, &text, &most, rpc);
         let waits = page.kind.waits || layers.iter().any(|p| p.kind.waits);
         let run = plan.build(self, (layers, page), captures, waits)?;
-        let flows = plan.body.flows(waits, plan.facts.guarded);
+        let [reads, writes] = [plan.body.reads(plan.facts.guarded), plan.body.writes()];
         let pipes = plan.body.pipes();
         let mut asks = quote::quote!(false);
         let [seat, start] = if waits {
@@ -206,19 +199,22 @@ impl Names {
             {
                 asks = quote::quote!(<#ty as #sark::Response<_>>::ASKS);
             }
-            jobs.add(self, (page, case), &plan, run.clone(), (&flows, &asks))
+            jobs.add(self, (page, case), &plan, run.clone(), &asks)
         } else {
             let sent = match &plan.rpc {
                 Some(rpc) => rpc.reply(sark, &run, &quote::quote!(__out)),
                 None if page.is_text() => {
                     quote::quote!(__out.whole(const { &#sark::reply::Whole::new(#run) }))
                 }
-                None => quote::quote!(#sark::Response::send(#run, __out)),
+                None => {
+                    let out = page.reply.out(sark, &quote::quote!(__out));
+                    quote::quote!(#sark::Response::send(#run, #out))
+                }
             };
             let sent = quote::quote!(::std::ops::ControlFlow::Continue(#sent.told::<#log>(#text)));
             [proc_macro2::TokenStream::new(), sent]
         };
-        let mut body = plan.body.kind(sark);
+        let body = plan.body.kind(sark);
         let mut packs = quote::quote!(#server::PACKS);
         if page.reply.plain {
             packs = quote::quote!(false);
@@ -236,7 +232,6 @@ impl Names {
         let mut open = proc_macro2::TokenStream::new();
         let mut refuse = proc_macro2::TokenStream::new();
         if let Some(rpc) = &plan.rpc {
-            body = quote::quote!(Some(#sark::request::Media::Any));
             packs = quote::quote!(false);
             (open, refuse, most) = rpc.frame(self, log, &most);
         }
@@ -261,21 +256,29 @@ impl Names {
                 };
             }
         });
-        let bounds = page.limit.is_some().then(|| {
-            quote::quote! {
+        let mut bounds = proc_macro2::TokenStream::new();
+        if page.limit.is_some() {
+            bounds.extend(quote::quote! {
                 assert!(
-                    shape.body.is_some() || shape.flows,
+                    shape.body.is_some() || shape.reads || shape.pipes,
                     "Leave `limit` out where no body is taken."
                 );
-            }
-        });
+            });
+        }
+        if !waits {
+            bounds.extend(quote::quote! {
+                assert!(!shape.has_flow(), "Make a handler async that takes a part of the message.");
+            });
+        }
+        bounds.extend(page.reply.bounds(sark)?);
         let marks = &plan.code.marks;
         let slots = captures.iter().map(|n| quote::format_ident!("__path_{n}"));
         let bind = (!captures.is_empty()).then(|| quote::quote!((#(#slots),*)));
         let code = quote::quote! {
             const SHAPE: #sark::Shape = {
                 let shape = #sark::Shape {
-                    body: #body, most: #most, packs: #packs, flows: #flows, pipes: #pipes, terms: #asks,
+                    body: #body, most: #most, packs: #packs, reads: #reads, writes: #writes,
+                    pipes: #pipes, terms: #asks,
                 };
                 #bounds
                 shape
@@ -462,6 +465,8 @@ fn write(names: &Names, pages: &[Page]) -> syn::Result<proc_macro2::TokenStream>
             type Host = #fiber::Host<'d, Self>;
             type Work = (#work, <Self as #fiber::run::Server>::Access);
             type Around = #fiber::around::Layers<{ #server::AROUND }>;
+
+            const ALT: bool = #server::ALT;
 
             #[allow(long_running_const_eval)]
             const PATHS: &'static #sark::head::Paths =

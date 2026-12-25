@@ -319,8 +319,11 @@ where
     const DUPLEX: bool = true;
     const FIRST: bool = true;
 
-    fn open(_: &mut Self::Host, _: &mut (), from: io::Origin) -> Self {
-        Self::start(from, None)
+    fn open(host: &mut Self::Host, _: &mut (), from: io::Origin) -> Self {
+        let alt = host.ink.clock.alt.filter(|_line| from.alpn.is_some());
+        let mut server = Self::start(from, None);
+        server.shared.encoder.alt = alt;
+        server
     }
 
     fn turn<'w, O: io::Out<'w, reply::Owed>>(

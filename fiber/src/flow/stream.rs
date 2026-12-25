@@ -1,4 +1,4 @@
-use crate::flow;
+use crate::flow::left;
 use sark::{head, reply, request};
 use std::{marker, pin, rc, task};
 
@@ -16,7 +16,6 @@ impl<'a> head::Fields<'a> for Stream {
 }
 
 impl<'a> request::Argument<'a> for Stream {
-    const FLOWS: bool = true;
     const WRITES: bool = true;
 
     fn take(request: &request::Request<'a>, (): ()) -> Result<Self, sark::Refusal> {
@@ -29,14 +28,14 @@ impl<'a> request::Argument<'a> for Stream {
 }
 
 impl Stream {
-    pub fn send<M, T: sark::Response<M>>(
+    pub fn send<M, T: crate::Piece<M>>(
         &mut self,
         value: T,
     ) -> impl dope_fiber::Op<Output = sark::Result<()>> {
         Send {
             stream: self,
             value: Some(value),
-            piece: flow::piece::Piece::default(),
+            left: left::Left::default(),
             kind: marker::PhantomData,
         }
     }
@@ -50,13 +49,13 @@ impl Stream {
 struct Send<'a, T, M> {
     stream: &'a mut Stream,
     value: Option<T>,
-    piece: flow::piece::Piece,
+    left: left::Left,
     kind: marker::PhantomData<fn(M)>,
 }
 
 impl<T, M> Unpin for Send<'_, T, M> {}
 
-impl<M, T: sark::Response<M>> dope_fiber::Op for Send<'_, T, M> {
+impl<M, T: crate::Piece<M>> dope_fiber::Op for Send<'_, T, M> {
     type Output = sark::Result<()>;
 
     fn poll(
@@ -67,8 +66,8 @@ impl<M, T: sark::Response<M>> dope_fiber::Op for Send<'_, T, M> {
         if !this.stream.is_open
             && let Some(value) = this.value.take()
         {
-            let (piece, media) = flow::piece::Piece::write(value, (None, turn.seen))?;
-            this.piece = piece;
+            let media = value.media();
+            this.left = left::Left::lay(value, (None, turn.seen))?;
             this.stream.open(media, &());
             turn.io.write();
             return task::Poll::Pending;
@@ -85,8 +84,8 @@ impl<M, T: sark::Response<M>> dope_fiber::Op for Send<'_, T, M> {
                 this.value = Some(value);
                 return task::Poll::Pending;
             };
-            (this.piece, _) = flow::piece::Piece::write(value, (place, turn.seen))?;
+            this.left = left::Left::lay(value, (place, turn.seen))?;
         }
-        this.piece.pour(turn).map(Ok)
+        this.left.pour(turn).map(Ok)
     }
 }

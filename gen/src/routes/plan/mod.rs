@@ -148,12 +148,8 @@ impl<'a> Plan<'a> {
             self.facts.refuses |= when != When::Now;
             let slot = quote::format_ident!("__s{i}_{j}");
             let mut ty = quote::quote!(#ty);
-            let read = match self.message(sark, arg, is_layer, &var) {
-                Some([own, read, finish]) => {
-                    ty = own;
-                    steps.extend(finish);
-                    read
-                }
+            let read = match self.message(sark, arg, is_layer) {
+                Some(read) => read,
                 None => {
                     use crate::routes::plan::read::Read;
                     let read = Read {
@@ -211,8 +207,7 @@ impl<'a> Plan<'a> {
         sark: &proc_macro2::TokenStream,
         arg: &routes::Arg,
         is_layer: bool,
-        var: &syn::Ident,
-    ) -> Option<[proc_macro2::TokenStream; 3]> {
+    ) -> Option<proc_macro2::TokenStream> {
         use crate::routes::rpc::inner;
         let ty = &arg.ty;
         let rpc = self.rpc.as_ref()?;
@@ -222,30 +217,19 @@ impl<'a> Plan<'a> {
         let grpc = &rpc.grpc;
         let Self { log, route, .. } = self;
         let method = &rpc.method;
-        let mut own = quote::quote!(#ty);
-        let mut take = quote::quote!((#method).take);
-        let mut finish = None;
-        if rpc.item.is_some() && inner(ty, "Streaming").is_none() {
-            own = quote::quote!(#grpc::Streaming<#ty>);
-            take = quote::quote!(<#own as #grpc::Input>::take);
-            finish = Some(quote::quote! {
-                let #var = match #var.unary(fiber).await {
-                    Ok(value) => value,
-                    Err(error) => return Err(error),
-                };
-            });
-        }
-        self.body.flow(quote::quote!(<#own as #grpc::Input>::FLOWS));
-        let read = quote::quote! {
-            match #take(__call, __req) {
+        self.body.take(
+            quote::quote!(Some(#sark::request::Media::Any)),
+            quote::quote!(<#ty as #grpc::Input>::READS),
+        );
+        Some(quote::quote! {
+            match (#method).take(__call, __req) {
                 Ok(value) => value,
                 Err(error) => {
                     let sent = #sark::Response::send(error, __out);
                     return ::std::ops::ControlFlow::Continue(sent.told::<#log>(#route));
                 }
             }
-        };
-        Some([own, read, finish.unwrap_or_default()])
+        })
     }
 
     pub(super) fn error(&self, error: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {

@@ -1,7 +1,7 @@
 use crate::{shared, talk};
 use dope::timer;
 use dope_manifold::{io, keep};
-use sark::{head, request};
+use sark::{head, reply, request};
 use std::rc;
 
 /// a request that has kept its arguments, with all of its body
@@ -19,7 +19,7 @@ pub(super) struct Whole<'x, 't, 's, 'd, A: sark::App<'d>, T> {
 pub(super) struct Late<'x, 't, 's, 'd, A: sark::App<'d>, T> {
     pub(super) site: &'x mut talk::Site<'t, 's, 'd, A, T>,
     pub(super) asker: talk::Asker,
-    pub(super) req: &'x request::Request<'x>,
+    pub(super) req: request::Request<'x>,
 }
 
 /// a request that is refused once it has waited
@@ -65,7 +65,9 @@ where
             }
             None => Body::new(part),
         };
-        let req = request::Request::new(&Head::NONE, body.after(age), site.peer);
+        let link = P::SHAPE.link(reply::Wire::Two);
+        let mut req = request::Request::new(&Head::NONE, body.after(age), site.peer);
+        req.link = link.as_ref();
         let went = site.call(page, (&req, None), P::Asks::give(held), asker);
         if let Some(own) = own {
             site.host.spare.give(own);
@@ -86,9 +88,14 @@ where
         if const { !P::SHAPE.is_whole() || P::HOLDS } {
             return crate::Went::Cut(crate::Code::Internal);
         }
+        let link = P::SHAPE.link(reply::Wire::Two);
         let Self { site, asker, req } = self;
+        let req = request::Request {
+            link: link.as_ref(),
+            ..req
+        };
         let terms = P::SHAPE.terms(req.head);
-        site.call(page, (req, terms), req.head.read::<P::Asks<'_>>(), asker)
+        site.call(page, (&req, terms), req.head.read::<P::Asks<'_>>(), asker)
     }
 
     fn miss(self, refusal: sark::Refusal) -> crate::Went {
@@ -106,7 +113,7 @@ where
 
     fn page<P: sark::Page<'d, A>>(self, _: P, _: P::Held) -> crate::Went {
         let Late { site, asker, req } = self.late;
-        site.refuse::<P>(req, self.refusal, asker)
+        site.refuse::<P>(&req, self.refusal, asker)
     }
 }
 
@@ -120,7 +127,7 @@ where
 
     fn page<P: sark::Page<'d, A>>(self, _: P) -> crate::Went {
         let Late { site, asker, req } = self.late;
-        site.refuse::<P>(req, self.refusal, asker)
+        site.refuse::<P>(&req, self.refusal, asker)
     }
 
     fn miss(self, refusal: sark::Refusal) -> crate::Went {

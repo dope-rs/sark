@@ -9,6 +9,8 @@ pub trait Response<M = ()>: Sized {
     const ASKS: bool = false;
     /// whether it can be the body that has come
     const ECHOES: bool = false;
+    /// whether it says its status itself, so that no route can
+    const SAYS: bool = false;
 
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent;
 }
@@ -20,11 +22,16 @@ impl<T: reply::Plain> Response for T {
     }
 }
 
+/// 204, if no other status was said
 impl Response for () {
     const MOST: usize = 0;
 
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
-        out.status(crate::Status::NO_CONTENT).blank()
+        let mut page = out.page();
+        if page.status == crate::Status::OK {
+            page.status = crate::Status::NO_CONTENT;
+        }
+        page.blank()
     }
 }
 
@@ -75,10 +82,29 @@ impl<T: crate::Encode, const N: usize> Response for [T; N] {
     }
 }
 
+/// `None`: 404
+impl<M, T: Response<M>> Response<Option<M>> for Option<T> {
+    const MOST: usize = T::MOST;
+    const ASKS: bool = T::ASKS;
+    const ECHOES: bool = T::ECHOES;
+    const SAYS: bool = T::SAYS;
+
+    fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
+        match self {
+            Some(value) => value.send(out),
+            None => {
+                use crate::Refusal;
+                Refusal::Missing.send(out)
+            }
+        }
+    }
+}
+
 impl<M, T: Response<M>, E: Into<crate::Error>> Response<Result<M, ()>> for Result<T, E> {
     const MOST: usize = T::MOST;
     const ASKS: bool = T::ASKS;
     const ECHOES: bool = T::ECHOES;
+    const SAYS: bool = T::SAYS;
 
     #[inline(always)]
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
@@ -105,6 +131,7 @@ impl<M, T: Response<M>> Response<(crate::Status, M)> for (crate::Status, T) {
     const MOST: usize = T::MOST;
     const ASKS: bool = T::ASKS;
     const ECHOES: bool = T::ECHOES;
+    const SAYS: bool = true;
 
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
         self.1.send(out.status(self.0))
@@ -115,6 +142,7 @@ impl<M, N: reply::Headers, T: Response<M>> Response<(N, M)> for (N, T) {
     const MOST: usize = T::MOST;
     const ASKS: bool = T::ASKS;
     const ECHOES: bool = T::ECHOES;
+    const SAYS: bool = T::SAYS;
 
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
         self.1.send(out.with(self.0))
@@ -127,6 +155,7 @@ impl<M, N: reply::Headers, T: Response<M>> Response<(crate::Status, N, M)>
     const MOST: usize = T::MOST;
     const ASKS: bool = T::ASKS;
     const ECHOES: bool = T::ECHOES;
+    const SAYS: bool = true;
 
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
         self.2.send(out.status(self.0).with(self.1))

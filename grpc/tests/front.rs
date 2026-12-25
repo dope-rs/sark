@@ -5,7 +5,7 @@ use sark::reply;
 use std::fmt;
 
 /// numbers of seven bits a byte
-#[derive(Clone, PartialEq, prost::Message, sark_grpc::Front)]
+#[derive(Clone, PartialEq, prost::Message, grpc::Front)]
 struct Slim {
     #[prost(int32, tag = "1")]
     int32: i32,
@@ -26,7 +26,7 @@ struct Slim {
 }
 
 /// numbers of four and of eight bytes, and letters
-#[derive(Clone, PartialEq, prost::Message, sark_grpc::Front)]
+#[derive(Clone, PartialEq, prost::Message, grpc::Front)]
 struct Wide {
     #[prost(fixed32, optional, tag = "1")]
     fixed32: Option<u32>,
@@ -47,7 +47,7 @@ struct Wide {
 }
 
 /// single fields between those that only prost reads
-#[derive(Clone, PartialEq, prost::Message, sark_grpc::Front)]
+#[derive(Clone, PartialEq, prost::Message, grpc::Front)]
 struct Mixed {
     #[prost(string, optional, tag = "1")]
     text: Option<String>,
@@ -62,7 +62,7 @@ struct Mixed {
 }
 
 /// a message with values of all sizes
-trait Made: prost::Message + sark_grpc::Front + fmt::Debug + Default {
+trait Made: prost::Message + grpc::Front + fmt::Debug + Default {
     fn made(dice: &mut dope_test::Dice) -> Self;
 }
 
@@ -125,12 +125,12 @@ impl Made for Mixed {
 #[derive(Debug, Default)]
 struct Alone<T>(T);
 
-impl<T: sark_grpc::Front> sark_grpc::Front for Alone<T> {
-    fn front(&mut self, fields: &mut sark_grpc::Fields<'_>) {
+impl<T: grpc::Front> grpc::Front for Alone<T> {
+    fn front(&mut self, fields: &mut grpc::Fields<'_>) {
         self.0.front(fields);
     }
 
-    fn fields<S: sark_grpc::Sink>(&self, to: S) -> Result<S::Sent, S> {
+    fn fields<S: grpc::Sink>(&self, to: S) -> Result<S::Sent, S> {
         self.0.fields(to)
     }
 }
@@ -174,7 +174,7 @@ impl reply::Plan for Bare {
 }
 
 /// `Known` sends these bytes behind the five that say how many they are
-fn sends<T: sark_grpc::Front + prost::Message>(seen: &io::Seen<'_, '_>, value: T, bytes: &[u8]) {
+fn sends<T: grpc::Front + prost::Message>(seen: &io::Seen<'_, '_>, value: T, bytes: &[u8]) {
     use sark::reply::{More, Offer, Out, Pen};
     let pen = Pen {
         terms: None,
@@ -184,7 +184,7 @@ fn sends<T: sark_grpc::Front + prost::Message>(seen: &io::Seen<'_, '_>, value: T
         seen,
     };
     let out = Out::new(pen, reply::Sheet::default());
-    let sent = <sark_grpc::Known as sark_grpc::Writer<T>>::send(value, out);
+    let sent = <grpc::Known as grpc::Writer<T>>::send(value, out);
     let text = More::from(sent).text.expect("text");
     let [a, b, c, d] = (bytes.len() as u32).to_be_bytes();
     assert_eq!(text.as_ref(), [&[0, a, b, c, d][..], bytes].concat());
@@ -193,7 +193,7 @@ fn sends<T: sark_grpc::Front + prost::Message>(seen: &io::Seen<'_, '_>, value: T
 /// the straight way writes what prost writes, and reads all of it back
 fn alone<T: Made>(seen: &io::Seen<'_, '_>, value: T) {
     let bytes = value.encode_to_vec();
-    let back = <sark_grpc::Known as sark_grpc::Reader<Alone<T>>>::read(&bytes);
+    let back = <grpc::Known as grpc::Reader<Alone<T>>>::read(&bytes);
     let back = back.expect("in order");
     assert_eq!(back.0.encode_to_vec(), bytes, "{value:?}");
     sends(seen, Alone(value), &bytes);
@@ -235,9 +235,9 @@ fn flat() {
 
 /// both readers take it to the same value, or neither takes it
 fn is_taken<T: Made>(bytes: &[u8]) -> bool {
-    use sark_grpc::Any;
-    let one = <sark_grpc::Known as sark_grpc::Reader<T>>::read(bytes);
-    let two = <Any as sark_grpc::Reader<T>>::read(bytes);
+    use grpc::Any;
+    let one = <grpc::Known as grpc::Reader<T>>::read(bytes);
+    let two = <Any as grpc::Reader<T>>::read(bytes);
     match (&one, &two) {
         (Ok(one), Ok(two)) => {
             assert_eq!(one.encode_to_vec(), two.encode_to_vec(), "{bytes:x?}");

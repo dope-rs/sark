@@ -1,6 +1,6 @@
+use client::ws;
 use dope::native;
 use dope_fiber::{Service as _, file::wires};
-use sark_client::ws;
 use std::{
     io::{self, Read as _, Write as _},
     os::unix::net,

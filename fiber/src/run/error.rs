@@ -5,7 +5,7 @@ use std::{error, fmt};
 ///
 /// ```compile_fail,E0277
 /// struct Cause;
-/// let _ = sark_fiber::run::Error::new("cannot start", Cause);
+/// let _ = fiber::run::Error::new("cannot start", Cause);
 /// ```
 pub struct Error(String);
 

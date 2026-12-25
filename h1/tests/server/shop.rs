@@ -208,7 +208,7 @@ fn show(request: &request::Request<'_>, names: &str, body: &[u8]) -> String {
     )
 }
 
-const fn shape(most: usize, flows: bool) -> sark::Shape {
+const fn shape(most: usize) -> sark::Shape {
     sark::Shape {
         body: if most == 0 {
             None
@@ -216,7 +216,6 @@ const fn shape(most: usize, flows: bool) -> sark::Shape {
             Some(request::Media::Any)
         },
         most,
-        flows,
         ..sark::Shape::BLANK
     }
 }
@@ -276,7 +275,7 @@ impl<'d, S: Show> sark::Page<'d, Shop> for Page<S> {
 }
 
 impl<const MOST: usize> Show for Echo<MOST> {
-    const SHAPE: sark::Shape = shape(MOST, false);
+    const SHAPE: sark::Shape = shape(MOST);
 
     type Held = head::Own<()>;
     type Asks<'a> = ();
@@ -293,7 +292,7 @@ impl<const MOST: usize> Show for Echo<MOST> {
 }
 
 impl<const ECHOES: bool> Show for Back<ECHOES> {
-    const SHAPE: sark::Shape = shape(32 << 20, false);
+    const SHAPE: sark::Shape = shape(32 << 20);
     const ECHOES: bool = ECHOES;
 
     type Held = head::Own<()>;
@@ -318,7 +317,7 @@ impl<const ECHOES: bool> Show for Back<ECHOES> {
 }
 
 impl<const MOST: usize, const ECHOES: bool> Show for Alone<MOST, ECHOES> {
-    const SHAPE: sark::Shape = shape(MOST, false);
+    const SHAPE: sark::Shape = shape(MOST);
     const ECHOES: bool = ECHOES;
     const HOLDS: bool = true;
 
@@ -345,7 +344,7 @@ impl<const MOST: usize, const ECHOES: bool> Show for Alone<MOST, ECHOES> {
 }
 
 impl Show for Named {
-    const SHAPE: sark::Shape = shape(1 << 16, false);
+    const SHAPE: sark::Shape = shape(1 << 16);
 
     type Held = <Asks<'static> as head::Fields<'static>>::Held;
     type Asks<'a> = Asks<'a>;
@@ -367,7 +366,7 @@ impl Show for Named {
 impl<const ASKS: bool> Show for Known<ASKS> {
     const SHAPE: sark::Shape = sark::Shape {
         terms: ASKS,
-        ..shape(1 << 16, false)
+        ..shape(1 << 16)
     };
 
     type Held = head::Reads;
@@ -385,7 +384,10 @@ impl<const ASKS: bool> Show for Known<ASKS> {
 }
 
 impl<const LEAST: usize> Show for Flow<LEAST> {
-    const SHAPE: sark::Shape = shape(1 << 16, true);
+    const SHAPE: sark::Shape = sark::Shape {
+        reads: true,
+        ..shape(1 << 16)
+    };
 
     type Held = head::Own<()>;
     type Asks<'a> = ();
@@ -403,7 +405,11 @@ impl<const LEAST: usize> Show for Flow<LEAST> {
 }
 
 impl<const MOST: usize> Show for Parts<MOST> {
-    const SHAPE: sark::Shape = shape(MOST, true);
+    const SHAPE: sark::Shape = sark::Shape {
+        reads: true,
+        writes: true,
+        ..shape(MOST)
+    };
 
     type Held = head::Own<()>;
     type Asks<'a> = ();
@@ -421,7 +427,10 @@ impl<const MOST: usize> Show for Parts<MOST> {
 }
 
 impl Show for Pour {
-    const SHAPE: sark::Shape = shape(0, true);
+    const SHAPE: sark::Shape = sark::Shape {
+        writes: true,
+        ..shape(0)
+    };
 
     type Held = head::Own<()>;
     type Asks<'a> = ();
@@ -433,7 +442,7 @@ impl Show for Pour {
         (): (),
         _: reply::Out<'_, C>,
     ) -> Option<reply::Sent> {
-        let link = request.link.expect("a page that flows has a link");
+        let link = request.link.expect("a page that writes has a link");
         *hold = Hold::Opens(link.clone(), self.0);
         None
     }
@@ -442,7 +451,7 @@ impl Show for Pour {
 impl Show for Json {
     const SHAPE: sark::Shape = sark::Shape {
         body: Some(request::Media::Json),
-        ..shape(64, false)
+        ..shape(64)
     };
 
     type Held = head::Own<()>;
@@ -462,7 +471,7 @@ impl Show for Json {
 impl<const PACKS: bool> Show for Say<PACKS> {
     const SHAPE: sark::Shape = sark::Shape {
         packs: PACKS,
-        ..shape(0, false)
+        ..shape(0)
     };
 
     type Held = head::Own<()>;
@@ -497,6 +506,8 @@ impl<'d> sark::App<'d> for Shop {
     type Work = ();
     type Held = Held;
     type Around = ();
+
+    const ALT: bool = true;
 
     fn route<V: sark::Visit<'d, Self>>(
         verb: sark::Verb,

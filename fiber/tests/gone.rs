@@ -5,7 +5,7 @@ pub mod common;
 use dope::timer;
 use dope_fiber::file::{self, wires};
 use dope_test::http2;
-use sark_fiber::{run, ws};
+use fiber::{run, ws};
 use std::{
     borrow, cell, fs,
     io::{self, Write as _},
@@ -124,7 +124,7 @@ impl Site {
     }
 
     #[post("/list/:name")]
-    async fn list(&self, name: Name<'_>, mut out: sark_fiber::Stream) -> sark::Result<()> {
+    async fn list(&self, name: Name<'_>, mut out: fiber::Stream) -> sark::Result<()> {
         let _live = dope_test::Live::new(&self.live);
         self.change(&self.one, &name).await?;
         self.mark(&name).await?;

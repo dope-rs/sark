@@ -210,16 +210,30 @@ pub(in crate::json) fn write(
             }
         }
     };
-    let (head, _, tail) = args.split_for_impl();
+    let own = answers(root, target, (&args, target));
     let mut lent = args.clone();
     lent.params.insert(0, syn::parse_quote!('__lent));
-    let (lent, ..) = lent.split_for_impl();
+    let lent = answers(root, target, (&lent, &quote::quote!(&'__lent #target)));
+    let (head, _, tail) = args.split_for_impl();
     quote::quote! {
         #beside
         #extra
         impl #head #root::Encode for #target #tail {
             #code
         }
+        #own
+        #lent
+    }
+}
+
+/// a value of this type is a body and an answer, and so is a reference to one
+fn answers(
+    root: &proc_macro2::TokenStream,
+    value: &proc_macro2::TokenStream,
+    (args, target): (&syn::Generics, &proc_macro2::TokenStream),
+) -> proc_macro2::TokenStream {
+    let (head, _, tail) = args.split_for_impl();
+    quote::quote! {
         impl #head #root::reply::Body for #target #tail {
             const MEDIA: &'static #root::reply::Media = &#root::reply::JSON;
 
@@ -227,31 +241,28 @@ pub(in crate::json) fn write(
             fn write(
                 self, __out: &mut #root::reply::Sheet<'_>, __head: impl #root::json::derive::Phrase
             ) -> #root::Result<()> {
-                __out.json(&self, __head)
+                let __value: &#value = &self;
+                __out.json(__value, __head)
             }
 
             #[inline(always)]
             fn least(&self) -> usize {
-                #root::Encode::least(self)
+                let __value: &#value = self;
+                #root::Encode::least(__value)
             }
 
             #[inline(always)]
             fn guess(&self) -> usize {
-                #root::Encode::guess(self)
+                let __value: &#value = self;
+                #root::Encode::guess(__value)
             }
         }
         impl #head #root::Response for #target #tail {
             fn send<__C: #root::reply::Carrier, __H: #root::reply::Headers>(
                 self, __out: #root::reply::Out<'_, __C, __H>
             ) -> #root::reply::Sent {
-                __out.json(&self)
-            }
-        }
-        impl #lent #root::Response for &'__lent #target #tail {
-            fn send<__C: #root::reply::Carrier, __H: #root::reply::Headers>(
-                self, __out: #root::reply::Out<'_, __C, __H>
-            ) -> #root::reply::Sent {
-                __out.json(self)
+                let __value: &#value = &self;
+                __out.json(__value)
             }
         }
     }

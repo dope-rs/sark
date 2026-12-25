@@ -100,6 +100,8 @@ impl From<request::Wrong> for Refusal {
 }
 
 impl reply::Response for Refusal {
+    const SAYS: bool = true;
+
     #[inline(always)]
     fn send<C: reply::Carrier, H: reply::Headers>(self, out: reply::Out<'_, C, H>) -> reply::Sent {
         Self::say((self, out))

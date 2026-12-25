@@ -170,7 +170,7 @@ impl Names {
         };
         let shape = P::SHAPE;
         let mut wanted = Self::HTTP;
-        if shape.flows {
+        if shape.has_flow() {
             wanted |= head::Known::Upgrade.bit();
         }
         if shape.packs || shape.terms {

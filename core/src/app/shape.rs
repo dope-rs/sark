@@ -1,4 +1,5 @@
-use crate::{head, request};
+use crate::{head, reply, request};
+use std::rc;
 
 /// what a page needs from its request and how it can answer
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,7 +11,9 @@ pub struct Shape {
     /// its answers may be compressed
     pub packs: bool,
     /// it reads the body itself as it comes
-    pub flows: bool,
+    pub reads: bool,
+    /// it writes its answer itself, piece by piece
+    pub writes: bool,
     /// it takes the connection over
     pub pipes: bool,
     /// it asks for the conditions of a file
@@ -23,14 +26,26 @@ impl Shape {
         body: None,
         most: 0,
         packs: false,
-        flows: false,
+        reads: false,
+        writes: false,
         pipes: false,
         terms: false,
     };
 
     /// is the page called with its whole body
     pub const fn is_whole(&self) -> bool {
-        self.body.is_some() && !self.flows
+        self.body.is_some() && !self.reads
+    }
+
+    /// does it read or write piece by piece, and so in the turns of its wire
+    pub const fn has_flow(&self) -> bool {
+        self.reads || self.writes
+    }
+
+    /// what a page that writes its answer itself shares with `wire`
+    pub fn link(&self, wire: reply::Wire) -> Option<rc::Rc<crate::Link>> {
+        let link = || crate::Link::new(wire, self.most).into();
+        self.writes.then(link)
     }
 
     /// the conditions of a file, for a page that asks for them

@@ -43,6 +43,15 @@ pub trait Body<M = ()> {
     fn parts(&self, _: &mut reply::Sheet<'_>) -> Option<crate::Result<()>> {
         None
     }
+
+    /// the text that it is already, if it goes out as it stands
+    #[inline(always)]
+    fn own(self) -> Result<Vec<u8>, Self>
+    where
+        Self: Sized,
+    {
+        Err(self)
+    }
 }
 
 #[diagnostic::do_not_recommend]
@@ -92,6 +101,11 @@ impl Body for String {
     fn size(&self) -> Option<usize> {
         Some(self.len())
     }
+
+    #[inline(always)]
+    fn own(self) -> Result<Vec<u8>, Self> {
+        Ok(self.into_bytes())
+    }
 }
 
 impl Body for borrow::Cow<'_, str> {
@@ -105,6 +119,14 @@ impl Body for borrow::Cow<'_, str> {
     #[inline(always)]
     fn size(&self) -> Option<usize> {
         Some(self.len())
+    }
+
+    #[inline(always)]
+    fn own(self) -> Result<Vec<u8>, Self> {
+        match self {
+            Self::Owned(text) => Ok(text.into_bytes()),
+            text => Err(text),
+        }
     }
 }
 
@@ -133,6 +155,25 @@ impl<T: crate::Encode> Body for &[T] {
 }
 
 impl<T: crate::Encode> Body for Vec<T> {
+    const MEDIA: &'static reply::Media = T::LIST;
+
+    #[inline(always)]
+    fn write(self, out: &mut reply::Sheet<'_>, head: impl write::Phrase) -> crate::Result<()> {
+        self.as_slice().write(out, head)
+    }
+
+    #[inline(always)]
+    fn size(&self) -> Option<usize> {
+        self.as_slice().size()
+    }
+
+    #[inline(always)]
+    fn own(self) -> Result<Vec<u8>, Self> {
+        T::own(self)
+    }
+}
+
+impl<T: crate::Encode, const N: usize> Body for [T; N] {
     const MEDIA: &'static reply::Media = T::LIST;
 
     #[inline(always)]

@@ -138,7 +138,12 @@ impl<'a> reply::Plan for Plan<'a> {
         }
         match encoder.date() {
             hpack::Way::Row(row) => sheet.run([row]),
-            way => sheet.run((way.front(DATE), ([29], self.date.as_bytes()))),
+            way => {
+                sheet.run((way.front(DATE), ([29], self.date.as_bytes())));
+                if let Some(line) = encoder.alt {
+                    say(sheet, encoder.line(line), line);
+                }
+            }
         }
         match pack::Length::new(lead.size) {
             Some(length @ pack::Length::Known(size)) => {
