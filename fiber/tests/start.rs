@@ -555,8 +555,10 @@ fn file(dir: &path::Path) -> io::Result<()> {
     Ok(())
 }
 
-/// a server that was killed starts again at once, whatever it has left behind
+/// a server that was killed starts again at once, whatever it has left behind; it says if a worker has no HTTP/3
 fn again(dir: &path::Path, pair: &dope_test::Cert) -> io::Result<()> {
+    use dope::native::Host;
+    use dope_sys::socket::Prepare as _;
     let socket = dir.join("again");
     let marker = socket.with_extension("ready");
     let [door, mail] = dope_test::Server::free()?;
@@ -580,8 +582,10 @@ fn again(dir: &path::Path, pair: &dope_test::Cert) -> io::Result<()> {
     }
     let child = ready(&mut command, &marker);
     let told = both(&socket);
-    stop(child);
+    let text = String::from_utf8(stop(child)).expect("text");
     told?;
+    let is_said = text.contains(&format!("{mail}: one worker of 2 serves HTTP/3"));
+    assert_ne!(is_said, Host::STEERS, "{text}");
     assert!(!socket.exists());
     Ok(())
 }

@@ -186,11 +186,17 @@ fn model() -> io::Result<()> {
     let mut rows = VecDeque::<Vec<u8>>::new();
     let mut limit = 4096;
     let mut size = 0;
-    let mut live = http2::Peer::dial(address)?;
-    live.send(8, 0, 0, &16_000_000u32.to_be_bytes())?;
-    for turn in 0..16_384 {
+    let wide = || -> io::Result<http2::Peer> {
         let mut peer = http2::Peer::dial(address)?;
+        peer.send(8, 0, 0, &16_000_000u32.to_be_bytes())?;
+        Ok(peer)
+    };
+    let (mut live, mut peer) = (wide()?, wide()?);
+    for turn in 0..16_384 {
+        let first = 6 * (turn % 16) + 1;
+        // a table without room is a new one (RFC 7541, 4.4)
         let mut wire = reply::Sheet::default();
+        number(&mut wire, (5, 32), 0);
         number(&mut wire, (5, 32), limit);
         wire.run(LINES);
         let mut text = TEXT.to_vec();
@@ -199,8 +205,8 @@ fn model() -> io::Result<()> {
             text.extend(line);
             text.push(b'\n');
         }
-        peer.send(1, 5, 1, wire.text())?;
-        peer.answer(1, &text)?;
+        peer.send(1, 5, first, wire.text())?;
+        peer.answer(first, &text)?;
         let n = dice.word() as usize;
         let mut wire = reply::Sheet::default();
         text.truncate(TEXT.len());
@@ -221,7 +227,7 @@ fn model() -> io::Result<()> {
         while size > limit {
             size -= rows.pop_back().expect("oldest").len() + 31;
         }
-        for (socket, id) in [(&mut live, 4 * turn + 1), (&mut peer, 3)] {
+        for (socket, id) in [(&mut live, 4 * turn + 1), (&mut peer, first + 2)] {
             socket.send(1, 5, id, wire.text())?;
             socket.answer(id, &text)?;
         }
@@ -229,7 +235,16 @@ fn model() -> io::Result<()> {
             let index = (n >> 12) % rows.len();
             row(&mut live, 4 * turn + 3, index, &rows[index])?;
         }
-        row(&mut peer, 5, rows.len(), b"")?;
+        // a row too far ends the connection: one turn of sixteen asks for it, the others for the oldest
+        if turn % 16 == 15 {
+            row(&mut peer, first + 4, rows.len(), b"")?;
+            peer = wide()?;
+        } else if let Some(line) = rows.back() {
+            row(&mut peer, first + 4, rows.len() - 1, line)?;
+        } else {
+            peer.get(first + 4, "/ok")?;
+            peer.answer(first + 4, b"ok")?;
+        }
     }
     Ok(())
 }

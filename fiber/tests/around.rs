@@ -309,6 +309,10 @@ fn paced(child: &dope_test::Server, other: net::SocketAddr) -> io::Result<()> {
 
 /// two workers that count for themselves; both listen once the first peer has its answers
 fn apart(child: &dope_test::Server) -> io::Result<()> {
+    use dope::native::Host;
+    use dope_sys::socket::Prepare as _;
+    // one may take everybody in where the kernel spreads nobody
+    let least = if Host::SPREADS { 40 } else { 20 };
     let mut count = 0;
     for crowd in [1, 24] {
         for mut peer in dials(child, crowd)? {
@@ -317,7 +321,7 @@ fn apart(child: &dope_test::Server) -> io::Result<()> {
             }
         }
     }
-    assert!((40..=44).contains(&count), "{count}");
+    assert!((least..=44).contains(&count), "{count}");
     Ok(())
 }
 

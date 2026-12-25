@@ -54,9 +54,10 @@ impl Quic {
             .bind(addr)
             .map_err(|cause| run::Error::door(addr, cause))?;
         let reset = reset(key, local)?;
+        let many = files.len() as u16;
         let mut doors = Vec::with_capacity(files.len());
         for (at, file) in files.into_iter().enumerate() {
-            let worker = endpoint::Worker::new(at as u16, count.get())
+            let worker = endpoint::Worker::new(at as u16, many)
                 .ok_or_else(|| run::Error::door(addr, format_args!("no worker for socket {at}")))?;
             doors.push(Self {
                 file,

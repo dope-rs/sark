@@ -3,7 +3,7 @@ use dope::{limit, queue, socket, wake};
 use dope_fiber::resource;
 use dope_manifold::{conn, io::layer, worker};
 use o3::proof::region;
-use std::{mem, num, os::fd};
+use std::{io, mem, num, os::fd};
 
 pub(super) type Rows<'d, S, const N: usize> = conn::Conns<'d, run::Site<S, N>, worker::Zero>;
 pub(super) type After<'d, S, const N: usize> = worker::After<worker::Zero, Rows<'d, S, N>>;
@@ -20,6 +20,40 @@ struct Door {
     alpn: &'static [&'static [u8]],
     is_two: bool,
     accepts: u32,
+}
+
+impl Door {
+    /// one for each worker; where all hear one line, each takes a single guest at a time
+    fn deal(
+        crews: &mut [Vec<Self>],
+        doors: &mut socket::Doors,
+        alpn: &'static [&'static [u8]],
+        is_two: bool,
+    ) -> io::Result<()> {
+        match doors {
+            socket::Doors::Each(files) => {
+                for (crew, file) in crews.iter_mut().zip(files.drain(..)) {
+                    crew.push(Self {
+                        file,
+                        alpn,
+                        is_two,
+                        accepts: 256,
+                    });
+                }
+            }
+            socket::Doors::One(file) => {
+                for crew in crews {
+                    crew.push(Self {
+                        file: file.try_clone()?,
+                        alpn,
+                        is_two,
+                        accepts: 1,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// what the TLS of one worker has read, and its socket for HTTP/3
@@ -131,21 +165,13 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
                     let name = path.display();
                     let unix = socket::Unix::try_from(path.as_path())
                         .map_err(|cause| run::Error::door(&name, cause))?;
-                    let file = unix
+                    let mut doors = unix
                         .open(Backlog::of(cut.line), &Set::EMPTY)
+                        .map(socket::Doors::One)
                         .map_err(|cause| run::Error::door(&name, cause))?;
                     paths.push(unix);
-                    for files in &mut crews {
-                        let file = file
-                            .try_clone()
-                            .map_err(|cause| run::Error::door(&name, cause))?;
-                        files.push(Door {
-                            file,
-                            alpn,
-                            is_two,
-                            accepts: 1,
-                        });
-                    }
+                    Door::deal(&mut crews, &mut doors, alpn, is_two)
+                        .map_err(|cause| run::Error::door(&name, cause))?;
                     if at == 0 {
                         ready = Some(S::ready(inputs, &name)?);
                     }
@@ -157,6 +183,12 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
                     }
                     let key = key.as_ref().ok_or_else(bare)?;
                     let (local, files) = run::quic::Quic::bind(addr, process.count(), key, alpn)?;
+                    if files.len() < count {
+                        use dope_manifold::log::Log as _;
+                        S::Log::warn(format_args!(
+                            "{local}: one worker of {count} serves HTTP/3, this kernel leads no packet to the others"
+                        ));
+                    }
                     for (tls, quic) in tls.iter_mut().zip(files) {
                         tls.quic = Some(quic);
                     }
@@ -174,15 +206,9 @@ impl<'run, S: for<'x> run::Opens<'x, N>, const N: usize> Work<'run, S, N> {
         let open = door
             .all(&tcp, process.count())
             .map_err(|(addr, cause)| run::Error::door(addr, cause))?;
-        for ((at, alpn, is_two), socket::Doors { files, local }) in kinds.into_iter().zip(open) {
-            for (doors, file) in crews.iter_mut().zip(files) {
-                doors.push(Door {
-                    file,
-                    alpn,
-                    is_two,
-                    accepts: 256,
-                });
-            }
+        for ((at, alpn, is_two), (mut doors, local)) in kinds.into_iter().zip(open) {
+            Door::deal(&mut crews, &mut doors, alpn, is_two)
+                .map_err(|cause| run::Error::door(local, cause))?;
             if at == 0 {
                 ready = Some(S::ready(inputs, local)?);
             }
